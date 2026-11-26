@@ -556,78 +556,97 @@ impl ContentJobPort for CanonicalStore {
     }
 }
 
+fn archive_scope(space: String, history: Vec<u8>) -> Result<HistoryScope, PortError> {
+    let history = history
+        .try_into()
+        .map_err(|_| internal_not_committed("archive_job_scope", "invalid history incarnation"))?;
+    Ok(HistoryScope {
+        space_id: SpaceId::parse(&space)?,
+        incarnation: HistoryIncarnation::from_bytes(history),
+    })
+}
+
+pub struct ArchiveScopePage {
+    pub scopes: Vec<HistoryScope>,
+    pub next: Option<SpaceId>,
+}
+
 impl CanonicalStore {
-    /// Active Spaces with queued work or a reclaimable lease for this class.
+    /// The next bounded page of visited Spaces, with currently runnable scopes.
     pub async fn archive_job_scopes(
         &self,
         budget: &CallBudget,
         class: ArchiveJobClass,
         after: Option<&SpaceId>,
         limit: PageLimit,
-    ) -> Result<Vec<HistoryScope>, PortError> {
-        self.archive_scopes(budget, after, limit, Some(class)).await
+    ) -> Result<ArchiveScopePage, PortError> {
+        let after = after.map_or("", SpaceId::as_str).to_owned();
+        self.with_read_tx_budget(Some(budget), |tx| {
+            Box::pin(async move {
+                let now = job_clock_ms(tx).await?;
+                macro_rules! read {
+                    ($conn:expr) => {
+                        sqlx::query_as(RUNNABLE_ARCHIVE_SCOPES)
+                            .bind(after)
+                            .bind(i64::from(limit.get()))
+                            .bind(class.as_db())
+                            .bind(now)
+                            .fetch_all(&mut **$conn)
+                            .await
+                    };
+                }
+                let rows: Vec<(String, Option<Vec<u8>>)> = match tx {
+                    BackendConn::Sqlite(conn) => read!(conn),
+                    BackendConn::Postgres(conn) => read!(conn),
+                }
+                .map_err(|err| crate::runtime::pg_read_error("archive_job_scopes", err))?;
+                let next = if rows.len() == usize::from(limit.get()) {
+                    rows.last()
+                        .map(|(space, _)| SpaceId::parse(space))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let scopes = rows
+                    .into_iter()
+                    .filter_map(|(space, history)| {
+                        history.map(|history| archive_scope(space, history))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ArchiveScopePage { scopes, next })
+            })
+        })
+        .await
     }
 
-    /// Archived and closing Spaces can still own outstanding physical
-    /// retirement work. They are ineligible for new archive jobs.
+    /// Archived and closing Spaces can still own outstanding physical retirement work.
     pub async fn archive_gc_scopes(
         &self,
         budget: &CallBudget,
         after: Option<&SpaceId>,
         limit: PageLimit,
     ) -> Result<Vec<HistoryScope>, PortError> {
-        self.archive_scopes(budget, after, limit, None).await
-    }
-
-    async fn archive_scopes(
-        &self,
-        budget: &CallBudget,
-        after: Option<&SpaceId>,
-        limit: PageLimit,
-        class: Option<ArchiveJobClass>,
-    ) -> Result<Vec<HistoryScope>, PortError> {
         let after = after.map_or("", SpaceId::as_str).to_owned();
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
-                let sql = if class.is_some() {
-                    RUNNABLE_ARCHIVE_SCOPES
-                } else {
-                    "SELECT space_id, history_incarnation FROM spaces
-                     WHERE space_id>$1 ORDER BY space_id LIMIT $2"
-                };
-                let filter = match class {
-                    Some(class) => Some((class.as_db(), job_clock_ms(tx).await?)),
-                    None => None,
-                };
-                macro_rules! select_scopes {
-                    ($conn:expr) => {{
-                        let mut query = sqlx::query_as(sql)
-                            .bind(&after)
-                            .bind(i64::from(limit.get()));
-                        if let Some((kind, now)) = filter {
-                            query = query.bind(kind).bind(now);
-                        }
-                        query.fetch_all(&mut **$conn).await
-                    }};
+                const SQL: &str = "SELECT space_id, history_incarnation FROM spaces
+                     WHERE space_id>$1 ORDER BY space_id LIMIT $2";
+                macro_rules! read {
+                    ($conn:expr) => {
+                        sqlx::query_as(SQL)
+                            .bind(after)
+                            .bind(i64::from(limit.get()))
+                            .fetch_all(&mut **$conn)
+                            .await
+                    };
                 }
                 let rows: Vec<(String, Vec<u8>)> = match tx {
-                    BackendConn::Sqlite(conn) => select_scopes!(conn),
-                    BackendConn::Postgres(conn) => select_scopes!(conn),
+                    BackendConn::Sqlite(conn) => read!(conn),
+                    BackendConn::Postgres(conn) => read!(conn),
                 }
-                .map_err(|err| crate::runtime::pg_read_error("archive_scopes", err))?;
+                .map_err(|err| crate::runtime::pg_read_error("archive_gc_scopes", err))?;
                 rows.into_iter()
-                    .map(|(space, history)| {
-                        let history = history.try_into().map_err(|_| {
-                            internal_not_committed(
-                                "archive_job_scope",
-                                "invalid history incarnation",
-                            )
-                        })?;
-                        Ok(HistoryScope {
-                            space_id: SpaceId::parse(&space)?,
-                            incarnation: HistoryIncarnation::from_bytes(history),
-                        })
-                    })
+                    .map(|(space, history)| archive_scope(space, history))
                     .collect()
             })
         })

@@ -164,13 +164,15 @@ impl CanonicalStore {
             if self.projection_cleanup_missing(&budget).await? {
                 RetirementSelection::GcOnly
             } else {
-                self.drain_pending_purges(scope, epoch, through, &budget).await?;
+                self.drain_pending_purges(scope, epoch, through, &budget)
+                    .await?;
                 RetirementSelection::All
             }
         } else {
             RetirementSelection::All
         };
-        self.resume_blob_retirements(scope, epoch, recovery, selection).await?;
+        self.resume_blob_retirements(scope, epoch, recovery, selection)
+            .await?;
         self.reconcile_legacy_cleanup(scope, epoch, recovery).await
     }
 

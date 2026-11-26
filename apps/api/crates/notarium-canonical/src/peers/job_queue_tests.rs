@@ -125,10 +125,9 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
         let args = named_params! {"$1":"", "$2":64, "$3":"export", "$4":100};
         let mut poll = db.prepare(RUNNABLE_ARCHIVE_SCOPES).unwrap();
         let found = poll
-            .query_row(args, |row| row.get::<_, String>(0))
-            .optional()
+            .query_row(args, |row| row.get::<_, Option<Vec<u8>>>(1))
             .unwrap();
-        assert_eq!(found.as_deref(), expected.then_some("s"));
+        assert_eq!(found.is_some(), expected);
         assert!(poll.get_status(StatementStatus::VmStep) < 1500);
     };
     let claim = |expected: Option<&str>, after: (i64, &str)| {

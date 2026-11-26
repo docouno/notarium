@@ -61,6 +61,9 @@ use crate::{
 
 pub const POSTGRES_SPOOL_V1_MAGIC: &[u8] = b"NOTARIUM_PG_SPOOL_V1\n";
 pub const PG_SLICE_MAX_BYTES: usize = 64 * 1024;
+// PostgreSQL stores collab checkpoints in a single bytea. Account for the
+// varlena header and the maximum PostgreSQL allocation below one GiB.
+const MAX_PG_SNAPSHOT_BYTES: u64 = (1 << 30) - 8;
 // Named MessagePack includes the scope field names, 35-byte Space ID,
 // sixteen two-byte incarnation values and a 64-bit sequence per history.
 const PG_WITNESS_BYTES: usize = 256 + MAX_BACKUP_SPACES * 128;
@@ -151,6 +154,8 @@ pub enum PostgresSpoolValue {
     Int(i64),
     Text(String),
     Bytes(Vec<u8>),
+    /// The scanner verified the checkpoint's bytes without materializing the field.
+    StreamedSnapshot(ContentDigest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2227,6 +2232,13 @@ pub fn spool_tables(schema_version: u32) -> impl Iterator<Item = TableSpec> + Cl
         })
 }
 
+/// Occurrence order and de-duplication used by the normalized chat reference table.
+pub fn chat_reference_occurrences(
+    refs: &[notarium_core::model::NoteRef],
+) -> impl Iterator<Item = (usize, &notarium_core::model::NoteRef)> {
+    crate::projection_chat::note_reference_occurrences(refs)
+}
+
 /// Validate the canonical schema witness of an offline SQLite image.
 pub fn verify_schema_witness(schema_version: u32, observed: &[u8]) -> Result<(), PortError> {
     if (schema_version == CANONICAL_SCHEMA_VERSION && observed == manifest_checksum().as_bytes())
@@ -2257,9 +2269,15 @@ pub fn decode_postgres_spool_v1_bounded(
         .metadata()
         .map_err(|err| internal_not_committed("stat_pg_spool_decode", err.to_string()))?
         .len();
-    read_postgres_spool(file, total_file_len, max_bytes, max_bytes, true, |_, _| {
-        Ok(())
-    })
+    read_postgres_spool(
+        file,
+        total_file_len,
+        max_bytes,
+        max_bytes,
+        true,
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+    )
 }
 
 /// Visit a canonical logical spool in format order with a bounded row buffer.
@@ -2272,8 +2290,32 @@ pub fn scan_postgres_spool_v1(
     row_limit: u64,
     visit: impl FnMut(TableSpec, &[PostgresSpoolValue]) -> Result<(), PortError>,
 ) -> Result<BackupWitness, PortError> {
-    read_postgres_spool(reader, bytes, byte_limit, row_limit, false, visit)
-        .map(|spool| spool.witness)
+    scan_postgres_spool_v1_with_checkpoints(reader, bytes, byte_limit, row_limit, visit, |_, _| {
+        Ok(())
+    })
+}
+
+/// The checkpoint callback receives consecutive slices of one room's snapshot
+/// before the row visitor receives its digest. The offset restarts at zero for
+/// each snapshot. Both callbacks must stage effects until the trailer verifies.
+pub fn scan_postgres_spool_v1_with_checkpoints(
+    reader: impl Read,
+    bytes: u64,
+    byte_limit: u64,
+    row_limit: u64,
+    visit: impl FnMut(TableSpec, &[PostgresSpoolValue]) -> Result<(), PortError>,
+    checkpoint_chunk: impl FnMut(u64, &[u8]) -> Result<(), PortError>,
+) -> Result<BackupWitness, PortError> {
+    read_postgres_spool(
+        reader,
+        bytes,
+        byte_limit,
+        row_limit,
+        false,
+        visit,
+        checkpoint_chunk,
+    )
+    .map(|spool| spool.witness)
 }
 
 fn read_postgres_spool(
@@ -2283,6 +2325,7 @@ fn read_postgres_spool(
     row_bytes: u64,
     materialize: bool,
     mut visit: impl FnMut(TableSpec, &[PostgresSpoolValue]) -> Result<(), PortError>,
+    mut checkpoint_chunk: impl FnMut(u64, &[u8]) -> Result<(), PortError>,
 ) -> Result<DecodedPostgresSpoolV1, PortError> {
     if total_file_len > max_bytes || row_bytes == 0 {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
@@ -2469,14 +2512,37 @@ fn read_postgres_spool(
                                         )
                                         .into());
                                     }
-                                    let cap = usize::try_from(total_len).map_err(|_| {
-                                        DomainError::validation(ValidationReason::BudgetExceeded)
-                                    })?;
-                                    charge(total_len)?;
+                                    let streamed = !materialize
+                                        && total_len != 0
+                                        && expected_table.name == "collab_sessions"
+                                        && col_spec.name == "yrs_snapshot_blob";
+                                    if streamed && total_len > MAX_PG_SNAPSHOT_BYTES {
+                                        return Err(DomainError::validation(
+                                            ValidationReason::BudgetExceeded,
+                                        )
+                                        .into());
+                                    }
                                     let mut assembled = Vec::new();
-                                    assembled.try_reserve_exact(cap).map_err(|_| {
-                                        DomainError::validation(ValidationReason::BudgetExceeded)
-                                    })?;
+                                    let mut hasher = blake3::Hasher::new();
+                                    if !streamed {
+                                        charge(total_len)?;
+                                    }
+                                    let cap = if streamed {
+                                        total_len.min(PG_SLICE_MAX_BYTES as u64)
+                                    } else {
+                                        total_len
+                                    };
+                                    assembled
+                                        .try_reserve_exact(usize::try_from(cap).map_err(|_| {
+                                            DomainError::validation(
+                                                ValidationReason::BudgetExceeded,
+                                            )
+                                        })?)
+                                        .map_err(|_| {
+                                            DomainError::validation(
+                                                ValidationReason::BudgetExceeded,
+                                            )
+                                        })?;
                                     let mut read_so_far = 0u64;
                                     while read_so_far < total_len {
                                         reader.read_exact_body(&mut u32_buf, body_limit)?;
@@ -2492,11 +2558,21 @@ fn read_postgres_spool(
                                         }
                                         let prev = assembled.len();
                                         assembled.resize(prev + chunk_len, 0);
-                                        reader.read_exact_body(
-                                            &mut assembled[prev..prev + chunk_len],
-                                            body_limit,
-                                        )?;
+                                        reader
+                                            .read_exact_body(&mut assembled[prev..], body_limit)?;
+                                        if streamed {
+                                            hasher.update(&assembled);
+                                            checkpoint_chunk(read_so_far, &assembled)?;
+                                            assembled.clear();
+                                        }
                                         read_so_far += chunk_len as u64;
+                                    }
+                                    if streamed {
+                                        let digest = ContentDigest::from_bytes(
+                                            *hasher.finalize().as_bytes(),
+                                        );
+                                        row_vals.push(PostgresSpoolValue::StreamedSnapshot(digest));
+                                        continue;
                                     }
                                     if col_spec.kind == LogicalColKind::Text {
                                         let s = String::from_utf8(assembled).map_err(|_| {

@@ -1,7 +1,7 @@
--- Visit each Space with active jobs of this kind once. Each successor seeks
--- past all jobs in the previous Space, including healthy running leases.
-WITH RECURSIVE walk(space_id, eligible_space, prior_count) AS (
-    VALUES (CAST($1 AS TEXT), CAST(NULL AS TEXT), CAST(0 AS BIGINT))
+-- Page visited Space IDs, including Spaces whose jobs are currently ineligible.
+-- Each successor seeks past every queued or running job in the previous Space.
+WITH RECURSIVE walk(space_id, visited) AS (
+    VALUES (CAST($1 AS TEXT), CAST(0 AS BIGINT))
     UNION ALL
     SELECT (
         SELECT min(next_space) FROM (
@@ -13,7 +13,10 @@ WITH RECURSIVE walk(space_id, eligible_space, prior_count) AS (
                 AND j.job_kind=$3 AND j.space_id>w.space_id
                 ORDER BY j.space_id,j.claim_space_epoch,j.lease_until_ms,j.created_seq,j.job_id LIMIT 1)
         ) AS successors
-    ), CASE WHEN w.space_id>$1 AND EXISTS (
+    ), w.visited+1
+    FROM walk w WHERE w.space_id IS NOT NULL AND w.visited<$2
+)
+SELECT w.space_id, CASE WHEN EXISTS (
         SELECT 1 FROM spaces s WHERE s.space_id=w.space_id AND s.lifecycle_state='active'
           AND (
             (SELECT j.job_id FROM content_jobs j WHERE j.job_kind=$3 AND j.space_id=w.space_id
@@ -31,10 +34,7 @@ WITH RECURSIVE walk(space_id, eligible_space, prior_count) AS (
                 AND j.state='running' AND j.claim_space_epoch=s.active_epoch AND j.lease_until_ms<=$4
                 ORDER BY j.lease_until_ms,j.created_seq,j.job_id LIMIT 1) IS NOT NULL
           )
-    ) THEN w.space_id END,
-    w.prior_count + CASE WHEN w.eligible_space IS NULL THEN 0 ELSE 1 END
-    FROM walk w WHERE w.space_id IS NOT NULL
-      AND w.prior_count + CASE WHEN w.eligible_space IS NULL THEN 0 ELSE 1 END < $2
-)
-SELECT w.eligible_space, (SELECT s.history_incarnation FROM spaces s WHERE s.space_id=w.eligible_space)
-FROM walk w WHERE w.eligible_space IS NOT NULL ORDER BY w.eligible_space
+    ) THEN
+    (SELECT s.history_incarnation FROM spaces s WHERE s.space_id=w.space_id)
+END
+FROM walk w WHERE w.visited>0 AND w.space_id IS NOT NULL ORDER BY w.visited

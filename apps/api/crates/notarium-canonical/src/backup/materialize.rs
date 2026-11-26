@@ -21,43 +21,92 @@ pub async fn import_postgres_spool(
 ) -> Result<BackupWitness, PortError> {
     use crate::schema::manifest::TableSpec;
     use tokio::sync::mpsc;
-    type Row = (TableSpec, Vec<PostgresSpoolValue>);
-    let (sender, mut rows) = mpsc::channel::<Row>(1);
+    enum SpoolItem {
+        Row(TableSpec, Vec<PostgresSpoolValue>),
+        CheckpointChunk(u64, Vec<u8>),
+    }
+    let (sender, mut rows) = mpsc::channel::<SpoolItem>(1);
     let parser_cancel = cancellation.clone();
     let parser = tokio::task::spawn_blocking(move || {
-        super::scan_postgres_spool_v1(input, bytes, bytes, row_limit, |table, row| {
-            if parser_cancel.is_cancelled() {
-                return Err(crate::codec::cancelled_not_committed(
-                    "pg_spool_import",
-                    "restore cancelled",
-                ));
-            }
-            if matches!(
-                table.name,
-                "archive_artifacts"
-                    | "archive_export_cuts"
-                    | "archive_export_shadows"
-                    | "archive_uploads"
-                    | "archive_import_sources"
-                    | "backup_artifacts"
-                    | "backup_holds"
-                    | "blob_gc_retries"
-                    | "blob_retirements"
-                    | "blob_retirement_targets"
-                    | "pending_purges"
-            ) {
-                return Ok(());
-            }
-            sender.blocking_send((table, row.to_vec())).map_err(|_| {
-                crate::codec::cancelled_not_committed("pg_spool_import", "restore receiver closed")
-            })
-        })
+        super::scan_postgres_spool_v1_with_checkpoints(
+            input,
+            bytes,
+            bytes,
+            row_limit,
+            |table, row| {
+                if parser_cancel.is_cancelled() {
+                    return Err(crate::codec::cancelled_not_committed(
+                        "pg_spool_import",
+                        "restore cancelled",
+                    ));
+                }
+                if matches!(
+                    table.name,
+                    "archive_artifacts"
+                        | "archive_export_cuts"
+                        | "archive_export_shadows"
+                        | "archive_uploads"
+                        | "archive_import_sources"
+                        | "backup_artifacts"
+                        | "backup_holds"
+                        | "blob_gc_retries"
+                        | "blob_retirements"
+                        | "blob_retirement_targets"
+                        | "pending_purges"
+                ) {
+                    return Ok(());
+                }
+                sender
+                    .blocking_send(SpoolItem::Row(table, row.to_vec()))
+                    .map_err(|_| {
+                        crate::codec::cancelled_not_committed(
+                            "pg_spool_import",
+                            "restore receiver closed",
+                        )
+                    })
+            },
+            |offset, bytes| {
+                if parser_cancel.is_cancelled() {
+                    return Err(crate::codec::cancelled_not_committed(
+                        "pg_spool_import",
+                        "restore cancelled",
+                    ));
+                }
+                sender
+                    .blocking_send(SpoolItem::CheckpointChunk(offset, bytes.to_vec()))
+                    .map_err(|_| {
+                        crate::codec::cancelled_not_committed(
+                            "pg_spool_import",
+                            "restore receiver closed",
+                        )
+                    })
+            },
+        )
     });
     let insert_rows = async {
         let mut current: Option<TableSpec> = None;
         let mut columns = String::new();
         let mut statement = String::new();
-        while let Some((table, row)) = rows.recv().await {
+        let mut checkpoint_stage = false;
+        while let Some(item) = rows.recv().await {
+            let (table, row) = match item {
+                SpoolItem::Row(table, row) => (table, row),
+                SpoolItem::CheckpointChunk(offset, bytes) => {
+                    if !checkpoint_stage {
+                        sqlx::query(
+                            "CREATE TEMP TABLE notarium_restore_checkpoint (part_offset BIGINT PRIMARY KEY, bytes BYTEA NOT NULL) ON COMMIT DROP",
+                        ).execute(&mut **target).await.map_err(import_error)?;
+                        checkpoint_stage = true;
+                    }
+                    sqlx::query("INSERT INTO pg_temp.notarium_restore_checkpoint VALUES ($1,$2)")
+                        .bind(offset as i64)
+                        .bind(bytes)
+                        .execute(&mut **target)
+                        .await
+                        .map_err(import_error)?;
+                    continue;
+                }
+            };
             if current.is_none_or(|previous| previous.name != table.name) {
                 if let Some(previous) = current {
                     finish_staged_table(target, previous.name, &columns).await?;
@@ -85,7 +134,14 @@ pub async fn import_postgres_spool(
                 };
                 statement = format!("INSERT INTO {dest} ({columns}) ");
             }
+            let streamed = matches!(row.last(), Some(PostgresSpoolValue::StreamedSnapshot(_)));
             insert_row(target, &statement, row).await?;
+            if streamed {
+                sqlx::query("TRUNCATE pg_temp.notarium_restore_checkpoint")
+                    .execute(&mut **target)
+                    .await
+                    .map_err(import_error)?;
+            }
         }
         if let Some(table) = current {
             finish_staged_table(target, table.name, &columns).await?;
@@ -150,6 +206,9 @@ async fn insert_row(
                 PostgresSpoolValue::Bytes(v) => {
                     args.push_bind(v);
                 }
+                PostgresSpoolValue::StreamedSnapshot(_) => {
+                    args.push("(SELECT string_agg(bytes, ''::bytea ORDER BY part_offset) FROM pg_temp.notarium_restore_checkpoint)");
+                }
             }
         }
     });
@@ -206,7 +265,11 @@ impl DecodedPostgresSpoolV1 {
             };
             let insert = format!("INSERT INTO {dest} ({columns}) ");
             for row in table.rows {
-                if row.len() != spec.columns.len() {
+                if row.len() != spec.columns.len()
+                    || row
+                        .iter()
+                        .any(|value| matches!(value, PostgresSpoolValue::StreamedSnapshot(_)))
+                {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
                 let mut query = QueryBuilder::<Postgres>::new(insert.clone());
@@ -224,6 +287,9 @@ impl DecodedPostgresSpoolV1 {
                             }
                             PostgresSpoolValue::Bytes(v) => {
                                 args.push_bind(v);
+                            }
+                            PostgresSpoolValue::StreamedSnapshot(_) => {
+                                unreachable!("materialized rows only")
                             }
                         }
                     }

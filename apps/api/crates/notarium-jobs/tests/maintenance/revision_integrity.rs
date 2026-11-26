@@ -120,6 +120,9 @@ fn encode_rows(rows: &[Vec<PostgresSpoolValue>]) -> Vec<u8> {
                 }
                 PostgresSpoolValue::Text(text) => text.as_bytes(),
                 PostgresSpoolValue::Bytes(data) => data.as_slice(),
+                PostgresSpoolValue::StreamedSnapshot(_) => {
+                    panic!("fixture has no streamed snapshot")
+                }
             };
             bytes.extend_from_slice(&(data.len() as u64).to_be_bytes());
             for chunk in data.chunks(PG_SLICE_MAX_BYTES) {

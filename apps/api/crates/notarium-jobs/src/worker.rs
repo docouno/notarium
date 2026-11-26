@@ -272,12 +272,11 @@ impl ArchiveRunner {
         let start = cursor.clone();
         let mut wrapped = false;
         while !shutdown.is_cancelled() {
-            let scopes = self
+            let page = self
                 .store
                 .archive_job_scopes(&command_budget(shutdown)?, class, cursor.as_ref(), limit)
                 .await?;
-            let reached_end = scopes.len() < usize::from(limit.get());
-            for scope in scopes {
+            for scope in page.scopes {
                 if wrapped && start.as_ref().is_some_and(|start| &scope.space_id > start) {
                     return Ok(None);
                 }
@@ -300,7 +299,12 @@ impl ArchiveRunner {
                     Err(err) => return Err(err),
                 }
             }
-            if reached_end {
+            if let Some(next) = page.next {
+                if wrapped && start.as_ref().is_some_and(|start| &next >= start) {
+                    return Ok(None);
+                }
+                *cursor = Some(next);
+            } else {
                 if wrapped || start.is_none() {
                     return Ok(None);
                 }

@@ -6,7 +6,7 @@ use std::{
 
 use notarium_canonical::{
     CanonicalStore,
-    backup::{PostgresSpoolValue, scan_postgres_spool_v1, verify_schema_witness},
+    backup::{PostgresSpoolValue, scan_postgres_spool_v1_with_checkpoints, verify_schema_witness},
 };
 use notarium_control::{
     backup::{ControlBackup, SpoolReader},
@@ -428,7 +428,7 @@ pub(crate) fn inspect_sqlite(
         }
         check_sqlite_canonical(db, version)?;
         check_integrity(db)?;
-        verify_sqlite_references(db, index, cancellation)?;
+        verify_sqlite_references(db, version, index, cancellation)?;
         let mut query = db
             .prepare("SELECT space_id,history_incarnation,last_seq FROM spaces ORDER BY space_id")
             .map_err(sql_error)?;
@@ -480,6 +480,7 @@ fn check_integrity(db: &Connection) -> Result<(), PortError> {
 
 pub(crate) fn verify_sqlite_references(
     db: &Connection,
+    version: u32,
     mut index: Option<&mut CasIndex>,
     cancellation: &notarium_core::ports::Cancellation,
 ) -> Result<(), PortError> {
@@ -498,7 +499,7 @@ pub(crate) fn verify_sqlite_references(
     if missing_root {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    check_sqlite_blob_owners(db, cancellation)?;
+    check_sqlite_blob_owners(db, version, cancellation)?;
     let lost: bool = db.query_row(
         "SELECT EXISTS (SELECT 1 FROM blob_references r
             LEFT JOIN blob_catalog c ON c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -661,7 +662,7 @@ fn verify_canonical_spool(
     let mut schema_version = 0;
     let mut ordinal = 0;
     let mut checks = PgRowChecks::new(true)?;
-    let witness = scan_postgres_spool_v1(
+    let witness = scan_postgres_spool_v1_with_checkpoints(
         canonical.clone(),
         manifest.canonical.bytes,
         options.max_archive_bytes,
@@ -691,6 +692,9 @@ fn verify_canonical_spool(
                     }
                     schema_version = u32::try_from(*version)
                         .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                    if schema_version != notarium_canonical::CANONICAL_SCHEMA_VERSION {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
                     verify_schema_witness(schema_version, checksum)?;
                 }
                 ("spaces", [Text(id), Bytes(history), _, _, _, _, _, _, _, Int(seq), ..]) => {
@@ -709,6 +713,7 @@ fn verify_canonical_spool(
             }
             Ok(())
         },
+        |_, _| check_cancelled(&budget.cancellation),
     )?;
     if schema_version == 0
         || schema_version != witness.schema_version
@@ -720,7 +725,7 @@ fn verify_canonical_spool(
         return Err(invalid(ValidationReason::InvalidState));
     }
     Relations::new(true)?.verify(&budget.cancellation, |keys| {
-        scan_postgres_spool_v1(
+        scan_postgres_spool_v1_with_checkpoints(
             canonical.clone(),
             manifest.canonical.bytes,
             options.max_archive_bytes,
@@ -754,6 +759,7 @@ fn verify_canonical_spool(
                 checks.check(table, row, Some(keys))?;
                 keys.canonical(table, row)
             },
+            |_, _| check_cancelled(&budget.cancellation),
         )?;
         Ok(())
     })?;
@@ -1083,6 +1089,14 @@ mod tests {
             .unwrap(),
             0,
         );
-        assert!(verify_sqlite_references(&db, None, &Default::default()).is_err());
+        assert!(
+            verify_sqlite_references(
+                &db,
+                notarium_canonical::CANONICAL_SCHEMA_VERSION,
+                None,
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 }

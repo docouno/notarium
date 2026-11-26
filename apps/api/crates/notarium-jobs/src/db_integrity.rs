@@ -422,6 +422,7 @@ impl PgRowChecks {
                 PostgresSpoolValue::Int(value) => ValueRef::Integer(*value),
                 PostgresSpoolValue::Text(value) => ValueRef::Text(value.as_bytes()),
                 PostgresSpoolValue::Bytes(value) => ValueRef::Blob(value),
+                PostgresSpoolValue::StreamedSnapshot(_) => ValueRef::Blob(&[]),
             })
             .collect::<Vec<_>>();
         self.evaluate(&self.rules[table.name], &values, partition, false)
@@ -640,8 +641,123 @@ fn target_value(value: TargetValue<'_>) -> ValueRef<'_> {
     }
 }
 
+fn check_sqlite_projections(
+    db: &Connection,
+    version: u32,
+    cancellation: &Cancellation,
+) -> Result<(), PortError> {
+    let broken: bool = db
+        .query_row(
+            "SELECT EXISTS (
+           SELECT 1 FROM projection_rank_anchors a JOIN spaces s ON s.space_id=a.space_id
+           WHERE a.history_incarnation<>s.history_incarnation OR a.anchor_seq>s.last_seq
+         ) OR EXISTS (
+           SELECT 1 FROM projection_rank_anchor_rows r
+           JOIN projection_rank_anchors a ON a.space_id=r.space_id WHERE r.updated_seq>a.anchor_seq
+         )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if broken {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+
+    let mut entries = db.prepare(
+        "SELECT e.space_id,e.thread_id,e.entry_seq,e.created_space_seq,
+            CASE WHEN e.kind='redacted' OR e.checkpoint_stale<>0 THEN '[]' ELSE e.referenced_notes_json END
+         FROM chat_entries e
+         WHERE e.referenced_notes_json<>'[]' OR EXISTS (
+             SELECT 1 FROM chat_entry_note_refs r WHERE r.space_id=e.space_id
+                   AND r.thread_id=e.thread_id AND r.entry_seq=e.entry_seq
+         )",
+    ).map_err(sql_error)?;
+    let seq = if version == 7 {
+        "NULL"
+    } else {
+        "created_space_seq"
+    };
+    let mut occurrences = db
+        .prepare(&format!(
+            "SELECT ref_ordinal,target_space_id,target_note_id,{seq} FROM chat_entry_note_refs
+         WHERE space_id=?1 AND thread_id=?2 AND entry_seq=?3 ORDER BY ref_ordinal",
+        ))
+        .map_err(sql_error)?;
+    let mut entries = entries.query([]).map_err(sql_error)?;
+    while let Some(entry) = entries.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let space: String = entry.get(0).map_err(sql_error)?;
+        let thread: String = entry.get(1).map_err(sql_error)?;
+        let entry_seq: i64 = entry.get(2).map_err(sql_error)?;
+        let created = if version == 7 {
+            None
+        } else {
+            Some(entry.get::<_, i64>(3).map_err(sql_error)?)
+        };
+        let stored = entry
+            .get_ref(4)
+            .map_err(sql_error)?
+            .as_str()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        let refs = parse_chat_note_refs(stored)?;
+        let mut rows = occurrences
+            .query(params![space, thread, entry_seq])
+            .map_err(sql_error)?;
+        for (ordinal, note) in notarium_canonical::backup::chat_reference_occurrences(&refs) {
+            let row = rows
+                .next()
+                .map_err(sql_error)?
+                .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
+            if row.get::<_, i64>(0).map_err(sql_error)? != ordinal as i64
+                || row.get::<_, String>(1).map_err(sql_error)? != note.space_id.as_str()
+                || row.get::<_, String>(2).map_err(sql_error)? != note.note_id.as_str()
+                || row.get::<_, Option<i64>>(3).map_err(sql_error)? != created
+            {
+                return Err(invalid(ValidationReason::InvalidArchive));
+            }
+        }
+        if rows.next().map_err(sql_error)?.is_some() {
+            return Err(invalid(ValidationReason::InvalidArchive));
+        }
+    }
+    Ok(())
+}
+
+fn parse_chat_note_refs(stored: &str) -> Result<Vec<notarium_core::model::NoteRef>, PortError> {
+    serde_json::from_str(stored).map_err(|_| invalid(ValidationReason::InvalidArchive))
+}
+
+fn check_sqlite_collab_lineage(db: &Connection, version: u32) -> Result<(), PortError> {
+    let bad: bool = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM collab_sessions c JOIN spaces s ON s.space_id=c.space_id
+          WHERE c.updated_seq>s.last_seq)
+         OR EXISTS (SELECT 1 FROM collab_update_log w JOIN collab_sessions c
+           ON c.space_id=w.space_id AND c.note_id=w.note_id WHERE w.lease_epoch>c.lease_epoch)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let bad_checkpoint = version >= 3
+        && db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM collab_checkpoints p JOIN collab_sessions c
+           ON c.space_id=p.space_id AND c.note_id=p.note_id
+           WHERE p.snapshot_lease_epoch>c.lease_epoch
+              OR (p.snapshot_update_seq<>0 AND c.yrs_snapshot_blake3 IS NULL))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error)?;
+    if bad || bad_checkpoint {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_sqlite_blob_owners(
     db: &Connection,
+    version: u32,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     const OWNERS: &str = "
@@ -697,6 +813,10 @@ pub(crate) fn check_sqlite_blob_owners(
         return Err(invalid(ValidationReason::InvalidDigest));
     }
     revisions::sqlite(db, cancellation)?;
+    if version >= 7 {
+        check_sqlite_projections(db, version, cancellation)?;
+    }
+    check_sqlite_collab_lineage(db, version)?;
     // typeof reads the record header. Selecting the value itself would exceed
     // SQLite's per-value limit for otherwise valid large room checkpoints.
     let mut snapshots = db
@@ -859,6 +979,7 @@ impl Relations {
                 keys: BTreeMap::new(),
                 references: BTreeMap::new(),
                 history: revisions::Histories::default(),
+                canonical_version: 0,
                 replay_publications: false,
                 full: false,
                 parts: None,
@@ -898,6 +1019,7 @@ pub(crate) struct Partition<'a> {
     keys: BTreeMap<[u8; 32], u8>,
     references: BTreeMap<[u8; 32], BlobReferences>,
     history: revisions::Histories,
+    canonical_version: u32,
     replay_publications: bool,
     full: bool,
     parts: Option<PublicationParts>,
@@ -968,6 +1090,10 @@ impl Partition<'_> {
         table: TableSpec,
         row: &[PostgresSpoolValue],
     ) -> Result<(), PortError> {
+        if let ("schema_meta", [_, PostgresSpoolValue::Int(version), ..]) = (table.name, row) {
+            self.canonical_version =
+                u32::try_from(*version).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        }
         let metadata = self.history_row(table.name, row)?;
         self.full |=
             self.keys.len() + self.references.len() + self.history.len() > MAX_KEYS_PER_PARTITION;
@@ -983,6 +1109,38 @@ impl Partition<'_> {
             self.finish_parts();
         }
         self.record_blob_owners(table.name, row, metadata)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_chat_occurrence(
+        &mut self,
+        space: &str,
+        thread: &str,
+        entry: i64,
+        ordinal: i64,
+        target_space: &str,
+        target_note: &str,
+        sequence: i64,
+        flags: u8,
+    ) {
+        let sequence = if self.canonical_version == 7 {
+            0
+        } else {
+            sequence
+        };
+        self.domain_key(
+            "chat_occurrence",
+            &[
+                space,
+                thread,
+                target_space,
+                target_note,
+                &entry.to_string(),
+                &ordinal.to_string(),
+            ],
+            &sequence.to_be_bytes(),
+            flags,
+        );
     }
 
     fn record_blob_owners(
@@ -1103,6 +1261,57 @@ impl Partition<'_> {
                     let owner = format!("{thread}:{entry_seq}");
                     self.domain_key("chat_entry", &[space, &owner, rev, "body"], hash, 5);
                 }
+                if self.canonical_version >= 7
+                    && matches!(&row[5], Text(kind) if kind != "redacted")
+                    && matches!(&row[19], Int(0))
+                    && let Text(refs) = &row[11]
+                    && refs != "[]"
+                    && let Int(seq) = row[17]
+                {
+                    let refs = parse_chat_note_refs(refs)?;
+                    for (ordinal, target) in
+                        notarium_canonical::backup::chat_reference_occurrences(&refs)
+                    {
+                        self.note_chat_occurrence(
+                            space,
+                            thread,
+                            *entry_seq,
+                            ordinal as i64,
+                            target.space_id.as_str(),
+                            target.note_id.as_str(),
+                            seq,
+                            REQUIRED,
+                        );
+                    }
+                }
+            }
+            (
+                "chat_entry_note_refs",
+                [
+                    Text(space),
+                    Text(thread),
+                    Int(entry),
+                    Int(ordinal),
+                    Text(target_space),
+                    Text(target_note),
+                    rest @ ..,
+                ],
+            ) => {
+                let sequence = match rest {
+                    [Int(seq)] => *seq,
+                    [] => 0,
+                    _ => return Err(invalid(ValidationReason::InvalidArchive)),
+                };
+                self.note_chat_occurrence(
+                    space,
+                    thread,
+                    *entry,
+                    *ordinal,
+                    target_space,
+                    target_note,
+                    sequence,
+                    PRESENT | EXACT,
+                );
             }
             ("chat_pending_inputs", [Text(space), Text(thread), Text(id), ..]) => {
                 if let (Bytes(hash), Text(status), Int(seq)) = (&row[6], &row[10], &row[11])
@@ -1122,6 +1331,8 @@ impl Partition<'_> {
                 (Bytes(hash), Bytes(snapshot)) => {
                     check_inline_snapshot(Some(hash), Some(snapshot))?
                 }
+                (Bytes(hash), PostgresSpoolValue::StreamedSnapshot(snapshot))
+                    if hash.as_slice() == snapshot.as_bytes() => {}
                 _ => return Err(invalid(ValidationReason::InvalidDigest)),
             },
             (
@@ -1513,6 +1724,7 @@ fn canonical_scalar(value: &PostgresSpoolValue, digest: &mut blake3::Hasher) -> 
         PostgresSpoolValue::Null => false,
         PostgresSpoolValue::Text(value) => scalar(digest, b't', value.as_bytes()),
         PostgresSpoolValue::Bytes(value) => scalar(digest, b'b', value),
+        PostgresSpoolValue::StreamedSnapshot(value) => scalar(digest, b'b', value.as_bytes()),
         PostgresSpoolValue::Int(value) => scalar(digest, b'i', &value.to_be_bytes()),
     }
 }

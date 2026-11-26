@@ -2315,7 +2315,9 @@ async fn execute_batch_on_conn(
     // Coalesced Wave B: local CAS directory fsync BEFORE SQL COMMIT!
     if let Err(sync_err) = store.flush_pending_local_dirs_async(&batch_dir_syncs).await {
         if transaction.rollback().await {
-            store.cleanup_unretained_local_files_async(newly_published).await;
+            store
+                .cleanup_unretained_local_files_async(newly_published)
+                .await;
         }
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
@@ -2326,7 +2328,9 @@ async fn execute_batch_on_conn(
         crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
     {
         if transaction.rollback().await {
-            store.cleanup_unretained_local_files_async(newly_published).await;
+            store
+                .cleanup_unretained_local_files_async(newly_published)
+                .await;
         }
         return BatchExecOutcome::AbortedBeforeCommit(err);
     }

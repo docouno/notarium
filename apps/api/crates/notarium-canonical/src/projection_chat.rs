@@ -1442,6 +1442,15 @@ pub(crate) async fn write_chat_note_refs_json_tx(
     write_chat_note_refs_tx(tx, space_id, thread_id, entry_seq, created_space_seq, &refs).await
 }
 
+pub(crate) fn note_reference_occurrences(
+    refs: &[NoteRef],
+) -> impl Iterator<Item = (usize, &NoteRef)> {
+    let mut seen = BTreeSet::new();
+    refs.iter()
+        .enumerate()
+        .filter(move |(_, item)| seen.insert((item.space_id.as_str(), item.note_id.as_str())))
+}
+
 pub(crate) async fn write_chat_note_refs_tx(
     tx: &mut BackendConn<'_>,
     space_id: &str,
@@ -1453,15 +1462,13 @@ pub(crate) async fn write_chat_note_refs_tx(
     if refs.is_empty() {
         return Ok(());
     }
-    let mut seen = BTreeSet::new();
-    let mut unique = Vec::new();
-    for (ordinal, item) in refs.iter().enumerate() {
-        if seen.insert((item.space_id.as_str(), item.note_id.as_str())) {
+    let unique = note_reference_occurrences(refs)
+        .map(|(ordinal, item)| {
             let ordinal = i64::try_from(ordinal)
                 .map_err(|_| DomainError::validation(ValidationReason::SequenceOverflow))?;
-            unique.push((ordinal, item));
-        }
-    }
+            Ok((ordinal, item))
+        })
+        .collect::<Result<Vec<_>, PortError>>()?;
     for chunk in unique.chunks(REF_INSERT_CHUNK) {
         let mut sql = String::from(
             "INSERT INTO chat_entry_note_refs \

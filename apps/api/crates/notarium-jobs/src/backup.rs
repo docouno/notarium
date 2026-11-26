@@ -11,7 +11,10 @@ use bytes::Bytes;
 pub use notarium_canonical::backup::PairedPause;
 use notarium_canonical::{
     CanonicalStore,
-    backup::{BackupPreparation, PairedBackupCut, PostgresSpoolValue, scan_postgres_spool_v1},
+    backup::{
+        BackupPreparation, PairedBackupCut, PostgresSpoolValue,
+        scan_postgres_spool_v1_with_checkpoints,
+    },
     codec,
 };
 use notarium_control::backup::ControlBackup;
@@ -640,7 +643,12 @@ fn snapshot_references(
             bytes,
             cancellation,
             |db| {
-                let verified = crate::fsck::verify_sqlite_references(db, None, cancellation);
+                let verified = crate::fsck::verify_sqlite_references(
+                    db,
+                    notarium_canonical::CANONICAL_SCHEMA_VERSION,
+                    None,
+                    cancellation,
+                );
                 check_cancelled(cancellation)?;
                 verified?;
                 let mut query = db
@@ -661,7 +669,7 @@ fn snapshot_references(
         BackupArtifactKind::PostgresSpoolV1 => {
             let mut checks = crate::db_integrity::PgRowChecks::new(true)?;
             crate::db_integrity::Relations::new(true)?.verify(cancellation, |keys| {
-                scan_postgres_spool_v1(
+                scan_postgres_spool_v1_with_checkpoints(
                     File::open(path).map_err(io_error)?,
                     bytes,
                     options.max_archive_bytes,
@@ -674,10 +682,11 @@ fn snapshot_references(
                         checks.check(table, row, Some(keys))?;
                         keys.canonical(table, row)
                     },
+                    |_, _| check_cancelled(cancellation),
                 )?;
                 Ok(())
             })?;
-            scan_postgres_spool_v1(
+            scan_postgres_spool_v1_with_checkpoints(
                 File::open(path).map_err(io_error)?,
                 bytes,
                 options.max_archive_bytes,
@@ -703,6 +712,7 @@ fn snapshot_references(
                     }
                     Ok(())
                 },
+                |_, _| check_cancelled(cancellation),
             )?;
         }
     }

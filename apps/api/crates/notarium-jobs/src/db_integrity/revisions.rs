@@ -308,12 +308,25 @@ pub(super) struct Histories {
     // Partition by (space, incarnation), so witnesses and maximum revision
     // visibility meet without copying every Space into each partition.
     cuts: BTreeMap<Key, (Option<i64>, i64)>,
+    anchor_rows: BTreeMap<Key, (Option<i64>, i64)>,
+    collab: BTreeMap<Key, CollabBounds>,
     pub(super) publications: super::ability::Publications,
+}
+
+#[derive(Default)]
+struct CollabBounds {
+    session: Option<(i64, bool)>,
+    wal_or_snapshot_lease: i64,
+    has_coverage: bool,
 }
 
 impl Histories {
     pub(super) fn len(&self) -> usize {
-        self.entities.len() + self.cuts.len() + self.publications.len()
+        self.entities.len()
+            + self.cuts.len()
+            + self.anchor_rows.len()
+            + self.collab.len()
+            + self.publications.len()
     }
 }
 
@@ -357,7 +370,7 @@ impl Partition<'_> {
         if self.full {
             return Ok(None);
         }
-        if table == "spaces" || table == "revisions" {
+        if matches!(table, "spaces" | "revisions" | "projection_rank_anchors") {
             let space = string(&row[0])?;
             let mut hash = blake3::Hasher::new();
             scalar(&mut hash, b's', space.as_bytes());
@@ -368,7 +381,38 @@ impl Partition<'_> {
                 if table == "spaces" {
                     *cut = Some(int(&row[9])?);
                 } else {
-                    *used = (*used).max(int(&row[6])?);
+                    let seq_index = if table == "revisions" { 6 } else { 2 };
+                    *used = (*used).max(int(&row[seq_index])?);
+                }
+            }
+        }
+        if matches!(
+            table,
+            "projection_rank_anchors" | "projection_rank_anchor_rows"
+        ) {
+            let id = key(&[string(&row[0])?, "projection_rank_anchor"]);
+            if self.includes(&id) {
+                let (cut, used) = self.history.anchor_rows.entry(id).or_default();
+                if table == "projection_rank_anchors" {
+                    *cut = Some(int(&row[2])?);
+                } else {
+                    *used = (*used).max(int(&row[11])?);
+                }
+            }
+        }
+        if matches!(
+            table,
+            "collab_sessions" | "collab_checkpoints" | "collab_update_log"
+        ) {
+            let id = key(&[string(&row[0])?, "collab", string(&row[1])?]);
+            if self.includes(&id) {
+                let bounds = self.history.collab.entry(id).or_default();
+                let lease = int(&row[2])?;
+                if table == "collab_sessions" {
+                    bounds.session = Some((lease, matches!(row[5], PostgresSpoolValue::Bytes(_))));
+                } else {
+                    bounds.wal_or_snapshot_lease = bounds.wal_or_snapshot_lease.max(lease);
+                    bounds.has_coverage |= table == "collab_checkpoints" && int(&row[3])? != 0;
                 }
             }
         }
@@ -509,6 +553,16 @@ impl Partition<'_> {
             .cuts
             .values()
             .any(|(cut, used)| cut.is_none_or(|last| last < *used))
+            || self
+                .history
+                .anchor_rows
+                .values()
+                .any(|(cut, used)| cut.is_none_or(|last| last < *used))
+            || self.history.collab.values().any(|bounds| {
+                bounds.session.is_none_or(|(lease, snapshot)| {
+                    bounds.wal_or_snapshot_lease > lease || bounds.has_coverage && !snapshot
+                })
+            })
             || self.history.entities.values().any(|e| {
                 e.needs_owner && !e.has_owner
                     || e.head.is_some()

@@ -990,11 +990,13 @@ fn capture_full_sqlite(
         .optional()
         .map_err(native_error)?
         .unwrap_or(0);
-    let folders: i64 = tx.query_row(
-        COUNT_COMPACT_FOLDERS,
-        params![sid, MAX_COMPACT_FOLDERS + 1],
-        |row| row.get(0),
-    ).map_err(native_error)?;
+    let folders: i64 = tx
+        .query_row(
+            COUNT_COMPACT_FOLDERS,
+            params![sid, MAX_COMPACT_FOLDERS + 1],
+            |row| row.get(0),
+        )
+        .map_err(native_error)?;
     if folders > MAX_COMPACT_FOLDERS {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
@@ -1007,7 +1009,8 @@ fn capture_full_sqlite(
     while let Some(row) = notes.next().map_err(native_error)? {
         let entry = (|| -> rusqlite::Result<NoteExportRow> {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })().map_err(native_error)?;
+        })()
+        .map_err(native_error)?;
         push_note_entry(&mut files, &mut path_bytes, entry, encrypted)?;
     }
     let limit = MAX_EXPORT_ITEMS - files.len() as i64;
@@ -1328,7 +1331,8 @@ fn charge_export_path(remaining: &mut usize, path: &str) -> Result<(), PortError
     if path.len() > u16::MAX as usize {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    *remaining = remaining.checked_sub(path.len())
+    *remaining = remaining
+        .checked_sub(path.len())
         .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
     Ok(())
 }

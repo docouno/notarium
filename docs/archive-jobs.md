@@ -162,7 +162,9 @@ from pre-quarantine catalogs.
   same ID before resuming. Concurrent restores into different databases that
   select the same empty prefix can publish at most one installation. A ready
   installation from an earlier experimental restore journal can still serve
-  its existing data. If the journal lacks a namespace owner, `run_restore`
+  its existing data. Cloud paired archives must carry the current canonical
+  schema witness. The standalone spool reader still decodes recognized
+  predecessor schemas. If the journal lacks a namespace owner, `run_restore`
   returns `InvalidState`. Use a fresh database and prefix for another restore.
 
 Paired backup and live verification use private temporary database spools. The
@@ -178,6 +180,10 @@ and verification stream inline collaboration snapshots through incremental
 SQLite BLOB reads in 64 KiB chunks. This supports values above the verifier’s
 32 MiB limit on materialized SQL values. The PostgreSQL
 canonical spool bounds the history witness separately from its row budget.
+Cloud backup and verification read Yrs checkpoints in 64 KiB slices, outside
+the 32 MiB budget for materialized row fields. Restore stages those slices
+inside the unpublished PostgreSQL transaction and assembles one `bytea` on
+the target server within PostgreSQL's value limit.
 SQLite verifier reports and Local and Cloud restore journals allow up to
 32 MiB of JSON metadata.
 Paired backup reserves capacity before preparing the databases. The spool

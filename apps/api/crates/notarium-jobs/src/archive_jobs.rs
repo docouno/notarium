@@ -15,7 +15,10 @@ use notarium_core::{
         PortFuture, SpaceContext,
     },
 };
-use tokio::{io::{AsyncRead, AsyncWriteExt}, sync::Semaphore};
+use tokio::{
+    io::{AsyncRead, AsyncWriteExt},
+    sync::Semaphore,
+};
 
 use crate::{
     ArchiveOperation, ArchiveRunner, ArchiveStorage, ImportLimits, JobExecution, JobWorkerConfig,
@@ -194,7 +197,9 @@ impl ArchiveJobs {
     ) -> Result<ArtifactId, PortError> {
         let request = RequestDeadline::new(ctx.budget.clone())?;
         let ctx = self.fresh_writer(&ctx, &request).await?;
-        let _upload = self.source_uploads.try_acquire()
+        let _upload = self
+            .source_uploads
+            .try_acquire()
             .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
         let artifact = request
             .wait(self.artifacts.stage_source(

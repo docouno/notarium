@@ -16,7 +16,7 @@ use notarium_canonical::{
         PreparedBlobPart, S3_MAX_RAW_CHUNK_BYTES,
         s3::{ReqwestS3Transport, S3BlobStore, S3RawRequest, S3Transport, namespace_fingerprint},
     },
-    build_pg_connect_options, codec, manifest_checksum,
+    build_pg_connect_options, codec,
 };
 use notarium_control::{
     backup::{BackupConfig, ControlBackup, SpoolReader},
@@ -471,14 +471,6 @@ async fn restore_canonical_rows(
     if witness.installation != gate.installation || witness.histories != archive.histories {
         return Err(invalid(ValidationReason::InvalidDigest));
     }
-    sqlx::query(
-        "UPDATE schema_meta SET schema_version=$1, manifest_checksum=$2 WHERE singleton_id=1",
-    )
-    .bind(notarium_canonical::CANONICAL_SCHEMA_VERSION as i32)
-    .bind(manifest_checksum().as_bytes().as_slice())
-    .execute(&mut *tx)
-    .await
-    .map_err(pg_error)?;
     sqlx::raw_sql(
         "DELETE FROM account_catalog_receipts;
          DELETE FROM blob_parts;

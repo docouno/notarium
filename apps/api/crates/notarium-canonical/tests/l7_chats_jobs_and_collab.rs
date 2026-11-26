@@ -2448,6 +2448,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
             .archive_job_scopes(&make_budget(), class, None, PageLimit::new(64).unwrap())
             .await
             .unwrap()
+            .scopes
             .contains(&scope)
     };
     use notarium_canonical::ArchiveJobClass;
@@ -2480,6 +2481,7 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
             )
             .await
             .unwrap()
+            .scopes
             .contains(&scope)
     );
     let source = ArtifactId::from_bytes([0xB2; 16]);
@@ -5318,6 +5320,7 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
                 )
                 .await
                 .unwrap()
+                .scopes
                 .contains(&scope),
             "a live worker lease from the previous Space epoch is immediately reclaimable",
         );

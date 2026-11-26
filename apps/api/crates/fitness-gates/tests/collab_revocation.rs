@@ -494,3 +494,169 @@ async fn sqlite_logout_drains_admitted_session_leases_and_preserves_durable_edit
 async fn postgres_logout_drains_admitted_session_leases_and_preserves_durable_edits() {
     logout_with_open_collaboration_session(true).await;
 }
+
+#[test]
+fn collab_backup_sqlite_verifier_child() {
+    if std::env::var_os("NOTARIUM_SQLITE_VERIFIER_CHILD").is_some() {
+        notarium_jobs::run_sqlite_verifier().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restored_room_replays_valid_yrs_wal_after_checkpoint() {
+    use notarium_control::{
+        backup::{BackupConfig, ControlBackup},
+        keyring::FreshLocalInitializer,
+        store::ControlStore,
+    };
+    use notarium_core::epoch::{EpochClassification, EpochReason, StorageEpochState};
+    use notarium_core::ports::EmptyRootAuthorization;
+    use notarium_jobs::{
+        ArchiveInput, BackupOptions, RestoreKeyring, RestoreTarget, run_backup, run_restore,
+    };
+    use yrs::{Doc, ReadTxn, StateVector, Text, Transact};
+
+    let scratch = collab_support::TempDataRoot::new("collab-backup");
+    let root = DataRoot::new(scratch.data_root().root().join("source"));
+    std::fs::create_dir_all(root.root().join("v1")).unwrap();
+    let install = InstallationId::from_bytes([41; 16]);
+    let control = ControlStore::sqlite(&root).await.unwrap();
+    let keyring = FreshLocalInitializer::initialize(
+        control.clone(),
+        root.clone(),
+        EmptyRootAuthorization::from_classification(
+            install.clone(),
+            EpochClassification {
+                state: StorageEpochState::EmptyRoot,
+                reason: EpochReason::ConfirmedEmpty,
+            },
+        )
+        .unwrap(),
+        budget(),
+    )
+    .await
+    .unwrap();
+    rusqlite::Connection::open(root.control())
+        .unwrap()
+        .execute("UPDATE v1_storage_epoch SET state='ready'", [])
+        .unwrap();
+    let source = ControlBackup::new(
+        control.clone(),
+        keyring,
+        root.clone(),
+        BackupConfig::default(),
+    )
+    .unwrap();
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        install.clone(),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let scope = collab_support::test_scope();
+    collab_support::create_space(&store, &scope).await;
+    let ctx = collab_support::owner_context(&scope);
+    let note = create_note(&store, &ctx, 42, "Checkpoint.\n", None).await;
+
+    let doc = Doc::new();
+    let body = doc.get_or_insert_text("body");
+    body.insert(&mut doc.transact_mut(), 0, "Checkpoint.\n");
+    let checkpoint = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let update = {
+        let mut tx = doc.transact_mut();
+        let end = body.len(&tx);
+        body.insert(&mut tx, end, "Uncovered WAL.\n");
+        tx.encode_update_v1()
+    };
+    let opened = store
+        .open_collab_session(
+            &budget(),
+            notarium_canonical::OpenCollabSession {
+                scope: scope.clone(),
+                note: note.note.clone(),
+                owner_id: "source-room".into(),
+                expected_carrier_rev: note.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: Some(checkpoint),
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .append_collab_update(
+            &budget(),
+            notarium_canonical::AppendCollabUpdate {
+                scope: scope.clone(),
+                note: note.note.clone(),
+                owner_id: "source-room".into(),
+                expected_lease: opened.lease_epoch,
+                expected_lineage: opened.lineage_epoch,
+                update_seq: 1,
+                update_bytes: update,
+            },
+        )
+        .await
+        .unwrap();
+
+    let authority = |purpose| MaintenanceContext {
+        authority: ServiceAuthority::admit(purpose),
+        budget: budget(),
+    };
+    let archive = scratch.data_root().root().join("room.zip");
+    let mut options = BackupOptions::default();
+    options.sqlite_verifier = options.sqlite_verifier.with_command(
+        std::env::current_exe().unwrap(),
+        vec![
+            "--exact".into(),
+            "collab_backup_sqlite_verifier_child".into(),
+            "--nocapture".into(),
+        ],
+    );
+    run_backup(
+        authority(ServicePurpose::Backup),
+        &store,
+        &source,
+        &archive,
+        options.clone(),
+    )
+    .await
+    .unwrap();
+    let target = DataRoot::new(scratch.data_root().root().join("target"));
+    let restored = run_restore(
+        authority(ServicePurpose::Restore),
+        ArchiveInput::new(std::fs::File::open(archive).unwrap()).unwrap(),
+        RestoreTarget::Local {
+            root: target.clone(),
+            keyring: RestoreKeyring::External(root.keyring()),
+        },
+        options,
+    )
+    .await
+    .unwrap();
+    let (restored_store, restored_runtime) =
+        CanonicalRuntime::open(CanonicalConfig::local_default(install, target))
+            .await
+            .unwrap();
+    let restored_scope = &restored.histories[0].scope;
+    let hub = CollabHub::new(restored_store.clone(), CollabConfig::default()).unwrap();
+    assert!(
+        hub.recover(&budget(), restored_scope, &note.note)
+            .await
+            .unwrap()
+    );
+    let now = note_head(
+        &restored_store,
+        &collab_support::owner_context(restored_scope),
+        &note.note,
+    )
+    .await;
+    assert_eq!(now.1, "Checkpoint.\nUncovered WAL.\n");
+    hub.shutdown(&budget()).await.unwrap();
+    restored_runtime.shutdown().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    control.close().await;
+}

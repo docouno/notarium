@@ -1038,6 +1038,16 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         DROP TRIGGER archive_privacy_chat_threads;
         DROP TRIGGER archive_privacy_ability_packages;
         DROP TRIGGER archive_privacy_spaces;
+        DROP TRIGGER archive_cut_update_folder_heads;
+        DROP TRIGGER archive_cut_delete_folder_heads;
+        DROP TRIGGER archive_cut_update_note_heads;
+        DROP TRIGGER archive_cut_delete_note_heads;
+        DROP TRIGGER archive_cut_update_space_field_schemas;
+        DROP TRIGGER archive_cut_delete_space_field_schemas;
+        DROP TRIGGER archive_cut_update_ability_packages;
+        DROP TRIGGER archive_cut_delete_ability_packages;
+        DROP TRIGGER archive_cut_update_chat_threads;
+        DROP TRIGGER archive_cut_delete_chat_threads;
         DROP TABLE blob_gc_retries;
         DROP TABLE archive_export_shadows;";
     const V8_SCHEMA: &str = "DROP TABLE archive_export_cuts;
@@ -1476,11 +1486,14 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
     competing.database = codec::new_prefixed_hex_id("jobs_compete_").unwrap();
     let mut ability_target = target.clone();
     ability_target.database = codec::new_prefixed_hex_id("jobs_ability_").unwrap();
+    let mut checkpoint_target = target.clone();
+    checkpoint_target.database = codec::new_prefixed_hex_id("jobs_checkpoint_").unwrap();
     for database in [
         &source.database,
         &target.database,
         &competing.database,
         &ability_target.database,
+        &checkpoint_target.database,
     ] {
         QueryBuilder::<Postgres>::new("CREATE DATABASE ")
             .push(database)
@@ -1963,6 +1976,112 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &scratch.0,
     )
     .await;
+    // The PostgreSQL row decoder must stay bounded while an oversized room
+    // snapshot is streamed, verified, and restored with its remaining WAL.
+    let note = NoteId::from_bytes([26; 16]);
+    let current = store
+        .get_note(
+            auth(&scope, &owner),
+            GetNote {
+                note: note.clone(),
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let bytes = vec![42; 33 * 1024 * 1024];
+    let digest = ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes());
+    let room = store
+        .open_collab_session(
+            &budget(),
+            notarium_canonical::OpenCollabSession {
+                scope: scope.clone(),
+                note: note.clone(),
+                owner_id: "checkpoint-owner".into(),
+                expected_carrier_rev: current.document.revision().clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: Some(bytes),
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .append_collab_update(
+            &budget(),
+            notarium_canonical::AppendCollabUpdate {
+                scope: scope.clone(),
+                note: note.clone(),
+                owner_id: "checkpoint-owner".into(),
+                expected_lease: room.lease_epoch,
+                expected_lineage: room.lineage_epoch,
+                update_seq: 1,
+                update_bytes: vec![1, 2, 3],
+            },
+        )
+        .await
+        .unwrap();
+    let checkpoint = scratch.0.join("cloud-checkpoint.zip");
+    run_backup(
+        authority(ServicePurpose::Backup),
+        &store,
+        &adapter,
+        &checkpoint,
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(open(&checkpoint)),
+        &root.keyring(),
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    let checkpoint_s3 = fixture.s3("checkpoint-content", bucket.clone());
+    let restored_checkpoint = run_restore(
+        authority(ServicePurpose::Restore),
+        open(&checkpoint),
+        RestoreTarget::Cloud(Box::new(CloudRestoreTarget {
+            database: checkpoint_target.clone(),
+            object_store: checkpoint_s3.clone(),
+            scratch: root.clone(),
+            external_keyring: root.keyring(),
+        })),
+        BackupOptions::default(),
+    )
+    .await
+    .unwrap();
+    let (checkpoint_store, checkpoint_runtime) = CanonicalRuntime::open(cloud_config(
+        installation.clone(),
+        checkpoint_target.clone(),
+        checkpoint_s3,
+    ))
+    .await
+    .unwrap();
+    let observed = checkpoint_store
+        .read_collab_session(
+            Some(&budget()),
+            &restored_checkpoint.histories[0].scope,
+            &note,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observed.session.room_state,
+        notarium_canonical::CollabRoomState::Fenced
+    );
+    assert_eq!(observed.session.yrs_snapshot_digest, Some(digest));
+    let bytes = observed.session.yrs_snapshot_blob.unwrap();
+    assert_eq!(bytes.len(), 33 * 1024 * 1024);
+    assert_eq!(blake3::hash(&bytes).as_bytes(), digest.as_bytes());
+    assert_eq!(observed.updates.len(), 1);
+    assert_eq!(observed.updates[0].update_bytes, [1, 2, 3]);
+    checkpoint_runtime.shutdown().await.unwrap();
     drop(adapter);
     control.close().await;
     runtime.shutdown().await.unwrap();
@@ -1972,6 +2091,7 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         &target.database,
         &competing.database,
         &ability_target.database,
+        &checkpoint_target.database,
     ] {
         QueryBuilder::<Postgres>::new("DROP DATABASE ")
             .push(database)

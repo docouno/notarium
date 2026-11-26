@@ -1711,7 +1711,9 @@ pub(crate) async fn execute_sqlite_fast_batch(
             .rename_synced_local_entries_async(synced_entries, &keys_to_publish)
             .await?;
         if let Err(error) = store.flush_pending_local_dirs_async(&synced_dirs).await {
-            store.cleanup_unretained_local_files_async(newly_published).await;
+            store
+                .cleanup_unretained_local_files_async(newly_published)
+                .await;
             return Err(error);
         }
 
