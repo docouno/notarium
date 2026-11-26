@@ -86,7 +86,7 @@ fn ordinary_claim_finds_each_kind_without_scanning_other_spaces_or_terminal_hist
                  VALUES('ours','wanted',?,'queued',0,'[]',5001,5001)", [kind],
             ).unwrap();
             for class in [None, Some(ArchiveJobClass::Export)] {
-                let mut claim = db.prepare(candidate_sql(class, true)).unwrap();
+                let mut claim = db.prepare(candidate_sql(class, true, false)).unwrap();
                 let job = claim
                     .query_row(
                         named_params! {"$1":"ours","$2":100,"$3":0,"$4":"","$5":1},
@@ -133,7 +133,7 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
     let claim = |expected: Option<&str>, after: (i64, &str)| {
         let args = named_params! {"$1":"s","$2":100,"$3":after.0,"$4":after.1,"$5":2};
         for class in [Some(ArchiveJobClass::Export), None] {
-            let sql = candidate_sql(class, true);
+            let sql = candidate_sql(class, true, false);
             let mut select = db.prepare(sql).unwrap();
             let job = select
                 .query_row(args, |row| row.get::<_, String>(0))
@@ -191,4 +191,21 @@ fn large_queue_claims_fifo_without_reading_other_jobs_or_visiting_live_leases() 
         )
         .unwrap();
     }
+
+    db.execute(
+        "UPDATE content_jobs SET lease_until_ms=100-created_seq WHERE created_seq<=10000",
+        [],
+    )
+    .unwrap();
+    let mut reclaim = db
+        .prepare(candidate_sql(Some(ArchiveJobClass::Export), true, false))
+        .unwrap();
+    let job: String = reclaim
+        .query_row(
+            named_params! {"$1":"s","$2":100,"$3":0,"$4":"","$5":2},
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(job, "r10000");
+    assert!(reclaim.get_status(StatementStatus::VmStep) < 1500);
 }

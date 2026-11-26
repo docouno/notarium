@@ -154,8 +154,10 @@ Space's history invalidates receipts issued for its earlier incarnation.
 
 Schema version 10 gives queued jobs a partial FIFO index ordered by class, Space,
 creation sequence and job ID. A second partial index contains running leases,
-with the claim epoch and deadline followed by the FIFO keys. Workers compare the
-oldest queued job with jobs whose lease expired or whose Space epoch changed.
+with the claim epoch and deadline followed by the creation keys. Archive workers
+select the first lease in index order from each reclaimable range and compare
+those candidates with the oldest queued job by creation sequence and job ID.
+PostgreSQL skips locked rows within each range while selecting its candidate.
 Discovery seeks directly to each successive Space with jobs of the requested class.
 
 Schema version 10 also adds the archive artifact registry, Space privacy

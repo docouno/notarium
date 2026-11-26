@@ -4,15 +4,19 @@ use super::ArchiveJobClass;
 
 pub(super) const RUNNABLE_ARCHIVE_SCOPES: &str = include_str!("job_scopes.sql");
 
-pub(super) fn candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> &'static str {
-    static QUERIES: LazyLock<[[String; 3]; 2]> = LazyLock::new(|| {
-        [false, true].map(|sqlite| {
+pub(super) fn candidate_sql(
+    class: Option<ArchiveJobClass>,
+    sqlite: bool,
+    lock: bool,
+) -> &'static str {
+    static QUERIES: LazyLock<[[String; 3]; 3]> = LazyLock::new(|| {
+        [(true, false), (false, false), (false, true)].map(|(sqlite, lock)| {
             [
                 None,
                 Some(ArchiveJobClass::Import),
                 Some(ArchiveJobClass::Export),
             ]
-            .map(|class| build_candidate_sql(class, sqlite))
+            .map(|class| build_candidate_sql(class, sqlite, lock))
         })
     });
     let class_index = match class {
@@ -20,10 +24,15 @@ pub(super) fn candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> &'s
         Some(ArchiveJobClass::Import) => 1,
         Some(ArchiveJobClass::Export) => 2,
     };
-    &QUERIES[usize::from(sqlite)][class_index]
+    let mode = match (sqlite, lock, class) {
+        (true, _, _) => 0,
+        (false, true, Some(_)) => 2,
+        (false, _, _) => 1,
+    };
+    &QUERIES[mode][class_index]
 }
 
-fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> String {
+fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool, lock: bool) -> String {
     let kinds: &[&str] = match class {
         None => &[
             "import", "export", "backup", "restore", "reindex", "reembed",
@@ -41,6 +50,13 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> String {
     } else {
         ""
     };
+    // Lock at most one head from each range. Skipping a locked lease in its
+    // own order keeps a different creation order from hiding viable jobs.
+    let lock_head = if lock && class.is_some() {
+        " FOR UPDATE SKIP LOCKED"
+    } else {
+        ""
+    };
     let mut heads = Vec::new();
     // A generic claimant needs at most six FIFO heads regardless of queue depth.
     for kind in kinds {
@@ -48,7 +64,7 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> String {
             "SELECT * FROM (SELECT job_id,created_seq FROM content_jobs{fifo_index}
              WHERE state='queued' AND job_kind='{kind}'
                AND space_id=$1 AND (created_seq,job_id)>($3,$4)
-             ORDER BY created_seq,job_id LIMIT 1) AS queued"
+             ORDER BY created_seq,job_id LIMIT 1{lock_head}) AS queued"
         ));
     }
     let kinds = kinds
@@ -56,7 +72,12 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> String {
         .map(|kind| format!("'{kind}'"))
         .collect::<Vec<_>>()
         .join(",");
-    // Separate, disjoint index ranges keep healthy leases out of the FIFO sort.
+    let reclaim_order = if class.is_some() {
+        "claim_space_epoch,lease_until_ms,created_seq,job_id"
+    } else {
+        "created_seq,job_id"
+    };
+    // Every archive range can seek its first eligible lease in index order.
     for eligibility in [
         "claim_space_epoch IS NULL",
         "claim_space_epoch<$5",
@@ -67,7 +88,7 @@ fn build_candidate_sql(class: Option<ArchiveJobClass>, sqlite: bool) -> String {
             "SELECT * FROM (SELECT job_id,created_seq FROM content_jobs{lease_index}
              WHERE state='running' AND job_kind IN ({kinds}) AND space_id=$1
                AND {eligibility} AND (created_seq,job_id)>($3,$4)
-             ORDER BY created_seq,job_id LIMIT 1) AS reclaimable"
+             ORDER BY {reclaim_order} LIMIT 1{lock_head}) AS reclaimable"
         ));
     }
     format!(

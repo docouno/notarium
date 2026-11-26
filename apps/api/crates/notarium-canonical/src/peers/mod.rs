@@ -2586,7 +2586,7 @@ async fn next_claimable_job(
     loop {
         macro_rules! head {
             ($conn:expr, $sqlite:expr) => {
-                sqlx::query_as::<_, (String, i64)>(candidate_sql(class, $sqlite))
+                sqlx::query_as::<_, (String, i64)>(candidate_sql(class, $sqlite, lock))
                     .bind(scope.space_id.as_str())
                     .bind(now)
                     .bind(after.0)
@@ -2605,9 +2605,12 @@ async fn next_claimable_job(
         let Some((id, seq)) = head else {
             return Ok(None);
         };
-        // Lock only the FIFO winner. A concurrent lock or state change skips
-        // that key and resumes the same ordered search in this transaction.
-        if lock && let BackendConn::Postgres(conn) = tx {
+        // Generic claims still lock only the FIFO winner. Archive claims lock
+        // each range head during selection and skip locked rows in index order.
+        if lock
+            && class.is_none()
+            && let BackendConn::Postgres(conn) = tx
+        {
             let locked = sqlx::query_scalar::<_, i32>(
                 "SELECT 1 FROM content_jobs WHERE space_id=$1 AND job_id=$2
                  AND (state='queued' OR (state='running' AND

@@ -4676,18 +4676,43 @@ async fn oversized_export_jobs_are_rejected_or_failed_before_the_next_claim() {
             let first = enqueue().await;
             let second = enqueue().await;
             let mut lock = fixtures.open_raw_pg().await;
-            sqlx::query("BEGIN").execute(&mut lock).await.unwrap();
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            let lock_sql = format!(
                 "SELECT 1 FROM \"{schema}\".content_jobs WHERE space_id=$1 AND job_id=$2 FOR UPDATE"
-            )))
-            .bind(scope.space_id.as_str())
-            .bind(first.as_str())
-            .fetch_one(&mut lock)
-            .await
-            .unwrap();
+            );
+            let lock_job = async |conn: &mut sqlx::PgConnection, job: &JobId| {
+                sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
+                    .bind(scope.space_id.as_str())
+                    .bind(job.as_str())
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+            };
+            lock_job(&mut lock, &first).await;
             assert_eq!(claim().await.unwrap().job.id, second);
             sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
             assert_eq!(claim().await.unwrap().job.id, first);
+
+            let expire_sql = format!(
+                "UPDATE \"{schema}\".content_jobs SET lease_until_ms=$1 WHERE space_id=$2 AND job_id=$3"
+            );
+            let expire = async |conn: &mut sqlx::PgConnection, job: &JobId, until: i64| {
+                sqlx::query(sqlx::AssertSqlSafe(expire_sql.as_str()))
+                    .bind(until)
+                    .bind(scope.space_id.as_str())
+                    .bind(job.as_str())
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            };
+            expire(&mut lock, &first, 1).await;
+            expire(&mut lock, &second, 0).await;
+            assert_eq!(claim().await.unwrap().job.id, second);
+            expire(&mut lock, &second, 0).await;
+            lock_job(&mut lock, &second).await;
+            assert_eq!(claim().await.unwrap().job.id, first);
+            sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+            assert_eq!(claim().await.unwrap().job.id, second);
         }
         runtime.shutdown().await.unwrap();
     }
