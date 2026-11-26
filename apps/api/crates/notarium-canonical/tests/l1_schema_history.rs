@@ -205,6 +205,7 @@ async fn l1_sqlite_bootstrap_witness_owner_lock_and_fail_closed_guards() {
         let mut raw = temp.open_raw_sqlite().await;
         sqlx::raw_sql("DROP TABLE collab_checkpoints;
             ALTER TABLE backup_holds DROP COLUMN owner_generation;
+            ALTER TABLE backup_holds DROP COLUMN scoped_export;
             UPDATE schema_meta SET schema_version=2,
                 manifest_checksum=X'4375964FA9CF7DE29749E52C6387A9F72D1A4538FB9F97240A9FE356061BDBDF'")
             .execute(&mut raw).await.unwrap();

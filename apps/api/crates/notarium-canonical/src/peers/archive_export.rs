@@ -43,6 +43,12 @@ pub use versioned::VersionedChatEntries;
 
 const CUT_LIMIT: Duration = Duration::from_millis(50);
 const MAX_EXPORT_ITEMS: i64 = 200_000;
+const MAX_EXPORT_PATH_BYTES: usize = 64 * 1024 * 1024;
+// Bound the compact recursive SQL worktable even when every folder has maximum depth.
+const MAX_COMPACT_FOLDERS: i64 = 1024;
+const COUNT_COMPACT_FOLDERS: &str = "SELECT COUNT(*) FROM (
+    SELECT 1 FROM folder_heads WHERE space_id=$1 LIMIT $2
+) folders";
 const MAX_INLINE_BYTES: u64 = 32 * 1024 * 1024;
 const EXPORT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const SCHEMA_PATH: &str = ".notarium/fields/schema.yaml";
@@ -984,15 +990,26 @@ fn capture_full_sqlite(
         .optional()
         .map_err(native_error)?
         .unwrap_or(0);
+    let folders: i64 = tx.query_row(
+        COUNT_COMPACT_FOLDERS,
+        params![sid, MAX_COMPACT_FOLDERS + 1],
+        |row| row.get(0),
+    ).map_err(native_error)?;
+    if folders > MAX_COMPACT_FOLDERS {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
     let mut notes = tx.prepare_cached(SPACE_NOTES).map_err(native_error)?;
-    let notes = notes
-        .query_map(params![sid, MAX_EXPORT_ITEMS + 1], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .map_err(native_error)?
-        .collect::<Result<Vec<NoteExportRow>, _>>()
+    let mut notes = notes
+        .query(params![sid, MAX_EXPORT_ITEMS + 1])
         .map_err(native_error)?;
-    let mut files = validated_note_entries(notes, encrypted)?;
+    let mut files = Vec::new();
+    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
+    while let Some(row) = notes.next().map_err(native_error)? {
+        let entry = (|| -> rusqlite::Result<NoteExportRow> {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })().map_err(native_error)?;
+        push_note_entry(&mut files, &mut path_bytes, entry, encrypted)?;
+    }
     let limit = MAX_EXPORT_ITEMS - files.len() as i64;
     let mut packages = tx.prepare_cached(PACKAGES).map_err(native_error)?;
     let packages = packages
@@ -1199,6 +1216,7 @@ async fn selected_note_entries(
     encrypted: bool,
 ) -> Result<Vec<ExportEntry>, PortError> {
     let mut files = Vec::new();
+    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
     visit_authorized_export_notes_tx(tx, space, auth, notes, |head, folder| {
         if files.len() >= MAX_EXPORT_ITEMS as usize {
             return Err(invalid(ValidationReason::BudgetExceeded));
@@ -1212,6 +1230,7 @@ async fn selected_note_entries(
         }
         path.push_str(&head.slug);
         path.push_str(".md");
+        charge_export_path(&mut path_bytes, &path)?;
         files.push(ExportEntry {
             path,
             data: ExportData::Blob(
@@ -1230,21 +1249,34 @@ async fn note_entries(
     scope: &HistoryScope,
     encrypted: bool,
 ) -> Result<Vec<ExportEntry>, PortError> {
+    use futures_util::TryStreamExt;
+    let mut files = Vec::new();
+    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
     macro_rules! read {
-        ($conn:expr) => {
-            sqlx::query_as(SPACE_NOTES)
+        ($conn:expr) => {{
+            let folders: i64 = sqlx::query_scalar(COUNT_COMPACT_FOLDERS)
+                .bind(scope.space_id.as_str())
+                .bind(MAX_COMPACT_FOLDERS + 1)
+                .fetch_one(&mut **$conn)
+                .await
+                .map_err(sql_error)?;
+            if folders > MAX_COMPACT_FOLDERS {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            let mut rows = sqlx::query_as(SPACE_NOTES)
                 .bind(scope.space_id.as_str())
                 .bind(MAX_EXPORT_ITEMS + 1)
-                .fetch_all(&mut **$conn)
-                .await
-        };
+                .fetch(&mut **$conn);
+            while let Some(row) = rows.try_next().await.map_err(sql_error)? {
+                push_note_entry(&mut files, &mut path_bytes, row, encrypted)?;
+            }
+        }};
     }
-    let rows = match tx {
+    match tx {
         BackendConn::Sqlite(conn) => read!(conn),
         BackendConn::Postgres(conn) => read!(conn),
     }
-    .map_err(sql_error)?;
-    validated_note_entries(rows, encrypted)
+    Ok(files)
 }
 
 const SPACE_NOTES: &str = "WITH RECURSIVE paths(folder_id, name, depth) AS (
@@ -1270,26 +1302,43 @@ const SPACE_NOTES: &str = "WITH RECURSIVE paths(folder_id, name, depth) AS (
 
 type NoteExportRow = (String, String, String, Option<Vec<u8>>);
 
-fn validated_note_entries(
-    rows: Vec<NoteExportRow>,
+fn push_note_entry(
+    files: &mut Vec<ExportEntry>,
+    path_bytes: &mut usize,
+    (_, path, class, bytes): NoteExportRow,
     encrypted: bool,
-) -> Result<Vec<ExportEntry>, PortError> {
-    if rows.len() > MAX_EXPORT_ITEMS as usize {
+) -> Result<(), PortError> {
+    if files.len() >= MAX_EXPORT_ITEMS as usize {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
-    rows.into_iter()
-        .map(|(_, path, class, bytes)| {
-            if doc_class_from_db(&class)? == DocClass::EncryptedNote && !encrypted {
-                return Err(invalid(ValidationReason::ClassEgressForbidden));
-            }
-            Ok(ExportEntry {
-                path,
-                data: ExportData::Blob(digest(
-                    bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?,
-                )?),
-            })
-        })
-        .collect()
+    charge_export_path(path_bytes, &path)?;
+    if doc_class_from_db(&class)? == DocClass::EncryptedNote && !encrypted {
+        return Err(invalid(ValidationReason::ClassEgressForbidden));
+    }
+    files.push(ExportEntry {
+        path,
+        data: ExportData::Blob(digest(
+            bytes.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?,
+        )?),
+    });
+    Ok(())
+}
+
+fn charge_export_path(remaining: &mut usize, path: &str) -> Result<(), PortError> {
+    if path.len() > u16::MAX as usize {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    *remaining = remaining.checked_sub(path.len())
+        .ok_or_else(|| invalid(ValidationReason::BudgetExceeded))?;
+    Ok(())
+}
+
+fn remaining_path_bytes(entries: &[ExportEntry]) -> Result<usize, PortError> {
+    let mut remaining = MAX_EXPORT_PATH_BYTES;
+    for entry in entries {
+        charge_export_path(&mut remaining, &entry.path)?;
+    }
+    Ok(remaining)
 }
 
 async fn add_package_entries(
@@ -1333,9 +1382,12 @@ fn insert_package_entries(
     if files.len() > limit as usize {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
+    let mut path_bytes = remaining_path_bytes(entries)?;
     for (slug, path, bytes) in files {
+        let path = format!(".notarium/abilities/{slug}/{path}");
+        charge_export_path(&mut path_bytes, &path)?;
         entries.push(ExportEntry {
-            path: format!(".notarium/abilities/{slug}/{path}"),
+            path,
             data: ExportData::Blob(digest(bytes)?),
         });
     }
@@ -1544,6 +1596,8 @@ fn chat_entry(row: ChatRow) -> Result<ExportChatEntry, PortError> {
 }
 
 fn validate_export_paths(entries: &[ExportEntry]) -> Result<(), PortError> {
+    remaining_path_bytes(entries)?;
+    let mut normalized_bytes = MAX_EXPORT_PATH_BYTES;
     let mut files = BTreeSet::new();
     let mut directories = BTreeMap::new();
     for entry in entries {
@@ -1551,14 +1605,25 @@ fn validate_export_paths(entries: &[ExportEntry]) -> Result<(), PortError> {
             PortableFilename::parse(component)?;
         }
         let key = lookup_key(&entry.path);
+        charge_export_path(&mut normalized_bytes, &key)?;
         if directories.contains_key(&key) || !files.insert(key) {
             return Err(invalid(ValidationReason::ArchivePathConflict));
         }
         for (index, _) in entry.path.match_indices('/') {
             let path = &entry.path[..index];
             let key = lookup_key(path);
-            if files.contains(&key) || *directories.entry(key).or_insert(path) != path {
+            if files.contains(&key) {
                 return Err(invalid(ValidationReason::ArchivePathConflict));
+            }
+            match directories.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) if *entry.get() != path => {
+                    return Err(invalid(ValidationReason::ArchivePathConflict));
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    charge_export_path(&mut normalized_bytes, entry.key())?;
+                    entry.insert(path);
+                }
+                _ => {}
             }
         }
     }

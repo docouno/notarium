@@ -15,7 +15,7 @@ use notarium_core::{
         PortFuture, SpaceContext,
     },
 };
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::{io::{AsyncRead, AsyncWriteExt}, sync::Semaphore};
 
 use crate::{
     ArchiveOperation, ArchiveRunner, ArchiveStorage, ImportLimits, JobExecution, JobWorkerConfig,
@@ -28,6 +28,7 @@ use crate::{
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 // Remote preparation performs network I/O before the writer admits the group.
 const CLOUD_IMPORT_GROUP_LIMIT: usize = 32;
+const CONCURRENT_SOURCE_UPLOADS: usize = 2;
 
 /// Library entry points for archive admission and execution. Transport owns
 /// authentication, request deadlines and upload/download protocol.
@@ -36,6 +37,7 @@ pub struct ArchiveJobs {
     pub(crate) control: Arc<ControlService>,
     pub(crate) artifacts: ArchiveStorage,
     import_limits: ImportLimits,
+    source_uploads: Semaphore,
 }
 
 impl ArchiveJobs {
@@ -56,6 +58,7 @@ impl ArchiveJobs {
             control,
             artifacts,
             import_limits,
+            source_uploads: Semaphore::new(CONCURRENT_SOURCE_UPLOADS),
         })
     }
 
@@ -191,6 +194,8 @@ impl ArchiveJobs {
     ) -> Result<ArtifactId, PortError> {
         let request = RequestDeadline::new(ctx.budget.clone())?;
         let ctx = self.fresh_writer(&ctx, &request).await?;
+        let _upload = self.source_uploads.try_acquire()
+            .map_err(|_| invalid(ValidationReason::BudgetExceeded))?;
         let artifact = request
             .wait(self.artifacts.stage_source(
                 ctx.scope(),

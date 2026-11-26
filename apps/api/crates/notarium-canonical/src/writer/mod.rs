@@ -2296,22 +2296,27 @@ async fn execute_batch_on_conn(
 
     // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
     // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
-    match store
+    let newly_published = match store
         .publish_deferred_local_tickets_async(&batch_retained_tickets)
         .await
     {
-        Ok(extra_dirs) => batch_dir_syncs.merge(&extra_dirs),
+        Ok((extra_dirs, newly_published)) => {
+            batch_dir_syncs.merge(&extra_dirs);
+            newly_published
+        }
         Err(pub_err) => {
             transaction.rollback().await;
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
             return BatchExecOutcome::AbortedBeforeCommit(pub_err);
         }
-    }
+    };
 
     // Coalesced Wave B: local CAS directory fsync BEFORE SQL COMMIT!
     if let Err(sync_err) = store.flush_pending_local_dirs_async(&batch_dir_syncs).await {
-        transaction.rollback().await;
+        if transaction.rollback().await {
+            store.cleanup_unretained_local_files_async(newly_published).await;
+        }
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
         return BatchExecOutcome::AbortedBeforeCommit(sync_err);
@@ -2320,7 +2325,9 @@ async fn execute_batch_on_conn(
     if let Err(err) =
         crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
     {
-        transaction.rollback().await;
+        if transaction.rollback().await {
+            store.cleanup_unretained_local_files_async(newly_published).await;
+        }
         return BatchExecOutcome::AbortedBeforeCommit(err);
     }
 

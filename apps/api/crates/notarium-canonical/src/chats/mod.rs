@@ -516,7 +516,7 @@ impl CanonicalStore {
                         live_space.last_seq,
                     )
                     .await?;
-                    let dirs = publisher
+                    let (dirs, _) = publisher
                         .publish_deferred_local_tickets_async(std::slice::from_ref(&publish_ticket))
                         .await?;
                     publisher.flush_pending_local_dirs_async(&dirs).await?;

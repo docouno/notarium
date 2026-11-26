@@ -1707,20 +1707,13 @@ pub(crate) async fn execute_sqlite_fast_batch(
             }
         };
 
-        let mut newly_published = Vec::new();
-        for entry in &synced_entries {
-            if entry.temp_file.is_some()
-                && keys_to_publish.contains(&(entry.space_id_str.clone(), entry.digest))
-            {
-                newly_published.push((entry.space_id.clone(), entry.digest));
-            }
-        }
-
-        let synced_dirs = store
+        let (synced_dirs, newly_published) = store
             .rename_synced_local_entries_async(synced_entries, &keys_to_publish)
             .await?;
-
-        store.flush_pending_local_dirs_async(&synced_dirs).await?;
+        if let Err(error) = store.flush_pending_local_dirs_async(&synced_dirs).await {
+            store.cleanup_unretained_local_files_async(newly_published).await;
+            return Err(error);
+        }
 
         Ok(LocalCasWaveOutcome::Completed {
             synced_dirs,

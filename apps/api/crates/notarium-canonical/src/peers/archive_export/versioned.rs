@@ -181,21 +181,20 @@ async fn pages<T: DeserializeOwned>(
             Box::pin(async move {
                 check_cut(tx, &cut).await?;
                 let pg = tx.is_postgres();
-                let collation = if pg { " COLLATE \"C\"" } else { "" };
                 // Independently limit the live and shadow inputs. Their keys
                 // are disjoint, so the next page needs at most PAGE from each.
                 let select = format!(
                     "SELECT id,payload FROM (
                        SELECT * FROM (SELECT live.{key} AS id,{payload} AS payload FROM {table} live
-                       WHERE live.space_id=$1 AND live.created_seq<=$2 AND live.{key}{collation}>$4
+                       WHERE live.space_id=$1 AND live.created_seq<=$2 AND live.{key}>$4
                        AND NOT EXISTS(SELECT 1 FROM archive_export_shadows old WHERE
                            old.backup_id=$3 AND old.space_id=$1 AND old.entity_kind='{kind}' AND old.entity_id=live.{key})
-                       ORDER BY live.{key}{collation} LIMIT {PAGE}) a
+                       ORDER BY live.{key} LIMIT {PAGE}) a
                        UNION ALL
                        SELECT * FROM (SELECT entity_id,payload FROM archive_export_shadows
-                       WHERE space_id=$1 AND backup_id=$3 AND entity_kind='{kind}' AND entity_id{collation}>$4
-                       ORDER BY entity_id{collation} LIMIT {PAGE}) b
-                    ) all_rows ORDER BY id{collation} LIMIT {PAGE}",
+                       WHERE space_id=$1 AND backup_id=$3 AND entity_kind='{kind}' AND entity_id>$4
+                       ORDER BY entity_id LIMIT {PAGE}) b
+                    ) all_rows ORDER BY id LIMIT {PAGE}",
                     key=spec.key, table=spec.table, kind=spec.kind, payload=spec.payload("live", pg),
                 );
                 macro_rules! read {
@@ -343,6 +342,8 @@ async fn read_notes(
     let notes = pages::<NoteRow>(store, budget, cut, "note").await?;
     let mut result = Vec::new();
     let mut cached_paths = HashMap::new();
+    let mut cached_path_bytes = MAX_EXPORT_PATH_BYTES;
+    let mut path_bytes = MAX_EXPORT_PATH_BYTES;
     for (id, (folder, name, class, ability, hash, lifecycle)) in notes {
         if lifecycle != "active" || ability.is_some() || schema == Some(id.as_str()) {
             continue;
@@ -351,6 +352,9 @@ async fn read_notes(
             std::collections::hash_map::Entry::Occupied(path) => path.into_mut(),
             std::collections::hash_map::Entry::Vacant(path) => {
                 let resolved = folder_path(folders, path.key(), &cut.root)?;
+                if let Some(path) = &resolved {
+                    charge_export_path(&mut cached_path_bytes, path)?;
+                }
                 path.insert(resolved)
             }
         };
@@ -361,6 +365,7 @@ async fn read_notes(
             return Err(invalid(ValidationReason::ClassEgressForbidden));
         }
         let path = format!("{path}{name}.md");
+        charge_export_path(&mut path_bytes, &path)?;
         let hash = hex::decode(hash.ok_or_else(|| invalid(ValidationReason::InvalidDigest))?)
             .map_err(|_| invalid(ValidationReason::InvalidDigest))?;
         result.push(ExportEntry {
@@ -381,6 +386,7 @@ async fn read_packages(
     let packages = pages::<PackageRow>(store, budget, cut, "package").await?;
     let mut budget = budget.clone();
     budget.remaining = budget.remaining.min(PAGE_BUDGET);
+    let mut path_bytes = remaining_path_bytes(files)?;
     for (id, (slug, revision, lifecycle)) in packages {
         if lifecycle != "active" {
             continue;
@@ -418,8 +424,10 @@ async fn read_packages(
             return Err(invalid(ValidationReason::InvalidState));
         }
         for (name, hash) in resources {
+            let path = format!(".notarium/abilities/{slug}/{name}");
+            charge_export_path(&mut path_bytes, &path)?;
             files.push(ExportEntry {
-                path: format!(".notarium/abilities/{slug}/{name}"),
+                path,
                 data: ExportData::Blob(digest(hash)?),
             });
         }

@@ -460,6 +460,8 @@ async fn candidates(
                 $index,
                 " WHERE space_id=$1 AND (touched_at_ms,content_blake3)>($2,$3)
                   AND ref_count=0 AND admission_state='open' AND blob_state='active'
+                  AND (CAST($5 AS BIGINT) IS NULL OR legacy_cleanup=1
+                       OR quarantined_at_ms IS NULL OR quarantined_at_ms<=$5)
                  ",
                 $legacy,
                 " ORDER BY touched_at_ms,content_blake3 LIMIT $4",
@@ -468,6 +470,11 @@ async fn candidates(
     }
     let touched = after.map_or(i64::MIN, |cursor| cursor.touched);
     let digest = after.map_or(&[][..], |cursor| cursor.digest.as_bytes().as_slice());
+    let mature_before = if legacy {
+        None
+    } else {
+        Some(job_clock_ms(tx).await?.saturating_sub(GC_QUARANTINE.as_millis() as i64))
+    };
     let rows: Vec<(i64, Vec<u8>, Option<String>)> = match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query_as(if legacy {
@@ -482,6 +489,7 @@ async fn candidates(
             .bind(touched)
             .bind(digest)
             .bind(PAGE)
+            .bind(mature_before)
             .fetch_all(&mut **conn)
             .await
         }
@@ -495,6 +503,7 @@ async fn candidates(
             .bind(touched)
             .bind(digest)
             .bind(PAGE)
+            .bind(mature_before)
             .fetch_all(&mut **conn)
             .await
         }
@@ -517,6 +526,8 @@ const CHECK: &str =
     "SELECT current_publication_id, quarantined_at_ms, CAST(legacy_cleanup AS BIGINT)
         FROM blob_catalog c WHERE space_id=$1 AND content_blake3=$2
           AND ref_count=0 AND admission_state='open' AND blob_state='active'
+                  AND (CAST($5 AS BIGINT) IS NULL OR legacy_cleanup=1
+                       OR quarantined_at_ms IS NULL OR quarantined_at_ms<=$5)
           AND NOT EXISTS(SELECT 1 FROM blob_publications p
               WHERE p.space_id=c.space_id AND p.content_blake3=c.content_blake3
                 AND p.state <> 'active' AND p.state IN ('staging','retiring'))

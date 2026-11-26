@@ -158,27 +158,19 @@ with the claim epoch and deadline followed by the FIFO keys. Workers compare the
 oldest queued job with jobs whose lease expired or whose Space epoch changed.
 Discovery seeks directly to each successive Space with jobs of the requested class.
 
-Schema version 9 adds partial indexes for legacy cleanup and export access
-checks. Recovery seeks only legacy zero-reference entries and commits at most 128
-per page. A current staging ticket or backup hold defers cleanup until release.
+Schema version 10 also adds the archive artifact registry, Space privacy
+generation, CAS quarantine stamp and partial indexes for legacy cleanup and
+export access. Previously unowned entries retain their pending cleanup
+obligations and recovery commits at most 128 per page. A current staging
+ticket or backup hold defers cleanup until release. Ordinary orphans go
+through quarantine for 24 hours and 5 minutes. Explicit redaction and purge
+use durable retirement.
 
-Schema version 8 adds `blob_gc_retries`, a durable schedule for physical
-retirement attempts admitted by the ordinary sweep. Version 9 also records
-legacy cleanup in that schedule when it closes admission. Up to four physical
-GC attempts can run concurrently across the store. The scheduler releases
-its concurrency slot between attempts and resumes pending work on restart.
-
-Schema version 7 adds the CAS quarantine stamp and its partial index. It also
-adds the archive artifact registry and the Space privacy generation. Previously
-unowned entries retain their pending cleanup obligations across the upgrade.
-New ordinary orphans go through quarantine, with a grace period of 24 hours
-and 5 minutes. Explicit redaction and purge use the durable retirement protocol.
-The first supported v7 SQLite privacy triggers incremented the generation on
-revocation. Later triggers also delete that Space's export cuts and their
-pre-images in the same transaction. Backup verification recognizes the complete
-original trigger set, which SQLite upgrades could retain through version 10.
-Opening such a database replaces those six triggers atomically. PostgreSQL
-reinstalls both the trigger conditions and their function on open.
+The `blob_gc_retries` ledger records each admitted physical cleanup attempt.
+Up to four physical GC attempts can run concurrently across the store.
+The scheduler releases its concurrency slot between attempts and resumes
+pending work on restart. Privacy mutations invalidate export cuts and remove
+their pre-images within the transaction.
 
 Schema version 6 orders the existing retirement index by status and then Space.
 Both the installation-wide and per-Space pending checks can seek directly to

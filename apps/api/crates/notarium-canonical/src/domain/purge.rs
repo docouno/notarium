@@ -148,8 +148,6 @@ impl CanonicalStore {
         recovery: RetirementRecovery,
     ) -> Result<(), PortError> {
         self.inner.check_writer_epoch(&scope.space_id, epoch)?;
-        self.reconcile_legacy_cleanup(scope, epoch, recovery)
-            .await?;
         let current = scope.clone();
         let (through, has_purges) = self
             .with_write_tx(|tx| {
@@ -160,19 +158,20 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        if has_purges {
+        let selection = if has_purges {
             let budget = crate::projection_fence::internal_budget();
-            // Registration restarts the drain. Standalone stores can finish purge retirements.
+            // Registration restarts the pending-purge drain in standalone stores.
             if self.projection_cleanup_missing(&budget).await? {
-                return self
-                    .resume_blob_retirements(scope, epoch, recovery, RetirementSelection::GcOnly)
-                    .await;
+                RetirementSelection::GcOnly
+            } else {
+                self.drain_pending_purges(scope, epoch, through, &budget).await?;
+                RetirementSelection::All
             }
-            self.drain_pending_purges(scope, epoch, through, &budget)
-                .await?;
-        }
-        self.resume_blob_retirements(scope, epoch, recovery, RetirementSelection::All)
-            .await
+        } else {
+            RetirementSelection::All
+        };
+        self.resume_blob_retirements(scope, epoch, recovery, selection).await?;
+        self.reconcile_legacy_cleanup(scope, epoch, recovery).await
     }
 
     async fn drain_pending_purges(
