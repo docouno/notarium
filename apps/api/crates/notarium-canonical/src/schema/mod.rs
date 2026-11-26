@@ -240,6 +240,30 @@ pub async fn bootstrap_postgres_schema(
     }
 }
 
+async fn ensure_postgres_checkpoint_storage(conn: &mut PgConnection) -> Result<(), PortError> {
+    let error = |err: sqlx::Error| internal_not_committed("pg_checkpoint_storage", err.to_string());
+    let external: bool = sqlx::query_scalar(
+        "SELECT attstorage = 'e' FROM pg_catalog.pg_attribute
+         WHERE attrelid = 'collab_sessions'::regclass AND attname = 'yrs_snapshot_blob'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(error)?;
+    if !external {
+        // Byte slices of compressed TOAST values decompress the prefix on each read.
+        // A new value is needed to replace any compressed TOAST pointer from an upgrade.
+        sqlx::raw_sql(
+            "ALTER TABLE collab_sessions ALTER COLUMN yrs_snapshot_blob SET STORAGE EXTERNAL;
+             UPDATE collab_sessions SET yrs_snapshot_blob = yrs_snapshot_blob || ''::bytea
+             WHERE pg_column_compression(yrs_snapshot_blob) IS NOT NULL;",
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(error)?;
+    }
+    Ok(())
+}
+
 async fn bootstrap_postgres_inner(
     conn: &mut PgConnection,
     schema_name: &str,
@@ -294,6 +318,7 @@ async fn bootstrap_postgres_inner(
             inspect_postgres_schema_meta(conn, expected_installation, expected_checksum).await?;
         crate::projection_fence::ensure_postgres_owner_table(conn).await?;
         verify_postgres_catalog(conn, schema_name).await?;
+        ensure_postgres_checkpoint_storage(conn).await?;
         ensure_postgres_helper_routines(conn).await?;
         archive_privacy::postgres(conn).await?;
         archive_versions::postgres(conn).await?;
@@ -307,6 +332,7 @@ async fn bootstrap_postgres_inner(
             .await
             .map_err(|err| internal_not_committed("pg_ddl_exec", err.to_string()))?;
     }
+    ensure_postgres_checkpoint_storage(conn).await?;
     crate::projection_fence::ensure_postgres_owner_table(conn).await?;
     ensure_postgres_helper_routines(conn).await?;
     archive_privacy::postgres(conn).await?;

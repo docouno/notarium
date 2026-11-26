@@ -566,7 +566,10 @@ same example against an isolated prefix.
   omitted from restored data. SQLite copies 16 pages per step and releases an
   idle cut when its deadline or logical WAL retention budget expires. Reusing
   already allocated WAL space still consumes that budget. PostgreSQL streams cursor
-  rows in slices of up to 64 KiB. Both participants release their source after
+  rows in slices of up to 64 KiB. It stores room checkpoints without TOAST
+  compression to read each slice directly. Upgrade rewrites existing compressed
+  checkpoints once, which can increase disk and WAL use during startup.
+  Both participants release their source after
   durable spool or abort. A canonical artifact ID resolves on its original spool
   volume, where lookup checks file size and BLAKE3 before returning the path.
   The registry keeps a durable spool after the caller claims its receipt. An

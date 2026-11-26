@@ -2023,6 +2023,32 @@ async fn cloud_archive_verification_and_restore_to_an_independent_namespace() {
         )
         .await
         .unwrap();
+    // Recreate an already-compressed PostgreSQL checkpoint from before B09.
+    sqlx::raw_sql(
+        "ALTER TABLE v1_canonical.collab_sessions ALTER COLUMN yrs_snapshot_blob SET STORAGE EXTENDED;
+         UPDATE v1_canonical.collab_sessions SET yrs_snapshot_blob = yrs_snapshot_blob || ''::bytea
+         WHERE yrs_snapshot_blob IS NOT NULL;",
+    )
+    .execute(&mut src_sql)
+    .await
+    .unwrap();
+    let compressed = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_column_compression(yrs_snapshot_blob) IS NOT NULL
+             FROM v1_canonical.collab_sessions WHERE space_id=$1 AND note_id=$2",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(note.as_str())
+    };
+    assert!(compressed().fetch_one(&mut src_sql).await.unwrap());
+    notarium_canonical::schema::bootstrap_postgres_schema(
+        &mut src_sql,
+        "v1_canonical",
+        &installation,
+    )
+    .await
+    .unwrap();
+    assert!(!compressed().fetch_one(&mut src_sql).await.unwrap());
     let checkpoint = scratch.0.join("cloud-checkpoint.zip");
     run_backup(
         authority(ServicePurpose::Backup),
