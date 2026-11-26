@@ -9,8 +9,9 @@ use job IDs and artifact IDs without exposing storage paths or object keys.
 
 Use `ArchiveJobs::stage_import` to seal an upload, then `ArchiveJobs::enqueue`
 to submit the returned artifact. Upload and enqueue each use one caller deadline
-across authority checks, storage and canonical admission. The same enqueue method
-accepts explicit note selection or a whole-Space export. A job's encoded input,
+across authority checks, storage and canonical admission. Each `ArchiveJobs`
+instance admits two concurrent source uploads before allocating scratch space.
+Further uploads receive `BudgetExceeded`. The same enqueue method accepts explicit note selection or a whole-Space export. A job's encoded input,
 including its delegation, must fit within 4 MiB. Enqueue returns `BudgetExceeded`
 before creating a job when the input exceeds this limit. A worker marks an
 oversized export left by an earlier writer as failed and continues processing
@@ -49,7 +50,8 @@ compact cut has a 50 ms SQL transaction budget. It captures paths, the active
 field schema's immutable carrier revision, ability package resources and chat
 metadata before reading CAS. Explicit selections resolve paths from the
 selected heads and their authorized ancestors. A selection that exceeds the
-compact cut budget finishes with a budget error.
+compact cut budget finishes with a budget error. The export caps both the raw
+path set and the normalized file and directory keys at 64 MiB.
 Larger whole-Space exports register a cut and read keyset pages. The writer
 preserves a row's first pre-image while the cut is active. Large chat threads
 can be read a page at a time while the archive is written. Trashing the current
