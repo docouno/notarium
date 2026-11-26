@@ -16,7 +16,7 @@ use notarium_canonical::{
     },
 };
 use notarium_control::store::{
-    SQLITE_TARGET_DDL, TargetRecord, TargetValue, sqlite_migrations_applied,
+    TargetRecord, TargetValue, sqlite_snapshot_schema_version, sqlite_target_ddl,
 };
 use notarium_core::{
     error::{PortError, ValidationReason},
@@ -72,6 +72,16 @@ fn trusted(ddl: &str) -> Result<Connection, PortError> {
     Ok(db)
 }
 
+fn trusted_control(version: Option<i64>) -> Result<Connection, PortError> {
+    let db = Connection::open_in_memory().map_err(sql_error)?;
+    for (_, ddl) in sqlite_target_ddl()
+        .take_while(|(migration, _)| version.is_none_or(|version| *migration <= version))
+    {
+        db.execute_batch(ddl).map_err(sql_error)?;
+    }
+    Ok(db)
+}
+
 fn tables(db: &Connection) -> Result<BTreeSet<String>, PortError> {
     let mut names = db.prepare(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 257",
@@ -107,10 +117,10 @@ fn definitions(db: &Connection, kind: &str) -> Result<BTreeMap<String, String>, 
 }
 
 pub(crate) fn check_sqlite_control(db: &Connection) -> Result<(), PortError> {
-    let expected = trusted(SQLITE_TARGET_DDL)?;
-    if !sqlite_migrations_applied(db).map_err(sql_error)? {
-        return Err(invalid(ValidationReason::InvalidArchive));
-    }
+    let version = sqlite_snapshot_schema_version(db)
+        .map_err(sql_error)?
+        .ok_or_else(|| invalid(ValidationReason::InvalidArchive))?;
+    let expected = trusted_control(Some(version))?;
     for kind in ["table", "index", "trigger", "view"] {
         let mut actual = definitions(db, kind)?;
         if kind == "table" {
@@ -372,11 +382,11 @@ const MAX_CONTROL_INDEX_KEY_BYTES: usize = 2048;
 
 impl PgRowChecks {
     pub(crate) fn new(canonical: bool) -> Result<Self, PortError> {
-        let db = trusted(if canonical {
-            SQLITE_BASELINE_DDL
+        let db = if canonical {
+            trusted(SQLITE_BASELINE_DDL)?
         } else {
-            SQLITE_TARGET_DDL
-        })?;
+            trusted_control(None)?
+        };
         let sqlite = definitions(&db, "table")?;
         Ok(Self {
             db,
@@ -905,11 +915,11 @@ pub(crate) struct Relations(BTreeMap<String, ProjectionSet>);
 
 impl Relations {
     pub(crate) fn new(canonical: bool) -> Result<Self, PortError> {
-        let db = trusted(if canonical {
-            SQLITE_BASELINE_DDL
+        let db = if canonical {
+            trusted(SQLITE_BASELINE_DDL)?
         } else {
-            SQLITE_TARGET_DDL
-        })?;
+            trusted_control(None)?
+        };
         let mut targets = BTreeMap::new();
         let mut projections: BTreeMap<String, ProjectionSet> = BTreeMap::new();
         let mut add = |table: &String, key: ForeignKey| {

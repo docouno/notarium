@@ -27,15 +27,26 @@ pub use target::{
     TARGET_SCHEMA_VERSION, TargetPage, TargetPosition, TargetRecord, TargetTable, TargetValue,
 };
 
-/// The trusted offline schema used to verify a control snapshot's catalog.
-pub const SQLITE_TARGET_DDL: &str = include_str!("../../migrations/sqlite/0001_control.sql");
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
 
 static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
-/// Verify that the SQLite snapshot can reopen with this store's pinned migrator.
-pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::Result<bool> {
+fn sqlite_migrations() -> impl Iterator<Item = &'static sqlx::migrate::Migration> {
+    SQLITE_MIGRATIONS
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+}
+
+/// Trusted, versioned statements for offline inspection of the SQLite catalog.
+pub fn sqlite_target_ddl() -> impl Iterator<Item = (i64, &'static str)> {
+    sqlite_migrations().map(|migration| (migration.version, migration.sql.as_ref()))
+}
+
+/// Read the last applied pinned migration from an exact, nonempty ledger prefix.
+pub fn sqlite_snapshot_schema_version(
+    snapshot: &rusqlite::Connection,
+) -> rusqlite::Result<Option<i64>> {
     use rusqlite::types::ValueRef;
 
     // The catalog stores the pinned SQLx SQLite driver's table definition.
@@ -53,26 +64,40 @@ pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::R
         |row| row.get(0),
     )?;
     if !expected_table {
-        return Ok(false);
+        return Ok(None);
     }
     let mut query = snapshot
         .prepare("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version")?;
     let mut rows = query.query([])?;
-    for migration in SQLITE_MIGRATIONS
-        .iter()
-        .filter(|migration| !migration.migration_type.is_down_migration())
-    {
+    let mut applied = None;
+    for migration in sqlite_migrations() {
         let Some(row) = rows.next()? else {
-            return Ok(false);
+            return Ok(applied);
         };
         if row.get_ref(0)? != ValueRef::Integer(migration.version)
             || row.get_ref(1)? != ValueRef::Integer(1)
             || row.get_ref(2)? != ValueRef::Blob(&migration.checksum)
         {
-            return Ok(false);
+            return Ok(None);
         }
+        applied = Some(migration.version);
     }
-    Ok(rows.next()?.is_none())
+    Ok(if rows.next()?.is_none() {
+        applied
+    } else {
+        None
+    })
+}
+
+/// Verify that a newly produced snapshot contains every pinned migration.
+pub fn sqlite_migrations_applied(snapshot: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    Ok(
+        sqlite_snapshot_schema_version(snapshot)?.is_some_and(|version| {
+            sqlite_migrations()
+                .last()
+                .is_some_and(|last| last.version == version)
+        }),
+    )
 }
 
 /// Every writer shares this cross-pod transaction lock with the backup owner.
