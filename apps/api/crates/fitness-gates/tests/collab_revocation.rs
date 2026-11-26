@@ -643,10 +643,11 @@ async fn restored_room_replays_valid_yrs_wal_after_checkpoint() {
             .unwrap();
     let restored_scope = &restored.histories[0].scope;
     let hub = CollabHub::new(restored_store.clone(), CollabConfig::default()).unwrap();
-    assert!(
-        hub.recover(&budget(), restored_scope, &note.note)
+    assert_eq!(
+        hub.recover_fenced_rooms(&authority(ServicePurpose::CollabRecovery), restored_scope)
             .await
-            .unwrap()
+            .unwrap(),
+        1
     );
     let now = note_head(
         &restored_store,
