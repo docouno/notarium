@@ -4,19 +4,21 @@ Notarium is a knowledge workspace for people and AI agents. Version 1.0 is being
 built from scratch on `v1` with a Rust backend, React web client and Electron
 desktop client. The `main` branch remains the released v0 showcase.
 
-This branch contains the development foundation, pure domain contracts,
-byte-preserving document syntax, dual-dialect canonical storage with CAS, control storage and transport-independent account
+This branch contains domain contracts, byte-preserving document syntax,
+dual-dialect canonical storage with CAS, control storage and rebuildable
+structural projections. The engine ports support declarative Markdown views,
+board reads and knowledge graphs. Control services cover transport-independent
 authentication, Space access, OAuth issuance, OIDC identity, provider services,
 account context, schedule claims, content-free telemetry and background archive jobs.
 The Rust libraries provide online backup, offline restore and storage verification
 for SQLite and PostgreSQL with S3-compatible CAS.
-Derived projections, search, collaboration, agents and the
-product UI arrive in subsequent waves. The greeting screen and its API are
-starter examples, not a production application.
+The hybrid search library provides search and recall. Transport-independent Yrs rooms support live Markdown editing. Agents and
+the product UI arrive in subsequent waves.
 
 ## Start developing
 
-Use Linux x86_64, local Docker Engine, Docker Compose **5.0.0+**, Git and GNU Make.
+Use Linux x86_64, local Docker Engine, Docker Compose **5.0.0+**, Git, GNU Make,
+`curl`, `unzip` and `sha256sum`.
 Host Node **24.22.1** is optional and only needed for `npx` CLI entry points.
 Development tools run in pinned containers; no private services or additional agent
 tooling are needed.
@@ -72,8 +74,13 @@ HTTP and agents consume core ports instead of directly importing engine storage
 or search. Native tests enforce the [crate matrix](docs/architecture.md).
 See [development commands and ownership](docs/development.md) for details.
 The implemented library boundaries are documented in [core contracts](docs/core-contracts.md),
-[document syntax](docs/syntax.md) and [canonical storage](docs/storage.md).
+[document syntax](docs/syntax.md), [canonical storage](docs/storage.md) and
+[live collaboration](docs/collab.md).
 See [control storage](docs/control.md) for the control-plane primitives.
+See [hybrid search](docs/search.md) for search and recall, model setup, and the
+offline scale gate.
+The [projections guide](docs/projections.md) covers note views, graph queries
+and the SQLite and PostgreSQL acceptance workload.
 See [archive jobs and recovery](docs/archive-jobs.md) for library entry points.
 
 ## Contract and delivery

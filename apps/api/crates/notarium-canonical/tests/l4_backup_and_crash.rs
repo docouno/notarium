@@ -494,53 +494,33 @@ impl BackendCase {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            if decoded.schema_version < 10 {
+            if decoded.schema_version < notarium_canonical::CANONICAL_SCHEMA_VERSION {
                 sqlx::raw_sql(
-                    "DROP INDEX idx_content_jobs_reclaim; DROP INDEX idx_content_jobs_claim",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-                let previous = match decoded.schema_version {
-                    1..=6 => {
-                        "CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id, state, lease_until_ms, job_id)"
-                    }
-                    // Both v7 index orders share the spool witness. Materialize the later one.
-                    7 => {
-                        "CREATE INDEX idx_content_jobs_claim ON content_jobs (state, space_id, job_kind, lease_until_ms, job_id)"
-                    }
-                    _ => {
-                        "CREATE INDEX idx_content_jobs_claim ON content_jobs (state, job_kind, space_id, lease_until_ms, job_id)"
-                    }
-                };
-                sqlx::query(previous).execute(&mut *tx).await.unwrap();
-            }
-            if decoded.schema_version < 9 {
-                sqlx::raw_sql(
-                    "DROP INDEX idx_blob_catalog_legacy;
+                    "DROP INDEX idx_content_jobs_reclaim; DROP INDEX idx_content_jobs_claim;
+                     CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id, state, lease_until_ms, job_id);
+                     DROP INDEX idx_blob_catalog_legacy;
                      DROP INDEX idx_note_heads_export_access;
                      DROP INDEX idx_folder_heads_export_access;
-                     DROP INDEX idx_content_jobs_export_access;",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version < 8 {
-                sqlx::query("DROP TABLE blob_gc_retries")
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            if decoded.schema_version < 7 {
-                sqlx::raw_sql(
-                    "DROP TABLE archive_export_shadows, archive_export_cuts, archive_artifacts,
-                                archive_uploads, archive_import_sources, archive_privacy;
+                     DROP INDEX idx_content_jobs_export_access;
+                     DROP TABLE blob_gc_retries, archive_export_shadows, archive_export_cuts,
+                                archive_artifacts, archive_uploads, archive_import_sources, archive_privacy;
                      DROP INDEX idx_blob_catalog_gc;
                      ALTER TABLE blob_catalog DROP COLUMN quarantined_at_ms, DROP COLUMN legacy_cleanup;
                      ALTER TABLE backup_holds DROP COLUMN scoped_export;
                      ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;",
                 ).execute(&mut *tx).await.unwrap();
+            }
+            if decoded.schema_version == 7 {
+                sqlx::raw_sql(include_str!("fixtures/schema-v7-chat-refs.sql"))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            if decoded.schema_version <= 6 {
+                sqlx::raw_sql(include_str!("fixtures/schema-v6-remove-projection.sql"))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
             }
             if decoded.schema_version <= 5 {
                 sqlx::raw_sql(
@@ -1765,6 +1745,8 @@ async fn restores_historical_postgres_spools_and_rejects_invalid_headers() {
         (3, 0x62, 0xB2, "backup-178", 36, 14),
         (4, 0x62, 0xB2, "backup-178", 36, 14),
         (5, 0x62, 0xB2, "backup-178", 36, 14),
+        (6, 0x62, 0xB2, "backup-178", 36, 14),
+        (7, 0x62, 0xB2, "backup-178", 39, 14),
     ] {
         let fixture = directory.join(format!("schema-v{version}.pgspool"));
         let decoded = decode_postgres_spool_v1(&fixture).unwrap();
@@ -3290,6 +3272,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
             .close_collab_session(
                 &make_budget(),
                 notarium_canonical::CloseCollabSession {
+                    unchanged_carrier_digest: None,
                     scope: scope.clone(),
                     note: secret_note.clone(),
                     owner_id: Some("collab-sec".to_owned()),

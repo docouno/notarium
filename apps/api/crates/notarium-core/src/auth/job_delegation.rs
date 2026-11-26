@@ -57,7 +57,8 @@ impl JobDelegation {
                 family: family.clone(),
             },
             AuthenticatedCredential::TrustedNone => CredentialReference::TrustedNone,
-            AuthenticatedCredential::ScheduledRun { .. } => return None,
+            AuthenticatedCredential::ScheduledRun { .. }
+            | AuthenticatedCredential::SearchIndexing { .. } => return None,
         };
         // Deferred effects outlive the request, while a derived run's grant
         // is bounded by that run and its branch taint.

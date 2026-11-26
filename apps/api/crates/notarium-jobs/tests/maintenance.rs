@@ -1032,34 +1032,38 @@ async fn sqlite_archive_verification_restore_and_rejection() {
         );
     }
 
-    const V7: &str = "DROP TABLE blob_gc_retries;
-        UPDATE schema_meta SET schema_version=7,
-            manifest_checksum=X'69d765f45ef72feff9238b179deb7a0afae85de76555b3720d2d3c5b9a954699'";
-    const V8: &str = "UPDATE schema_meta SET schema_version=8,
-        manifest_checksum=X'5d75c6594906f1a5d59f5a0e45ebbd1a1dc48f0138bafbad5c4b12cd2bb000e1'";
-    const V9: &str = "UPDATE schema_meta SET schema_version=9,
-        manifest_checksum=X'd36745482ffcf36929c0656e3315a27ac78a0e7b48ee15c5d5b385124514e520'";
-    const BEFORE_V9: &str = "DROP INDEX idx_blob_catalog_legacy;
-        DROP INDEX idx_note_heads_export_access; DROP INDEX idx_folder_heads_export_access;
-        DROP INDEX idx_content_jobs_export_access;";
-    const V8_KEYS: &str = "state, job_kind, space_id, lease_until_ms, job_id";
-    for (target, predecessor, legacy_order, older_indexes) in [
-        (
-            "absent",
-            Some(V7),
-            "space_id, state, lease_until_ms, job_id",
-            BEFORE_V9,
-        ),
-        (
-            "space-before-kind",
-            Some(V7),
-            "state, space_id, job_kind, lease_until_ms, job_id",
-            BEFORE_V9,
-        ),
-        ("v8", Some(V8), V8_KEYS, BEFORE_V9),
-        ("v9", Some(V9), V8_KEYS, ""),
-        ("v10-inherited", Some(""), "", ""),
-        ("existing", None, "", ""),
+    const V8: &str = "DROP TRIGGER archive_privacy_note_heads;
+        DROP TRIGGER archive_privacy_folder_heads;
+        DROP TRIGGER archive_privacy_chat_entries;
+        DROP TRIGGER archive_privacy_chat_threads;
+        DROP TRIGGER archive_privacy_ability_packages;
+        DROP TRIGGER archive_privacy_spaces;
+        DROP TABLE blob_gc_retries;
+        DROP TABLE archive_export_shadows;";
+    const V8_SCHEMA: &str = "DROP TABLE archive_export_cuts;
+        DROP TABLE archive_artifacts;
+        DROP TABLE archive_import_sources;
+        DROP TABLE archive_uploads;
+        DROP TABLE archive_privacy;
+        DROP INDEX idx_blob_catalog_gc;
+        DROP INDEX idx_blob_catalog_legacy;
+        DROP INDEX idx_note_heads_export_access;
+        DROP INDEX idx_folder_heads_export_access;
+        DROP INDEX idx_content_jobs_export_access;
+        DROP INDEX idx_content_jobs_reclaim;
+        DROP INDEX idx_content_jobs_claim;
+        CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id,state,lease_until_ms,job_id);
+        ALTER TABLE blob_catalog DROP COLUMN quarantined_at_ms;
+        ALTER TABLE blob_catalog DROP COLUMN legacy_cleanup;
+        ALTER TABLE backup_holds DROP COLUMN scoped_export;
+        ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;
+        UPDATE schema_meta SET schema_version=8,
+         manifest_checksum=X'085e724d4cf969a85265d36b616fe04bc78a51c3beadf86dee7f1664bee2dcd7';";
+    let v8 = format!("{V8} {V8_SCHEMA}");
+    for (target, predecessor) in [
+        ("v8", Some(v8.as_str())),
+        ("v10-inherited", Some(v7_privacy.as_str())),
+        ("existing", None),
     ] {
         let existing = predecessor.is_none();
         let restored = DataRoot::new(scratch.0.join(target));
@@ -1081,25 +1085,7 @@ async fn sqlite_archive_verification_restore_and_rejection() {
             RestoreKeyring::External(root.keyring())
         };
         let archive = if let Some(predecessor) = predecessor {
-            let claims = if legacy_order.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "DROP INDEX idx_content_jobs_reclaim; DROP INDEX idx_content_jobs_claim;
-                     CREATE INDEX idx_content_jobs_claim ON content_jobs ({legacy_order});"
-                )
-            };
-            let privacy = if target == "space-before-kind" {
-                ""
-            } else {
-                &v7_privacy
-            };
-            let legacy = repackage_sqlite(
-                &destination,
-                &scratch.0,
-                "canonical",
-                &format!("{older_indexes} {predecessor}; {claims} {privacy}"),
-            );
+            let legacy = repackage_sqlite(&destination, &scratch.0, "canonical", predecessor);
             let report = run_fsck(
                 authority(ServicePurpose::Fsck),
                 FsckInput::Archive(ArchiveInput::new(legacy.clone()).unwrap()),

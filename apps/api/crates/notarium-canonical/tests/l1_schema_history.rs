@@ -205,7 +205,6 @@ async fn l1_sqlite_bootstrap_witness_owner_lock_and_fail_closed_guards() {
         let mut raw = temp.open_raw_sqlite().await;
         sqlx::raw_sql("DROP TABLE collab_checkpoints;
             ALTER TABLE backup_holds DROP COLUMN owner_generation;
-            ALTER TABLE backup_holds DROP COLUMN scoped_export;
             UPDATE schema_meta SET schema_version=2,
                 manifest_checksum=X'4375964FA9CF7DE29749E52C6387A9F72D1A4538FB9F97240A9FE356061BDBDF'")
             .execute(&mut raw).await.unwrap();
@@ -407,32 +406,32 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             "missing full index on {key}"
         );
     }
-    for ddl in [
-        "CREATE INDEX idx_content_jobs_claim ON content_jobs(space_id,state,lease_until_ms,job_id)",
-        "CREATE INDEX idx_content_jobs_claim ON content_jobs(state,space_id,job_kind,lease_until_ms,job_id)",
-    ] {
-        sqlx::raw_sql(
-            "DROP TABLE blob_gc_retries;
-             DROP INDEX idx_blob_catalog_legacy;
-             DROP INDEX idx_note_heads_export_access;
-             DROP INDEX idx_folder_heads_export_access;
-             DROP INDEX idx_content_jobs_export_access;
-             DROP INDEX idx_content_jobs_reclaim;
-             UPDATE schema_meta SET schema_version=7,
-                manifest_checksum=decode('69d765f45ef72feff9238b179deb7a0afae85de76555b3720d2d3c5b9a954699','hex');
-             DROP INDEX idx_content_jobs_claim;",
-        ).execute(&mut raw).await.unwrap();
-        sqlx::query(ddl).execute(&mut raw).await.unwrap();
-        notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
+    sqlx::raw_sql(
+        "DROP TABLE blob_gc_retries, archive_export_shadows, archive_export_cuts, archive_artifacts,
+                    archive_uploads, archive_import_sources, archive_privacy;
+         DROP INDEX idx_blob_catalog_gc;
+         DROP INDEX idx_blob_catalog_legacy;
+         DROP INDEX idx_note_heads_export_access;
+         DROP INDEX idx_folder_heads_export_access;
+         DROP INDEX idx_content_jobs_export_access;
+         DROP INDEX idx_content_jobs_reclaim;
+         DROP INDEX idx_content_jobs_claim;
+         CREATE INDEX idx_content_jobs_claim ON content_jobs (space_id, state, lease_until_ms, job_id);
+         ALTER TABLE blob_catalog DROP COLUMN quarantined_at_ms, DROP COLUMN legacy_cleanup;
+         ALTER TABLE backup_holds DROP COLUMN scoped_export;
+         ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;
+         UPDATE schema_meta SET schema_version=8,
+            manifest_checksum=decode('085e724d4cf969a85265d36b616fe04bc78a51c3beadf86dee7f1664bee2dcd7','hex');",
+    ).execute(&mut raw).await.unwrap();
+    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
+        .await
+        .unwrap();
+    let definition: String =
+        sqlx::query_scalar("SELECT pg_get_indexdef('idx_content_jobs_claim'::regclass)")
+            .fetch_one(&mut raw)
             .await
             .unwrap();
-        let definition: String =
-            sqlx::query_scalar("SELECT pg_get_indexdef('idx_content_jobs_claim'::regclass)")
-                .fetch_one(&mut raw)
-                .await
-                .unwrap();
-        assert!(definition.contains("(job_kind, space_id, created_seq, job_id) WHERE"));
-    }
+    assert!(definition.contains("(job_kind, space_id, created_seq, job_id) WHERE"));
     // Exercise the trigger WHEN independently of its function. An older writer
     // ignored trashed-to-purged notes and only bumped the generation.
     sqlx::raw_sql(
@@ -474,40 +473,6 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     let after: (i64, i64, i64) = sqlx::query_as(CUT_STATE).fetch_one(&mut raw).await.unwrap();
     assert_eq!(after, (before + 1, 0, 0));
 
-    // Version 8 introduced the durable GC ledger.
-    sqlx::raw_sql(
-        "DROP INDEX idx_blob_catalog_legacy;
-         DROP INDEX idx_note_heads_export_access;
-         DROP INDEX idx_folder_heads_export_access;
-         DROP INDEX idx_content_jobs_export_access;
-         DROP INDEX idx_content_jobs_reclaim;
-         DROP INDEX idx_content_jobs_claim;
-         CREATE INDEX idx_content_jobs_claim ON content_jobs (state, job_kind, space_id, lease_until_ms, job_id);
-         UPDATE schema_meta SET schema_version=8,
-            manifest_checksum=decode('5d75c6594906f1a5d59f5a0e45ebbd1a1dc48f0138bafbad5c4b12cd2bb000e1','hex');",
-    ).execute(&mut raw).await.unwrap();
-    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-        .await
-        .unwrap();
-    let added: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
-            AND indexname IN ('idx_blob_catalog_legacy', 'idx_note_heads_export_access',
-                'idx_folder_heads_export_access', 'idx_content_jobs_export_access')",
-    )
-    .fetch_one(&mut raw)
-    .await
-    .unwrap();
-    assert_eq!(added, 4);
-    sqlx::raw_sql(
-        "DROP INDEX idx_content_jobs_reclaim;
-         DROP INDEX idx_content_jobs_claim;
-         CREATE INDEX idx_content_jobs_claim ON content_jobs (state, job_kind, space_id, lease_until_ms, job_id);
-         UPDATE schema_meta SET schema_version=9,
-            manifest_checksum=decode('d36745482ffcf36929c0656e3315a27ac78a0e7b48ee15c5d5b385124514e520','hex');",
-    ).execute(&mut raw).await.unwrap();
-    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-        .await
-        .unwrap();
     let claim_indexes: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_catalog.pg_index
          WHERE indrelid = 'content_jobs'::regclass

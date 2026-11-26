@@ -139,14 +139,14 @@ pub(crate) fn check_sqlite_canonical(db: &Connection, version: u32) -> Result<()
     {
         return Err(invalid(ValidationReason::InvalidArchive));
     }
-    if version >= 7 {
+    if version == CANONICAL_SCHEMA_VERSION {
         for sql in sqlite_archive_privacy_ddl().chain(sqlite_archive_versions_ddl()) {
             expected.execute_batch(&sql).map_err(sql_error)?;
         }
     }
     let triggers = definitions(db, "trigger")?;
     let mut trusted_triggers = definitions(&expected, "trigger")?;
-    if (7..=10).contains(&version) && triggers != trusted_triggers {
+    if version == CANONICAL_SCHEMA_VERSION && triggers != trusted_triggers {
         // IF NOT EXISTS preserved all six original v7 privacy triggers through later upgrades.
         trusted_triggers.extend(sqlite_v7_privacy_definitions());
     }
@@ -168,18 +168,14 @@ pub(crate) fn check_sqlite_canonical(db: &Connection, version: u32) -> Result<()
     }
     const LEGACY_CLAIM_INDEX: &str =
         "CREATE INDEX idx_content_jobs_claim ON content_jobs(space_id,state,lease_until_ms,job_id)";
-    const V7_SPACE_BEFORE_KIND_INDEX: &str = "CREATE INDEX idx_content_jobs_claim ON content_jobs(state,space_id,job_kind,lease_until_ms,job_id)";
-    const V8_V9_CLAIM_INDEX: &str = "CREATE INDEX idx_content_jobs_claim ON content_jobs(state,job_kind,space_id,lease_until_ms,job_id)";
     for (name, sql) in &actual_indexes {
         let actual = normalize_ddl(sql);
         let trusted = match (version, name.as_str()) {
-            (1..=6, "idx_content_jobs_claim") => Some(LEGACY_CLAIM_INDEX),
-            // Both orderings shipped under the same v7 logical schema witness.
-            (7, "idx_content_jobs_claim") if actual == normalize_ddl(LEGACY_CLAIM_INDEX) => {
-                continue;
-            }
-            (7, "idx_content_jobs_claim") => Some(V7_SPACE_BEFORE_KIND_INDEX),
-            (8 | 9, "idx_content_jobs_claim") => Some(V8_V9_CLAIM_INDEX),
+            (1..=8, "idx_content_jobs_claim") => Some(LEGACY_CLAIM_INDEX),
+            (7, "idx_chat_entry_note_refs_target") => Some(
+                "CREATE INDEX idx_chat_entry_note_refs_target ON chat_entry_note_refs
+                 (space_id, target_space_id, target_note_id, thread_id, entry_seq, ref_ordinal)",
+            ),
             (1..=3, "idx_blob_references_non_note_owner") => Some(
                 "CREATE INDEX idx_blob_references_non_note_owner ON blob_references
                  (space_id, owner_kind, owner_id) WHERE owner_kind <> 'note_revision'",
@@ -537,7 +533,7 @@ impl PgRowChecks {
         let mut entries = indexes.query([table]).map_err(sql_error)?;
         while let Some(index) = entries.next().map_err(sql_error)? {
             let name: String = index.get(0).map_err(sql_error)?;
-            let unique = index.get(1).map_err(sql_error)?;
+            let unique: bool = index.get(1).map_err(sql_error)?;
             let partial: bool = index.get(2).map_err(sql_error)?;
             let definition: Option<String> = index.get(3).map_err(sql_error)?;
             let predicate = if partial {
@@ -549,12 +545,20 @@ impl PgRowChecks {
                 "1"
             };
             let indexed = keys
-                .query_map([&name], |row| row.get::<_, String>(0))
+                .query_map([&name], |row| row.get::<_, Option<String>>(0))
                 .map_err(sql_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sql_error)?;
+            if indexed.iter().any(Option::is_none) {
+                if unique {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                // Canonical expression indexes accelerate reads and impose no row constraint.
+                continue;
+            }
             let positions = indexed
                 .iter()
+                .flatten()
                 .map(|name| columns.iter().position(|column| column == name))
                 .collect::<Option<Vec<_>>>();
             if let Some(columns) = positions {
@@ -1583,13 +1587,13 @@ mod tests {
              ALTER TABLE content_jobs DROP COLUMN claim_space_epoch;",
         )
         .unwrap();
-        check_sqlite_canonical(&db, 6).unwrap();
+        check_sqlite_canonical(&db, 8).unwrap();
         db.execute_batch(
             "DROP INDEX uq_spaces_slug_fold;
              CREATE INDEX uq_spaces_slug_fold ON spaces (slug_fold);",
         )
         .unwrap();
-        assert!(check_sqlite_canonical(&db, 6).is_err());
+        assert!(check_sqlite_canonical(&db, 8).is_err());
     }
 
     #[test]

@@ -178,6 +178,10 @@ impl HoldOwnership {
             };
             let mut guard = budget.admit(writer.lock()).await?;
             let pair = guard.as_mut().ok_or_else(hold_connection_closed)?;
+            store
+                .inner
+                .drain_pending_sqlite_commit_if_needed(pair)
+                .await?;
             // Once SQLite admits BEGIN the writer owns the transaction through
             // rollback or COMMIT. Only the reversible waits above may be abandoned.
             return store
