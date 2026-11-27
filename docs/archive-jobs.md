@@ -44,6 +44,9 @@ lists and change notifications carry only the shared job summary.
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
 until it reaches a terminal state.
+An unsealed source upload is eligible for cleanup at its request deadline
+or when its Space history changes. Cleanup scans bounded pages and
+rechecks eligible generations before taking ownership.
 
 Export cuts record one history, Space sequence and privacy generation. The
 compact cut has a 50 ms SQL transaction budget. It captures paths, the active
@@ -52,8 +55,9 @@ metadata before reading CAS. Explicit selections resolve paths from the
 selected heads and their authorized ancestors. A selection that exceeds the
 compact cut budget finishes with a budget error. The export caps both the raw
 path set and the normalized file and directory keys at 64 MiB.
-Larger whole-Space exports register a cut and read keyset pages. The writer
-preserves a row's first pre-image while the cut is active. Large chat threads
+Larger whole-Space exports register a cut and read keyset pages. Each page
+limits the live and pre-image keys before choosing the row at the cut. The
+writer preserves a row's first pre-image while the cut is active. Large chat threads
 can be read a page at a time while the archive is written. Trashing the current
 schema carrier preserves the installed schema. Purging the carrier clears its
 descriptor and invalidates exports that captured it.

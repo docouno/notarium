@@ -119,7 +119,7 @@ impl ArchiveJobs {
         }
         let mut after = None;
         loop {
-            let mut abandoned = self
+            let page = self
                 .store
                 .take_abandoned_archive_uploads(
                     &command_budget(shutdown)?,
@@ -127,12 +127,7 @@ impl ArchiveJobs {
                     after.as_ref(),
                 )
                 .await?;
-            if abandoned.is_empty() {
-                break;
-            }
-            abandoned.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            for (cursor, upload) in abandoned {
-                after = Some(cursor);
+            for upload in page.uploads {
                 let cleanup = async {
                     self.artifacts.retire_abandoned(&upload, shutdown).await?;
                     self.store
@@ -143,6 +138,10 @@ impl ArchiveJobs {
                     cleanup_error = Some(err);
                 }
             }
+            let Some(next) = page.next else {
+                break;
+            };
+            after = Some(next);
         }
         let mut after = None;
         loop {

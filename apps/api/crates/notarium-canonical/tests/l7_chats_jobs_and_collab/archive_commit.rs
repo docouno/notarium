@@ -64,6 +64,63 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
             .unwrap()
             .scope;
         let ctx = || owner_ctx(&scope, owner.clone());
+        let namespace = ContentDigest::from_bytes([42; 32]);
+        let expired = ArtifactId::from_bytes([17; 16]);
+        for value in 1..=17 {
+            store
+                .reserve_archive_source_upload(
+                    &ctx(),
+                    ArtifactId::from_bytes([value; 16]),
+                    1,
+                    namespace,
+                )
+                .await
+                .unwrap();
+        }
+        // This upload sorts after a full page of live, jobless sources.
+        if let Some(conn) = &mut pg_clock {
+            let mark = format!(
+                "UPDATE \"{schema}\".archive_uploads SET source_deadline_ms=0, created_at_ms=9223372036854775807 WHERE artifact_id=$1"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(mark))
+                .bind(expired.as_str())
+                .execute(conn)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE archive_uploads SET source_deadline_ms=0, created_at_ms=9223372036854775807 WHERE artifact_id=$1")
+                .bind(expired.as_str()).execute(&mut local.open_raw_sqlite().await).await.unwrap();
+        }
+        let first = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+            .await
+            .unwrap();
+        assert!(
+            first.uploads.is_empty(),
+            "{backend} retired a live jobless input"
+        );
+        assert!(first.next.is_some());
+        let second = store
+            .take_abandoned_archive_uploads(&make_budget(), namespace, first.next.as_ref())
+            .await
+            .unwrap();
+        assert!(second.next.is_none());
+        assert_eq!(
+            second
+                .uploads
+                .iter()
+                .map(|upload| &upload.id)
+                .collect::<Vec<_>>(),
+            [&expired]
+        );
+        store
+            .finish_archive_upload_cleanup(
+                &make_budget(),
+                second.uploads.into_iter().next().unwrap(),
+            )
+            .await
+            .unwrap();
+
         let enqueue = async || {
             store
                 .create_job(
