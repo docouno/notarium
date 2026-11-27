@@ -1708,7 +1708,7 @@ pub(crate) async fn execute_sqlite_fast_batch(
         };
 
         let (synced_dirs, newly_published) = store
-            .rename_synced_local_entries_async(synced_entries, &keys_to_publish)
+            .publish_synced_local_entries_async(synced_entries, &keys_to_publish)
             .await?;
         if let Err(error) = store.flush_pending_local_dirs_async(&synced_dirs).await {
             store

@@ -184,14 +184,12 @@ pub struct DeferredLocalTempFile {
     tmp_file: Option<cap_std::fs::File>,
     tmp_name: String,
     file_name: String,
-    published: bool,
 }
 
 impl std::fmt::Debug for DeferredLocalTempFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeferredLocalTempFile")
             .field("file_name", &self.file_name)
-            .field("published", &self.published)
             .finish()
     }
 }
@@ -207,27 +205,49 @@ impl DeferredLocalTempFile {
         Ok(())
     }
 
-    /// Wave A2: atomically renames the already-synced `.staging/*.part` file into `blobs/`.
-    pub fn rename_into_place(mut self) -> Result<(), PortError> {
+    /// Publishes the synced inode without replacing existing content.
+    pub fn rename_into_place(self) -> Result<(), PortError> {
+        self.publish_into_place().map(|_| ())
+    }
+
+    /// Publishes the synced inode without replacing a concurrent publication.
+    /// Reports whether this call owns a new file that rollback may remove.
+    pub(super) fn publish_into_place(mut self) -> Result<bool, PortError> {
         if let Some(file) = self.tmp_file.take() {
             sync_blob_file(&file)?;
             drop(file);
         }
-        self.staging_dir
+        match self
+            .staging_dir
             .dir
-            .rename(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
-            .map_err(|err| internal_not_committed("local_cas_rename", err.to_string()))?;
-        self.published = true;
-        Ok(())
+            .hard_link(&self.tmp_name, &self.shard_dir.dir, &self.file_name)
+        {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = self
+                    .shard_dir
+                    .dir
+                    .symlink_metadata(&self.file_name)
+                    .map_err(|err| {
+                        internal_not_committed("local_cas_target_stat", err.to_string())
+                    })?;
+                if !meta.is_file() {
+                    return Err(internal_not_committed(
+                        "local_cas_nonregular_entry",
+                        &self.file_name,
+                    ));
+                }
+                Ok(false)
+            }
+            Err(err) => Err(internal_not_committed("local_cas_publish", err.to_string())),
+        }
     }
 }
 
 impl Drop for DeferredLocalTempFile {
     fn drop(&mut self) {
         self.tmp_file.take();
-        if !self.published {
-            let _ = self.staging_dir.dir.remove_file(&self.tmp_name);
-        }
+        let _ = self.staging_dir.dir.remove_file(&self.tmp_name);
         if let Some(slot) = self.slot.take() {
             self.free_slots
                 .lock()
@@ -748,7 +768,7 @@ impl LocalBlobStore {
             compressed_frame,
         )?;
         if let Some(temp) = temp {
-            temp.rename_into_place()?;
+            temp.publish_into_place()?;
         }
         Ok(pending)
     }
@@ -761,6 +781,29 @@ impl LocalBlobStore {
         digest: ContentDigest,
         expected_raw_size: u64,
         compressed_frame: &[u8],
+    ) -> Result<(PendingDirSyncs, Option<DeferredLocalTempFile>), PortError> {
+        self.prepare_physical_file(space_id, digest, expected_raw_size, compressed_frame, true)
+    }
+
+    /// Before writer admission, existing files remain untouched. A later
+    /// writer wave verifies or repairs a file that early preparation found.
+    pub(super) fn prepare_physical_file_early(
+        &self,
+        space_id: &SpaceId,
+        digest: ContentDigest,
+        expected_raw_size: u64,
+        compressed_frame: &[u8],
+    ) -> Result<(PendingDirSyncs, Option<DeferredLocalTempFile>), PortError> {
+        self.prepare_physical_file(space_id, digest, expected_raw_size, compressed_frame, false)
+    }
+
+    fn prepare_physical_file(
+        &self,
+        space_id: &SpaceId,
+        digest: ContentDigest,
+        expected_raw_size: u64,
+        compressed_frame: &[u8],
+        verify_existing: bool,
     ) -> Result<(PendingDirSyncs, Option<DeferredLocalTempFile>), PortError> {
         validate_safe_component(space_id.as_str())?;
         let hex = digest.to_hex();
@@ -779,6 +822,9 @@ impl LocalBlobStore {
                         "local_cas_symlink_rejected",
                         format!("refusing non-regular CAS entry at {shard_rel}/{file_name}"),
                     ));
+                }
+                if !verify_existing {
+                    return Ok((pending, None));
                 }
                 let existing = self.read_from_dir(&shard_dir, &file_name)?;
                 match decode_zstd_verified(&existing, None, expected_raw_size, digest) {
@@ -874,7 +920,6 @@ impl LocalBlobStore {
                 tmp_file: Some(tmp_file),
                 tmp_name,
                 file_name,
-                published: false,
             }),
         ))
     }
@@ -983,6 +1028,33 @@ impl LocalBlobStore {
             "blobs/.quarantine",
             &format!("{}.{hex}.corrupt", space_id.as_str()),
         )
+    }
+
+    /// An aborted new publication can remove the file it created. If an
+    /// earlier writer quarantined this digest, retain the replacement as a
+    /// repair. Retirement owns removal of the quarantine file.
+    pub(super) fn delete_aborted_publication(
+        &self,
+        space_id: &SpaceId,
+        digest: ContentDigest,
+    ) -> Result<(), PortError> {
+        validate_safe_component(space_id.as_str())?;
+        let hex = digest.to_hex();
+        let quarantine = self.open_dir("blobs/.quarantine", false).and_then(|dir| {
+            dir.dir
+                .symlink_metadata(format!("{}.{hex}.corrupt", space_id.as_str()))
+        });
+        match quarantine {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => self.unlink_and_sync(
+                &format!("blobs/{}/{}", space_id.as_str(), &hex[..2]),
+                &format!("{hex}.zst"),
+            ),
+            Err(err) => Err(internal_not_committed(
+                "local_cas_abort_stat",
+                err.to_string(),
+            )),
+        }
     }
 
     fn unlink_and_sync(&self, parent: &str, name: &str) -> Result<(), PortError> {

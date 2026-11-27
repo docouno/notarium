@@ -666,7 +666,7 @@ impl crate::CanonicalStore {
         let local_cl = Arc::clone(local);
         let _ = tokio::task::spawn_blocking(move || {
             for (space_id, digest) in to_cleanup {
-                let _ = local_cl.delete_physical_file(&space_id, digest);
+                let _ = local_cl.delete_aborted_publication(&space_id, digest);
             }
         })
         .await;
@@ -685,7 +685,12 @@ impl crate::CanonicalStore {
         let mut preopened = Vec::with_capacity(pending_stagings.len());
         let mut remaining = Vec::new();
         for item in pending_stagings {
-            if let Some(pre) = item.take_presynced() {
+            // An early check can see a previous writer's provisional file.
+            // Reuse only an actual staging inode, and check the target again
+            // for entries that observed a file outside the writer boundary.
+            if let Some(pre) = item.take_presynced()
+                && pre.temp_file.is_some()
+            {
                 preopened.push(pre);
             } else {
                 remaining.push(item);
@@ -806,20 +811,18 @@ impl crate::CanonicalStore {
         Ok(synced_entries)
     }
 
-    /// Wave A2: atomically renames ONLY `.staging/*.part` files whose `(space_id, digest)` succeeded
-    /// in SQL Stage 1 (`retained_keys`) into `blobs/`, dropping and unlinking any rolled-back items.
-    /// Returns both the directories needing fsync and the `(space_id, digest)` pairs newly renamed
-    /// into `blobs/` so pre-commit abort paths can unlink them while holding their exclusive locks.
-    pub(crate) async fn rename_synced_local_entries_async(
+    /// Publish synced files for retained SQL items without replacing existing
+    /// blobs. Only names created by this wave are eligible for rollback cleanup.
+    pub(crate) async fn publish_synced_local_entries_async(
         &self,
         synced_entries: Vec<PreparedLocalStagingEntry>,
         retained_keys: &HashSet<(String, ContentDigest)>,
     ) -> Result<(PendingDirSyncs, Vec<(SpaceId, ContentDigest)>), PortError> {
         let mut extra_dirs = PendingDirSyncs::default();
-        let mut to_rename: Vec<(SpaceId, ContentDigest, local::DeferredLocalTempFile)> =
+        let mut to_publish: Vec<(SpaceId, ContentDigest, local::DeferredLocalTempFile)> =
             Vec::with_capacity(synced_entries.len());
         let mut to_unlink = Vec::new();
-        let mut seen_renamed: HashSet<(String, ContentDigest)> =
+        let mut seen_published: HashSet<(String, ContentDigest)> =
             HashSet::with_capacity(synced_entries.len());
 
         for entry in synced_entries {
@@ -827,8 +830,8 @@ impl crate::CanonicalStore {
             if retained_keys.contains(&key) {
                 extra_dirs.merge(&entry.item_dirs);
                 if let Some(tf) = entry.temp_file {
-                    if seen_renamed.insert(key) {
-                        to_rename.push((entry.space_id, entry.digest, tf));
+                    if seen_published.insert(key) {
+                        to_publish.push((entry.space_id, entry.digest, tf));
                     } else {
                         to_unlink.push(tf);
                     }
@@ -845,22 +848,23 @@ impl crate::CanonicalStore {
                     internal_not_committed("local_cas_unlink_batch_join", err.to_string())
                 })?;
         }
-        let mut newly_published = Vec::with_capacity(to_rename.len());
-        if to_rename.len() <= 8 {
-            if !to_rename.is_empty() {
+        let mut newly_published = Vec::with_capacity(to_publish.len());
+        if to_publish.len() <= 8 {
+            if !to_publish.is_empty() {
                 let (published, err) = tokio::task::spawn_blocking(move || {
-                    let mut done = Vec::with_capacity(to_rename.len());
-                    for (space_id, digest, tf) in to_rename {
-                        if let Err(e) = tf.rename_into_place() {
-                            return (done, Some(e));
+                    let mut done = Vec::with_capacity(to_publish.len());
+                    for (space_id, digest, tf) in to_publish {
+                        match tf.publish_into_place() {
+                            Ok(true) => done.push((space_id, digest)),
+                            Ok(false) => {}
+                            Err(e) => return (done, Some(e)),
                         }
-                        done.push((space_id, digest));
                     }
                     (done, None)
                 })
                 .await
                 .map_err(|err| {
-                    internal_not_committed("local_cas_rename_batch_join", err.to_string())
+                    internal_not_committed("local_cas_publish_batch_join", err.to_string())
                 })?;
                 if let Some(err) = err {
                     self.cleanup_unretained_local_files_async(published).await;
@@ -869,9 +873,9 @@ impl crate::CanonicalStore {
                 newly_published = published;
             }
         } else {
-            let chunk_size = to_rename.len().div_ceil(16);
+            let chunk_size = to_publish.len().div_ceil(16);
             let mut ren_set = tokio::task::JoinSet::new();
-            let mut iter = to_rename.into_iter();
+            let mut iter = to_publish.into_iter();
             loop {
                 let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
                 if chunk.is_empty() {
@@ -880,10 +884,11 @@ impl crate::CanonicalStore {
                 ren_set.spawn_blocking(move || {
                     let mut done = Vec::with_capacity(chunk.len());
                     for (space_id, digest, tf) in chunk {
-                        if let Err(e) = tf.rename_into_place() {
-                            return (done, Some(e));
+                        match tf.publish_into_place() {
+                            Ok(true) => done.push((space_id, digest)),
+                            Ok(false) => {}
+                            Err(e) => return (done, Some(e)),
                         }
-                        done.push((space_id, digest));
                     }
                     (done, None)
                 });
@@ -901,7 +906,7 @@ impl crate::CanonicalStore {
                     Err(je) => {
                         if first_err.is_none() {
                             first_err = Some(internal_not_committed(
-                                "local_cas_rename_batch_join",
+                                "local_cas_publish_batch_join",
                                 je.to_string(),
                             ));
                         }
@@ -939,7 +944,7 @@ impl crate::CanonicalStore {
         let synced = self
             .prepare_and_sync_local_stagings_async(pending_stagings)
             .await?;
-        self.rename_synced_local_entries_async(synced, &retained_keys)
+        self.publish_synced_local_entries_async(synced, &retained_keys)
             .await
     }
 
@@ -1098,7 +1103,7 @@ impl crate::CanonicalStore {
 
                 let deferred = if presync_in_phase1 {
                     let sp_str = scope.space_id.as_str().to_owned();
-                    let (item_dirs, temp_file) = local.stage_physical_file_deferred(
+                    let (item_dirs, temp_file) = local.prepare_physical_file_early(
                         &scope.space_id,
                         digest,
                         raw_size,
@@ -1196,7 +1201,7 @@ impl crate::CanonicalStore {
 
                 let deferred = if presync_in_phase1 {
                     let sp_str = scope.space_id.as_str().to_owned();
-                    let (item_dirs, temp_file) = local.stage_physical_file_deferred(
+                    let (item_dirs, temp_file) = local.prepare_physical_file_early(
                         &scope.space_id,
                         digest,
                         raw_size,
@@ -1284,8 +1289,9 @@ impl crate::CanonicalStore {
         })?);
         let local_cl = Arc::clone(local);
         let space_id_cl = scope.space_id.clone();
+        let eager_frame = Arc::clone(&frame);
         let pending_dirs = tokio::task::spawn_blocking(move || {
-            local_cl.stage_physical_file(&space_id_cl, digest, raw_size, &frame)
+            local_cl.stage_physical_file(&space_id_cl, digest, raw_size, &eager_frame)
         })
         .await
         .map_err(|err| internal_not_committed("local_cas_stage_join", err.to_string()))??;
@@ -1295,6 +1301,15 @@ impl crate::CanonicalStore {
             None => new_prefixed_hex_id("pub_")?,
         };
 
+        // Immediate staging can also have reused a provisional file. The
+        // writer rechecks it with the same frame before activating a reference.
+        let deferred = DeferredLocalStaging::new(
+            Arc::clone(local),
+            scope.space_id.clone(),
+            digest,
+            raw_size,
+            frame,
+        );
         Ok(StagedBlobTicket {
             space_id: scope.space_id.clone(),
             incarnation: scope.incarnation,
@@ -1307,8 +1322,8 @@ impl crate::CanonicalStore {
             discard: None,
             local_pending_dirs: pending_dirs,
             _local_guard: Some(guard),
-            deferred_local_key: None,
-            deferred_local_publish: None,
+            deferred_local_key: Some((scope.space_id.as_str().to_owned(), digest)),
+            deferred_local_publish: Some(Arc::new(std::sync::Mutex::new(Some(deferred)))),
         })
     }
 
@@ -4601,4 +4616,94 @@ mod zero_ref_tests {
         }
         assert_eq!(seen, expected);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rollback_keeps_shared_digest_and_rechecks_early_file_hits() {
+    use crate::{CanonicalConfig, CanonicalRuntime, codec::new_prefixed_hex_id};
+    use notarium_core::{epoch::DataRoot, ids::InstallationId};
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-wave-rollback-").unwrap());
+    let root = DataRoot::new(&path);
+    let config = CanonicalConfig::local_default(InstallationId::from_bytes([7; 16]), root);
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let local = store.local_store_arc().unwrap();
+    let space = SpaceId::from_bytes([8; 16]);
+    let contents = b"identical staged carrier";
+    let prepared = store.prepare_blob(contents).unwrap();
+    let digest = prepared.digest;
+    let frame = prepared.local_frame.unwrap();
+    let prep = || {
+        let (item_dirs, temp_file) = local
+            .stage_physical_file_deferred(&space, digest, contents.len() as u64, &frame)
+            .unwrap();
+        DeferredLocalStaging::new_presynced(
+            local.clone(),
+            space.clone(),
+            digest,
+            contents.len() as u64,
+            frame.clone(),
+            PreparedLocalStagingEntry {
+                space_id: space.clone(),
+                space_id_str: space.as_str().into(),
+                digest,
+                item_dirs,
+                temp_file,
+            },
+        )
+    };
+    let retained = HashSet::from([(space.as_str().to_owned(), digest)]);
+    let publish = async |ticket| {
+        let synced = store
+            .prepare_and_sync_local_stagings_async(vec![ticket])
+            .await
+            .unwrap();
+        let (dirs, owned) = store
+            .publish_synced_local_entries_async(synced, &retained)
+            .await
+            .unwrap();
+        store.flush_pending_local_dirs_async(&dirs).await.unwrap();
+        owned
+    };
+
+    let first = prep();
+    let second = prep();
+    let owned = publish(first).await;
+    assert_eq!(owned, [(space.clone(), digest)]);
+    let reused = prep();
+    let rejected = publish(second).await;
+    assert!(rejected.is_empty());
+    store.cleanup_unretained_local_files_async(rejected).await;
+    assert_eq!(
+        local
+            .read_verified(&space, digest, contents.len() as u64)
+            .unwrap(),
+        contents
+    );
+
+    store.cleanup_unretained_local_files_async(owned).await;
+    assert!(!local.has_physical_file(&space, digest).unwrap());
+    assert_eq!(publish(reused).await, [(space.clone(), digest)]);
+    assert_eq!(
+        local
+            .read_verified(&space, digest, contents.len() as u64)
+            .unwrap(),
+        contents
+    );
+
+    let live_path = DataRoot::new(&path).blob(&space, digest);
+    std::fs::write(live_path, b"corrupt compressed payload").unwrap();
+    let repaired = publish(prep()).await;
+    assert_eq!(repaired, [(space.clone(), digest)]);
+    store.cleanup_unretained_local_files_async(repaired).await;
+    assert_eq!(
+        local
+            .read_verified(&space, digest, contents.len() as u64)
+            .unwrap(),
+        contents
+    );
+    runtime.shutdown().await.unwrap();
+    drop(local);
+    std::fs::remove_dir_all(path).unwrap();
 }
