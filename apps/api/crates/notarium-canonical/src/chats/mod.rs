@@ -485,52 +485,68 @@ impl CanonicalStore {
         let resource_key = staging::request_key(ctx.auth(), &ctx.budget.request);
         let publish_ticket = ticket.clone();
         let publisher = self.clone();
+        // PostgreSQL can release its row lock before a rejected archive
+        // writer finishes Local CAS cleanup. These publications share the
+        // same process-local Space fence until their file work settles.
+        let visible_space = (matches!(
+            &self.inner.sql,
+            crate::runtime::SqlDriverState::Postgres { .. }
+        ) && !self.uses_cloud_blobs())
+        .then(|| scope.space_id.clone());
         let value = self
-            .with_auxiliary_command(Some((&ctx.budget, deadline)), Ok, move |tx| {
-                Box::pin(async move {
-                    let live_space =
-                        crate::runtime::load_space_record_for_update_opt(tx, &scope.space_id)
-                            .await?
-                            .ok_or(DomainError::ResourceNotFound)?;
-                    live_space.scope.check(&scope)?;
-                    authorize_chat_write_on_space(&auth_cl, &live_space.space)?;
-                    if live_space.active_epoch != staged_epoch {
-                        return Err(crate::codec::unavailable_retryable(
-                            "stage_chat_blob_epoch_changed",
-                            "Space active_epoch changed while staging chat blob",
-                            std::time::Duration::from_millis(25),
-                        ));
-                    }
-                    let owner_lease = staged_chat_lease_key(lease, auth_cl.taint().is_tainted());
-                    activate_and_bind_blob_ref_tx(
-                        tx,
-                        &live_space.scope,
-                        live_space.active_epoch,
-                        &BlobReferenceClaim {
-                            ticket,
-                            owner_kind: BlobOwnerKind::StagedChat,
-                            owner_id,
-                            owner_rev_id: owner_lease.clone(),
-                            resource_key,
-                        },
-                        live_space.last_seq,
-                    )
-                    .await?;
-                    let (dirs, _) = publisher
-                        .publish_deferred_local_tickets_async(std::slice::from_ref(&publish_ticket))
+            .with_auxiliary_visibility_command(
+                visible_space,
+                Some((&ctx.budget, deadline)),
+                Ok,
+                move |tx| {
+                    Box::pin(async move {
+                        let live_space =
+                            crate::runtime::load_space_record_for_update_opt(tx, &scope.space_id)
+                                .await?
+                                .ok_or(DomainError::ResourceNotFound)?;
+                        live_space.scope.check(&scope)?;
+                        authorize_chat_write_on_space(&auth_cl, &live_space.space)?;
+                        if live_space.active_epoch != staged_epoch {
+                            return Err(crate::codec::unavailable_retryable(
+                                "stage_chat_blob_epoch_changed",
+                                "Space active_epoch changed while staging chat blob",
+                                std::time::Duration::from_millis(25),
+                            ));
+                        }
+                        let owner_lease =
+                            staged_chat_lease_key(lease, auth_cl.taint().is_tainted());
+                        activate_and_bind_blob_ref_tx(
+                            tx,
+                            &live_space.scope,
+                            live_space.active_epoch,
+                            &BlobReferenceClaim {
+                                ticket,
+                                owner_kind: BlobOwnerKind::StagedChat,
+                                owner_id,
+                                owner_rev_id: owner_lease.clone(),
+                                resource_key,
+                            },
+                            live_space.last_seq,
+                        )
                         .await?;
-                    publisher.flush_pending_local_dirs_async(&dirs).await?;
-                    Ok((
-                        staging::UndeliveredLease::new(
-                            publisher,
-                            scope,
-                            attested.with_lease(lease),
-                            owner_lease,
-                        ),
-                        publish_ticket,
-                    ))
-                })
-            })
+                        let (dirs, _) = publisher
+                            .publish_deferred_local_tickets_async(std::slice::from_ref(
+                                &publish_ticket,
+                            ))
+                            .await?;
+                        publisher.flush_pending_local_dirs_async(&dirs).await?;
+                        Ok((
+                            staging::UndeliveredLease::new(
+                                publisher,
+                                scope,
+                                attested.with_lease(lease),
+                                owner_lease,
+                            ),
+                            publish_ticket,
+                        ))
+                    })
+                },
+            )
             .await?;
         Ok(value.0.deliver())
     }

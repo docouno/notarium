@@ -4755,6 +4755,22 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
             .unwrap()
             .scope;
         let ctx = || owner_ctx(&scope, owner.clone());
+        if postgres {
+            let (committed, resume) = store.pause_next_visibility_commit_for_test();
+            let worker = store.clone();
+            let stage_ctx = ctx();
+            let staged = tokio::spawn(async move {
+                worker
+                    .stage_chat_blob(stage_ctx, &"Local chat CAS data ".repeat(40))
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), committed)
+                .await
+                .unwrap()
+                .unwrap();
+            resume.send(()).unwrap();
+            staged.await.unwrap().unwrap();
+        }
         // Bulk-load the valid depth boundary to exercise both snapshot readers
         // without benchmarking 256 individual folder mutations.
         let mut parent = sample_folder_id(0xb7);
