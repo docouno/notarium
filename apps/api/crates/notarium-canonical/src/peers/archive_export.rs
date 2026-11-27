@@ -326,7 +326,7 @@ impl CanonicalStore {
             files = entries.len(),
             "captured archive export manifest"
         );
-        Self::finish_export_cut(hold, hold_id, scope, seq, generation, entries, elapsed)
+        Self::finish_export_cut(hold, hold_id, ctx, seq, generation, entries, elapsed).await
     }
 
     #[cfg(feature = "test-support")]
@@ -353,24 +353,31 @@ impl CanonicalStore {
             after_registration,
         )
         .await?;
-        Self::finish_export_cut(hold, hold_id, scope, seq, generation, entries, elapsed)
+        Self::finish_export_cut(hold, hold_id, ctx, seq, generation, entries, elapsed).await
     }
 
-    fn finish_export_cut(
+    async fn finish_export_cut(
         hold: Box<dyn BackupHold>,
         hold_id: BackupId,
-        scope: HistoryScope,
+        ctx: &SpaceContext,
         seq: SpaceSeq,
         generation: u64,
-        mut entries: Vec<ExportEntry>,
+        entries: Vec<ExportEntry>,
         snapshot_elapsed: Duration,
     ) -> Result<ExportCut, PortError> {
-        // Validation and sorting need no SQL resources.
-        validate_export_paths(&entries)?;
-        entries.sort_by_cached_key(|entry| lookup_key(&entry.path));
+        let order = validated_export_order(&entries, &ctx.budget.cancellation).await?;
+        let mut entries = entries.into_iter().map(Some).collect::<Vec<_>>();
+        let entries = order
+            .into_iter()
+            .map(|index| {
+                entries[index]
+                    .take()
+                    .expect("every path has a unique position")
+            })
+            .collect();
         Ok(ExportCut {
             hold_id,
-            scope,
+            scope: ctx.scope().clone(),
             seq,
             generation,
             entries,
@@ -1599,24 +1606,41 @@ fn chat_entry(row: ChatRow) -> Result<ExportChatEntry, PortError> {
     })
 }
 
-fn validate_export_paths(entries: &[ExportEntry]) -> Result<(), PortError> {
+async fn validated_export_order(
+    entries: &[ExportEntry],
+    cancellation: &notarium_core::ports::Cancellation,
+) -> Result<Vec<usize>, PortError> {
     remaining_path_bytes(entries)?;
     let mut normalized_bytes = MAX_EXPORT_PATH_BYTES;
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::new();
     let mut directories = BTreeMap::new();
-    for entry in entries {
+    let mut checked_paths = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index % 64 == 0 {
+            tokio::task::yield_now().await;
+            if cancellation.is_cancelled() {
+                return Err(crate::codec::cancelled_not_committed(
+                    "archive_export_paths",
+                    "path validation cancelled",
+                ));
+            }
+        }
         for component in entry.path.split('/') {
             PortableFilename::parse(component)?;
         }
         let key = lookup_key(&entry.path);
         charge_export_path(&mut normalized_bytes, &key)?;
-        if directories.contains_key(&key) || !files.insert(key) {
+        if directories.contains_key(&key) || files.insert(key, index).is_some() {
             return Err(invalid(ValidationReason::ArchivePathConflict));
         }
-        for (index, _) in entry.path.match_indices('/') {
+        for (index, _) in entry.path.rmatch_indices('/') {
             let path = &entry.path[..index];
+            // A validated directory also has validated ancestors.
+            if !checked_paths.insert(path) {
+                break;
+            }
             let key = lookup_key(path);
-            if files.contains(&key) {
+            if files.contains_key(&key) {
                 return Err(invalid(ValidationReason::ArchivePathConflict));
             }
             match directories.entry(key) {
@@ -1631,7 +1655,7 @@ fn validate_export_paths(entries: &[ExportEntry]) -> Result<(), PortError> {
             }
         }
     }
-    Ok(())
+    Ok(files.into_values().collect())
 }
 
 fn digest(bytes: Vec<u8>) -> Result<ContentDigest, PortError> {
@@ -1784,5 +1808,41 @@ mod tests {
         db.execute("UPDATE content_jobs SET payload_erased_by_purge=1", [])
             .unwrap();
         assert!(!active(999));
+    }
+
+    #[tokio::test]
+    async fn export_path_order_reuses_ancestors_and_preserves_collisions() {
+        use super::{
+            ContentDigest, DomainError, ExportData, ExportEntry, PortError, ValidationReason,
+            validated_export_order,
+        };
+
+        let entry = |path: &str| ExportEntry {
+            path: path.into(),
+            data: ExportData::Blob(ContentDigest::from_bytes([0; 32])),
+        };
+        let mut paths = vec![
+            entry("Common/Shared/z.md"),
+            entry("Common/Shared/A.md"),
+            entry("Common/Sibling.md"),
+        ];
+        let cancellation = notarium_core::ports::Cancellation::default();
+        assert_eq!(
+            validated_export_order(&paths, &cancellation).await.unwrap(),
+            [1, 0, 2]
+        );
+        paths.push(entry("common/Shared/third.md"));
+        assert!(matches!(
+            validated_export_order(&paths, &cancellation).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::ArchivePathConflict
+        ));
+        paths.pop();
+        paths.push(entry("Common/Shared"));
+        assert!(matches!(
+            validated_export_order(&paths, &cancellation).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::ArchivePathConflict
+        ));
     }
 }

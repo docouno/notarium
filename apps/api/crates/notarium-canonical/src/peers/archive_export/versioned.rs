@@ -9,7 +9,10 @@ use serde::de::DeserializeOwned;
 use sqlx::AssertSqlSafe;
 
 use super::*;
-use crate::{blobs::lock_and_check_space_tx, schema::archive_versions::VERSIONED};
+use crate::{
+    blobs::lock_and_check_space_tx,
+    schema::archive_versions::{VERSIONED, Versioned},
+};
 
 const PAGE: i64 = 256;
 const PAGE_BUDGET: Duration = Duration::from_millis(45);
@@ -160,6 +163,124 @@ async fn check_cut(tx: &mut BackendConn<'_>, cut: &VersionedCut) -> Result<(), P
     }
 }
 
+fn page_sql(spec: &Versioned, pg: bool) -> String {
+    format!(
+        "WITH keys(id) AS MATERIALIZED (
+            SELECT id FROM (SELECT {key} AS id FROM {table}
+              WHERE space_id=$1 AND {key}>$4 AND {key}<=$5 ORDER BY {key} LIMIT {PAGE}) live_keys
+            UNION
+            SELECT id FROM (SELECT entity_id AS id FROM archive_export_shadows
+              WHERE space_id=$1 AND backup_id=$3 AND entity_kind='{kind}'
+                AND entity_id>$4 AND entity_id<=$5 ORDER BY entity_id LIMIT {PAGE}) shadow_keys
+            ORDER BY id LIMIT {PAGE}
+         )
+         SELECT k.id, COALESCE(
+             (SELECT old.payload FROM archive_export_shadows old WHERE old.space_id=$1
+               AND old.backup_id=$3 AND old.entity_kind='{kind}' AND old.entity_id=k.id),
+             (SELECT {payload} FROM {table} live WHERE live.space_id=$1
+               AND live.{key}=k.id AND live.created_seq<=$2))
+         FROM keys k ORDER BY k.id",
+        key = spec.key,
+        table = spec.table,
+        kind = spec.kind,
+        payload = spec.payload("live", pg),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn archive_pages_bound_shadow_work_and_advance_across_post_cut_keys() {
+    use rusqlite::{Connection, StatementStatus, named_params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE heads(space_id TEXT, id TEXT, created_seq INTEGER, body TEXT, PRIMARY KEY(space_id,id));
+         CREATE TABLE archive_export_shadows(backup_id TEXT, space_id TEXT, entity_kind TEXT,
+           entity_id TEXT, payload TEXT, PRIMARY KEY(backup_id,space_id,entity_kind,entity_id));
+         WITH RECURSIVE gen(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM gen WHERE i<32000)
+         INSERT INTO heads SELECT 's',printf('k%05d',i),1,'current' FROM gen;
+         INSERT INTO archive_export_shadows SELECT 'cut','s','test',id,json_array('previous') FROM heads;
+         WITH RECURSIVE gen(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM gen WHERE i<256)
+         INSERT INTO heads SELECT 'other',printf('p%05d',i),2,'post-cut' FROM gen;
+         INSERT INTO heads VALUES ('other','q',1,'retained'), ('other','z2',2,'past the bound');
+         INSERT INTO archive_export_shadows VALUES ('cut','other','test','r',json_array('removed'));",
+    ).unwrap();
+    db.execute_batch("ANALYZE").unwrap();
+    let spec = Versioned {
+        table: "heads",
+        kind: "test",
+        key: "id",
+        values: &["body"],
+    };
+    let sql = page_sql(&spec, false);
+    let read = |space: &str, after: &str| {
+        let mut page = db.prepare(&sql).unwrap();
+        let rows: Vec<(String, Option<String>)> = page
+            .query_map(
+                named_params! {"$1": space, "$2": 1, "$3": "cut", "$4": after, "$5": "z"},
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(page.get_status(StatementStatus::VmStep) < 25_000);
+        rows
+    };
+    let shadowed = read("s", "");
+    assert_eq!(shadowed.len(), PAGE as usize);
+    assert!(
+        shadowed
+            .iter()
+            .all(|(_, value)| value.as_deref() == Some("[\"previous\"]"))
+    );
+    let post_cut = read("other", "");
+    assert_eq!(post_cut.len(), PAGE as usize);
+    assert!(post_cut.iter().all(|(_, value)| value.is_none()));
+    assert_eq!(
+        read("other", &post_cut.last().unwrap().0),
+        [
+            ("q".into(), Some("[\"retained\"]".into())),
+            ("r".into(), Some("[\"removed\"]".into())),
+        ]
+    );
+}
+
+// Bound the scan against concurrent appends. If a live key at the boundary
+// changes or disappears after this read, its pre-image retains the same key.
+async fn last_key(
+    tx: &mut BackendConn<'_>,
+    cut: &VersionedCut,
+    spec: &Versioned,
+) -> Result<Option<String>, PortError> {
+    let sql = format!(
+        "SELECT id FROM (
+            SELECT id FROM (SELECT {key} AS id FROM {table} WHERE space_id=$1
+              ORDER BY {key} DESC LIMIT 1) live_tip
+            UNION ALL
+            SELECT id FROM (SELECT entity_id AS id FROM archive_export_shadows
+              WHERE space_id=$1 AND backup_id=$2 AND entity_kind='{kind}'
+              ORDER BY entity_id DESC LIMIT 1) shadow_tip
+        ) tips ORDER BY id DESC LIMIT 1",
+        key = spec.key,
+        table = spec.table,
+        kind = spec.kind,
+    );
+    macro_rules! read {
+        ($conn:expr) => {
+            sqlx::query_scalar(AssertSqlSafe(sql))
+                .bind(cut.scope.space_id.as_str())
+                .bind(cut.hold.as_str())
+                .fetch_optional(&mut **$conn)
+                .await
+        };
+    }
+    match tx {
+        BackendConn::Sqlite(conn) => read!(conn),
+        BackendConn::Postgres(conn) => read!(conn),
+    }
+    .map_err(sql_error)
+}
+
 async fn pages<T: DeserializeOwned>(
     store: &CanonicalStore,
     budget: &CallBudget,
@@ -174,46 +295,59 @@ async fn pages<T: DeserializeOwned>(
     budget.remaining = budget.remaining.min(PAGE_BUDGET);
     let mut result = Vec::new();
     let mut after = String::new();
+    let mut last = None;
     loop {
         let from = after.clone();
+        let upper = last.clone();
         let cut = cut.clone();
-        let rows: Vec<(String, String)> = store.with_read_tx_budget(Some(&budget), move |tx| {
-            Box::pin(async move {
-                check_cut(tx, &cut).await?;
-                let pg = tx.is_postgres();
-                // Independently limit the live and shadow inputs. Their keys
-                // are disjoint, so the next page needs at most PAGE from each.
-                let select = format!(
-                    "SELECT id,payload FROM (
-                       SELECT * FROM (SELECT live.{key} AS id,{payload} AS payload FROM {table} live
-                       WHERE live.space_id=$1 AND live.created_seq<=$2 AND live.{key}>$4
-                       AND NOT EXISTS(SELECT 1 FROM archive_export_shadows old WHERE
-                           old.backup_id=$3 AND old.space_id=$1 AND old.entity_kind='{kind}' AND old.entity_id=live.{key})
-                       ORDER BY live.{key} LIMIT {PAGE}) a
-                       UNION ALL
-                       SELECT * FROM (SELECT entity_id,payload FROM archive_export_shadows
-                       WHERE space_id=$1 AND backup_id=$3 AND entity_kind='{kind}' AND entity_id>$4
-                       ORDER BY entity_id LIMIT {PAGE}) b
-                    ) all_rows ORDER BY id LIMIT {PAGE}",
-                    key=spec.key, table=spec.table, kind=spec.kind, payload=spec.payload("live", pg),
-                );
-                macro_rules! read {
-                    ($conn:expr) => { sqlx::query_as(AssertSqlSafe(select)).bind(cut.scope.space_id.as_str())
-                        .bind(cut.seq.get() as i64).bind(cut.hold.as_str()).bind(from)
-                        .fetch_all(&mut **$conn).await };
-                }
-                match tx { BackendConn::Sqlite(conn) => read!(conn), BackendConn::Postgres(conn) => read!(conn) }.map_err(sql_error)
+        let (bound, rows) = store
+            .with_read_tx_budget(Some(&budget), move |tx| {
+                Box::pin(async move {
+                    check_cut(tx, &cut).await?;
+                    let limit = match upper {
+                        Some(key) => Some(key),
+                        None => last_key(tx, &cut, spec).await?,
+                    };
+                    let Some(limit) = limit else {
+                        return Ok((None, Vec::new()));
+                    };
+                    // Read at most PAGE raw keys from each peer index. Apply the
+                    // as-of filter after choosing which keys this page visits.
+                    let select = page_sql(spec, tx.is_postgres());
+                    macro_rules! read {
+                        ($conn:expr) => {
+                            sqlx::query_as::<_, (String, Option<String>)>(AssertSqlSafe(select))
+                                .bind(cut.scope.space_id.as_str())
+                                .bind(cut.seq.get() as i64)
+                                .bind(cut.hold.as_str())
+                                .bind(from)
+                                .bind(&limit)
+                                .fetch_all(&mut **$conn)
+                                .await
+                        };
+                    }
+                    let rows = match tx {
+                        BackendConn::Sqlite(conn) => read!(conn),
+                        BackendConn::Postgres(conn) => read!(conn),
+                    }
+                    .map_err(sql_error)?;
+                    Ok((Some(limit), rows))
+                })
             })
-        }).await?;
-        if rows.is_empty() {
+            .await?;
+        let Some((last_visited, _)) = rows.last() else {
             return Ok(result);
-        }
-        if result.len() + rows.len() > MAX_EXPORT_ITEMS as usize {
-            return Err(invalid(ValidationReason::BudgetExceeded));
-        }
-        let more = rows.len() == PAGE as usize;
-        after.clone_from(&rows.last().expect("nonempty page").0);
+        };
+        after.clone_from(last_visited);
+        last = bound;
+        let more = rows.len() == PAGE as usize && last.as_ref() != Some(&after);
         for (id, row) in rows {
+            let Some(row) = row else {
+                continue;
+            };
+            if result.len() == MAX_EXPORT_ITEMS as usize {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
             let value =
                 serde_json::from_str(&row).map_err(|_| invalid(ValidationReason::InvalidState))?;
             result.push((id, value));
