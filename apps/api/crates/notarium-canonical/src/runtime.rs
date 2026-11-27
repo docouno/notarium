@@ -127,6 +127,11 @@ use crate::{
 #[cfg(feature = "test-support")]
 use notarium_core::{ids::RequestId, ports::Cancellation};
 
+pub(crate) enum SpaceWriteFence {
+    Visibility(SpaceId),
+    LocalCas(SpaceId),
+}
+
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SqlDriverState {
     Sqlite {
@@ -1101,14 +1106,48 @@ impl CanonicalStore {
     where
         F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
     {
+        self.with_scoped_write_tx(space.map(SpaceWriteFence::Visibility), op, after_commit)
+            .await
+    }
+
+    pub(crate) async fn with_scoped_write_tx<F, T, R>(
+        &self,
+        fence: Option<SpaceWriteFence>,
+        op: F,
+        after_commit: impl FnOnce(T) -> Result<R, PortError>,
+    ) -> Result<R, PortError>
+    where
+        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>,
+    {
         self.ensure_open()?;
         let _commit_gate = if let Some(writer) = self.inner.writer_coord.get() {
             Some(writer.acquire_commit_read_guard().await)
         } else {
             None
         };
-        self.with_write_tx_unfenced(space.map(|space| vec![space]), op, after_commit)
-            .await
+        let (visible_spaces, cas_space) = match fence {
+            Some(SpaceWriteFence::Visibility(space)) => (Some(vec![space]), None),
+            Some(SpaceWriteFence::LocalCas(space))
+                if matches!(&self.inner.sql, SqlDriverState::Postgres { .. }) =>
+            {
+                (None, Some(space))
+            }
+            _ => (None, None),
+        };
+        // Use the same lock order as the archive writer. Local CAS staging
+        // changes no projection rows and leaves the existing view untouched.
+        let _cas_guard = match cas_space {
+            Some(space) => Some(self.inner.live_visibility.for_write(vec![space]).await),
+            None => None,
+        };
+        let result = self
+            .with_write_tx_unfenced(visible_spaces, op, after_commit)
+            .await;
+        #[cfg(feature = "test-support")]
+        if _cas_guard.is_some() && result.is_ok() {
+            self.pause_after_visibility_commit_for_test().await;
+        }
+        result
     }
 
     pub(crate) async fn with_write_tx_unfenced<F, T, R>(

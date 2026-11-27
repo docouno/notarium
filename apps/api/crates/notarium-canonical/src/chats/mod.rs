@@ -485,17 +485,11 @@ impl CanonicalStore {
         let resource_key = staging::request_key(ctx.auth(), &ctx.budget.request);
         let publish_ticket = ticket.clone();
         let publisher = self.clone();
-        // PostgreSQL can release its row lock before a rejected archive
-        // writer finishes Local CAS cleanup. These publications share the
-        // same process-local Space fence until their file work settles.
-        let visible_space = (matches!(
-            &self.inner.sql,
-            crate::runtime::SqlDriverState::Postgres { .. }
-        ) && !self.uses_cloud_blobs())
-        .then(|| scope.space_id.clone());
+        let cas_fence = (!self.uses_cloud_blobs())
+            .then(|| crate::runtime::SpaceWriteFence::LocalCas(scope.space_id.clone()));
         let value = self
-            .with_auxiliary_visibility_command(
-                visible_space,
+            .with_auxiliary_fenced_command(
+                cas_fence,
                 Some((&ctx.budget, deadline)),
                 Ok,
                 move |tx| {
