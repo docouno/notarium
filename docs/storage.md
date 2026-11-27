@@ -298,7 +298,8 @@ rejection on every component):
 
 1. Stage compressed frame into same-filesystem `blobs/.staging/*.tmp` and flush
    file data (`fdatasync` / `F_FULLFSYNC`).
-2. Atomically `rename` into `blobs/<space_id>/<aa>/<hex>.zst`.
+2. Hard-link the synced inode into `blobs/<space_id>/<aa>/<hex>.zst`
+   without replacing an existing blob, then remove the temporary name.
 3. Coalesce and `fsync` modified shard/staging directories before SQL `COMMIT`.
 
 Reads verify regular-file metadata, compressed frame integrity, uncompressed

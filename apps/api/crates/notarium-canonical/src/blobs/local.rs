@@ -774,7 +774,7 @@ impl LocalBlobStore {
     }
 
     /// Writes `compressed_frame` to a same-filesystem `.staging/` temp file so `WriteBatchActor`
-    /// can coalesce `fdatasync` + atomic `rename` across the entire batch before directory `fsync` and SQL `COMMIT`.
+    /// can coalesce `fdatasync` and publication across the entire batch before directory `fsync` and SQL `COMMIT`.
     pub fn stage_physical_file_deferred(
         &self,
         space_id: &SpaceId,

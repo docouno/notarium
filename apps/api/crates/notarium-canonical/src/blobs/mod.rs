@@ -421,7 +421,7 @@ pub struct StagedBlobTicket {
     pub(crate) _local_guard: Option<Arc<LocalSharedGuard>>,
     /// Key `(space_id, digest)` when this ticket requires a Wave-A local CAS durability barrier before SQL `COMMIT`.
     pub(crate) deferred_local_key: Option<(String, ContentDigest)>,
-    /// Optional deferred local CAS staging descriptor materialized, synced, and renamed in `WriteBatchActor` Wave A.
+    /// Optional deferred local CAS staging descriptor materialized, synced, and published in `WriteBatchActor` Wave A.
     pub(crate) deferred_local_publish: Option<Arc<std::sync::Mutex<Option<DeferredLocalStaging>>>>,
 }
 
@@ -1049,7 +1049,7 @@ impl crate::CanonicalStore {
     }
 
     /// Stages a prepared CAS payload for execution inside `WriteBatchActor`, deferring local
-    /// `fdatasync` + atomic `rename` to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
+    /// `fdatasync` and no-replace publication to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
     pub(crate) async fn stage_blob_for_batch(
         &self,
         scope: &HistoryScope,
@@ -1165,7 +1165,7 @@ impl crate::CanonicalStore {
     /// `SpaceRecord` (`scope` + `active_epoch`) in Phase 1. On `LocalZstdV1`, Phase 1 acquires
     /// `LocalSharedGuard` in canonical lock order without blocking Tokio async worker threads on
     /// filesystem `O_CREAT`, while Phase-2 SQL `activate_and_bind_blob_ref` authoritatively enforces
-    /// `active_epoch` and `admission_state = 'open'` before Wave A materializes, syncs, and renames `.part`.
+    /// `active_epoch` and `admission_state = 'open'` before Wave A materializes, syncs, and publishes staging files.
     pub(crate) async fn stage_blob_for_batch_prechecked(
         &self,
         scope: &HistoryScope,

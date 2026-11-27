@@ -2294,7 +2294,7 @@ async fn execute_batch_on_conn(
         }
     }
 
-    // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
+    // Coalesced Wave A: flush blob data (`fdatasync` / `F_FULLFSYNC`) and publish without replacing files
     // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
     let newly_published = match store
         .publish_deferred_local_tickets_async(&batch_retained_tickets)
