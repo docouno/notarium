@@ -66,6 +66,74 @@ async fn seed_personal_chat(
 }
 
 #[tokio::test]
+async fn local_chat_stage_releases_postgres_wait_on_cancel() {
+    let fixtures = StorageTestFixtures::load_required();
+    let root = TempDataRoot::new("cancel-local-chat-stage");
+    let schema = fixtures.fresh_pg_schema();
+    let (store, runtime) = CanonicalRuntime::open(fixtures.pg_local_config(
+        sample_installation_id(0xc1),
+        &schema,
+        root.data_root(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner, _) = seed_personal_chat(&store, 0xc1).await;
+    let mut locker = fixtures.open_raw_pg().await;
+    let mut observer = fixtures.open_raw_pg().await;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut locker)
+        .await
+        .unwrap();
+    let lock = sqlx::AssertSqlSafe(format!(
+        "SELECT space_id FROM {schema}.spaces WHERE space_id=$1 FOR UPDATE"
+    ));
+    let mut tx = locker.begin().await.unwrap();
+    sqlx::query(lock)
+        .bind(scope.space_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let ctx = owner_ctx(&scope, owner.clone());
+    let cancellation = ctx.budget.cancellation.clone();
+    let body = "A staged local chat message. ".repeat(20);
+    let staging = store.stage_chat_blob(ctx, &body);
+    tokio::pin!(staging);
+    let waiting = tokio::select! {
+        result = &mut staging => panic!("stage finished before taking the lock: {result:?}"),
+        waiting = tokio::time::timeout(Duration::from_secs(3), waiting_reader_pid(&mut observer, blocker, None)) => waiting.unwrap(),
+    };
+    cancellation.cancel();
+    assert!(matches!(
+        staging.await,
+        Err(PortError::Cancelled(error)) if error.effect() == CommitEffect::NotCommitted
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                    .bind(waiting)
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+            if !exists {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("stage must release its session while the external row lock is held");
+    tx.rollback().await.unwrap();
+    store
+        .stage_chat_blob(owner_ctx(&scope, owner), &body)
+        .await
+        .unwrap();
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
 async fn fast_pg_chat_read_releases_slots_on_cancel_drop_and_shutdown() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();

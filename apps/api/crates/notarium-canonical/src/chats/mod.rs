@@ -485,14 +485,23 @@ impl CanonicalStore {
         let resource_key = staging::request_key(ctx.auth(), &ctx.budget.request);
         let publish_ticket = ticket.clone();
         let publisher = self.clone();
-        let cas_fence = (!self.uses_cloud_blobs())
-            .then(|| crate::runtime::SpaceWriteFence::LocalCas(scope.space_id.clone()));
+        let rollback_publisher = self.clone();
+        let publication = staging::LocalStagePublication::default();
+        let rollback_publication = publication.clone();
+        let local_cas = !self.uses_cloud_blobs();
+        let cas_fence =
+            local_cas.then(|| crate::runtime::SpaceWriteFence::LocalCas(scope.space_id.clone()));
         let value = self
             .with_auxiliary_fenced_command(
                 cas_fence,
                 Some((&ctx.budget, deadline)),
                 Ok,
-                move |tx| {
+                Some(move || -> crate::BoxFuture<'static, ()> {
+                    Box::pin(
+                        async move { rollback_publication.rollback(&rollback_publisher).await },
+                    )
+                }),
+                move |tx, permission| {
                     Box::pin(async move {
                         let live_space =
                             crate::runtime::load_space_record_for_update_opt(tx, &scope.space_id)
@@ -523,12 +532,10 @@ impl CanonicalStore {
                             live_space.last_seq,
                         )
                         .await?;
-                        let (dirs, _) = publisher
-                            .publish_deferred_local_tickets_async(std::slice::from_ref(
-                                &publish_ticket,
-                            ))
-                            .await?;
-                        publisher.flush_pending_local_dirs_async(&dirs).await?;
+                        if local_cas {
+                            permission.retain()?;
+                        }
+                        publication.publish(&publisher, publish_ticket).await?;
                         Ok((
                             staging::UndeliveredLease::new(
                                 publisher,
@@ -536,7 +543,7 @@ impl CanonicalStore {
                                 attested.with_lease(lease),
                                 owner_lease,
                             ),
-                            publish_ticket,
+                            publication,
                         ))
                     })
                 },

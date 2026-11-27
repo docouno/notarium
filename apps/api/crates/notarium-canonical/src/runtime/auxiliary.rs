@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 use notarium_core::{error::PortError, ids::SpaceId, ports::CallBudget};
 use tokio::task::JoinHandle;
@@ -20,21 +17,69 @@ pub(super) struct VisibilityCommitPause {
     resume: tokio::sync::oneshot::Receiver<()>,
 }
 
-// Caller cancellation and COMMIT contend for one permission. Once COMMIT owns
-// it, the storage executor owns both the SQL result and its local publication.
+enum WritePhase {
+    Cancellable,
+    Retained,
+    Revoked,
+    Committing,
+}
+
+pub(crate) struct WritePermission(Mutex<WritePhase>);
+
+impl WritePermission {
+    fn new() -> Self {
+        Self(Mutex::new(WritePhase::Cancellable))
+    }
+
+    pub(crate) fn retain(&self) -> Result<(), PortError> {
+        self.advance(WritePhase::Retained)
+    }
+
+    fn advance(&self, next: WritePhase) -> Result<(), PortError> {
+        let mut phase = self.0.lock().expect("auxiliary write permission");
+        match *phase {
+            WritePhase::Cancellable | WritePhase::Retained => {
+                *phase = next;
+                Ok(())
+            }
+            WritePhase::Revoked | WritePhase::Committing => Err(cancelled_not_committed(
+                "auxiliary_write_revoked",
+                "caller left before commit",
+            )),
+        }
+    }
+
+    fn committing(&self) -> bool {
+        matches!(
+            *self.0.lock().expect("auxiliary write permission"),
+            WritePhase::Committing
+        )
+    }
+}
+
+// Cancel queued work immediately. After an operation retains the writer for
+// blocking I/O, only the right to commit can be revoked.
 struct PendingWrite<T> {
-    permission: Arc<AtomicBool>,
+    permission: Arc<WritePermission>,
     task: JoinHandle<Result<T, PortError>>,
-    abort_on_revoke: bool,
 }
 
 impl<T> PendingWrite<T> {
     fn revoke(&self) -> bool {
-        let pending = self.permission.swap(false, Ordering::AcqRel);
-        if pending && self.abort_on_revoke {
+        let mut phase = self
+            .permission
+            .0
+            .lock()
+            .expect("auxiliary write permission");
+        if matches!(*phase, WritePhase::Revoked | WritePhase::Committing) {
+            return false;
+        }
+        let previous = std::mem::replace(&mut *phase, WritePhase::Revoked);
+        drop(phase);
+        if matches!(previous, WritePhase::Cancellable) {
             self.task.abort();
         }
-        pending
+        true
     }
 }
 
@@ -119,22 +164,28 @@ impl CanonicalStore {
             space.map(SpaceWriteFence::Visibility),
             timing,
             after_commit,
-            op,
+            None::<fn() -> crate::BoxFuture<'static, ()>>,
+            move |tx, _| op(tx),
         )
         .await
     }
 
-    pub(crate) async fn with_auxiliary_fenced_command<T, R, F>(
+    pub(crate) async fn with_auxiliary_fenced_command<T, R, F, C>(
         &self,
         fence: Option<SpaceWriteFence>,
         timing: Option<(&CallBudget, CommandDeadline)>,
         after_commit: impl FnOnce(T) -> Result<R, PortError> + Send + 'static,
+        on_pre_commit_abort: Option<C>,
         op: F,
     ) -> Result<R, PortError>
     where
-        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> crate::BoxFuture<'c, Result<T, PortError>>
+        F: for<'c> FnOnce(
+                &'c mut BackendConn<'_>,
+                Arc<WritePermission>,
+            ) -> crate::BoxFuture<'c, Result<T, PortError>>
             + Send
             + 'static,
+        C: FnOnce() -> crate::BoxFuture<'static, ()> + Send + 'static,
         T: Send + 'static,
         R: Send + 'static,
     {
@@ -147,11 +198,8 @@ impl CanonicalStore {
         };
         check()?;
         let store = self.clone();
-        let permission = Arc::new(AtomicBool::new(true));
+        let permission = Arc::new(WritePermission::new());
         let commit = Arc::clone(&permission);
-        // Local staging can wait for blocking CAS work that survives task
-        // abortion. Revoke commit permission but let the owner reach rollback.
-        let abort_on_revoke = !matches!(fence.as_ref(), Some(SpaceWriteFence::LocalCas(_)));
         let task = self.inner.backup_executor.spawn(async move {
             check()?;
             #[cfg(feature = "test-support")]
@@ -161,22 +209,20 @@ impl CanonicalStore {
                     fence,
                     move |tx| {
                         Box::pin(async move {
-                            check()?;
-                            if !commit.load(Ordering::Acquire) {
-                                return Err(cancelled_not_committed(
-                                    "auxiliary_write_revoked",
-                                    "caller left before SQL execution",
-                                ));
+                            let result = async {
+                                check()?;
+                                let result = op(tx, Arc::clone(&commit)).await?;
+                                check()?;
+                                commit.advance(WritePhase::Committing)?;
+                                Ok(result)
                             }
-                            let result = op(tx).await?;
-                            check()?;
-                            if !commit.swap(false, Ordering::AcqRel) {
-                                return Err(cancelled_not_committed(
-                                    "auxiliary_write_revoked",
-                                    "caller left before commit",
-                                ));
+                            .await;
+                            if result.is_err()
+                                && let Some(cleanup) = on_pre_commit_abort
+                            {
+                                cleanup().await;
                             }
-                            Ok(result)
+                            result
                         })
                     },
                     move |result| {
@@ -184,7 +230,7 @@ impl CanonicalStore {
                         #[cfg(feature = "test-support")]
                         if faults
                             .drop_auxiliary_commit_response_once
-                            .swap(false, Ordering::AcqRel)
+                            .swap(false, std::sync::atomic::Ordering::AcqRel)
                         {
                             return Err(unknown_commit_non_idempotent(
                                 "auxiliary_commit_ack",
@@ -196,11 +242,7 @@ impl CanonicalStore {
                 )
                 .await
         });
-        let mut pending = PendingWrite {
-            permission,
-            task,
-            abort_on_revoke,
-        };
+        let mut pending = PendingWrite { permission, task };
         let joined = match timing {
             Some((budget, deadline)) => deadline.wait(budget, || &mut pending.task).await,
             None => Ok((&mut pending.task).await),
@@ -208,7 +250,7 @@ impl CanonicalStore {
         let error = match joined {
             Ok(Ok(result)) => {
                 return result.map_err(|error| {
-                    if !pending.permission.load(Ordering::Acquire) {
+                    if pending.permission.committing() {
                         unknown_commit_non_idempotent("auxiliary_commit_outcome", error.to_string())
                     } else {
                         error
@@ -253,8 +295,10 @@ async fn cancelled_local_cas_waiter_keeps_the_writer_until_blocking_work_finishe
                 Some(SpaceWriteFence::LocalCas(SpaceId::from_bytes([80; 16]))),
                 None,
                 Ok,
-                move |_| {
+                None::<fn() -> crate::BoxFuture<'static, ()>>,
+                move |_, permission| {
                     Box::pin(async move {
+                        permission.retain()?;
                         tokio::task::spawn_blocking(move || {
                             started.send(()).unwrap();
                             paused.recv_timeout(Duration::from_secs(5)).unwrap();

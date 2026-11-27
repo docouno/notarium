@@ -1,20 +1,53 @@
+use std::sync::{Arc, Mutex};
+
 use notarium_core::{
     DomainError,
     auth::EngineAuthContext,
     error::PortError,
-    ids::{ContentDigest, RequestId},
+    ids::{ContentDigest, RequestId, SpaceId},
     model::HistoryScope,
     ports::{SpaceContext, StagedChatBlob},
 };
 
 use crate::{
     CanonicalStore,
-    blobs::{RetirementHandoff, RetirementReason},
+    blobs::{RetirementHandoff, RetirementReason, StagedBlobTicket},
     codec::internal_not_committed,
     domain::common::CommandDeadline,
     runtime::{SpaceRecord, load_space_record, load_space_record_for_update_opt},
     sql_exec::BackendConn,
 };
+
+struct OwnedPublication {
+    ticket: StagedBlobTicket,
+    files: Vec<(SpaceId, ContentDigest)>,
+}
+
+/// Keeps the ticket guard and newly created paths together until SQL settles.
+#[derive(Clone, Default)]
+pub(super) struct LocalStagePublication(Arc<Mutex<Option<OwnedPublication>>>);
+
+impl LocalStagePublication {
+    pub(super) async fn publish(
+        &self,
+        store: &CanonicalStore,
+        ticket: StagedBlobTicket,
+    ) -> Result<(), PortError> {
+        let (dirs, files) = store
+            .publish_deferred_local_tickets_async(std::slice::from_ref(&ticket))
+            .await?;
+        *self.0.lock().expect("staged chat publication") = Some(OwnedPublication { ticket, files });
+        store.flush_pending_local_dirs_async(&dirs).await
+    }
+
+    pub(super) async fn rollback(self, store: &CanonicalStore) {
+        let publication = self.0.lock().expect("staged chat publication").take();
+        if let Some(OwnedPublication { ticket, files }) = publication {
+            store.cleanup_unretained_local_files_async(files).await;
+            drop(ticket);
+        }
+    }
+}
 
 pub(super) fn request_key(auth: &EngineAuthContext, request: &RequestId) -> String {
     format!("{}:{}", auth.grant().as_str(), request.as_str())
@@ -281,4 +314,98 @@ impl Drop for UndeliveredLease {
         });
         crate::backup::register_cleanup_task(&self.store.inner, task);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_stage_removes_its_local_publication_before_rollback() {
+    use std::time::Duration;
+
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        ids::{FolderId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId, SpaceSeq},
+    };
+    use tokio::sync::oneshot;
+
+    use crate::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, blobs::PreparedBlobSource,
+        runtime::SpaceWriteFence,
+    };
+
+    let path =
+        std::env::temp_dir().join(crate::codec::new_prefixed_hex_id("staged-chat-abort-").unwrap());
+    let root = DataRoot::new(&path);
+    let config = CanonicalConfig::local_default(InstallationId::from_bytes([82; 16]), root.clone());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let space_id = SpaceId::from_bytes([83; 16]);
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([83; 16]),
+            root_folder_id: FolderId::from_bytes([83; 16]),
+            slug: "stage-abort".into(),
+            kind: SpaceKind::Personal,
+            owner: PrincipalId::from_bytes([84; 16]),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let prepared = PreparedBlobSource::prepare(&[0x61; 600], store.blob_codec()).unwrap();
+    let ticket = store
+        .stage_blob_for_batch(&scope, epoch, &prepared)
+        .await
+        .unwrap();
+    let target = root.blob(&space_id, ticket.digest());
+    let publication = LocalStagePublication::default();
+    let pending = publication.clone();
+    let publisher = store.clone();
+    let rollback = store.clone();
+    let (created, visible) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    let (removed, cleaned) = oneshot::channel();
+
+    let caller = tokio::spawn(async move {
+        store
+            .with_auxiliary_fenced_command(
+                Some(SpaceWriteFence::LocalCas(space_id)),
+                None,
+                Ok,
+                Some(move || -> crate::BoxFuture<'static, ()> {
+                    Box::pin(async move {
+                        pending.rollback(&rollback).await;
+                        removed.send(()).unwrap();
+                    })
+                }),
+                move |_, permission| {
+                    Box::pin(async move {
+                        permission.retain()?;
+                        publication.publish(&publisher, ticket).await?;
+                        created.send(()).unwrap();
+                        paused.await.unwrap();
+                        Ok(publication)
+                    })
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), visible)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(target.is_file());
+    caller.abort();
+    assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cleaned)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!target.exists());
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
 }
