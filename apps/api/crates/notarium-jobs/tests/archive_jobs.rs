@@ -595,6 +595,16 @@ async fn exercise_local_archive_worker(entries: usize) {
     let accepted = terminal(&store, &ctx, &accepted_job).await;
     eprintln!("import of {entries} linked notes: {:?}", started.elapsed());
     assert_eq!(accepted.state, JobState::Succeeded);
+    let db = rusqlite::Connection::open(root.canonical()).unwrap();
+    let remaining: i64 = db
+        .query_row(
+            "SELECT count(*) FROM archive_import_sources WHERE space_id=?1 AND job_id=?2",
+            rusqlite::params![scope.space_id.as_str(), accepted.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    drop(db);
     if let (Some(baseline), Some(foreground)) = (baseline, foreground) {
         let during = foreground.await.unwrap();
         let memory = std::fs::read_to_string("/proc/self/status")

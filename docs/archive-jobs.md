@@ -43,7 +43,8 @@ through `get_job`. Invalid names and archive-wide failures omit the path. Job
 lists and change notifications carry only the shared job summary.
 Accepted inputs expire after seven days. Admitting another import with the
 same input extends its retention. A queued or running job retains its input
-until it reaches a terminal state.
+until it reaches a terminal state. Finishing the job releases its own source
+reference while keeping the upload available through its retention window.
 An unsealed source upload is eligible for cleanup at its request deadline
 or when its Space history changes. Cleanup scans bounded pages and
 rechecks eligible generations before taking ownership.

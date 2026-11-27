@@ -1003,6 +1003,29 @@ pub(super) async fn persist_import_source_tx(
     .map_err(|err| internal_not_committed("archive_import_source_write", err.to_string()))
 }
 
+pub(super) async fn release_import_source_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    job: &JobId,
+) -> Result<(), PortError> {
+    const DELETE: &str = "DELETE FROM archive_import_sources WHERE space_id=$1 AND job_id=$2";
+    macro_rules! delete {
+        ($conn:expr) => {
+            sqlx::query(DELETE)
+                .bind(scope.space_id.as_str())
+                .bind(job.as_str())
+                .execute(&mut **$conn)
+                .await
+                .map(|_| ())
+        };
+    }
+    match tx {
+        BackendConn::Sqlite(conn) => delete!(conn),
+        BackendConn::Postgres(conn) => delete!(conn),
+    }
+    .map_err(|err| internal_not_committed("archive_import_source_release", err.to_string()))
+}
+
 async fn import_source_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,

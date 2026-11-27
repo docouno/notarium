@@ -27,6 +27,13 @@ use crate::{
 pub const SQLITE_BASELINE_DDL: &str = include_str!("sqlite_ddl.sql");
 pub const POSTGRES_BASELINE_DDL: &str = include_str!("postgres_ddl.sql");
 
+// Operational archives from earlier builds could retain terminal locators.
+// Normalize them under the bootstrap fence before the janitor uses the index.
+const PRUNE_TERMINAL_IMPORT_SOURCES: &str = "DELETE FROM archive_import_sources AS r
+     WHERE EXISTS (SELECT 1 FROM content_jobs j
+           WHERE j.space_id=r.space_id AND j.job_id=r.job_id
+             AND j.state IN ('succeeded','failed','cancelled'))";
+
 /// Splits embedded SQL scripts into individual top-level statements (`;` outside quotes).
 pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut statements = Vec::new();
@@ -133,6 +140,12 @@ async fn bootstrap_sqlite_inner(
         verify_sqlite_catalog(conn).await?;
         archive_privacy::sqlite(conn).await?;
         archive_versions::sqlite(conn).await?;
+        sqlx::query(PRUNE_TERMINAL_IMPORT_SOURCES)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("prune_terminal_import_sources", err.to_string())
+            })?;
         return Ok(witness);
     }
 
@@ -322,6 +335,12 @@ async fn bootstrap_postgres_inner(
         ensure_postgres_helper_routines(conn).await?;
         archive_privacy::postgres(conn).await?;
         archive_versions::postgres(conn).await?;
+        sqlx::query(PRUNE_TERMINAL_IMPORT_SOURCES)
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("prune_terminal_import_sources", err.to_string())
+            })?;
         return Ok(witness);
     }
 

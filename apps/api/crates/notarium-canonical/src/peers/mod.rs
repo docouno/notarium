@@ -2481,6 +2481,9 @@ async fn cancel_job_impl(
                     }
                 }
 
+                if matches!(cur_job.kind, ContentJobKind::Import { .. }) {
+                    archive_import::release_import_source_tx(tx, &scope, &input.job).await?;
+                }
                 cur_job.state = JobState::Cancelled;
                 cur_job.lease = new_lease;
 
@@ -3282,6 +3285,9 @@ async fn complete_job_impl(
                     }
                 }
 
+                if matches!(cur_job.kind, ContentJobKind::Import { .. }) {
+                    archive_import::release_import_source_tx(tx, &scope_cl, &jid).await?;
+                }
                 cur_job.state = new_state;
                 cur_job.lease = new_lease;
                 cur_job.completed_units = comp_u64;

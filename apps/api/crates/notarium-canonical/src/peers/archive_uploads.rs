@@ -34,8 +34,7 @@ const UPLOAD_CLEANUP_PAGE: usize = 16;
 const UPLOAD_CAN_RETIRE: &str = "a.state='retiring'
     OR (a.source_deadline_ms<=$1 AND NOT EXISTS (
         SELECT 1 FROM archive_import_sources r
-        JOIN content_jobs u ON u.space_id=r.space_id AND u.job_id=r.job_id
-        WHERE r.space_id=a.space_id AND r.artifact_id=a.artifact_id AND u.state IN ('queued','running')))
+        WHERE r.space_id=a.space_id AND r.artifact_id=a.artifact_id))
     OR EXISTS (
         SELECT 1 FROM spaces s LEFT JOIN content_jobs j ON j.space_id=s.space_id AND j.job_id=a.job_id
         WHERE s.space_id=a.space_id AND (
@@ -180,7 +179,7 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let now = job_clock_ms(tx).await?;
                     let scan = format!(
-                        "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE})
+                        "SELECT created_at_ms,space_id,artifact_id,({UPLOAD_CAN_RETIRE}) IS TRUE
                          FROM (SELECT * FROM archive_uploads WHERE object_namespace=$2
                                AND (created_at_ms,space_id,artifact_id)>($3,$4,$5)
                                ORDER BY created_at_ms,space_id,artifact_id LIMIT {UPLOAD_CLEANUP_PAGE}) a

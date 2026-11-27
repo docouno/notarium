@@ -1,5 +1,8 @@
 use super::*;
-use notarium_canonical::{ArchiveJobClass, peers::archive_import::ArchiveCommitAuthority};
+use notarium_canonical::{
+    ArchiveJobClass,
+    peers::archive_import::{ArchiveCommitAuthority, ArchiveObjectKind},
+};
 use notarium_core::ports::RevocationLease;
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::Notify;
@@ -172,6 +175,26 @@ async fn archive_commit_rechecks_the_original_lease_at_admission() {
         for heartbeat in [true, false] {
             let attempt = claim(Duration::from_secs(2)).await;
             assert_eq!(attempt.job.id, job.id);
+            if heartbeat {
+                let namespace = ContentDigest::from_bytes([43; 32]);
+                store
+                    .reserve_archive_upload(
+                        &ctx(),
+                        &attempt,
+                        ArtifactId::from_bytes([43; 16]),
+                        ArchiveObjectKind::Export,
+                        1,
+                        namespace,
+                    )
+                    .await
+                    .unwrap();
+                let live_export = store
+                    .take_abandoned_archive_uploads(&make_budget(), namespace, None)
+                    .await
+                    .unwrap();
+                assert!(live_export.uploads.is_empty());
+                assert!(live_export.next.is_none());
+            }
             let cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
             let entered = Arc::new(Notify::new());
             let (release, wait) = mpsc::channel();
