@@ -176,13 +176,47 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
     ));
     drop(pre_redact_snap);
 
-    // Retain a pre-purge snapshot and verify it stays CursorStale even AFTER
-    // the async projector catches up and re-admits the Space onto the same gate.
+    // Retain a pre-purge snapshot and live bitmap iterators, and verify none of
+    // them can yield stale items or resurrect even AFTER the async projector
+    // catches up and re-admits the Space onto the same gate.
     let pre_purge_snap = engine
         .acquire_snapshot(ctx.clone(), CausalBasis::Await(Default::default()))
         .await
         .unwrap();
     assert!(pre_purge_snap.lookup(&victim.value.note).unwrap().is_some());
+    let root_folder = canonical
+        .live_visibility_fence()
+        .try_read(ctx.scope())
+        .unwrap()
+        .root_folder_id()
+        .clone();
+    let mut pre_purge_subtree = pre_purge_snap.folder_subtree(&root_folder).await.unwrap();
+    // Pull 1 of the 2 visible notes so both retained iterators are proven
+    // non-empty and still have remaining items buffered before purge.
+    assert!(pre_purge_subtree.next().is_some());
+    let match_all_filter = notarium_core::query::FieldFilterAstV1 {
+        version: 1,
+        predicate: notarium_core::query::Predicate::Not(Box::new(
+            notarium_core::query::Predicate::Any(Vec::new()),
+        )),
+    };
+    let mut pre_purge_filtered = pre_purge_snap
+        .filter_notes(&match_all_filter)
+        .await
+        .unwrap()
+        .expect("non-empty predicate returns bitmap iterator");
+    assert!(pre_purge_filtered.next().is_some());
+    let empty_filter = notarium_core::query::FieldFilterAstV1 {
+        version: 1,
+        predicate: notarium_core::query::Predicate::All(Vec::new()),
+    };
+    assert!(
+        pre_purge_snap
+            .filter_notes(&empty_filter)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Now purge victim note: required_erasure_seq advances immediately, async projector
     // physically deletes derived rows and supersedes pre-purge mmap checkpoints.
@@ -212,6 +246,24 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
         .await
         .unwrap();
     assert!(cut_after_purge.projected_seq >= purged.receipt.seq());
+    assert!(
+        pre_purge_subtree.next().is_none(),
+        "retained pre-purge folder_subtree iterator must yield zero items after purge"
+    );
+    assert!(
+        pre_purge_filtered.next().is_none(),
+        "retained pre-purge filter_notes iterator must yield zero items after purge"
+    );
+    drop(pre_purge_subtree);
+    drop(pre_purge_filtered);
+    assert!(
+        matches!(
+            pre_purge_snap.filter_notes(&empty_filter).await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "stale pre-purge snapshot must fail filter_notes before empty-predicate short-circuit"
+    );
     assert!(
         matches!(
             pre_purge_snap.lookup(&victim.value.note),

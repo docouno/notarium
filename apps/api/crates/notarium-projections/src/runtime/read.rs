@@ -2460,13 +2460,51 @@ impl Snapshot {
         })
     }
 
+    fn live_bitmap_iter<'a>(
+        &'a self,
+        verified: Bitmap,
+        verified_head: SpaceSeq,
+        entry_folder: Option<FolderId>,
+    ) -> DenseNodeIter<'a> {
+        DenseNodeIter::from_iter(
+            self.cut.generation,
+            bitmap_ids(verified).filter(move |&id| {
+                self.live_bitmap_item_after_commit(id, verified_head, entry_folder.as_ref())
+            }),
+        )
+    }
+
+    fn live_bitmap_item_after_commit(
+        &self,
+        id: u32,
+        verified_head: SpaceSeq,
+        entry_folder: Option<&FolderId>,
+    ) -> bool {
+        if self.expires <= Instant::now() {
+            return false;
+        }
+        self.live.try_read().is_ok_and(|permit| {
+            if self.cut.projected_seq < permit.required_erasure_seq() {
+                return false;
+            }
+            if let Some(folder) = entry_folder {
+                if self.check_entry(&permit, folder).is_err() {
+                    return false;
+                }
+            } else if permit.space().lifecycle != SpaceLifecycle::Active {
+                return false;
+            }
+            permit.head() == verified_head || self.visible_under(&permit, id)
+        })
+    }
+
     /// Filter a dense bitmap against the current live fence in bounded batches,
     /// waiting for brief writer holds instead of dropping hits under `try_read()`.
     async fn filter_bitmap_live(
         &self,
         rows: Bitmap,
         entry_folder: Option<&FolderId>,
-    ) -> Result<Bitmap, PortError> {
+    ) -> Result<(Bitmap, SpaceSeq), PortError> {
         const LIVE_BITMAP_BATCH: usize = 64;
         'verify: loop {
             self.remaining()?;
@@ -2480,7 +2518,7 @@ impl Snapshot {
             if head == self.cut.canonical_seq {
                 let mut verified = rows;
                 verified.and_inplace(&self.visible);
-                return Ok(verified);
+                return Ok((verified, head));
             }
             let mut verified = Bitmap::new();
             let mut next = Some(0u32);
@@ -2514,7 +2552,7 @@ impl Snapshot {
                     }
                 }
             }
-            return Ok(verified);
+            return Ok((verified, head));
         }
     }
 }
@@ -2677,7 +2715,11 @@ impl StructuralSnapshot for Snapshot {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         Box::pin(async move {
             self.within_request(async {
-                let _permit = self.read_live().await?;
+                let permit = self.read_live().await?;
+                if permit.space().lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                drop(permit);
                 filter.validate_declared(&self.published.fields)?;
                 if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
                     return Ok(None);
@@ -2689,11 +2731,8 @@ impl StructuralSnapshot for Snapshot {
                     |page| self.verify_filter_page(page, &filter.predicate),
                 )
                 .await?;
-                let verified = self.filter_bitmap_live(matches, None).await?;
-                Ok(Some(DenseNodeIter::from_iter(
-                    self.cut.generation,
-                    bitmap_ids(verified),
-                )))
+                let (verified, verified_head) = self.filter_bitmap_live(matches, None).await?;
+                Ok(Some(self.live_bitmap_iter(verified, verified_head, None)))
             })
             .await
         })
@@ -2714,11 +2753,8 @@ impl StructuralSnapshot for Snapshot {
                     .map_err(|_| DomainError::ResourceNotFound)?;
                 rows.and_inplace(&self.visible);
                 drop(permit);
-                let verified = self.filter_bitmap_live(rows, Some(folder)).await?;
-                Ok(DenseNodeIter::from_iter(
-                    self.cut.generation,
-                    bitmap_ids(verified),
-                ))
+                let (verified, verified_head) = self.filter_bitmap_live(rows, Some(folder)).await?;
+                Ok(self.live_bitmap_iter(verified, verified_head, Some(folder.clone())))
             })
             .await
         })

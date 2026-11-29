@@ -350,11 +350,10 @@ impl AgentRunSupervisor {
             leaf = model_entry.seq;
             run.stream.committed(&model_entry, Some(step), None)?;
             if settled.calls.is_empty() {
-                if let Ok(ctx) = run.context(MAINTENANCE_BUDGET)
-                    && let Ok(current) = self.thread_at(ctx, &run.thread, leaf).await
-                {
-                    run.stream.observe_revision(&current.thread.revision);
-                }
+                let current = self
+                    .thread_at(run.context(MAINTENANCE_BUDGET)?, &run.thread, leaf)
+                    .await?;
+                run.stream.observe_revision(&current.thread.revision);
                 return crate::completion::terminal_outcome(settled.finish);
             }
             for call in settled.calls {

@@ -507,6 +507,8 @@ impl RunStream {
             text_pos: 0,
             tool_call_pos: 0,
             delivered_terminal: false,
+            #[cfg(test)]
+            before_state_lock: None,
         }
     }
 }
@@ -522,9 +524,16 @@ pub struct StepSubscription {
     text_pos: usize,
     tool_call_pos: usize,
     delivered_terminal: bool,
+    #[cfg(test)]
+    before_state_lock: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl StepSubscription {
+    #[cfg(test)]
+    pub(crate) fn set_before_state_lock_hook(&mut self, tx: std::sync::mpsc::SyncSender<()>) {
+        self.before_state_lock = Some(tx);
+    }
+
     pub(crate) fn is_tainted(&self) -> bool {
         self.taint.is_tainted() || lock(&self.state).entry_tainted
     }
@@ -536,6 +545,10 @@ impl StepSubscription {
         loop {
             let mut paused = false;
             {
+                #[cfg(test)]
+                if let Some(tx) = self.before_state_lock.take() {
+                    let _ = tx.send(());
+                }
                 let mut state = lock(&self.state);
                 let redaction = *self.redaction_rx.borrow_and_update();
                 if redaction.pending > 0 {

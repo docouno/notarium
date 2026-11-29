@@ -601,6 +601,15 @@ pub fn spawn_pg_revocation_listener(
     // initial revocation catch-up drain succeeds.
     registry.mark_authority_lost();
     tokio::spawn(async move {
+        struct AuthorityLossGuard(CancellationRegistry);
+        impl Drop for AuthorityLossGuard {
+            fn drop(&mut self) {
+                self.0.mark_authority_lost();
+            }
+        }
+        // Fail closed unconditionally on any task exit (shutdown, close, abort,
+        // or panic) so admissions can never stay open without a live listener.
+        let _exit_guard = AuthorityLossGuard(registry.clone());
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -1150,5 +1159,25 @@ mod tests {
             .await
             .unwrap();
         assert!(recovered.check().is_ok());
+    }
+
+    #[tokio::test]
+    async fn pg_listener_fails_closed_on_startup_and_on_shutdown_exit() {
+        let registry = CancellationRegistry::new();
+        let shutdown = Cancellation::default();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .unwrap();
+        let handle = spawn_pg_revocation_listener(pool, registry.clone(), shutdown.clone());
+        // Synchronous startup fail-closed guarantee before the task even polls.
+        assert!(registry.is_authority_lost());
+        // Simulate a healthy post-catch-up state and verify cancelling shutdown
+        // marks authority lost on task exit rather than leaving admissions open.
+        registry.mark_authority_healthy();
+        assert!(!registry.is_authority_lost());
+        shutdown.cancel();
+        handle.await.unwrap();
+        assert!(registry.is_authority_lost());
     }
 }

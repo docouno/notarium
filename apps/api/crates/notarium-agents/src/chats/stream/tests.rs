@@ -482,14 +482,16 @@ async fn redaction_observed_under_state_lock_blocks_stale_ephemeral_deltas() {
         .text_delta(0, "sensitive pre-redaction draft")
         .unwrap();
 
-    // Hold `buffer.state` on a helper thread so `sub.next()` enters its call
-    // and blocks waiting for the state mutex. Then fire redaction WITHOUT
-    // touching the producer (`buffer`) and release the mutex. Because
-    // `sub.next()` reads the redaction watch strictly after acquiring
-    // `self.state`, it must observe the updated redaction generation and return
-    // a redacted Snapshot rather than leaking the stale ephemeral TextDelta.
+    // Hold `buffer.state` on a helper thread so `sub.next()` enters its call,
+    // signals the deterministic `before_state_lock` hook, and blocks waiting
+    // for the state mutex. Then fire redaction WITHOUT touching the producer
+    // (`buffer`) and release the mutex. Because `sub.next()` reads the
+    // redaction watch strictly after acquiring `self.state`, it must observe
+    // the updated redaction generation and return a redacted Snapshot rather
+    // than leaking the stale ephemeral TextDelta.
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let state_handle = Arc::clone(&buffer.state);
     let holder = std::thread::spawn(move || {
         let _guard = lock(&state_handle);
@@ -498,8 +500,9 @@ async fn redaction_observed_under_state_lock_blocks_stale_ephemeral_deltas() {
     });
     locked_rx.recv().unwrap();
 
+    sub.set_before_state_lock_hook(entered_tx);
     let next_task = tokio::spawn(async move { sub.next().await });
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    entered_rx.recv().unwrap();
     assert!(!next_task.is_finished());
 
     trigger_redaction(&redaction, true);
