@@ -33,7 +33,7 @@ and `synchronous_commit=on` + local UDS MinIO `S3ChunkedV1`):
 | SQLite, 50 writers, 200 readers (4 s measured, 5,973 reads) | 606.5 mut/s (0 errors, 0 busy) |
 | SQLite chat window, 512-turn linear / branched DAG (200 reads) | p95 0.249 ms / 0.252 ms (0 writes) |
 | PostgreSQL chat window, 512-turn linear / branched DAG (200 reads) | p95 0.657 ms / 0.779 ms (0 writes) |
-| SQLite rollback, 10 fresh commands (17 closed rooms each) | p50 10.94 ms / p95 16.92 ms |
+| SQLite rollback, 100 fresh commands (17 closed rooms each) | p50 10.94 ms / p95 16.92 ms |
 | PostgreSQL rollback, 10 fresh commands (17 closed rooms each) | p50 12.52 ms / p95 18.84 ms |
 | SQLite / PostgreSQL board first-slot moves (200 moves, max 12 B rank) | p95 8.93 ms / 16.29 ms |
 | SQLite / PostgreSQL `MoveFolder` over 1,000 descendants (50 moves, 0 descendant writes) | p95 7.60 ms / 4.47 ms |
