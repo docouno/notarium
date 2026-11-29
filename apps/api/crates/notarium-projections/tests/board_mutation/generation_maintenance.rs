@@ -227,8 +227,20 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         assert!(!contains_abandoned(&db));
     }
     assert_eq!(old.cut().generation, initial);
-    assert!(old.lookup(&created.note).unwrap().is_some());
-    assert!(old.lookup(&victim.note).unwrap().is_none());
+    // `old` was acquired before the offline purge; even after the new
+    // generation catches up and re-admits the Space, the pre-purge snapshot
+    // stays fail-closed (CursorStale) while still pinning its obsolete files
+    // until dropped.
+    assert!(matches!(
+        old.lookup(&created.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    assert!(matches!(
+        old.lookup(&victim.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
     assert!(old_db.exists(), "the held snapshot pins its old files");
     drop(old);
     tokio::time::timeout(Duration::from_secs(4), async {
