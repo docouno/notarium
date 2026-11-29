@@ -641,10 +641,10 @@ pub(super) async fn filter_branch_referenced_notes_tx(
         };
 
         for chunk in note_ids.chunks(200) {
-            let rows: Vec<(String, String, String, Option<String>)> = match tx {
+            let rows: Vec<(String, String, String)> = match tx {
                 BackendConn::Sqlite(conn) => {
                     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class, nh.ability_id
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
                          FROM note_heads nh
                          WHERE nh.space_id = ",
                     );
@@ -672,7 +672,6 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                                 r.get("note_id"),
                                 r.get("parent_folder_id"),
                                 r.get("doc_class"),
-                                r.get("ability_id"),
                             )
                         })
                         .collect()
@@ -680,7 +679,7 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                 BackendConn::Postgres(conn) => {
                     let ids: Vec<&str> = chunk.iter().map(|n| n.as_str()).collect();
                     sqlx::query(
-                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class, nh.ability_id
+                        "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
                          FROM note_heads nh
                          WHERE nh.space_id = $1
                            AND nh.lifecycle_state = 'active'
@@ -701,23 +700,17 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             r.get("note_id"),
                             r.get("parent_folder_id"),
                             r.get("doc_class"),
-                            r.get("ability_id"),
                         )
                     })
                     .collect()
                 }
             };
-            for (nid_raw, parent_raw, class_raw, ability_raw) in rows {
+            for (nid_raw, parent_raw, class_raw) in rows {
                 let note_id = notarium_core::ids::NoteId::parse(&nid_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_nid", "invalid note_id"))?;
                 let parent_id = notarium_core::ids::FolderId::parse(&parent_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
                 let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
-                let ability_id = ability_raw
-                    .as_deref()
-                    .map(notarium_core::ids::AbilityId::parse)
-                    .transpose()
-                    .map_err(|_| internal_not_committed("corrupt_ref_aid", "invalid ability_id"))?;
                 if let Some((facts, _)) = crate::domain::common::optional_read(
                     folder_cache
                         .build_resource_facts_tx(
@@ -725,7 +718,7 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             &target_space,
                             &parent_id,
                             doc_class,
-                            ability_id,
+                            Some(note_id.clone()),
                             true,
                         )
                         .await,
@@ -778,7 +771,7 @@ fn filter_branch_referenced_notes_rusqlite(
             SpaceId,
             notarium_core::ids::FolderId,
             notarium_core::classes::DocClass,
-            Option<notarium_core::ids::AbilityId>,
+            bool,
         ),
         bool,
     > = std::collections::HashMap::new();
@@ -806,7 +799,7 @@ fn filter_branch_referenced_notes_rusqlite(
 
         for chunk in note_ids.chunks(200) {
             let mut sql = String::from(
-                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class, nh.ability_id
+                "SELECT nh.note_id, nh.parent_folder_id, nh.doc_class
                  FROM note_heads nh
                  WHERE nh.space_id = ?1 AND nh.lifecycle_state = 'active' AND nh.note_id IN (",
             );
@@ -839,14 +832,13 @@ fn filter_branch_referenced_notes_rusqlite(
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(|err| {
                     internal_not_committed("rusqlite_batch_chat_refs_query", err.to_string())
                 })?;
             for row in rows {
-                let (nid_raw, parent_raw, class_raw, ability_raw) = row.map_err(|err| {
+                let (nid_raw, parent_raw, class_raw) = row.map_err(|err| {
                     internal_not_committed("rusqlite_batch_chat_refs_row", err.to_string())
                 })?;
                 let note_id = notarium_core::ids::NoteId::parse(&nid_raw)
@@ -854,16 +846,15 @@ fn filter_branch_referenced_notes_rusqlite(
                 let parent_id = notarium_core::ids::FolderId::parse(&parent_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
                 let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
-                let ability_id = ability_raw
-                    .as_deref()
-                    .map(notarium_core::ids::AbilityId::parse)
-                    .transpose()
-                    .map_err(|_| internal_not_committed("corrupt_ref_aid", "invalid ability_id"))?;
+                let in_keeper_abilities = auth.readonly_abilities().contains(&NoteRef {
+                    space_id: target_space.id.clone(),
+                    note_id: note_id.clone(),
+                });
                 let pkey = (
                     target_space.id.clone(),
                     parent_id.clone(),
                     doc_class,
-                    ability_id.clone(),
+                    in_keeper_abilities,
                 );
                 let ok = if let Some(&cached) = placement_cache.get(&pkey) {
                     cached
@@ -874,7 +865,7 @@ fn filter_branch_referenced_notes_rusqlite(
                             &target_space,
                             &parent_id,
                             doc_class,
-                            ability_id,
+                            Some(note_id.clone()),
                             true,
                         ),
                     )? {
@@ -904,6 +895,9 @@ fn filter_branch_referenced_notes_rusqlite(
 fn authorize_chat_write_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), PortError> {
     if space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if space.kind == SpaceKind::Instance {
+        return Err(DomainError::AccessDenied.into());
     }
     auth.authorize_write_space_pin(space)?;
     if auth.spaces()[&space.id].project_root.is_some()
@@ -2134,6 +2128,7 @@ async fn read_chat_pg_single_query(
     let space_kind = match s_kind_raw {
         "personal" => SpaceKind::Personal,
         "shared" => SpaceKind::Shared,
+        "instance" => SpaceKind::Instance,
         other => {
             return Err(internal_not_committed(
                 "corrupt_space_kind",
@@ -3569,7 +3564,7 @@ async fn append_chat_tx(
                     &live_space.space,
                     &nhead.parent_folder_id,
                     nhead.doc_class,
-                    nhead.ability_id,
+                    Some(nhead.note_id.clone()),
                     false,
                 )
                 .await?;
@@ -3600,13 +3595,15 @@ async fn append_chat_tx(
                     &target_space.space,
                     &nhead.parent_folder_id,
                     nhead.doc_class,
-                    nhead.ability_id,
+                    Some(nhead.note_id.clone()),
                     false,
                 )
                 .await?;
             auth.authorize_read(&facts)?;
-            auth.taint().mark_external_read();
-            effective_tainted = true;
+            if target_space.space.kind != SpaceKind::Instance {
+                auth.taint().mark_external_read();
+                effective_tainted = true;
+            }
         }
     }
     if auth.taint().is_tainted() {

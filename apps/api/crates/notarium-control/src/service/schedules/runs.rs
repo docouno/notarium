@@ -200,8 +200,8 @@ impl ControlService {
         let keeper = scope.keeper(
             &auth,
             probe_run,
-            package_ids(&info.definition.approved_role, &info.approved_skills),
-            system_package_ids(&info.definition.approved_role, &info.approved_skills),
+            note_refs(&info.definition.approved_role, &info.approved_skills),
+            system_names(&info.definition.approved_role, &info.approved_skills),
         )?;
         let current = AccountContext::new(keeper, budget.context(ctx.budget.request.clone()));
         budget
@@ -420,8 +420,8 @@ impl ControlService {
                         Some(Ok((abilities, history))) => {
                             let keeper = scope.keeper(
                                 &auth, run.clone(),
-                                package_ids(&info.definition.approved_role, &info.approved_skills),
-                                system_package_ids(&info.definition.approved_role, &info.approved_skills),
+                                note_refs(&info.definition.approved_role, &info.approved_skills),
+                                system_names(&info.definition.approved_role, &info.approved_skills),
                             )?.with_verified_keeper_log(log_id.clone())?;
                             let current = AccountContext::new(keeper.clone(), budget.context(ctx.budget.request.clone()));
                             if self.verify_schedule_approval_db(tx.inner_mut(), &current, scope, abilities).await? {

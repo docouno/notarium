@@ -101,6 +101,9 @@ impl ControlService {
         let mut kinds = BTreeMap::new();
         for space in required.keys() {
             let catalog = self.catalog_space(ctx, space).await?;
+            if catalog.space.kind == SpaceKind::Instance {
+                return Err(access_denied());
+            }
             kinds.insert(space.clone(), catalog.space.kind);
         }
         Ok(kinds)
@@ -144,6 +147,9 @@ impl ControlService {
                 .get(space)
                 .copied()
                 .ok_or(DomainError::ResourceNotFound)?;
+            if kind == SpaceKind::Instance {
+                return Err(access_denied());
+            }
             if kind == SpaceKind::Personal
                 && owner.personal_space_id.as_deref() != Some(space.as_str())
             {

@@ -202,27 +202,27 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         .await
         .unwrap();
 
-    let roles = plane
-        .discover_abilities(
+    let first_role = fixture
+        .registry
+        .catalog()
+        .ability_summary(
             human.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(50, None).unwrap(),
-                project: None,
-                kind: Some(notarium_core::classes::AbilityKind::Role),
-                name: None,
-                authoring: false,
+            AbilityIdentity::System {
+                name: "research".into(),
             },
         )
         .await
-        .unwrap()
-        .items;
-    let first_role = roles
-        .iter()
-        .find(|entry| entry.descriptor.name == "research")
         .unwrap();
-    let next_role = roles
-        .iter()
-        .find(|entry| entry.descriptor.name == "grooming")
+    let next_role = fixture
+        .registry
+        .catalog()
+        .ability_summary(
+            human.clone(),
+            AbilityIdentity::System {
+                name: "grooming".into(),
+            },
+        )
+        .await
         .unwrap();
     let full_update = AccountMutation {
         identity: identity(&fixture, human, 112).await,
@@ -230,7 +230,7 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
             episode: ep.id.clone(),
             expected: ep.revision,
             name: ep.name,
-            active_role: Some(first_role.descriptor.reference.clone()),
+            active_role: Some(first_role.reference.clone()),
             project_hint: None,
             lifecycle: EpisodeLifecycle::Active,
         }),
@@ -254,7 +254,7 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         input: EpisodeMutation::BindRole(BindEpisodeRole {
             episode: ep.id,
             expected: ep.revision,
-            active_role: next_role.descriptor.reference.clone(),
+            active_role: next_role.reference.clone(),
             project_hint: None,
         }),
     };
@@ -268,10 +268,7 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         inner.expected = saved.value.revision;
     }
     let rebound = plane.update_episode(human.clone(), binding).await.unwrap();
-    assert_eq!(
-        rebound.value.active_role,
-        Some(next_role.descriptor.reference.clone())
-    );
+    assert_eq!(rebound.value.active_role, Some(next_role.reference));
     fixture.close().await;
 }
 

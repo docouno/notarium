@@ -86,20 +86,6 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
             &DomainError::validation(ValidationReason::InvalidState)
         );
         invalid!(
-            publish_ability_package,
-            PublishAbilityPackage {
-                attached_skills: vec![],
-                ability: AbilityId::from_bytes([92; 16]),
-                kind: AbilityKind::Skill,
-                entrypoint: note.clone(),
-                files: vec![],
-                expected_package_revision: None,
-                expected_entrypoint_revision: None,
-                requires_explicit_binding: false,
-            },
-            pre
-        );
-        invalid!(
             create_chat,
             CreateChat {
                 thread: thread.clone(),

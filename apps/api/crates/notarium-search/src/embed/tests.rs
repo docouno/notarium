@@ -876,7 +876,7 @@ async fn remote_parts_distinguish_permanent_denial_from_transient_provider_error
                     class,
                     ancestor_folders: vec![],
                     folder_write_locked: false,
-                    ability_package: None,
+                    note: None,
                 },
                 Lifecycle::Active,
                 text.clone(),

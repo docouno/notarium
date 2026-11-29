@@ -167,7 +167,6 @@ async fn detached_postgres_purge_retries_missing_and_reset_generations() {
                 trashed_ancestor: false,
                 fields: &Default::default(),
                 tags: &[],
-                ability: None,
             })
             .unwrap();
         let identity = IndexIdentity {

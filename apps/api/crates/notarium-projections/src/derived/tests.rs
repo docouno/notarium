@@ -122,7 +122,6 @@ fn note(scope: &HistoryScope, title: &str, version: u8) -> ProjectedNote {
         rev_id: rev(version),
         parent_folder_id: root_folder(),
         dense_folder_id: 0,
-        ability_id: None,
         slug: "note".to_owned(),
         slug_fold: "note".to_owned(),
         title: title.to_owned(),

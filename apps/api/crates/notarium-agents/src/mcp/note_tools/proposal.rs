@@ -770,7 +770,7 @@ pub(super) async fn authorize_folder(
         project: None,
         ancestor_folders: live.ancestor_folders,
         folder_write_locked: live.write_locked,
-        ability_package: None,
+        note: None,
     };
     scope.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())
@@ -1004,7 +1004,7 @@ pub(in crate::mcp) async fn preflight_proposal(
             let path = if let Some(base) = &base {
                 let root = folder_base(owner, &owner_scope, base).await?;
                 corpus::strip_folder_prefix(&raw_path, &root.path)
-                    .ok_or(DomainError::SpaceReadOnly)?
+                    .ok_or(DomainError::ResourceNotFound)?
             } else {
                 raw_path
             };
@@ -1113,7 +1113,8 @@ pub(in crate::mcp) async fn plan_proposal(
             let path = clean_path(&input.to_folder)?;
             let path = if let Some(base) = &base {
                 let root = folder_base(owner, &scope, base).await?;
-                corpus::strip_folder_prefix(&path, &root.path).ok_or(DomainError::SpaceReadOnly)?
+                corpus::strip_folder_prefix(&path, &root.path)
+                    .ok_or(DomainError::ResourceNotFound)?
             } else {
                 path
             };

@@ -338,7 +338,11 @@ impl ProviderService {
             }
         }
         let mut spaces: BTreeMap<SpaceId, Space> = BTreeMap::new();
+        let mut instance_space: Option<SpaceId> = None;
         if let Some(primary) = primary {
+            if primary.space.kind == notarium_core::auth::SpaceKind::Instance {
+                return Err(DomainError::AccessDenied.into());
+            }
             spaces.insert(primary.space.id.clone(), primary.space.clone());
         }
         if current.len() > MAX_PROVIDER_ORIGINS || parts.len() > MAX_PROVIDER_ORIGINS {
@@ -346,34 +350,33 @@ impl ProviderService {
         }
         let mut metadata = BTreeMap::new();
         for item in current {
-            if let ProviderCurrentContent::Ability {
-                reference,
-                provenance,
-                promoted_from,
-                ..
-            } = item
-            {
-                let identity = AbilityIdentity {
-                    id: reference.ability.clone(),
-                    placement: provenance.current.placement.clone(),
-                };
-                if !self
-                    .control
-                    .promotion_is_committed(tx, promoted_from.as_ref(), &identity)
-                    .await?
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-            }
             let origin = json(&item.origin())?;
             if metadata.insert(origin, item).is_some() {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            if let Some(space) = item.space()
-                && let Some(old) = spaces.insert(space.id.clone(), space.clone())
-                && old != *space
-            {
-                return Err(invalid(ValidationReason::SourceMismatch));
+            if let Some(space) = item.space() {
+                if space.kind == notarium_core::auth::SpaceKind::Instance {
+                    if primary.is_none()
+                        || !auth.is_instance_space(&space.id)
+                        || matches!(item, ProviderCurrentContent::Chat { .. })
+                        || matches!(
+                            item,
+                            ProviderCurrentContent::Note(meta) if meta.class() != DocClass::Skill
+                        )
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if let Some(prev) = &instance_space
+                        && prev != &space.id
+                    {
+                        return Err(invalid(ValidationReason::SourceMismatch));
+                    }
+                    instance_space = Some(space.id.clone());
+                } else if let Some(old) = spaces.insert(space.id.clone(), space.clone())
+                    && old != *space
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
             }
         }
         if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
@@ -523,10 +526,10 @@ impl ProviderService {
             |source: &ProviderCurrentContent,
              part_opt: Option<&ProviderMessage>|
              -> Result<Vec<(&PolicyAdmission, Option<&FolderRef>)>, PortError> {
-                let space = source
-                    .space()
-                    .or_else(|| primary.map(|value| &value.space))
-                    .ok_or_else(selection::unavailable)?;
+                let space = match source.space() {
+                    Some(space) if space.kind != notarium_core::auth::SpaceKind::Instance => space,
+                    _ => &primary.ok_or_else(selection::unavailable)?.space,
+                };
                 if primary.is_some_and(|p| p.space.id == space.id) {
                     return Ok(vec![(
                         space_policies
@@ -576,7 +579,7 @@ impl ProviderService {
             let candidates = candidate_policies_for(metadata, Some(part))?;
             let mut last_error: Option<PortError> = None;
             let mut admitted_ok = false;
-            for (admitted, matched_project) in candidates {
+            for (admitted, _matched_project) in candidates {
                 if admitted
                     .project_only
                     .as_ref()
@@ -587,42 +590,6 @@ impl ProviderService {
                 {
                     last_error = Some(DomainError::AccessDenied.into());
                     continue;
-                }
-                if let ProviderCurrentContent::Ability {
-                    reference,
-                    provenance,
-                    requires_explicit_binding,
-                    ..
-                } = metadata
-                {
-                    let identity = AbilityIdentity {
-                        id: reference.ability.clone(),
-                        placement: provenance.current.placement.clone(),
-                    };
-                    let ability_project = match &identity.placement {
-                        AbilityPlacement::OwnedProject(folder) => Some(folder),
-                        AbilityPlacement::OwnedSpace(_) => admitted
-                            .project_only
-                            .as_ref()
-                            .or(indexing_project)
-                            .or(matched_project),
-                        AbilityPlacement::OwnedPersonal(_) | AbilityPlacement::System => {
-                            admitted.project_only.as_ref().or(matched_project)
-                        }
-                    };
-                    if !self
-                        .control
-                        .ability_admitted_for_provider(
-                            tx,
-                            &identity,
-                            ability_project,
-                            *requires_explicit_binding,
-                        )
-                        .await?
-                    {
-                        last_error = Some(DomainError::ResourceNotFound.into());
-                        continue;
-                    }
                 }
                 match ClassEgressFence::revalidate(part, &auth, &admitted.policy, metadata) {
                     Ok(()) => {
@@ -659,7 +626,7 @@ impl ProviderService {
                 let candidates = candidate_policies_for(dependency, None)?;
                 let mut last_error: Option<PortError> = None;
                 let mut admitted_ok = false;
-                for (admitted, matched_project) in candidates {
+                for (admitted, _matched_project) in candidates {
                     if admitted
                         .project_only
                         .as_ref()
@@ -667,42 +634,6 @@ impl ProviderService {
                     {
                         last_error = Some(DomainError::AccessDenied.into());
                         continue;
-                    }
-                    if let ProviderCurrentContent::Ability {
-                        reference,
-                        provenance,
-                        requires_explicit_binding,
-                        ..
-                    } = dependency
-                    {
-                        let identity = AbilityIdentity {
-                            id: reference.ability.clone(),
-                            placement: provenance.current.placement.clone(),
-                        };
-                        let ability_project = match &identity.placement {
-                            AbilityPlacement::OwnedProject(folder) => Some(folder),
-                            AbilityPlacement::OwnedSpace(_) => admitted
-                                .project_only
-                                .as_ref()
-                                .or(indexing_project)
-                                .or(matched_project),
-                            AbilityPlacement::OwnedPersonal(_) | AbilityPlacement::System => {
-                                admitted.project_only.as_ref().or(matched_project)
-                            }
-                        };
-                        if !self
-                            .control
-                            .ability_admitted_for_provider(
-                                tx,
-                                &identity,
-                                ability_project,
-                                *requires_explicit_binding,
-                            )
-                            .await?
-                        {
-                            last_error = Some(DomainError::ResourceNotFound.into());
-                            continue;
-                        }
                     }
                     match ClassEgressFence::revalidate_origin(&auth, &admitted.policy, dependency) {
                         Ok(()) => {
@@ -737,27 +668,21 @@ impl ProviderService {
                     let Ok(key) = json(&part.origin()) else {
                         return false;
                     };
-                    match metadata.get(&key).copied() {
-                        Some(ProviderCurrentContent::Ability {
-                            reference,
-                            provenance,
-                            ..
-                        }) => {
-                            reference.ability == approved.id
-                                && reference.package_revision == approved.revision
-                                && provenance.current.placement == approved.placement
-                                && matches!(
-                                    reference.resource,
-                                    notarium_core::model::AbilityResourceName::Entrypoint
-                                )
+                    match (&approved.identity, metadata.get(&key).copied()) {
+                        (
+                            AbilityIdentity::Note { note },
+                            Some(ProviderCurrentContent::Note(meta)),
+                        ) => {
+                            meta.reference() == note
+                                && meta.revision() == &approved.revision
+                                && meta.class() == DocClass::Skill
                         }
-                        Some(ProviderCurrentContent::SystemAbility {
-                            ability, revision, ..
-                        }) => {
-                            approved.placement == AbilityPlacement::System
-                                && ability == &approved.id
-                                && revision == &approved.revision
-                        }
+                        (
+                            AbilityIdentity::System { name },
+                            Some(ProviderCurrentContent::SystemAbility {
+                                ability, revision, ..
+                            }),
+                        ) => ability == name && revision == &approved.revision,
                         _ => false,
                     }
                 }) {
@@ -765,7 +690,8 @@ impl ProviderService {
                 }
             }
         }
-        let mut selectors = auth.selectors_for_revocation(spaces.keys())?;
+        let mut selectors =
+            auth.selectors_for_revocation(spaces.keys().chain(instance_space.as_ref()))?;
         if let Some(EmbeddingSelection::SearchDefault {
             project: selected_project,
         }) = selection

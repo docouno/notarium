@@ -661,8 +661,10 @@ async fn cleanup_operational_tables(pg: bool) {
                     cron_expr: "0 * * * * *".into(),
                     timezone: "UTC".into(),
                     approved_role: serde_json::to_string(&AbilityRef {
-                        id: AbilityId::from_bytes([74; 16]),
-                        placement: AbilityPlacement::System,
+                        identity: AbilityIdentity::System {
+                            name: "deleted-role".into(),
+                        },
+                        scope: AbilityScope::System,
                         revision: RevisionId::from_bytes([1; 16]),
                     })
                     .unwrap(),

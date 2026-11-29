@@ -733,20 +733,6 @@ pub(super) async fn command_with_folders(
                     thread_changed = true;
                     sink.push(vec![thread_mutation(head, cutoff)]).await?;
                 }
-                ProjectionDelta::Ability(ability) => {
-                    if let Some(note) = ability.note {
-                        has_notes = true;
-                        if !notes_spilled {
-                            if buffered_notes.len() < BUFFERED_NOTE_LIMIT {
-                                buffered_notes.push(note);
-                            } else {
-                                buffered_notes.clear();
-                                buffered_note_aliases.clear();
-                                notes_spilled = true;
-                            }
-                        }
-                    }
-                }
                 ProjectionDelta::Rank {
                     rank,
                     changes_placement,
@@ -960,10 +946,6 @@ pub(super) async fn command_with_folders(
                         for item in page.rows {
                             let note = match item {
                                 ProjectionDelta::Note(note) => note,
-                                ProjectionDelta::Ability(ability) => match ability.note {
-                                    Some(note) => note,
-                                    None => continue,
-                                },
                                 ProjectionDelta::Alias(alias @ ProjectionAlias::Note(_)) => {
                                     if let DerivedMutation::UpsertNoteAlias(row) =
                                         alias_mutation(scope, alias)

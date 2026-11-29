@@ -253,6 +253,13 @@ pub struct SelectProvider {
     pub model: Option<ModelProfileId>,
     pub project: Option<FolderRef>,
 }
+#[derive(Clone, Debug)]
+pub struct NarrowProviderAuth {
+    pub resource: ProviderResourceId,
+    pub model: ModelProfileId,
+    pub primary_space: SpaceId,
+    pub primary_project: Option<FolderRef>,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ProviderPreferenceScope {
     Personal,

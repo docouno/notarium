@@ -33,7 +33,6 @@ struct ReadFixture {
     notes: Vec<NoteSnapshot>,
     threads: Vec<ChatThread>,
     jobs: Vec<ContentJob>,
-    resources: BTreeMap<(AbilityId, RevisionId, AbilityResourceName), ClassifiedAbilityResource>,
 }
 impl ReadFixture {
     fn seed(&self, ctx: SpaceContext, request: ChangeRead) -> PortFuture<'_, ChangeReadResult> {
@@ -102,52 +101,6 @@ impl ReadFixture {
             }))
         })
     }
-    fn publish(
-        &mut self,
-        package: PublishAbilityPackage,
-        revision: RevisionId,
-    ) -> AbilityPackageRevision {
-        auth().authorize_ability_mutation().unwrap();
-        let mut manifest = BTreeMap::new();
-        for file in package.files {
-            let name = if file.path == "SKILL.md" {
-                AbilityResourceName::Entrypoint
-            } else {
-                AbilityResourceName::Auxiliary(file.path.clone())
-            };
-            manifest.insert(file.path, file.digest);
-            let mut facts = resource_facts(DocClass::Skill);
-            facts.ability_package = Some(package.ability.clone());
-            let location = AbilityResourceLocation {
-                placement: AbilityPlacement::OwnedPersonal(auth().principal().clone()),
-                facts,
-            };
-            let resource = ClassifiedAbilityResource::from_canonical(
-                AbilityResourceRef {
-                    space: scope(1).space_id,
-                    ability: package.ability.clone(),
-                    package_revision: revision.clone(),
-                    resource: name.clone(),
-                },
-                AbilityResourceProvenance {
-                    current: location.clone(),
-                    published: location,
-                    promoted_from: None,
-                },
-                Lifecycle::Active,
-                file.content,
-                file.digest,
-            )
-            .unwrap();
-            self.resources
-                .insert((package.ability.clone(), revision.clone(), name), resource);
-        }
-        AbilityPackageRevision {
-            ability: package.ability,
-            revision,
-            manifest,
-        }
-    }
 }
 fn resource_facts(class: DocClass) -> ResourceFacts {
     ResourceFacts {
@@ -160,7 +113,7 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
         project: None,
         ancestor_folders: vec![],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     }
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
@@ -294,21 +247,6 @@ impl NoteReadPort for ReadFixture {
             })
         })
     }
-    fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, ClassifiedAbilityResource> {
-        Box::pin(async move {
-            ctx.check_current(&scope(1))?;
-            let resource = self
-                .resources
-                .get(&(request.ability, request.package_revision, request.resource))
-                .ok_or(DomainError::ResourceNotFound)?;
-            resource.explicit_read(ctx.auth())?;
-            Ok(resource.clone())
-        })
-    }
     fn recent_activity(
         &self,
         ctx: SpaceContext,
@@ -435,7 +373,6 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     artifacts: vec![],
                 })
                 .collect(),
-            ..ReadFixture::default()
         };
         let reader: &dyn NoteReadPort = &fixture;
         let mut request = ChangeRead::Seed {
@@ -576,96 +513,6 @@ fn trash_is_readable_and_listable_without_secondary_content_capabilities() {
     );
 }
 
-#[test]
-fn package_reads_select_exact_entrypoint_and_auxiliary_revisions() {
-    let ability = AbilityId::from_bytes([1; 16]);
-    let mut fixture = ReadFixture::default();
-    for n in [1, 2] {
-        let package = PublishAbilityPackage {
-            attached_skills: vec![],
-            ability: ability.clone(),
-            kind: AbilityKind::Skill,
-            entrypoint: NoteId::from_bytes([1; 16]),
-            expected_package_revision: None,
-            expected_entrypoint_revision: None,
-            requires_explicit_binding: false,
-            files: ["SKILL.md", "resources/rules.md"]
-                .into_iter()
-                .map(|path| AbilityFile {
-                    path: path.into(),
-                    content: format!("{path} revision {n}"),
-                    digest: ContentDigest::from_bytes([n; 32]),
-                })
-                .collect(),
-        };
-        let committed = fixture.publish(package, RevisionId::from_bytes([n; 16]));
-        assert_eq!(committed.manifest.len(), 2);
-    }
-    let reader: &dyn NoteReadPort = &fixture;
-    let policy = ProviderPolicy {
-        provider: ProviderResourceId::from_bytes([1; 16]),
-        audience: ProviderAudience::Personal { consented: true },
-        allowed_classes: DocClass::all(),
-    };
-    for n in [1, 2] {
-        for (resource, path) in [
-            (AbilityResourceName::Entrypoint, "SKILL.md"),
-            (
-                AbilityResourceName::Auxiliary("resources/rules.md".into()),
-                "resources/rules.md",
-            ),
-        ] {
-            let read = ready(reader.read_ability_resource(
-                context(),
-                ReadAbilityResource {
-                    ability: ability.clone(),
-                    package_revision: RevisionId::from_bytes([n; 16]),
-                    resource,
-                },
-            ))
-            .unwrap();
-            assert_eq!(
-                read.explicit_read(&auth()).unwrap(),
-                format!("{path} revision {n}")
-            );
-            assert_eq!(
-                read.reference().package_revision,
-                RevisionId::from_bytes([n; 16])
-            );
-            assert_eq!(read.digest(), ContentDigest::from_bytes([n; 32]));
-            assert!(!format!("{read:?}").contains("revision 1"));
-            let provider = ClassEgressFence::ability(read.clone(), &auth(), &policy).unwrap();
-            assert_eq!(provider.text(), read.explicit_read(&auth()).unwrap());
-            assert!(
-                ClassEgressFence::ability(
-                    read,
-                    &auth(),
-                    &ProviderPolicy {
-                        audience: ProviderAudience::Personal { consented: false },
-                        ..policy.clone()
-                    }
-                )
-                .is_err()
-            );
-        }
-    }
-    for (revision, resource) in [
-        (3, AbilityResourceName::Entrypoint),
-        (1, AbilityResourceName::Auxiliary("missing.md".into())),
-    ] {
-        assert!(
-            ready(reader.read_ability_resource(
-                context(),
-                ReadAbilityResource {
-                    ability: ability.clone(),
-                    package_revision: RevisionId::from_bytes([revision; 16]),
-                    resource
-                }
-            ))
-            .is_err()
-        );
-    }
-}
 fn scope(history: u8) -> HistoryScope {
     HistoryScope {
         space_id: SpaceId::from_bytes([1; 16]),
@@ -961,13 +808,12 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         <dyn ControlPort>::start_or_resume_episode,
         <dyn ControlPort>::bootstrap_context,
         <dyn ControlPort>::acknowledge_delta,
-        <dyn ControlPort>::discover_abilities,
-        <dyn ControlPort>::resolve_ability,
+        <dyn ControlPort>::list_ability_mutes,
+        <dyn ControlPort>::set_ability_mute,
+        <dyn ControlPort>::narrow_auth_for_provider,
         <dyn ControlPort>::update_episode,
         <dyn ControlPort>::whoami,
         <dyn ControlPort>::list_projects,
-        <dyn ControlPort>::get_ability,
-        <dyn ControlPort>::update_ability_binding,
         <dyn ControlPort>::inspect_memory_target,
     );
     let _ = (
@@ -977,7 +823,6 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
         <dyn EnginePort>::get_note,
         <dyn EnginePort>::query_view,
         <dyn EnginePort>::recall,
-        <dyn EnginePort>::publish_ability_package,
         <dyn EnginePort>::create_note,
         <dyn EnginePort>::create_note_at,
         <dyn EnginePort>::accept_batch,
@@ -1322,7 +1167,7 @@ impl StructuralReadPort for StructuralFixture {
                         project: None,
                         ancestor_folders: vec![],
                         folder_write_locked: false,
-                        ability_package: None,
+                        note: None,
                     },
                     Lifecycle::Active,
                     ContentDigest::from_bytes([1; 32]),

@@ -1,8 +1,5 @@
 use super::{
-    abilities::mutations::{
-        ABILITY_PREFS_MOVE_DELETE_SQLITE_SQL, ABILITY_PREFS_MOVE_UPDATE_SQLITE_SQL,
-        ABILITY_TRAIL_BY_DEST_SQLITE_SQL,
-    },
+    abilities::ABILITY_MUTES_BY_OWNER_SQLITE_SQL,
     context_state::{
         selection::{
             BOOTSTRAP_FAVORITES_AFTER_SQLITE_SQL, BOOTSTRAP_FAVORITES_FIRST_SQLITE_SQL,
@@ -29,8 +26,8 @@ use crate::store::ControlStore;
 use notarium_core::{
     epoch::DataRoot,
     ids::{
-        AbilityId, AgentRunId, CredentialId, EpisodeId, PrincipalId, ProviderResourceId,
-        ScheduleId, SpaceId,
+        AgentRunId, CredentialId, EpisodeId, NoteId, PrincipalId, ProviderResourceId, ScheduleId,
+        SpaceId,
     },
 };
 use sqlx::{Connection, Row};
@@ -87,7 +84,6 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
     let first_uid = PrincipalId::from_bytes([0x10; 16]).to_string();
     let first_space = SpaceId::from_bytes([0x40; 16]).to_string();
     let first_run = AgentRunId::from_bytes([0x80; 16]).to_string();
-    let first_ab = AbilityId::from_bytes([0x90; 16]).to_string();
 
     // Seed multi-tenant rows (> 200 schedule/run/call rows) so SQLite's
     // post-ANALYZE planner has realistic cardinality statistics.
@@ -255,30 +251,16 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .unwrap();
         }
         for a in 0..16u8 {
-            let ab_id = AbilityId::from_bytes([0x90 + (a % 4); 16]).to_string();
-            let dst_ab =
-                AbilityId::from_bytes([0xA0 + u, a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            let note_id =
+                NoteId::from_bytes([0x90 + u, a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
                     .to_string();
-            let src_pl = format!(r#"{{"space":"{space_id}","idx":{a}}}"#);
-            let dst_pl = format!(r#"{{"space":"{space_id}","dst":{a}}}"#);
+            let key = format!("note:{space_id}:{note_id}");
             sqlx::query(
-                "INSERT INTO ability_placement_trail(source_placement,ability_id,destination_placement,destination_id,manifest_ref,created_at)
-                 VALUES (?1,?2,?3,?4,'m',1)",
-            )
-            .bind(&src_pl)
-            .bind(&ab_id)
-            .bind(&dst_pl)
-            .bind(&dst_ab)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            sqlx::query(
-                "INSERT OR IGNORE INTO ability_preferences(owner_id,ability_id,placement,enabled,revision)
-                 VALUES (?1,?2,?3,1,1)",
+                "INSERT OR IGNORE INTO ability_mutes(owner_id,ability_id,muted_at)
+                 VALUES (?1,?2,1)",
             )
             .bind(&uid)
-            .bind(&ab_id)
-            .bind(&src_pl)
+            .bind(&key)
             .execute(&mut conn)
             .await
             .unwrap();
@@ -484,60 +466,17 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         .unwrap();
         check_plan(phase, "call_run", "USING INDEX call_run", &rows);
 
-        let first_dst_ab =
-            AbilityId::from_bytes([0xA0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).to_string();
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {ABILITY_TRAIL_BY_DEST_SQLITE_SQL}"
+            "EXPLAIN QUERY PLAN {ABILITY_MUTES_BY_OWNER_SQLITE_SQL}"
         )))
-        .bind(format!(r#"{{"space":"{first_space}","dst":1}}"#))
-        .bind(&first_dst_ab)
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        let trail_details: Vec<String> = rows.iter().map(|r| r.get::<String, _>(3)).collect();
-        let trail_joined = trail_details.join("\n");
-        assert!(
-            trail_joined.contains("SEARCH t USING INDEX ability_trail_destination"),
-            "{phase} ability_trail_destination must use ability_trail_destination, got:\n{trail_joined}"
-        );
-        assert!(
-            !trail_details.iter().any(|d| {
-                (d.starts_with("SCAN ") && d != "SCAN CONSTANT ROW" && d != "SCAN w")
-                    || d.contains("TEMP B-TREE")
-                    || d.contains("ANY(")
-            }),
-            "{phase} ability_trail_destination must avoid base-table scans, temp B-trees, and skip-scans, got:\n{trail_joined}"
-        );
-
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {ABILITY_PREFS_MOVE_DELETE_SQLITE_SQL}"
-        )))
-        .bind(format!(r#"{{"space":"{first_space}","idx":0}}"#))
-        .bind(&first_ab)
-        .bind(format!(r#"{{"space":"{first_space}","dst":1}}"#))
+        .bind(&first_uid)
         .fetch_all(&mut conn)
         .await
         .unwrap();
         check_plan(
             phase,
-            "ability_preference_placement_delete",
-            "USING COVERING INDEX ability_preference_placement",
-            &rows,
-        );
-
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {ABILITY_PREFS_MOVE_UPDATE_SQLITE_SQL}"
-        )))
-        .bind(format!(r#"{{"space":"{first_space}","dst":1}}"#))
-        .bind(format!(r#"{{"space":"{first_space}","idx":0}}"#))
-        .bind(&first_ab)
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        check_plan(
-            phase,
-            "ability_preference_placement_update",
-            "USING INDEX ability_preference_placement",
+            "ability_mutes_by_owner",
+            "USING COVERING INDEX sqlite_autoindex_ability_mutes_1",
             &rows,
         );
 

@@ -2,20 +2,18 @@ use std::sync::Arc;
 
 use notarium_core::{
     DomainError,
-    classes::ClassifiedAbilityResource,
     error::{PortError, ValidationReason},
     ids::{AgentRunId, FolderId, NoteId, SpaceSeq},
     model::{FolderRef, NoteRef, SnapshotCut},
     ports::{
-        AbilityPackageRevision, AcceptBatch, AppendMemory, BatchResult, BoardMoveResult,
-        BoardMutationFactsProvider, BoardPlannerAuthority, ChangeRead, ChangeReadResult,
-        ChildFolders, Committed, CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote,
-        EnsureFolderPath, ExternalObservation, ExternalObservationResult, FolderRevision,
-        FolderSnapshot, GetNote, Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult,
-        MintAndPurge, MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo,
-        Mutation, NoteCard, NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit,
-        PortFuture, PublishAbilityPackage, ReadAbilityResource, RenameFolder, RenameNote,
-        RenameProject, RollbackResult, SpaceContext, TrashAbilityPackage,
+        AcceptBatch, AppendMemory, BatchResult, BoardMoveResult, BoardMutationFactsProvider,
+        BoardPlannerAuthority, ChangeRead, ChangeReadResult, ChildFolders, Committed, CreateNote,
+        CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, EnsureFolderPath,
+        ExternalObservation, ExternalObservationResult, FolderRevision, FolderSnapshot, GetNote,
+        Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult, MintAndPurge,
+        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo, Mutation, NoteCard,
+        NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit, PortFuture,
+        RenameFolder, RenameNote, RenameProject, RollbackResult, SpaceContext,
     },
 };
 
@@ -29,7 +27,6 @@ mod folder_paths;
 pub mod folders;
 mod memory;
 pub mod notes;
-pub mod packages;
 pub mod purge;
 pub mod rollback;
 
@@ -88,14 +85,6 @@ impl NoteWritePort for CanonicalStore {
                 DeleteDisposition::Purge => purge::purge_note_impl(&store, ctx, request).await,
             }
         })
-    }
-
-    fn trash_ability_package(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<TrashAbilityPackage>,
-    ) -> PortFuture<'_, Committed<NoteRevision>> {
-        Box::pin(notes::trash_ability_package_impl(self, ctx, request))
     }
 
     fn mint_and_purge(
@@ -191,15 +180,6 @@ impl NoteWritePort for CanonicalStore {
     ) -> PortFuture<'_, BatchResult<Link>> {
         let store = self.clone();
         Box::pin(async move { notes::link_many_impl(&store, ctx, request).await })
-    }
-
-    fn publish_ability_package(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<PublishAbilityPackage>,
-    ) -> PortFuture<'_, Committed<AbilityPackageRevision>> {
-        let store = self.clone();
-        Box::pin(async move { packages::publish_ability_package_impl(&store, ctx, request).await })
     }
 
     fn rollback_agent_run_by_id(
@@ -376,19 +356,6 @@ impl CanonicalStore {
             .await?;
         deadline.remaining(&budget)?;
         result
-    }
-
-    pub async fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> Result<ClassifiedAbilityResource, PortError> {
-        let budget = ctx.budget.clone();
-        common::CommandDeadline::start(&budget, "read_ability_resource")
-            .prepare(&budget, || {
-                packages::read_ability_resource_impl(self, ctx, request)
-            })
-            .await
     }
 
     pub async fn read_changes(

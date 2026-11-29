@@ -190,7 +190,6 @@ pub struct ToolRegistry {
     vector_search: bool,
     bootstrap: session::BootstrapContinuations,
     note_cursors: read_tools::NoteCursors,
-    ability_cursors: ability_tools::AbilityCursors,
 }
 
 pub(super) fn deadline_from(remaining: Duration) -> Instant {
@@ -224,7 +223,7 @@ impl ToolRegistry {
         self.control.as_ref()
     }
 
-    pub(crate) fn catalog(&self) -> &dyn ControlCatalogPort {
+    pub fn catalog(&self) -> &dyn ControlCatalogPort {
         self.catalog.as_ref()
     }
 
@@ -276,7 +275,6 @@ impl ToolRegistry {
             vector_search: false,
             bootstrap: Default::default(),
             note_cursors: Default::default(),
-            ability_cursors: Default::default(),
         }
     }
 
@@ -404,6 +402,39 @@ impl ToolRegistry {
             .await
             .map_err(|err| pre(telemetry_pre_error(err)))?;
         check_target(&auth, &ctx.target).map_err(pre)?;
+        let auth = match &ctx.target {
+            EgressTarget::ExternalMcp => auth,
+            EgressTarget::InAppProvider {
+                provider,
+                model,
+                primary_project,
+            } => {
+                let primary_space = auth
+                    .pinned_write_space()
+                    .cloned()
+                    .ok_or_else(|| pre(DomainError::AccessDenied.into()))?;
+                let narrow_ctx = AccountContext::new(
+                    auth,
+                    CallBudget {
+                        request: ctx.account.budget.request.clone(),
+                        cancellation: ctx.account.budget.cancellation.clone(),
+                        remaining: deadline.saturating_duration_since(Instant::now()),
+                    },
+                );
+                self.control
+                    .narrow_auth_for_provider(
+                        narrow_ctx,
+                        NarrowProviderAuth {
+                            resource: provider.clone(),
+                            model: model.clone(),
+                            primary_space,
+                            primary_project: primary_project.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|err| pre(telemetry_pre_error(err)))?
+            }
+        };
         if tool.ability_write()
             && matches!(
                 auth.kind(),
@@ -901,11 +932,55 @@ impl<'a> ToolCallContext<'a> {
         project: Option<FolderRef>,
     ) -> Result<Option<ProviderSelection>, PortError> {
         let EgressTarget::InAppProvider {
-            provider, model, ..
+            provider,
+            model,
+            primary_project,
         } = &self.target
         else {
             return Ok(None);
         };
+        if self.auth.is_instance_space(&source.scope().space_id) {
+            let primary_space = self
+                .auth
+                .pinned_write_space()
+                .ok_or(DomainError::AccessDenied)?;
+            let catalog_space = self
+                .registry
+                .catalog
+                .space(self.budget(), primary_space.clone())
+                .await?;
+            let primary_ctx =
+                SpaceContext::new(self.auth.clone(), catalog_space.history, self.budget())?;
+            let mut selection = self
+                .registry
+                .control
+                .select_provider(
+                    primary_ctx,
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(provider.clone()),
+                        model: Some(model.clone()),
+                        project: primary_project.clone(),
+                    },
+                )
+                .await?;
+            if &selection.provider != provider
+                || &selection.policy.provider != provider
+                || &selection.model != model
+                || selection.project != *primary_project
+            {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            if !selection
+                .policy
+                .allowed_classes
+                .contains(&notarium_core::classes::DocClass::Skill)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            selection.project_only = None;
+            return Ok(Some(selection));
+        }
         let mut source = source.clone();
         source.budget = self.budget();
         let selection = self
@@ -978,9 +1053,11 @@ impl<'a> ToolCallContext<'a> {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         let is_foreign_origin = |candidate: &ProviderOrigin| {
-            self.auth
-                .pinned_write_space()
-                .is_some_and(|pin| candidate.space_id().is_some_and(|space| space != pin))
+            self.auth.pinned_write_space().is_some_and(|pin| {
+                candidate
+                    .space_id()
+                    .is_some_and(|space| space != pin && !self.auth.is_instance_space(space))
+            })
         };
         let mut provenance = self
             .provenance
@@ -1001,6 +1078,7 @@ impl<'a> ToolCallContext<'a> {
         }
         if let Some(project) = project
             && self.auth.pinned_write_space() != Some(&project.space_id)
+            && !self.auth.is_instance_space(&project.space_id)
             && !provenance.projects.contains(&project)
         {
             if provenance.projects.len() >= MAX_PROVIDER_SECONDARY_PROJECTS {

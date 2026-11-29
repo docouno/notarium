@@ -643,7 +643,6 @@ async fn page(
                     let (entity, id, note) = match &change.entity {
                         EntityId::Note(note) => ("note", note.as_str(), Some(note)),
                         EntityId::Folder(folder) => ("folder", folder.as_str(), None),
-                        EntityId::Ability(ability) => ("ability", ability.as_str(), None),
                         EntityId::Job(job) => ("job", job.as_str(), None),
                         EntityId::Thread(_) => return None,
                     };

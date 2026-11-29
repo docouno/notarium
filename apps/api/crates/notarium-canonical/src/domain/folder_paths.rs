@@ -5,7 +5,7 @@ use notarium_core::{
     auth::{EngineAuthContext, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{AbilityId, ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{FolderRef, Lifecycle, NoteRef, PathTarget},
     ports::{
         ChildFolders, CommandSeqRange, ConfirmedChatStep, EnsureFolderPath, FolderSnapshot,
@@ -409,10 +409,10 @@ async fn batch_readable_cover_notes_tx(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(String, String, String, Option<String>)> = match tx {
+    let rows: Vec<(String, String, String)> = match tx {
         BackendConn::Sqlite(conn) => {
             let mut qb = sqlx::QueryBuilder::new(
-                "SELECT n.note_id, n.parent_folder_id, n.doc_class, n.ability_id
+                "SELECT n.note_id, n.parent_folder_id, n.doc_class
                  FROM note_heads n
                  WHERE n.space_id = ",
             );
@@ -428,12 +428,12 @@ async fn batch_readable_cover_notes_tx(
                     WHERE f.space_id = n.space_id AND f.note_id = n.note_id
                 )",
             );
-            qb.build_query_as::<(String, String, String, Option<String>)>()
+            qb.build_query_as::<(String, String, String)>()
                 .fetch_all(&mut **conn)
                 .await
         }
         BackendConn::Postgres(conn) => {
-            const PG_SQL: &str = "SELECT n.note_id, n.parent_folder_id, n.doc_class, n.ability_id
+            const PG_SQL: &str = "SELECT n.note_id, n.parent_folder_id, n.doc_class
                 FROM note_heads n
                 WHERE n.space_id = $1 AND n.lifecycle_state = 'active' AND n.note_id = ANY($2)
                   AND NOT EXISTS (
@@ -450,23 +450,23 @@ async fn batch_readable_cover_notes_tx(
     .map_err(|err| crate::runtime::pg_read_error("list_child_folders_covers", err))?;
 
     let mut readable = BTreeSet::new();
-    for (note_raw, parent_raw, class_raw, ability_raw) in rows {
+    for (note_raw, parent_raw, class_raw) in rows {
         let note_id = NoteId::parse(&note_raw)
             .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover note_id"))?;
         let parent_folder_id = FolderId::parse(&parent_raw).map_err(|_| {
             internal_not_committed("corrupt_cover_parent", "invalid cover parent_folder_id")
         })?;
         let doc_class = doc_class_from_db(&class_raw)?;
-        let ability_id = ability_raw
-            .as_deref()
-            .map(AbilityId::parse)
-            .transpose()
-            .map_err(|_| {
-                internal_not_committed("corrupt_cover_ability", "invalid cover ability_id")
-            })?;
         let Some((facts, _)) = super::common::optional_read(
             folders
-                .build_resource_facts_tx(tx, space, &parent_folder_id, doc_class, ability_id, true)
+                .build_resource_facts_tx(
+                    tx,
+                    space,
+                    &parent_folder_id,
+                    doc_class,
+                    Some(note_id.clone()),
+                    true,
+                )
                 .await,
         )?
         else {

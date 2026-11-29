@@ -244,7 +244,7 @@ pub(super) fn authorize_recorded_sources(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if source_space != space {
+        if source_space != space && !auth.is_instance_space(source_space) {
             auth.taint().mark_external_read();
         }
     }

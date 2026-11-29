@@ -14,7 +14,7 @@ use notarium_core::{
     classes::{ClassifiedDocument, DocClass},
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, AgentRunId, CommandKey, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch,
+        AgentRunId, CommandKey, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch,
         LineageEpoch, NoteId, PrincipalId, RevisionId, SpaceId, SpaceSeq,
     },
     model::{HistoryScope, Lifecycle, NoteRef, PathTarget},
@@ -531,7 +531,7 @@ pub(crate) async fn edit_note_phase1_sqlite_local(
                 &srec.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id.clone(),
+                Some(head.note_id.clone()),
                 true,
             )?;
             auth.authorize_direct_write(&facts, &facts)?;
@@ -781,7 +781,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 &space_rec.space,
                 &live_head.parent_folder_id,
                 live_head.doc_class,
-                live_head.ability_id.clone(),
+                Some(live_head.note_id.clone()),
                 false,
             )?;
             let live_effective_lc = crate::domain::common::combine_lifecycle(
@@ -3223,7 +3223,7 @@ impl SqliteSyncItemPlan for CreateNoteFastPlan {
                 &item_ctx.space,
                 &existing.parent_folder_id,
                 existing.doc_class,
-                existing.ability_id,
+                Some(existing.note_id.clone()),
                 false,
             )
             .map_err(FastItemExecError::PreWrite)?;
@@ -3295,7 +3295,6 @@ impl SqliteSyncItemPlan for CreateNoteFastPlan {
                 slug_fold: slug_fold.clone(),
                 title: info.title.clone(),
                 doc_class: input.class,
-                ability_id: None,
                 lifecycle: Lifecycle::Active,
                 visibility_mask: 0,
                 byte_size: info.byte_size,
@@ -3373,11 +3372,11 @@ impl SqliteSyncItemPlan for CreateNoteFastPlan {
                 .prepare_cached(
                     "INSERT INTO note_heads (
                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                        title, title_fold, doc_class, ability_id, head_rev_id,
+                        title, title_fold, doc_class, head_rev_id,
                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                         settlement_successor_id, created_seq, updated_seq,
                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, 'active', 0, NULL, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'active', 0, NULL, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 )
                 .map_err(|err| {
                     FastItemExecError::PostWrite(internal_not_committed(
@@ -3564,7 +3563,6 @@ pub(crate) fn build_carrier_replacement_fast_intent(
             slug_fold: cached_head.slug_fold.clone(),
             title: info.title.clone(),
             doc_class: cached_head.doc_class,
-            ability_id: cached_head.ability_id.clone(),
             lifecycle: Lifecycle::Active,
             visibility_mask: cached_head.visibility_mask,
             byte_size: info.byte_size,
@@ -3710,7 +3708,7 @@ impl SqliteSyncItemPlan for CarrierReplacementFastPlan {
                 &item_ctx.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id.clone(),
+                Some(head.note_id.clone()),
                 true,
             )
             .map_err(FastItemExecError::PreWrite)?;
@@ -3811,25 +3809,6 @@ impl SqliteSyncItemPlan for CarrierReplacementFastPlan {
             None => (head.slug.clone(), head.slug_fold.clone()),
         };
 
-        let needs_ability_slug_update = if let Some(ab_id) = &head.ability_id
-            && final_slug_fold != head.slug_fold
-        {
-            check_ability_package_slug_conflict_rusqlite(
-                conn,
-                &scope_cl.space_id,
-                ab_id,
-                &final_slug_fold,
-                &final_slug,
-                (head.parent_folder_id != item_ctx.root_folder_id)
-                    .then_some(head.parent_folder_id.clone()),
-                anc.project.as_ref(),
-            )
-            .map_err(FastItemExecError::PreWrite)?;
-            Some(ab_id.clone())
-        } else {
-            None
-        };
-
         let cat_open_pub = check_local_blob_catalog_open_rusqlite(conn, cache, &self.ticket)
             .map_err(FastItemExecError::PreWrite)?;
         let current_schema = load_current_space_schema_cached(conn, cache, &scope_cl.space_id)
@@ -3880,7 +3859,6 @@ impl SqliteSyncItemPlan for CarrierReplacementFastPlan {
                     slug_fold: final_slug_fold.clone(),
                     title: info.title.clone(),
                     doc_class: head_doc_class,
-                    ability_id: head.ability_id,
                     lifecycle: Lifecycle::Active,
                     visibility_mask: head.visibility_mask,
                     byte_size: info.byte_size,
@@ -3942,16 +3920,6 @@ impl SqliteSyncItemPlan for CarrierReplacementFastPlan {
             .map_err(FastItemExecError::PreWrite)?;
 
         // --- 2. Authoritative SQL writes ---
-        if let Some(ab_id) = &needs_ability_slug_update {
-            apply_ability_package_slug_update_rusqlite(
-                conn,
-                &scope_cl.space_id,
-                ab_id,
-                &final_slug_fold,
-            )
-            .map_err(FastItemExecError::PostWrite)?;
-        }
-
         cache.in_batch_modified_notes.insert(note_cache_key);
         item_ctx.record_staged_ticket(self.ticket.clone());
         bind_local_blob_ref_after_open_check_rusqlite(
@@ -4227,6 +4195,7 @@ pub(crate) fn load_space_record_rusqlite(
     let kind = match kind_raw.as_str() {
         "personal" => SpaceKind::Personal,
         "shared" => SpaceKind::Shared,
+        "instance" => SpaceKind::Instance,
         other => {
             return Err(internal_not_committed(
                 "corrupt_space_kind",
@@ -4418,7 +4387,7 @@ fn authorize_replay_targets_rusqlite(
                 &srec.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(head.note_id.clone()),
                 false,
             )?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -4566,7 +4535,7 @@ pub(crate) fn load_note_head_row_opt_rusqlite(
     let mut stmt = conn
         .prepare_cached(
             "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                    ability_id, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                    head_rev_id, content_blake3, byte_size, lifecycle_state,
                     visibility_mask, settlement_successor_id, created_seq, updated_seq,
                     created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
              FROM note_heads WHERE space_id = ?1 AND note_id = ?2",
@@ -4582,20 +4551,19 @@ pub(crate) fn load_note_head_row_opt_rusqlite(
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<Vec<u8>>>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, i64>(11)? as i32,
-                r.get::<_, Option<String>>(12)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<Vec<u8>>>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, i64>(10)? as i32,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, i64>(12)?,
                 r.get::<_, i64>(13)?,
                 r.get::<_, i64>(14)?,
-                r.get::<_, i64>(15)?,
-                r.get::<_, i64>(16)? as i32,
-                r.get::<_, i64>(17)?,
-                r.get::<_, i64>(18)? as i32,
-                r.get::<_, String>(19)?,
+                r.get::<_, i64>(15)? as i32,
+                r.get::<_, i64>(16)?,
+                r.get::<_, i64>(17)? as i32,
+                r.get::<_, String>(18)?,
             ))
         })
         .optional()
@@ -4608,7 +4576,6 @@ pub(crate) fn load_note_head_row_opt_rusqlite(
         title,
         title_fold,
         class_raw,
-        ability_raw,
         head_rev_raw,
         digest_raw,
         byte_size_raw,
@@ -4630,13 +4597,6 @@ pub(crate) fn load_note_head_row_opt_rusqlite(
     let parent_folder_id = FolderId::parse(&parent_raw)
         .map_err(|_| internal_not_committed("corrupt_note_parent", "invalid parent_folder_id"))?;
     let doc_class = doc_class_from_db(&class_raw)?;
-    let ability_id = match ability_raw {
-        Some(s) => Some(
-            AbilityId::parse(&s)
-                .map_err(|_| internal_not_committed("corrupt_ability_id", "invalid ability_id"))?,
-        ),
-        None => None,
-    };
     let head_rev_id = RevisionId::parse(&head_rev_raw)
         .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
     let content_digest = match digest_raw {
@@ -4673,7 +4633,6 @@ pub(crate) fn load_note_head_row_opt_rusqlite(
         title,
         title_fold,
         doc_class,
-        ability_id,
         head_rev_id,
         content_digest,
         byte_size,
@@ -4863,7 +4822,7 @@ pub(crate) fn build_resource_facts_rusqlite(
     space: &Space,
     parent_folder_id: &FolderId,
     class: DocClass,
-    ability_package: Option<AbilityId>,
+    note: Option<NoteId>,
     require_active_folders: bool,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
@@ -4874,7 +4833,7 @@ pub(crate) fn build_resource_facts_rusqlite(
         project: anc.project.clone(),
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
-        ability_package,
+        note,
     };
     Ok((facts, anc))
 }
@@ -4885,7 +4844,7 @@ pub(crate) fn build_resource_facts_cached(
     space: &Space,
     parent_folder_id: &FolderId,
     class: DocClass,
-    ability_package: Option<AbilityId>,
+    note: Option<NoteId>,
     require_active_folders: bool,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let key = (
@@ -4911,7 +4870,7 @@ pub(crate) fn build_resource_facts_cached(
         project: anc.project.clone(),
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
-        ability_package,
+        note,
     };
     Ok((facts, anc))
 }
@@ -5070,63 +5029,6 @@ fn active_note_sibling_exists_rusqlite(
         .optional()
         .map_err(|err| map_interrupt_or_internal(err, "sqlite_note_sibling_check"))?;
     Ok(found.is_some())
-}
-
-fn check_ability_package_slug_conflict_rusqlite(
-    conn: &rusqlite::Connection,
-    space_id: &SpaceId,
-    ability_id: &AbilityId,
-    new_slug_fold: &str,
-    new_slug: &str,
-    report_parent: Option<FolderId>,
-    project: Option<&FolderId>,
-) -> Result<(), PortError> {
-    let mut stmt = conn
-        .prepare_cached(include_str!("domain/ability_slot_check.sql"))
-        .map_err(|err| internal_not_committed("sqlite_ability_rename_check", err.to_string()))?;
-    let conflict: Option<i64> = stmt
-        .query_row(
-            params![
-                space_id.as_str(),
-                new_slug_fold,
-                ability_id.as_str(),
-                project.map_or("", FolderId::as_str)
-            ],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|err| internal_not_committed("sqlite_ability_rename_check", err.to_string()))?;
-    if conflict.is_some() {
-        return Err(DomainError::PathConflict {
-            target: PathTarget {
-                space_id: space_id.clone(),
-                parent: report_parent,
-                component: new_slug.to_owned(),
-            },
-        }
-        .into());
-    }
-    Ok(())
-}
-
-fn apply_ability_package_slug_update_rusqlite(
-    conn: &rusqlite::Connection,
-    space_id: &SpaceId,
-    ability_id: &AbilityId,
-    new_slug_fold: &str,
-) -> Result<(), PortError> {
-    let mut upd = conn
-        .prepare_cached(
-            "UPDATE ability_packages SET slug_fold = ?1 WHERE space_id = ?2 AND ability_id = ?3",
-        )
-        .map_err(|err| internal_not_committed("sqlite_ability_rename_upd", err.to_string()))?;
-    upd.execute(params![
-        new_slug_fold,
-        space_id.as_str(),
-        ability_id.as_str()
-    ])
-    .map_err(|err| internal_not_committed("sqlite_ability_rename_upd", err.to_string()))?;
-    Ok(())
 }
 
 fn load_active_blob_raw_size_rusqlite(

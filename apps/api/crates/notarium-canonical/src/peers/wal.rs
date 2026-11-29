@@ -298,7 +298,7 @@ impl SqliteSyncItemPlan for RoomWalFastPlan {
                 &item_ctx.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id.clone(),
+                Some(head.note_id.clone()),
                 true,
             )
             .map_err(FastItemExecError::PreWrite)?;
@@ -527,7 +527,12 @@ async fn append_batch_tx(
                 let rows =
                     super::admission::query_room_facts_pg(conn, &batch.scope.space_id, &batch.note)
                         .await?;
-                let active = super::admission::decode_room_facts_rows(&batch.scope, rows, None)?;
+                let active = super::admission::decode_room_facts_rows(
+                    &batch.scope,
+                    &batch.note,
+                    rows,
+                    None,
+                )?;
                 if active.resource.class != DocClass::UserDoc {
                     return Err(DomainError::ResourceNotFound.into());
                 }

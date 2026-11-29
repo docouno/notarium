@@ -1305,7 +1305,11 @@ pub async fn model_epochs_and_repair(store: Arc<CanonicalStore>, root: DataRoot)
                 notarium_core::ids::AgentRunId::from_bytes([7; 16]),
                 space.scope.space_id.clone(),
                 Some(project.clone()),
-                [notarium_core::ids::AbilityId::from_bytes([8; 16])].into(),
+                [notarium_core::model::NoteRef {
+                    space_id: space.scope.space_id.clone(),
+                    note_id: notarium_core::ids::NoteId::from_bytes([8; 16]),
+                }]
+                .into(),
             )
             .unwrap(),
         space.scope.clone(),

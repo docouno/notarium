@@ -1,4 +1,4 @@
-//! The built-in ability packages and their composition with the owned catalog.
+//! Shipped system abilities and their composition with the canonical catalog.
 mod builtins;
 
 use notarium_core::{
@@ -14,8 +14,8 @@ use notarium_core::{
         AccountContext, CallBudget, Cancellation, MemoryTarget, MemoryTargetSnapshot, PortFuture,
         ResolvedMemoryTarget, SpaceContext,
         catalog::{
-            CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace, ControlCatalogPort,
-            EnsureCatalogSpace, ScheduleAbilityLease,
+            AbilitySummary, CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace,
+            ControlCatalogPort, EnsureCatalogSpace, ScheduleAbilityLease,
         },
         control::*,
         provider::{
@@ -24,16 +24,12 @@ use notarium_core::{
         },
     },
 };
-use serde::Serialize;
 use std::{collections::BTreeSet, sync::Arc};
 
 use builtins::{BUILTINS, Builtin, digest};
 
-const SYSTEM_CURSOR_PREFIX: &str = "system-v1:";
-const MAX_CATALOG_CURSOR_BYTES: usize = 2048;
-
-/// Adds the shipped packages to the same precedence and admission path as
-/// owned packages. Both control and provider construction use this catalog.
+/// Composes shipped system abilities with the canonical catalog for both
+/// control-plane pinning and provider egress revalidation.
 pub struct SystemAbilityCatalog<C: ?Sized> {
     owned: Arc<C>,
 }
@@ -44,16 +40,27 @@ impl<C: ?Sized> SystemAbilityCatalog<C> {
     }
 }
 
-/// Whether a name is reserved for a built-in package.
+/// Whether a name is reserved for a shipped built-in ability.
 pub(crate) fn is_reserved_ability_name(name: &str) -> bool {
     let key = notarium_syntax::unicode::lookup_key(name);
     BUILTINS.iter().any(|builtin| builtin.name == key)
 }
 
-/// Stable catalog emission ordinal of a shipped built-in ability so provider
-/// pagination cursors stay strictly monotonic with `system_page`.
-pub(crate) fn system_ability_rank(id: &AbilityId) -> Option<usize> {
-    BUILTINS.iter().position(|builtin| builtin.id() == *id)
+/// Lists shipped system abilities visible to `ctx`.
+pub(crate) fn list_system_abilities(ctx: &AccountContext) -> Vec<AbilitySummary> {
+    BUILTINS
+        .iter()
+        .filter(|builtin| visible(ctx, builtin))
+        .map(Builtin::summary)
+        .collect()
+}
+
+/// Inspects a single shipped system ability visible to `ctx`.
+pub(crate) fn system_ability_summary(
+    ctx: &AccountContext,
+    name: &str,
+) -> Result<AbilitySummary, PortError> {
+    Ok(get_builtin(ctx, name)?.summary())
 }
 
 /// Reads the exact built-in revision. The text is a typed system source so it
@@ -62,29 +69,28 @@ pub fn read_system_ability(
     ctx: &AccountContext,
     reference: &AbilityRef,
 ) -> Result<SystemAbilityContent, PortError> {
-    let builtin = get_builtin(ctx, &reference.identity())?;
-    let current = builtin.reference();
-    if &current != reference {
+    let AbilityIdentity::System { name } = &reference.identity else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if reference.scope != AbilityScope::System {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let builtin = get_builtin(ctx, name)?;
+    if builtin.reference() != *reference {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(SystemAbilityContent::new(
-        current.id,
-        current.revision,
+        builtin.name.to_owned(),
+        builtin.revision(),
         digest(builtin.instructions.as_bytes()),
         builtin.instructions,
     )?)
 }
 
-fn get_builtin(
-    ctx: &AccountContext,
-    identity: &AbilityIdentity,
-) -> Result<&'static Builtin, PortError> {
-    if identity.placement != AbilityPlacement::System {
-        return Err(DomainError::ResourceNotFound.into());
-    }
+fn get_builtin(ctx: &AccountContext, name: &str) -> Result<&'static Builtin, PortError> {
     BUILTINS
         .iter()
-        .find(|builtin| builtin.id() == identity.id && visible(ctx, builtin))
+        .find(|builtin| builtin.name == name && visible(ctx, builtin))
         .ok_or_else(|| DomainError::ResourceNotFound.into())
 }
 
@@ -93,88 +99,13 @@ fn visible(ctx: &AccountContext, builtin: &Builtin) -> bool {
         PrincipalKind::Keeper(_) => ctx
             .auth()
             .readonly_system_abilities()
-            .contains(&builtin.id()),
+            .contains(builtin.name),
         _ => true,
     }
 }
 
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
-}
-
-fn cursor_scope(ctx: &AccountContext, query: &AbilityQuery) -> Result<ContentDigest, PortError> {
-    #[derive(Serialize)]
-    struct Scope<'a> {
-        principal: &'a PrincipalId,
-        grant: &'a GrantId,
-        project: &'a Option<FolderRef>,
-        kind: Option<notarium_core::classes::AbilityKind>,
-        name: &'a Option<String>,
-        authoring: bool,
-        visible_revisions: Vec<RevisionId>,
-    }
-    let scope = Scope {
-        principal: ctx.auth().principal(),
-        grant: ctx.auth().grant(),
-        project: &query.project,
-        kind: query.kind,
-        name: &query.name,
-        authoring: query.authoring,
-        visible_revisions: BUILTINS
-            .iter()
-            .filter(|item| visible(ctx, item))
-            .map(Builtin::revision)
-            .collect(),
-    };
-    let bytes = serde_json::to_vec(&scope).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    Ok(digest(&bytes))
-}
-
-fn system_page(
-    ctx: &AccountContext,
-    query: &AbilityQuery,
-    cursor: Option<&str>,
-    limit: usize,
-) -> Result<ControlPage<AbilityDescriptor>, PortError> {
-    let scope = cursor_scope(ctx, query)?.to_hex();
-    let offset = if let Some(cursor) = cursor {
-        let (saved, offset) = cursor
-            .split_once(':')
-            .ok_or_else(|| invalid(ValidationReason::CursorStale))?;
-        if saved != scope {
-            return Err(invalid(ValidationReason::CursorStale));
-        }
-        offset
-            .parse::<usize>()
-            .ok()
-            .filter(|offset| *offset < BUILTINS.len())
-            .ok_or_else(|| invalid(ValidationReason::CursorStale))?
-    } else {
-        0
-    };
-    let mut matching = BUILTINS
-        .iter()
-        .filter(|item| {
-            query.kind.is_none_or(|kind| kind == item.kind)
-                && query.name.as_deref().is_none_or(|name| name == item.name)
-                && visible(ctx, item)
-        })
-        .skip(offset);
-    let items: Vec<_> = matching
-        .by_ref()
-        .take(limit)
-        .map(Builtin::descriptor)
-        .collect();
-    let continuation = matching
-        .next()
-        .map(|_| format!("{SYSTEM_CURSOR_PREFIX}{scope}:{}", offset + items.len()));
-    if cursor.is_some() && items.is_empty() {
-        return Err(invalid(ValidationReason::CursorStale));
-    }
-    Ok(ControlPage {
-        items,
-        continuation,
-    })
 }
 
 impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog<C> {
@@ -207,6 +138,56 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         self.owned.project_by_slug(ctx, slug)
     }
 
+    fn list_space_abilities(
+        &self,
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        self.owned.list_space_abilities(ctx, project)
+    }
+
+    fn ability_summary(
+        &self,
+        ctx: AccountContext,
+        identity: AbilityIdentity,
+    ) -> PortFuture<'_, AbilitySummary> {
+        match identity {
+            AbilityIdentity::System { name } => {
+                Box::pin(async move { system_ability_summary(&ctx, &name) })
+            }
+            other => self.owned.ability_summary(ctx, other),
+        }
+    }
+
+    fn pin_schedule_abilities(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<AbilityRef>,
+    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        Box::pin(async move {
+            let mut owned = Vec::new();
+            let mut abilities = Vec::with_capacity(refs.len());
+            for reference in refs {
+                match &reference.identity {
+                    AbilityIdentity::System { name } => {
+                        if reference.scope != AbilityScope::System {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let summary = system_ability_summary(&ctx, name)?;
+                        if summary.reference != reference {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        abilities.push(summary);
+                    }
+                    AbilityIdentity::Note { .. } => owned.push(reference),
+                }
+            }
+            let inner = self.owned.pin_schedule_abilities(ctx, owned).await?;
+            abilities.extend_from_slice(inner.abilities());
+            Ok(Box::new(SystemScheduleLease { inner, abilities }) as Box<dyn ScheduleAbilityLease>)
+        })
+    }
+
     fn trashed_folder_ancestry(
         &self,
         ctx: AccountContext,
@@ -223,124 +204,6 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
     ) -> PortFuture<'_, ()> {
         self.owned
             .authorize_folder_subtree_write(ctx, folder, expected)
-    }
-
-    fn abilities(
-        &self,
-        ctx: AccountContext,
-        query: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>> {
-        Box::pin(async move {
-            let limit = usize::from(query.page.limit());
-            let cursor = query.page.continuation();
-            if cursor.is_some_and(|cursor| cursor.len() > MAX_CATALOG_CURSOR_BYTES) {
-                return Err(invalid(ValidationReason::CursorStale));
-            }
-            if let Some(cursor) =
-                cursor.and_then(|cursor| cursor.strip_prefix(SYSTEM_CURSOR_PREFIX))
-            {
-                return system_page(&ctx, &query, Some(cursor), limit);
-            }
-
-            let mut page = self.owned.abilities(ctx.clone(), query.clone()).await?;
-            if page.items.len() > limit
-                || page
-                    .items
-                    .iter()
-                    .any(|item| item.reference.placement == AbilityPlacement::System)
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            if let Some(cursor) = &page.continuation {
-                // The owned catalog's continuation is already bounded and
-                // bound to its snapshot. Forward it without changing its bytes.
-                if cursor.is_empty()
-                    || cursor.len() > MAX_CATALOG_CURSOR_BYTES
-                    || cursor.starts_with(SYSTEM_CURSOR_PREFIX)
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                return Ok(page);
-            }
-            let system = system_page(&ctx, &query, None, limit - page.items.len())?;
-            page.items.extend(system.items);
-            page.continuation = system.continuation;
-            Ok(page)
-        })
-    }
-
-    fn ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        if reference.placement != AbilityPlacement::System {
-            return self.owned.ability(ctx, reference);
-        }
-        Box::pin(async move {
-            let item = get_builtin(&ctx, &reference.identity())?;
-            if item.reference() != reference {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            Ok(item.descriptor())
-        })
-    }
-
-    fn current_ability(
-        &self,
-        ctx: AccountContext,
-        identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        if identity.placement != AbilityPlacement::System {
-            return self.owned.current_ability(ctx, identity);
-        }
-        Box::pin(async move { Ok(get_builtin(&ctx, &identity)?.descriptor()) })
-    }
-
-    fn locate_ability(
-        &self,
-        ctx: AccountContext,
-        id: AbilityId,
-    ) -> PortFuture<'_, Vec<AbilityDescriptor>> {
-        Box::pin(async move {
-            let mut found = Vec::new();
-            let system_id = AbilityIdentity {
-                id: id.clone(),
-                placement: AbilityPlacement::System,
-            };
-            if let Ok(item) = get_builtin(&ctx, &system_id) {
-                found.push(item.descriptor());
-            }
-            let owned = self.owned.locate_ability(ctx, id).await?;
-            for item in owned {
-                found.push(item);
-                if found.len() >= 200 {
-                    break;
-                }
-            }
-            Ok(found)
-        })
-    }
-
-    fn pin_schedule_abilities(
-        &self,
-        ctx: AccountContext,
-        refs: Vec<AbilityRef>,
-    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
-        Box::pin(async move {
-            let mut owned = Vec::new();
-            let mut abilities = Vec::with_capacity(refs.len());
-            for reference in refs {
-                if reference.placement == AbilityPlacement::System {
-                    abilities.push(self.ability(ctx.clone(), reference).await?);
-                } else {
-                    owned.push(reference);
-                }
-            }
-            let inner = self.owned.pin_schedule_abilities(ctx, owned).await?;
-            abilities.extend_from_slice(inner.abilities());
-            Ok(Box::new(SystemScheduleLease { inner, abilities }) as Box<dyn ScheduleAbilityLease>)
-        })
     }
 
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
@@ -420,11 +283,11 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
 
 struct SystemScheduleLease {
     inner: Box<dyn ScheduleAbilityLease>,
-    abilities: Vec<AbilityDescriptor>,
+    abilities: Vec<AbilitySummary>,
 }
 
 impl ScheduleAbilityLease for SystemScheduleLease {
-    fn abilities(&self) -> &[AbilityDescriptor] {
+    fn abilities(&self) -> &[AbilitySummary] {
         &self.abilities
     }
 
@@ -500,13 +363,7 @@ impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for System
                         revision,
                         digest: expected,
                     } => {
-                        let builtin = get_builtin(
-                            &ctx,
-                            &AbilityIdentity {
-                                id: ability.clone(),
-                                placement: AbilityPlacement::System,
-                            },
-                        )?;
+                        let builtin = get_builtin(&ctx, &ability)?;
                         let actual = digest(builtin.instructions.as_bytes());
                         if builtin.revision() != revision || actual != expected {
                             return Err(DomainError::ResourceNotFound.into());
@@ -562,13 +419,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn system_builtins_and_pages_follow_strictly_monotonic_ranks() {
-        let expected_ranks: Vec<usize> = (0..BUILTINS.len()).collect();
-        let actual_ranks: Vec<usize> = BUILTINS
-            .iter()
-            .map(|b| system_ability_rank(&b.id()).expect("builtin rank"))
-            .collect();
-        assert_eq!(actual_ranks, expected_ranks);
+    fn system_builtins_have_stable_summaries_and_skill_links() {
         let mut spaces = BTreeMap::new();
         spaces.insert(
             SpaceId::from_bytes([1; 16]),
@@ -596,35 +447,16 @@ mod tests {
                 remaining: std::time::Duration::from_secs(5),
             },
         );
-        let query = AbilityQuery {
-            page: ControlPageRequest::new(1, None).unwrap(),
-            project: None,
-            kind: None,
-            name: None,
-            authoring: false,
-        };
-        for limit in 1..=BUILTINS.len() {
-            let mut seen_ranks = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let raw_cursor = cursor
-                    .as_deref()
-                    .and_then(|c| c.strip_prefix(SYSTEM_CURSOR_PREFIX));
-                let page = system_page(&ctx, &query, raw_cursor, limit).unwrap();
-                seen_ranks.extend(
-                    page.items
-                        .into_iter()
-                        .map(|d| system_ability_rank(&d.reference.id).unwrap()),
-                );
-                match page.continuation {
-                    Some(next) => cursor = Some(next),
-                    None => break,
-                }
-            }
-            assert_eq!(
-                seen_ranks, expected_ranks,
-                "limit={limit} must yield all builtins in strictly monotonic rank order"
-            );
-        }
+        let listed = list_system_abilities(&ctx);
+        assert_eq!(listed.len(), 4);
+        assert!(is_reserved_ability_name("research"));
+        assert!(is_reserved_ability_name("GROOMING-EVIDENCE"));
+        let research = system_ability_summary(&ctx, "research").unwrap();
+        assert_eq!(
+            research.skill_links,
+            vec![AbilitySkillLink::System("research-evidence".into())]
+        );
+        let content = read_system_ability(&ctx, &research.reference).unwrap();
+        assert!(!content.text().is_empty());
     }
 }

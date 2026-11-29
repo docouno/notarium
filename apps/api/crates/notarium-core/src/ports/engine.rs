@@ -58,14 +58,6 @@ pub trait NoteReadPort: Send + Sync {
         project: FolderRef,
         causal: crate::receipt::CausalBasis,
     ) -> PortFuture<'_, ProjectNoteCounts>;
-    /// Read exactly one committed protected package resource. The canonical owner
-    /// checks Space/history, live package visibility and authorization before
-    /// returning bytes; a missing revision/resource never falls back to latest.
-    fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, crate::classes::ClassifiedAbilityResource>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(
         &self,
@@ -162,16 +154,6 @@ pub trait NoteWritePort: Send + Sync {
     fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
     fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
     -> PortFuture<'_, BatchResult<Link>>;
-    fn publish_ability_package(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<PublishAbilityPackage>,
-    ) -> PortFuture<'_, Committed<AbilityPackageRevision>>;
-    fn trash_ability_package(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<TrashAbilityPackage>,
-    ) -> PortFuture<'_, Committed<NoteRevision>>;
     /// Resolve the current rollback plan internally. The durable command is
     /// identified by the run, even after a successful rollback changes the plan.
     fn rollback_agent_run_by_id(

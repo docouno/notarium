@@ -6,7 +6,7 @@ use notarium_agents::{
 use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
     auth::SpaceKind,
-    classes::{AbilityKind, ClassEgressFence, DocClass},
+    classes::{ClassEgressFence, DocClass},
     model::FolderRef,
     ports::schedules::*,
     receipt::{CommandIdentity, ReceiptSet},
@@ -162,32 +162,20 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
     }
     let skill = call(fixture, &human, 192, "create_ability", json!({
         "kind":"skill", "name":"keeper-test-skill", "description":"Keeper fixture skill", "instructions":"Keeper skill version one.",
-        "placement":{"home":"space","space":shared.slug}
+        "scope":{"kind":"space","space":shared.slug}
     })).await.unwrap();
-    call(fixture, &human, 193, "create_ability", json!({
+    let role_created = call(fixture, &human, 193, "create_ability", json!({
         "kind":"role", "name":"keeper-test-role", "description":"Keeper fixture role", "instructions":"Keeper role instructions.",
-        "placement":{"home":"space","space":shared.slug},
-        "attachments":[{"ref":skill.structured_content["ref"]}]
+        "scope":{"kind":"space","space":shared.slug},
+        "skills":[skill.structured_content["ref"]]
     })).await.unwrap();
-    let role = fixture
-        .control
-        .resolve_ability(
-            human.clone(),
-            AbilitySelection::Name {
-                name: "keeper-test-role".into(),
-                kind: AbilityKind::Role,
-                project: Some(project.clone()),
-            },
-        )
-        .await
-        .unwrap();
-    let AbilityResolution::Resolved(role) = role else {
-        panic!("missing keeper role")
-    };
+    let role_identity =
+        AbilityIdentity::parse_mute_key(role_created.structured_content["ref"].as_str().unwrap())
+            .unwrap();
     let approval = ScheduleAbilitySelection {
         space: project.space_id.clone(),
         project: Some(project.clone()),
-        role: role.reference.identity(),
+        role: role_identity,
     };
     let first_approval = fixture
         .control

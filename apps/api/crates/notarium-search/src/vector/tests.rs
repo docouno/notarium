@@ -150,7 +150,7 @@ fn mapped_spans_render_the_same_carrier_content_part() {
                 class: DocClass::UserDoc,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: Some(reloaded.note.clone()),
             },
             Lifecycle::Active,
             source.to_owned(),

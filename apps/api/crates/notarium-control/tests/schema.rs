@@ -312,8 +312,10 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
         // Legacy 0001 deleted schedule exports with non-empty title/init_prompt must be scrubbed on import.
         let deleted_schedule_id = ScheduleId::from_bytes([0x44; 16]).to_string();
         let approved_role = serde_json::to_string(&AbilityRef {
-            id: AbilityId::from_bytes([0x45; 16]),
-            placement: AbilityPlacement::System,
+            identity: AbilityIdentity::System {
+                name: "legacy-role".into(),
+            },
+            scope: AbilityScope::System,
             revision: RevisionId::from_bytes([0x46; 16]),
         })
         .unwrap();

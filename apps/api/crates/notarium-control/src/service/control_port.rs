@@ -157,62 +157,25 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, BootstrapContext> {
         Box::pin(self.control.bootstrap_context(ctx, episode, space, page))
     }
-    fn discover_abilities(
+    fn list_ability_mutes(
         &self,
         ctx: AccountContext,
-        request: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityInspection>> {
-        Box::pin(self.control.discover_abilities(ctx, request))
+    ) -> PortFuture<'_, std::collections::BTreeSet<AbilityIdentity>> {
+        Box::pin(self.control.list_ability_mutes(ctx))
     }
-    fn resolve_ability(
+    fn set_ability_mute(
         &self,
         ctx: AccountContext,
-        request: AbilitySelection,
-    ) -> PortFuture<'_, AbilityResolution> {
-        Box::pin(self.control.resolve_ability(ctx, request))
+        request: AccountMutation<SetAbilityMute>,
+    ) -> PortFuture<'_, ControlCommit<SetAbilityMute>> {
+        Box::pin(self.control.set_ability_mute(ctx, request))
     }
-    fn get_ability(
+    fn narrow_auth_for_provider(
         &self,
         ctx: AccountContext,
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(self.control.get_ability(ctx, reference, project))
-    }
-    fn inspect_ability(
-        &self,
-        ctx: AccountContext,
-        identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityInspection> {
-        Box::pin(self.control.inspect_ability(ctx, identity))
-    }
-    fn follow_ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityRef> {
-        Box::pin(self.control.follow_ability(ctx, reference))
-    }
-    fn update_ability_binding(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityBindingUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityBindingResult>> {
-        Box::pin(self.control.update_ability_binding(ctx, request))
-    }
-    fn set_ability_preference(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityPreferenceChange>,
-    ) -> PortFuture<'_, ControlCommit<AbilityPreferenceUpdate>> {
-        Box::pin(self.control.set_ability_preference(ctx, request))
-    }
-    fn set_ability_trail(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityTrailMutation>,
-    ) -> PortFuture<'_, ControlCommit<AbilityTrailResult>> {
-        Box::pin(self.control.set_ability_trail(ctx, request))
+        request: NarrowProviderAuth,
+    ) -> PortFuture<'_, EngineAuthContext> {
+        Box::pin(self.provider.narrow_auth_for_provider(ctx, request))
     }
     fn lookup_mcp_dedup(
         &self,

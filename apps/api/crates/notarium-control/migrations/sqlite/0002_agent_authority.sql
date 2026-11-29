@@ -167,25 +167,27 @@ CREATE INDEX call_owner ON provider_call_log(owner_id,created_at,call_id);
 CREATE INDEX call_pending ON provider_call_log(delivery_state,created_at,call_id);
 CREATE INDEX call_settled ON provider_call_log(delivery_state,settled_at,call_id);
 CREATE INDEX call_run ON provider_call_log(run_id,call_id);
-ALTER TABLE ability_placement_trail RENAME TO ability_placement_trail_v1;
-CREATE TABLE ability_placement_trail (
-    source_placement TEXT NOT NULL, ability_id TEXT NOT NULL, destination_placement TEXT NOT NULL,
-    destination_id TEXT NOT NULL, manifest_ref TEXT NOT NULL, created_at INTEGER NOT NULL,
-    PRIMARY KEY(source_placement,ability_id),
-    CHECK (source_placement<>destination_placement OR ability_id<>destination_id),
-    CHECK (instr(source_placement,char(0))=0),
-    CHECK (instr(ability_id,char(0))=0),
-    CHECK (instr(destination_placement,char(0))=0),
-    CHECK (instr(destination_id,char(0))=0),
-    CHECK (instr(manifest_ref,char(0))=0),
-    CHECK (coalesce(length(CAST(source_placement AS BLOB)),0) + coalesce(length(CAST(ability_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(destination_placement AS BLOB)),0) + coalesce(length(CAST(destination_id AS BLOB)),0) <= 2048)
+DROP TABLE IF EXISTS ability_placement_trail;
+DROP TABLE IF EXISTS ability_preferences;
+DROP TABLE IF EXISTS ability_project_bindings;
+DROP TABLE IF EXISTS ability_availability;
+
+CREATE TABLE instance_space (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    space_id TEXT NOT NULL UNIQUE REFERENCES space_admission(space_id),
+    CHECK (instr(space_id, char(0)) = 0 AND length(CAST(space_id AS BLOB)) <= 2048)
 ) STRICT;
-INSERT INTO ability_placement_trail(source_placement,ability_id,destination_placement,destination_id,manifest_ref,created_at)
-SELECT source_placement,ability_id,destination_placement,destination_id,manifest_ref,created_at FROM ability_placement_trail_v1;
-DROP TABLE ability_placement_trail_v1;
-CREATE INDEX ability_trail_destination ON ability_placement_trail(destination_placement,destination_id);
-CREATE INDEX ability_preference_placement ON ability_preferences(placement,ability_id,owner_id);
+
+CREATE TABLE ability_mutes (
+    owner_id TEXT NOT NULL REFERENCES users(user_id),
+    ability_id TEXT NOT NULL,
+    muted_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, ability_id),
+    CHECK (instr(owner_id, char(0)) = 0),
+    CHECK (instr(ability_id, char(0)) = 0),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)), 0) + coalesce(length(CAST(ability_id AS BLOB)), 0) <= 2048)
+) STRICT;
+
 CREATE INDEX favorite_note_order ON favorites(owner_id,rank,space_id,entity_id)
     WHERE entity_kind = 'note';
 CREATE INDEX context_order_lookup ON context_order(target_kind,target_id,entry_kind,entry_ref,rank);

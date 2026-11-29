@@ -54,6 +54,7 @@ pub(super) async fn recent(
         for (index, target) in targets.iter().enumerate() {
             let mut read_scope = call.space(target.scope.clone())?;
             let foreign_space = !external
+                && !read_scope.auth().is_instance_space(&target.scope.space_id)
                 && read_scope
                     .auth()
                     .pinned_write_space()

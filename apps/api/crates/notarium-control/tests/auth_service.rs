@@ -62,9 +62,10 @@ async fn lifecycle(pg: bool) {
     let admin = bootstrap.account;
     let initial = bootstrap.session.unwrap();
     assert_eq!(admin.email.as_deref(), Some("admin@example.test"));
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 1);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
     let actor = account_context(&service, initial.token.expose()).await;
-    assert_eq!(actor.auth().spaces().len(), 1);
+    assert_eq!(actor.auth().spaces().len(), 2);
+    assert!(actor.auth().instance_space().is_some());
     assert!(actor.auth().human_management());
     assert!(!actor.auth().has_cap(Cap::AbilityWrite));
     let ambient = service
@@ -136,7 +137,7 @@ async fn lifecycle(pg: bool) {
         .await
         .unwrap();
     assert_eq!(replay.value.id, bob.id);
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 2);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 3);
     let invitation = service
         .issue_one_time(
             actor.clone(),
@@ -184,7 +185,8 @@ async fn lifecycle(pg: bool) {
             .await,
     );
     let bob_actor = account_context(&service, bob_session.token.expose()).await;
-    assert_eq!(bob_actor.auth().spaces().len(), 1);
+    assert_eq!(bob_actor.auth().spaces().len(), 2);
+    assert!(bob_actor.auth().instance_space().is_some());
     assert!(
         !actor
             .auth()
@@ -476,7 +478,7 @@ async fn lifecycle(pg: bool) {
         .store(false, Ordering::SeqCst);
     let recovered = fixture.service(AuthenticationMode::Password).await.unwrap();
     recovered.create_account(actor, creation).await.unwrap();
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 3);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 4);
     assert_eq!(
         fixture
             .observer
@@ -1271,20 +1273,20 @@ async fn committed_recovery(pg: bool) {
         assert_eq!(fixture.catalog.space_reads.load(Ordering::SeqCst), reads);
         revision = created.revision;
     }
-    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 6);
+    assert_eq!(fixture.catalog.entries.lock().unwrap().len(), 7);
     assert_eq!(
         fixture
             .observer
             .count("SELECT count(*) FROM space_admission")
             .await,
-        6
+        7
     );
     assert_eq!(
         fixture
             .observer
             .count("SELECT count(*) FROM control_operations WHERE state='committed'")
             .await,
-        6
+        7
     );
     drop(service);
     fixture.close().await;
@@ -1600,38 +1602,36 @@ async fn interactive_management_and_account_guards(pg: bool) {
         },
     );
 
-    let ability_ref = AbilityRef {
-        id: AbilityId::from_bytes([25; 16]),
-        placement: AbilityPlacement::OwnedSpace(shared.space.id.clone()),
-        revision: RevisionId::from_bytes([1; 16]),
-    };
     let ability_note = NoteRef {
         space_id: shared.space.id.clone(),
         note_id: NoteId::from_bytes([26; 16]),
+    };
+    let ability_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: ability_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([1; 16]),
     };
     fixture
         .catalog
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+        .push(AbilitySummary {
             reference: ability_ref.clone(),
             kind: AbilityKind::Role,
             name: "selected-guide".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: Some(ability_note.clone()),
-            auxiliary_files: vec![],
+            skill_links: vec![],
+            metadata: None,
         });
     fixture.catalog.note_entries.lock().unwrap().insert(
         (shared.space.id.clone(), ability_note.note_id.clone()),
         CatalogNote {
-            reference: ability_note,
+            reference: ability_note.clone(),
             lifecycle: Lifecycle::Active,
             facts: ResourceFacts {
                 space: shared.space,
@@ -1639,7 +1639,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: Some(ability_ref.id.clone()),
+                note: Some(ability_note.note_id),
             },
         },
     );
@@ -1671,7 +1671,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
     assert!(matches!(
         control
             .set_favorite(
-                ambient_ctx,
+                ambient_ctx.clone(),
                 AccountMutation {
                     identity: command(&owner, &owner, 4, rev),
                     input: SetFavorite {
@@ -1686,15 +1686,13 @@ async fn interactive_management_and_account_guards(pg: bool) {
     ));
     assert!(matches!(
         control
-            .update_ability_binding(
-                mgmt_ctx.clone(),
+            .set_ability_mute(
+                ambient_ctx,
                 AccountMutation {
                     identity: command(&owner, &owner, 5, rev),
-                    input: AbilityBindingUpdate {
-                        ability: ability_ref,
-                        enabled: true,
-                        expected: AbilityOverlayGuard::Account(ControlRevision::ZERO),
-                        projects: AbilityProjects::Selected(vec![project_ok]),
+                    input: SetAbilityMute {
+                        ability: ability_ref.identity,
+                        muted: true,
                     },
                 },
             )

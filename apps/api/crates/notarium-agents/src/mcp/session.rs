@@ -6,7 +6,7 @@ use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, deco
 use address::visible_projects;
 pub(super) use address::{
     project_for_folder, readable_space, readable_spaces, resolve_project,
-    resolve_project_for_direct_write, resolve_project_in_space, resolve_space, space,
+    resolve_project_for_direct_write, resolve_space, space,
 };
 pub(super) use delta::BootstrapContinuations;
 
@@ -273,6 +273,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
             let space_kind = match space.kind {
                 SpaceKind::Personal => "personal",
                 SpaceKind::Shared => "shared",
+                SpaceKind::Instance => "instance",
             };
             let role = match card.role {
                 SpaceRole::Owner => "owner",
@@ -313,7 +314,6 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
 
 async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     const MAX_PROJECTS: usize = 4096;
-    const CONTROL_PAGE: u16 = 200;
     let spaces = readable_spaces(call).await?;
     let mut items = Vec::new();
     let mut pending_taints = Vec::new();
@@ -335,16 +335,27 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     items.push((handle, item));
                 }
             }
-            EgressTarget::InAppProvider { provider, .. } => {
+            EgressTarget::InAppProvider { .. } => {
                 let mut total_consented = 0usize;
                 for space in spaces.values() {
+                    if space.space.kind == SpaceKind::Instance {
+                        continue;
+                    }
                     let scope = call.space(space.history.clone())?;
                     let project_root = call
                         .auth
                         .spaces()
                         .get(&space.space.id)
                         .and_then(|grant| grant.project_root.clone());
-                    let space_wide_proof = if project_root.is_some() {
+                    let ceiling = call
+                        .auth
+                        .in_app_provider()
+                        .and_then(|p| p.spaces.get(&space.space.id))
+                        .cloned();
+                    let has_space_wide = ceiling
+                        .as_ref()
+                        .is_some_and(|c| c.space_wide.as_ref().is_some_and(|s| !s.is_empty()));
+                    let space_wide_proof = if project_root.is_some() || !has_space_wide {
                         None
                     } else {
                         match call.provider_selection(&scope, None).await {
@@ -394,11 +405,24 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         }
                         continue;
                     }
-                    if let Some(folder_id) = project_root {
-                        let folder = FolderRef {
+                    let consented_folders: Vec<FolderRef> = if let Some(folder_id) = project_root {
+                        vec![FolderRef {
                             space_id: space.space.id.clone(),
                             folder_id,
-                        };
+                        }]
+                    } else if let Some(c) = ceiling {
+                        c.projects
+                            .into_iter()
+                            .filter(|(_, classes)| !classes.is_empty())
+                            .map(|(folder_id, _)| FolderRef {
+                                space_id: space.space.id.clone(),
+                                folder_id,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for folder in consented_folders {
                         match call
                             .registry
                             .catalog
@@ -439,67 +463,6 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             }
                             Err(error) if corpus::hidden(&error) => {}
                             Err(error) => return Err(error),
-                        }
-                    } else {
-                        let mut next: Option<String> = None;
-                        let mut exhausted = false;
-                        for _ in 0..=MAX_PROJECTS {
-                            let page = call
-                                .registry
-                                .control
-                                .list_provider_project_targets(
-                                    scope.with_preflight_taint(),
-                                    provider.clone(),
-                                    ControlPageRequest::new(CONTROL_PAGE, next.clone())?,
-                                )
-                                .await?;
-                            if page.items.len() > usize::from(CONTROL_PAGE) {
-                                return Err(invalid(ValidationReason::InvalidState));
-                            }
-                            for folder in page.items {
-                                let source = CatalogDisclosure::Folder(folder.clone());
-                                let Some((proof, taint)) = project_metadata(
-                                    call,
-                                    scope.clone(),
-                                    source,
-                                    Some(folder.clone()),
-                                    true,
-                                )
-                                .await?
-                                else {
-                                    continue;
-                                };
-                                if let Some(taint) = taint {
-                                    pending_taints.push(taint);
-                                }
-                                total_consented = total_consented.saturating_add(1);
-                                if total_consented > MAX_PROJECTS {
-                                    return Err(invalid(ValidationReason::BudgetExceeded));
-                                }
-                                let space_slug = required_text(&proof, "spaceSlug")?.to_owned();
-                                let slug = required_text(&proof, "projectSlug")?.to_owned();
-                                let name = required_text(&proof, "name")?.to_owned();
-                                let handle = format!("{space_slug}/{slug}");
-                                let item = json!({
-                                    "projectId": folder.folder_id,
-                                    "spaceId": folder.space_id,
-                                    "handle": handle,
-                                    "slug": slug,
-                                    "name": name,
-                                });
-                                items.push((handle, item));
-                            }
-                            let Some(cursor) = page.continuation else {
-                                exhausted = true;
-                                break;
-                            };
-                            if next.as_ref() == Some(&cursor) {
-                                return Err(invalid(ValidationReason::InvalidState));
-                            }
-                            next = Some(cursor);
-                        }
-                        if !exhausted {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
                         }
                     }
                 }
@@ -542,7 +505,8 @@ impl PendingMetadataTaint {
 fn commit_pending_taints_on_error(call: &ToolCallContext<'_>, pending: Vec<PendingMetadataTaint>) {
     let pinned = call.auth.pinned_write_space();
     for taint in pending {
-        let foreign = pinned.is_some_and(|space| space != &taint.scope.scope().space_id);
+        let foreign = !call.auth.is_instance_space(&taint.scope.scope().space_id)
+            && pinned.is_some_and(|space| space != &taint.scope.scope().space_id);
         let _ = taint.commit();
         if foreign {
             call.commit_external_read();
@@ -558,10 +522,11 @@ async fn project_metadata(
     record_origin: bool,
 ) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
     let auth = call.account();
-    let foreign_space = auth
-        .auth()
-        .pinned_write_space()
-        .is_some_and(|space| space != &scope.scope().space_id);
+    let foreign_space = !auth.auth().is_instance_space(&scope.scope().space_id)
+        && auth
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|space| space != &scope.scope().space_id);
     let project = match &call.target {
         EgressTarget::InAppProvider {
             primary_project, ..

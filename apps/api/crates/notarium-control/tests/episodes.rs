@@ -267,34 +267,32 @@ async fn exercise(pg: bool) {
 
     // Saved role metadata must remain pinned to its current revision.
     let role = AbilityRef {
-        id: AbilityId::from_bytes([4; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "fixture-role".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([5; 16]),
     };
-    let descriptor = AbilityDescriptor {
-        attached_skills: vec![],
-        promoted_from: None,
-        requires_explicit_binding: false,
+    let summary = AbilitySummary {
         reference: role.clone(),
         kind: AbilityKind::Role,
         name: "fixture-role".into(),
         description: None,
-        enabled: true,
-        healthy: true,
         lifecycle: Lifecycle::Active,
-        entrypoint: None,
-        auxiliary_files: vec![],
+        healthy: true,
+        skill_links: vec![],
+        metadata: None,
     };
     fixture
         .catalog
         .ability_entries
         .lock()
         .unwrap()
-        .push(descriptor.clone());
+        .push(summary.clone());
     original.active_role = Some(role.clone());
     original = update(&service, &ctx, &original, 30, EpisodeLifecycle::Active).await;
     assert_eq!(original.active_role, Some(role.clone()));
-    let mut tip = descriptor.clone();
+    let mut tip = summary.clone();
     tip.reference.revision = RevisionId::from_bytes([7; 16]);
     fixture.catalog.ability_entries.lock().unwrap().push(tip);
     let projected = service

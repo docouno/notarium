@@ -222,10 +222,10 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
             &other_scope,
             epoch,
             BlobReferenceClaim {
-                owner_kind: BlobOwnerKind::AbilityResource,
-                owner_id: notarium_core::ids::AbilityId::from_bytes([seed; 16]).to_string(),
+                owner_kind: BlobOwnerKind::NoteRevision,
+                owner_id: notarium_core::ids::NoteId::from_bytes([seed; 16]).to_string(),
                 owner_rev_id: "resource-revision".into(),
-                resource_key: "readme".into(),
+                resource_key: "carrier".into(),
                 ticket: ticket.clone(),
             },
             None,
@@ -246,16 +246,16 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
             .last_seq,
         SpaceSeq::ZERO
     );
-    let ability = notarium_core::ids::AbilityId::from_bytes([seed; 16]);
+    let note = notarium_core::ids::NoteId::from_bytes([seed; 16]);
     store
         .commit_blob_reference_claim(
             &scope,
             epoch,
             BlobReferenceClaim {
-                owner_kind: BlobOwnerKind::AbilityResource,
-                owner_id: ability.to_string(),
+                owner_kind: BlobOwnerKind::NoteRevision,
+                owner_id: note.to_string(),
                 owner_rev_id: "resource-revision".into(),
-                resource_key: "readme".into(),
+                resource_key: "carrier".into(),
                 ticket,
             },
             None,
@@ -266,7 +266,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
     let before = store.get_space(&scope.space_id).await.unwrap().last_seq;
     assert!(
         store
-            .release_blob_owner_references(&scope, epoch, BlobOwnerKind::AbilityResource, "absent")
+            .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, "absent")
             .await
             .unwrap()
             .is_empty()
@@ -293,7 +293,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
         panic!("expected a change log page")
     };
     assert_eq!(page.changes.len(), 1);
-    assert_eq!(page.changes[0].entity, EntityId::Ability(ability));
+    assert_eq!(page.changes[0].entity, EntityId::Note(note));
 
     // 1. Empty 0B frame, 511B/512B/513B boundaries, and >4 MiB (9 MiB = 3 S3ChunkedV1 parts).
     let payloads: Vec<(&str, Vec<u8>)> = vec![

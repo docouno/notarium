@@ -6,8 +6,8 @@ use notarium_core::{
     classes::DocClass,
     error::{Diagnostic, PortError, ValidationReason},
     ids::{
-        AbilityId, AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, NoteId,
-        RevisionId, SpaceId, SpaceSeq,
+        AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, NoteId, RevisionId,
+        SpaceId, SpaceSeq,
     },
     model::{HistoryScope, Lifecycle, PathTarget},
     ports::{
@@ -42,7 +42,6 @@ use crate::{
     writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent},
 };
 
-mod ability;
 pub(crate) mod rank_removal;
 
 const MAX_PLANNER_RETRIES: usize = 4;
@@ -483,7 +482,7 @@ async fn discover_room_plan_tx(
         .await?;
     }
 
-    // Authorize every touched note before inspecting ability publication state so
+    // Authorize every touched note before inspecting edit history so
     // unauthorized/purged notes always fail with ResourceNotFound first.
     for nid in &touched {
         let head = heads_map.get(nid).ok_or(DomainError::ResourceNotFound)?;
@@ -493,7 +492,7 @@ async fn discover_room_plan_tx(
                 &srec.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id.clone(),
+                Some(head.note_id.clone()),
                 false,
             )
             .await?;
@@ -512,19 +511,6 @@ async fn discover_room_plan_tx(
     for (nid, history) in &histories {
         let head = heads_map.get(nid).ok_or(DomainError::ResourceNotFound)?;
         if history.foreign_edit {
-            continue;
-        }
-        if (head.doc_class == DocClass::Skill || head.ability_id.is_some())
-            && ability::has_later_foreign_publication(
-                tx,
-                &srec.scope,
-                head,
-                history.first_seq,
-                run,
-                history.prior.is_none(),
-            )
-            .await?
-        {
             continue;
         }
         match states.rooms.get(nid).copied() {
@@ -690,7 +676,7 @@ async fn execute_unified_rollback_tx(
                 &item_ctx.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id.clone(),
+                Some(head.note_id.clone()),
                 false,
             )
             .await?;
@@ -723,20 +709,6 @@ async fn execute_unified_rollback_tx(
             .remove(&nid)
             .ok_or(DomainError::ResourceNotFound)?;
         if history.foreign_edit {
-            skipped_manual_edits.push(nid);
-            continue;
-        }
-        if (head.doc_class == DocClass::Skill || head.ability_id.is_some())
-            && ability::has_later_foreign_publication(
-                tx,
-                &scope_cl,
-                &head,
-                history.first_seq,
-                &run,
-                history.prior.is_none(),
-            )
-            .await?
-        {
             skipped_manual_edits.push(nid);
             continue;
         }
@@ -798,7 +770,6 @@ async fn execute_unified_rollback_tx(
                     &nid,
                 )?;
                 metadata.folder_page |= current_cover_parent.is_some();
-                ability::retain_binding(&mut metadata, &head)?;
                 let mut parent_folder_id = head.parent_folder_id.clone();
                 let mut needs_destination_auth = false;
                 if head.doc_class == DocClass::AgentMemory {
@@ -833,8 +804,7 @@ async fn execute_unified_rollback_tx(
                 }
             }
             Some((pre_rev_id, meta_bytes, pre_updated_at)) => {
-                let mut pre_meta = decode_rollback_note(&meta_bytes, &nid)?;
-                ability::retain_binding(&mut pre_meta, &head)?;
+                let pre_meta = decode_rollback_note(&meta_bytes, &nid)?;
                 let head_unchanged_placement = head.lifecycle == pre_meta.lifecycle
                     && head.parent_folder_id == pre_meta.parent_folder_id
                     && head.slug == pre_meta.slug
@@ -918,7 +888,6 @@ async fn execute_unified_rollback_tx(
     let mut planned_active_slots: HashMap<(FolderId, String), NoteId> = HashMap::new();
     let mut planned_collision_checks: Vec<(FolderId, String, String, bool)> = Vec::new();
     let mut restored_ancestries: HashMap<NoteId, bool> = HashMap::new();
-    let mut restored_ability_slots = Vec::new();
 
     for (nid, action) in &final_eligible {
         match action {
@@ -939,7 +908,6 @@ async fn execute_unified_rollback_tx(
             }
             CandidateAction::RestorePreExisting {
                 pre_meta,
-                needs_note_mutation,
                 head_unchanged_placement,
                 ..
             } => {
@@ -955,9 +923,6 @@ async fn execute_unified_rollback_tx(
                 restored_ancestries.insert(nid.clone(), anc.is_root_child);
 
                 if pre_meta.lifecycle == Lifecycle::Active {
-                    if *needs_note_mutation && let Some(ability) = &pre_meta.ability_id {
-                        restored_ability_slots.push((ability, &pre_meta.slug_fold, anc.project));
-                    }
                     let slot_key = (
                         pre_meta.parent_folder_id.clone(),
                         pre_meta.slug_fold.clone(),
@@ -1097,8 +1062,6 @@ async fn execute_unified_rollback_tx(
     let mut trashed_out = Vec::with_capacity(trash_note_count as usize);
     let mut restored_out = Vec::with_capacity(restore_note_count as usize);
     let mut owner_notes_for_receipt: BTreeSet<NoteId> = BTreeSet::new();
-    let mut changed_packages = Vec::new();
-
     struct PendingSingleRev {
         rev_id: RevisionId,
         entity_type: &'static str,
@@ -1152,9 +1115,6 @@ async fn execute_unified_rollback_tx(
             slug: &metadata.slug,
             slug_fold: &metadata.slug_fold,
         });
-        if let Some(ability) = &metadata.ability_id {
-            changed_packages.push((nid, ability));
-        }
         if collab_states.contains_key(nid) {
             bump_closed_collab_session_lineage_tx(tx, &scope_cl.space_id, nid, &trev, vis_i64)
                 .await?;
@@ -1231,9 +1191,6 @@ async fn execute_unified_rollback_tx(
         } else {
             normalize_title_key(&pre_meta.title)
         };
-        if let Some(ability) = &pre_meta.ability_id {
-            changed_packages.push((nid, ability));
-        }
         let (head_updated_sec, head_updated_nsec) = pre_updated_at
             .map(encode_timestamp_parts)
             .unwrap_or((sec, nsec));
@@ -1246,7 +1203,6 @@ async fn execute_unified_rollback_tx(
             title: &pre_meta.title,
             title_fold,
             doc_class_str: doc_class_to_db(pre_meta.doc_class),
-            ability_id_str: pre_meta.ability_id.as_ref().map(|a| a.as_str()),
             rev_id: rrev.clone(),
             content_digest: pre_meta.content_digest,
             byte_size: pre_meta.byte_size,
@@ -1402,21 +1358,6 @@ async fn execute_unified_rollback_tx(
         }
     }
 
-    for (note, ability) in changed_packages {
-        ability::sync_entrypoint(tx, &scope_cl.space_id, note, ability).await?;
-    }
-    // Final heads include every package arriving in or leaving the same project.
-    for (ability, slug, project) in restored_ability_slots {
-        super::packages::check_restored_ability_slot_tx(
-            tx,
-            &scope_cl.space_id,
-            ability,
-            slug,
-            project.as_ref(),
-        )
-        .await?;
-    }
-
     for (folder, cover) in cover_changes {
         let cseq = item_ctx.alloc_next_seq()?;
         if let Some(event) = super::folder_cover::assign(
@@ -1509,7 +1450,6 @@ struct RollbackReplayHeadRow {
     note_id: Option<String>,
     parent_folder_id: Option<String>,
     doc_class: Option<String>,
-    ability_id: Option<String>,
     purged: bool,
 }
 
@@ -1524,7 +1464,7 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
         WHERE space_id = $1 AND agent_run_id = $2 AND entity_type = 'note'
     )
     SELECT r.history_incarnation AS incarnation, r.run_revision, n.note_id,
-           h.parent_folder_id, h.doc_class, h.ability_id,
+           h.parent_folder_id, h.doc_class,
            EXISTS (SELECT 1 FROM revision_purge_fences p
                    WHERE p.space_id = $1 AND p.note_id = n.note_id) AS purged
     FROM agent_run_heads r LEFT JOIN notes n ON TRUE
@@ -1566,28 +1506,24 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
         return Ok(());
     }
     for row in rows {
-        let Some(_) = row.note_id else {
+        let Some(note_id_str) = row.note_id else {
             continue;
         };
+        let note_id = NoteId::parse(&note_id_str)
+            .map_err(|_| internal_not_committed("corrupt_note_id", "invalid note_id"))?;
         let (Some(parent), Some(class)) = (row.parent_folder_id, row.doc_class) else {
             return Err(DomainError::ResourceNotFound.into());
         };
         let parent = FolderId::parse(&parent).map_err(|_| {
             internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
         })?;
-        let ability = row
-            .ability_id
-            .as_deref()
-            .map(AbilityId::parse)
-            .transpose()
-            .map_err(|_| internal_not_committed("corrupt_ability_id", "invalid ability_id"))?;
         let (facts, anc) = folders
             .build_resource_facts_tx(
                 tx,
                 &record.space,
                 &parent,
                 crate::codec::doc_class_from_db(&class)?,
-                ability,
+                Some(note_id),
                 true,
             )
             .await?;
@@ -1643,7 +1579,7 @@ async fn authorize_rollback_destination_tx(
             space,
             &meta.parent_folder_id,
             meta.doc_class,
-            meta.ability_id.clone(),
+            Some(meta.note_id.clone()),
             active_only,
         )
         .await?;
@@ -1804,7 +1740,7 @@ async fn ensure_chat_run_not_active_tx(
                             space,
                             &head.parent_folder_id,
                             head.doc_class,
-                            head.ability_id.clone(),
+                            Some(head.note_id.clone()),
                             false,
                         )
                         .await?;
@@ -2275,7 +2211,6 @@ struct RestoredHeadUpdateItem<'a> {
     title: &'a str,
     title_fold: String,
     doc_class_str: &'static str,
-    ability_id_str: Option<&'a str>,
     rev_id: RevisionId,
     content_digest: Option<ContentDigest>,
     byte_size: u64,
@@ -2396,7 +2331,7 @@ async fn update_note_heads_restored_batch_sqlite_tx(
         sqlx::query(
             "UPDATE note_heads
              SET parent_folder_id = ?, slug = ?, slug_fold = ?, title = ?, title_fold = ?,
-                 doc_class = ?, ability_id = ?, head_rev_id = ?, content_blake3 = ?,
+                 doc_class = ?, head_rev_id = ?, content_blake3 = ?,
                  byte_size = ?, lifecycle_state = ?, visibility_mask = ?,
                  updated_seq = ?, updated_at_sec = ?, updated_at_nsec = ?, last_actor_id = ?
              WHERE space_id = ? AND note_id = ?",
@@ -2407,7 +2342,6 @@ async fn update_note_heads_restored_batch_sqlite_tx(
         .bind(it.title)
         .bind(&it.title_fold)
         .bind(it.doc_class_str)
-        .bind(it.ability_id_str)
         .bind(it.rev_id.as_str())
         .bind(digest_slice)
         .bind(it.byte_size as i64)
@@ -2464,7 +2398,6 @@ async fn execute_pg_rollback_domain_writes_cte(
     let mut rh_titles: Vec<&str> = Vec::with_capacity(restore_heads.len());
     let mut rh_title_folds: Vec<&str> = Vec::with_capacity(restore_heads.len());
     let mut rh_doc_classes: Vec<&str> = Vec::with_capacity(restore_heads.len());
-    let mut rh_abilities: Vec<Option<&str>> = Vec::with_capacity(restore_heads.len());
     let mut rh_rev_ids: Vec<&str> = Vec::with_capacity(restore_heads.len());
     let mut rh_digests: Vec<Option<&[u8]>> = Vec::with_capacity(restore_heads.len());
     let mut rh_byte_sizes: Vec<i64> = Vec::with_capacity(restore_heads.len());
@@ -2481,7 +2414,6 @@ async fn execute_pg_rollback_domain_writes_cte(
         rh_titles.push(i.title);
         rh_title_folds.push(i.title_fold.as_str());
         rh_doc_classes.push(i.doc_class_str);
-        rh_abilities.push(i.ability_id_str);
         rh_rev_ids.push(i.rev_id.as_str());
         rh_digests.push(i.content_digest.as_ref().map(|d| d.as_bytes().as_slice()));
         rh_byte_sizes.push(i.byte_size as i64);
@@ -2547,7 +2479,6 @@ async fn execute_pg_rollback_domain_writes_cte(
                 title = v.title,
                 title_fold = v.title_fold,
                 doc_class = v.doc_class,
-                ability_id = v.ability_id,
                 head_rev_id = v.head_rev_id,
                 content_blake3 = v.content_blake3,
                 byte_size = v.byte_size,
@@ -2559,11 +2490,11 @@ async fn execute_pg_rollback_domain_writes_cte(
                 last_actor_id = $6
             FROM UNNEST(
                 $9::TEXT[], $10::TEXT[], $11::TEXT[], $12::TEXT[], $13::TEXT[],
-                $14::TEXT[], $15::TEXT[], $16::TEXT[], $17::TEXT[], $18::BYTEA[],
-                $19::BIGINT[], $20::TEXT[], $21::INT4[], $22::BIGINT[], $23::INT4[]
+                $14::TEXT[], $15::TEXT[], $16::TEXT[], $17::BYTEA[],
+                $18::BIGINT[], $19::TEXT[], $20::INT4[], $21::BIGINT[], $22::INT4[]
             ) AS v(
                 note_id, parent_folder_id, slug, slug_fold, title,
-                title_fold, doc_class, ability_id, head_rev_id, content_blake3,
+                title_fold, doc_class, head_rev_id, content_blake3,
                 byte_size, lifecycle_state, visibility_mask, updated_at_sec, updated_at_nsec
             )
             WHERE nh.space_id = $1 AND nh.note_id = v.note_id
@@ -2583,9 +2514,9 @@ async fn execute_pg_rollback_domain_writes_cte(
                 NULL, $6, NULL, u.agent_run_id,
                 NULL, $4, $5
             FROM UNNEST(
-                $24::TEXT[], $25::TEXT[], $26::TEXT[], $27::BIGINT[],
-                $28::TEXT[], $29::TEXT[], $30::BYTEA[], $31::BYTEA[],
-                $32::TEXT[]
+                $23::TEXT[], $24::TEXT[], $25::TEXT[], $26::BIGINT[],
+                $27::TEXT[], $28::TEXT[], $29::BYTEA[], $30::BYTEA[],
+                $31::TEXT[]
             ) AS u(
                 rev_id, entity_type, entity_key, space_seq,
                 parent_rev_id, restored_rev_id, content_blake3, metadata_msgpack,
@@ -2642,7 +2573,6 @@ async fn execute_pg_rollback_domain_writes_cte(
     .bind(rh_titles)
     .bind(rh_title_folds)
     .bind(rh_doc_classes)
-    .bind(rh_abilities)
     .bind(rh_rev_ids)
     .bind(rh_digests)
     .bind(rh_byte_sizes)

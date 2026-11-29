@@ -111,21 +111,21 @@ pub struct Catalog {
         Mutex<BTreeMap<CommandKey, (ContentDigest, HistoryScope, SpaceLifecycle, CatalogSpace)>>,
     pub entries: Mutex<BTreeMap<SpaceId, (PrincipalId, String, CatalogSpace)>>,
     pub project_entries: Mutex<BTreeMap<(SpaceId, FolderId), ProjectInfo>>,
-    pub ability_entries: Mutex<Vec<AbilityDescriptor>>,
+    pub ability_entries: Mutex<Vec<AbilitySummary>>,
     pub note_entries: Mutex<BTreeMap<(SpaceId, NoteId), CatalogNote>>,
     pub folder_entries: Mutex<BTreeMap<(SpaceId, FolderId), CatalogFolder>>,
     pub memory_calls: AtomicUsize,
 }
 struct TestSchedulePin {
     history: HistoryScope,
-    descriptors: Vec<AbilityDescriptor>,
+    summaries: Vec<AbilitySummary>,
 }
 impl ScheduleAbilityLease for TestSchedulePin {
     fn history(&self) -> &HistoryScope {
         &self.history
     }
-    fn abilities(&self) -> &[AbilityDescriptor] {
-        &self.descriptors
+    fn abilities(&self) -> &[AbilitySummary] {
+        &self.summaries
     }
     fn close(&mut self) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -265,7 +265,7 @@ impl ControlCatalogPort for Catalog {
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             })?;
             self.project_entries
                 .lock()
@@ -291,68 +291,55 @@ impl ControlCatalogPort for Catalog {
             self.project(ctx, project).await
         })
     }
-    fn abilities(
+    fn list_space_abilities(
         &self,
-        _: AccountContext,
-        query: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>> {
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(async move {
             self.abilities_calls.fetch_add(1, Ordering::SeqCst);
             if self.abilities_gate.enabled.load(Ordering::SeqCst) {
                 self.abilities_gate.entered.add_permits(1);
                 let _ = self.abilities_gate.release.acquire().await.unwrap();
             }
-            let offset = query
-                .page
-                .continuation()
-                .map(|v| v.parse::<usize>().unwrap())
-                .unwrap_or(0);
+            let space_id = ctx.scope().space_id.clone();
             let entries = self.ability_entries.lock().unwrap();
             let mut latest_indices = std::collections::BTreeMap::new();
             for (idx, value) in entries.iter().enumerate() {
-                let key = serde_json::to_string(&value.reference.identity()).unwrap();
+                let key = serde_json::to_string(&value.reference.identity).unwrap();
                 latest_indices.insert(key, idx);
             }
             let tip_set: std::collections::BTreeSet<usize> = latest_indices.into_values().collect();
-            let values: Vec<_> = entries
+            let out = entries
                 .iter()
                 .enumerate()
                 .filter(|(idx, value)| {
-                    tip_set.contains(idx)
-                        && query.kind.is_none_or(|kind| value.kind == kind)
-                        && query.name.as_ref().is_none_or(|name| value.name == *name)
+                    if !tip_set.contains(idx) {
+                        return false;
+                    }
+                    match &value.reference.identity {
+                        AbilityIdentity::Note { note } if note.space_id == space_id => {
+                            match &value.reference.scope {
+                                AbilityScope::Instance | AbilityScope::Space(_) => true,
+                                AbilityScope::Project(folder) => {
+                                    project.as_ref() == Some(&folder.folder_id)
+                                }
+                                AbilityScope::System => false,
+                            }
+                        }
+                        _ => false,
+                    }
                 })
                 .map(|(_, value)| value.clone())
                 .collect();
-            let end = offset
-                .saturating_add(usize::from(query.page.limit()))
-                .min(values.len());
-            Ok(ControlPage {
-                items: values.get(offset..end).unwrap_or_default().to_vec(),
-                continuation: (end < values.len()).then(|| end.to_string()),
-            })
+            Ok(out)
         })
     }
-    fn ability(
-        &self,
-        _: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(async move {
-            self.ability_entries
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|value| value.reference == reference)
-                .cloned()
-                .ok_or(DomainError::ResourceNotFound.into())
-        })
-    }
-    fn current_ability(
+    fn ability_summary(
         &self,
         _: AccountContext,
         identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityDescriptor> {
+    ) -> PortFuture<'_, AbilitySummary> {
         Box::pin(async move {
             if self.ability_tip_gate.enabled.swap(false, Ordering::SeqCst) {
                 self.ability_tip_gate.entered.add_permits(1);
@@ -368,26 +355,9 @@ impl ControlCatalogPort for Catalog {
                 .unwrap()
                 .iter()
                 .rev()
-                .find(|value| value.reference.identity() == identity)
+                .find(|value| value.reference.identity == identity)
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound.into())
-        })
-    }
-    fn locate_ability(
-        &self,
-        _ctx: AccountContext,
-        id: AbilityId,
-    ) -> PortFuture<'_, Vec<AbilityDescriptor>> {
-        Box::pin(async move {
-            Ok(self
-                .ability_entries
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|value| value.reference.id == id)
-                .take(200)
-                .cloned()
-                .collect())
         })
     }
     fn pin_schedule_abilities(
@@ -400,7 +370,7 @@ impl ControlCatalogPort for Catalog {
                 .auth()
                 .spaces()
                 .iter()
-                .next()
+                .find(|(id, _)| !ctx.auth().is_instance_space(id))
                 .ok_or(DomainError::ResourceNotFound)?;
             let facts = self.space(ctx.budget.clone(), space.clone()).await?;
             if let Some(folder_id) = &grant.project_root {
@@ -418,19 +388,19 @@ impl ControlCatalogPort for Catalog {
                 .await?;
             }
             let entries = self.ability_entries.lock().unwrap();
-            let mut descriptors = Vec::with_capacity(refs.len());
+            let mut summaries = Vec::with_capacity(refs.len());
             for reference in refs {
-                let descriptor = entries
+                let summary = entries
                     .iter()
                     .rev()
-                    .find(|entry| entry.reference.identity() == reference.identity())
+                    .find(|entry| entry.reference.identity == reference.identity)
                     .filter(|entry| entry.reference == reference)
                     .ok_or(DomainError::ResourceNotFound)?;
-                descriptors.push(descriptor.clone());
+                summaries.push(summary.clone());
             }
             Ok(Box::new(TestSchedulePin {
                 history: facts.history,
-                descriptors,
+                summaries,
             }) as Box<dyn ScheduleAbilityLease>)
         })
     }
@@ -562,7 +532,7 @@ impl ControlCatalogPort for Catalog {
                 project: None,
                 ancestor_folders: ancestors,
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             };
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             let digest = blake3::hash(format!("{target:?}:{category}").as_bytes());

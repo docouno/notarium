@@ -107,8 +107,6 @@ pub(crate) async fn move_folder_impl(
                     load_folder_ancestry_tx(tx, &scope.space_id, &dest_parent, true).await?;
                 auth.can_view_folder(&live_space.space, &input.folder, &before_anc.ancestors)?;
                 auth.can_view_folder(&live_space.space, &dest_parent, &dest_anc.ancestors)?;
-                let crosses_ability_scope =
-                    !folder_row.is_project && before_anc.project != dest_anc.project;
                 let destination_project = dest_anc.project.clone();
 
                 let would_cycle = dest_anc.ancestors.contains(&input.folder);
@@ -120,7 +118,7 @@ pub(crate) async fn move_folder_impl(
                     project: before_anc.project,
                     ancestor_folders: before_anc.ancestors,
                     folder_write_locked: before_anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 let after_facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
@@ -132,7 +130,7 @@ pub(crate) async fn move_folder_impl(
                     },
                     ancestor_folders: dest_anc.ancestors,
                     folder_write_locked: folder_row.write_locked || dest_anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&before_facts, &after_facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -246,45 +244,6 @@ pub(crate) async fn move_folder_impl(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("pg_move_folder", err.to_string()))?;
-                    }
-                }
-
-                if crosses_ability_scope {
-                    let sql = include_str!("moved_ability_slots.sql");
-                    let project = destination_project.as_ref().map_or("", FolderId::as_str);
-                    let state: i64 = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            sqlx::query_scalar(sql)
-                                .bind(scope.space_id.as_str())
-                                .bind(input.folder.as_str())
-                                .bind(project)
-                                .fetch_one(&mut **conn)
-                                .await
-                        }
-                        BackendConn::Postgres(conn) => {
-                            sqlx::query_scalar(sql)
-                                .bind(scope.space_id.as_str())
-                                .bind(input.folder.as_str())
-                                .bind(project)
-                                .fetch_one(&mut **conn)
-                                .await
-                        }
-                    }
-                    .map_err(|err| {
-                        internal_not_committed("moved_ability_slots", err.to_string())
-                    })?;
-                    if state != 0 {
-                        auth.authorize_ability_mutation()?;
-                    }
-                    if state == 2 {
-                        return Err(DomainError::PathConflict {
-                            target: PathTarget {
-                                space_id: scope.space_id.clone(),
-                                parent: input.new_parent.clone(),
-                                component: folder_row.slug.clone(),
-                            },
-                        }
-                        .into());
                     }
                 }
 
@@ -470,7 +429,7 @@ pub(crate) async fn rename_folder_impl(
                     project: anc.project,
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -774,7 +733,7 @@ pub(crate) async fn rename_project_impl(
                     project: anc.project,
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -1474,7 +1433,7 @@ pub(crate) async fn set_folder_write_lock_impl(
                     project: anc.project,
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: strict_ancestor_locked,
-                    ability_package: None,
+                    note: None,
                 };
                 auth.authorize_direct_write(&check_facts, &check_facts)?;
                 if matches!(
@@ -1619,6 +1578,15 @@ pub(crate) fn folder_mutation_class(
         .spaces()
         .get(space)
         .ok_or(DomainError::ResourceNotFound)?;
+    if auth.is_instance_space(space) {
+        if grant.write_classes.contains(&DocClass::Skill)
+            && grant.read_classes.contains(&DocClass::Skill)
+            && auth.authorize_ability_mutation().is_ok()
+        {
+            return Ok(DocClass::Skill);
+        }
+        return Err(DomainError::SpaceReadOnly);
+    }
     if grant.write_classes.contains(&DocClass::UserDoc)
         && grant.read_classes.contains(&DocClass::UserDoc)
     {
@@ -1678,7 +1646,7 @@ pub(crate) async fn is_note_live_readable_tx(
             space,
             &head.parent_folder_id,
             head.doc_class,
-            head.ability_id,
+            Some(head.note_id.clone()),
             true,
         )
         .await,
@@ -1709,7 +1677,7 @@ const FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT: &str = "WITH RECURSIVE subtree(folde
         COALESCE((SELECT MAX(locked) FROM subtree), 0)
         + COALESCE((
             SELECT
-                MAX(CASE WHEN nh.doc_class = 'skill' OR nh.ability_id IS NOT NULL THEN 2 ELSE 0 END)
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
@@ -1741,7 +1709,7 @@ const FOLDER_SUBTREE_AUTH_SQLITE_WITHOUT_ROOT: &str = "WITH RECURSIVE subtree(fo
         COALESCE((SELECT MAX(locked) FROM subtree), 0)
         + COALESCE((
             SELECT
-                MAX(CASE WHEN nh.doc_class = 'skill' OR nh.ability_id IS NOT NULL THEN 2 ELSE 0 END)
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
@@ -1774,7 +1742,7 @@ const FOLDER_SUBTREE_AUTH_PG_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id
         COALESCE((SELECT MAX(locked) FROM subtree), 0)
         + COALESCE((
             SELECT
-                MAX(CASE WHEN nh.doc_class = 'skill' OR nh.ability_id IS NOT NULL THEN 2 ELSE 0 END)
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)
@@ -1806,7 +1774,7 @@ const FOLDER_SUBTREE_AUTH_PG_WITHOUT_ROOT: &str = "WITH RECURSIVE subtree(folder
         COALESCE((SELECT MAX(locked) FROM subtree), 0)
         + COALESCE((
             SELECT
-                MAX(CASE WHEN nh.doc_class = 'skill' OR nh.ability_id IS NOT NULL THEN 2 ELSE 0 END)
+                MAX(CASE WHEN nh.doc_class = 'skill' THEN 2 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'user-doc' THEN 4 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'agent-memory' THEN 8 ELSE 0 END)
                 + MAX(CASE WHEN nh.doc_class = 'skill' THEN 16 ELSE 0 END)

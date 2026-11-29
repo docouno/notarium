@@ -41,19 +41,19 @@ use notarium_core::{
     classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError, ValidationReason},
     ids::{
-        AbilityId, AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation,
-        LeaseEpoch, NoteId, PrincipalId, ProjectionGeneration, RequestId, RevisionId, SpaceId,
-        SpaceSeq,
+        AgentRunId, CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation, LeaseEpoch,
+        NoteId, PrincipalId, ProjectionGeneration, RequestId, RevisionId, SpaceId, SpaceSeq,
     },
-    model::{AbilityResourceName, FolderRef, HistoryScope, NoteRef, SnapshotCut},
+    model::{FolderRef, HistoryScope, NoteRef, SnapshotCut},
     ports::{
-        AbilityFile, AcceptBatch, AppendMemory, BatchItem, CallBudget, Cancellation, ChangeRead,
-        ChangeReadResult, Committed, CreateNote, DeleteDisposition, DeleteNote, EditNote,
-        ExternalObservation, ExternalObservationResult, GetNote, Link, LinkBatch, LinkTarget,
-        MemoryTarget, MemoryWriteMode, MintAndPurge, MoveFolder, MoveNote, Mutation, NoteRevision,
-        NoteWritePort, ObservedContent, PageLimit, Preconditions, ProviderEgressCatalogPort,
-        ProviderEgressRequest, PublishAbilityPackage, ReadAbilityResource, RenameFolder,
-        RenameNote, RenameProject, ResolvedMemoryTarget, SpaceContext, TrashAbilityPackage,
+        AbilityIdentity, AbilityRef, AbilityScope, AcceptBatch, AppendMemory, BatchItem,
+        CallBudget, Cancellation, ChangeRead, ChangeReadResult, Committed, ControlCatalogPort,
+        CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, ExternalObservation,
+        ExternalObservationResult, GetNote, Link, LinkBatch, LinkTarget, MemoryTarget,
+        MemoryWriteMode, MintAndPurge, MoveFolder, MoveNote, Mutation, NoteDestination,
+        NoteRevision, NoteWritePort, ObservedContent, PageLimit, Preconditions,
+        ProviderEgressCatalogPort, ProviderEgressRequest, RenameFolder, RenameNote, RenameProject,
+        ResolvedMemoryTarget, SpaceContext,
     },
     query::{FieldObservation, FieldSchema, FieldType, FieldValue, ScalarType},
     receipt::{
@@ -1501,7 +1501,7 @@ async fn check_batch_and_document_mutations(
     schema_committed.value.schema_revision
 }
 
-async fn check_ability_packages(
+async fn check_ability_notes_and_instance_space(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     proj_a: &FolderId,
@@ -1509,26 +1509,55 @@ async fn check_ability_packages(
     gate: Option<&PausedObjectRead>,
     local: Option<&TempDataRoot>,
     epoch: LeaseEpoch,
-) -> (AbilityId, NoteId, RevisionId) {
+) -> NoteId {
     let scope = ctx.scope();
     let owner = ctx.auth().principal();
 
-    // 7. `publish_ability_package` & `read_ability_resource` (Cap::AbilityWrite + exact revision pinning).
-    let ability_id = AbilityId::from_bytes([0x31; 16]);
+    // 7. Plain `.abilities/*.md` `DocClass::Skill` notes + Cap::AbilityWrite + ControlCatalogPort ability queries.
     let skill_entry_note = sample_note_id(28);
-    let skill_md_v1 = "---\nclass: skill\ntitle: Audit Skill\n---\n# Audit Skill\n\nVersion 1.\n";
-    let helper_v1 = "print('helper v1')\n";
+    let skill_md_v1 = "---\nclass: skill\nkind: skill\nname: audit-skill\ndescription: Audit helper\n---\n# Audit Skill\n\nVersion 1.\n";
 
-    store
-        .create_note(
+    // Both independent attestations are required to create a DocClass::Skill note.
+    for (ability_write, human_management) in [(false, true), (true, false)] {
+        let denied = store
+            .create_note_at(
+                owner_ctx(scope, owner.clone(), ability_write, human_management),
+                next_mutation(
+                    scope,
+                    owner,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: skill_entry_note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(proj_a.clone()),
+                            suffix: ".abilities".to_owned(),
+                        },
+                        slug: "audit-skill".to_owned(),
+                        class: DocClass::Skill,
+                        carrier: skill_md_v1.to_owned(),
+                    },
+                ),
+            )
+            .await;
+        assert!(matches!(
+            denied,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ));
+    }
+
+    let created = store
+        .create_note_at(
             ctx.clone(),
             next_mutation(
                 scope,
                 owner,
-                CreateNote {
+                CreateNoteAt {
                     folder_page: false,
                     note: skill_entry_note.clone(),
-                    parent: Some(proj_a.clone()),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: Some(proj_a.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
                     slug: "audit-skill".to_owned(),
                     class: DocClass::Skill,
                     carrier: skill_md_v1.to_owned(),
@@ -1536,127 +1565,44 @@ async fn check_ability_packages(
             ),
         )
         .await
-        .expect("create DocClass::Skill entrypoint note");
+        .expect("create DocClass::Skill note in .abilities/");
 
-    staging::verify_write_admission(
-        store,
-        scope,
-        owner,
-        &skill_entry_note,
-        &ability_id,
-        gate,
-        local,
-    )
-    .await;
+    staging::verify_write_admission(store, scope, owner, gate, local).await;
 
-    // Both independent attestations are required to publish an ability.
-    for (ability_write, human_management) in [(false, true), (true, false)] {
-        let denied_pub = store
-            .publish_ability_package(
-                owner_ctx(scope, owner.clone(), ability_write, human_management),
-                next_mutation(
-                    scope,
-                    owner,
-                    PublishAbilityPackage {
-                        attached_skills: vec![],
-                        ability: ability_id.clone(),
-                        kind: AbilityKind::Skill,
-                        entrypoint: skill_entry_note.clone(),
-                        files: vec![],
-                        expected_package_revision: None,
-                        expected_entrypoint_revision: None,
-                        requires_explicit_binding: false,
-                    },
-                ),
-            )
-            .await;
-        assert!(matches!(
-            denied_pub,
-            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
-        ));
-    }
-
-    // Path traversal in auxiliary file must be rejected!
-    let traversal_pub = store
-        .publish_ability_package(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                owner,
-                PublishAbilityPackage {
-                    attached_skills: vec![],
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![AbilityFile {
-                        path: "../escape.py".to_owned(),
-                        content: helper_v1.to_owned(),
-                        digest: notarium_syntax::content_digest(helper_v1),
-                    }],
-                    expected_package_revision: None,
-                    expected_entrypoint_revision: None,
-                    requires_explicit_binding: false,
-                },
-            ),
-        )
-        .await;
-    assert!(traversal_pub.is_err(), "path traversal aux file must fail");
-
-    let pkg_v1 = store
-        .publish_ability_package(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                owner,
-                PublishAbilityPackage {
-                    attached_skills: vec![],
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![AbilityFile {
-                        path: "scripts/helper.py".to_owned(),
-                        content: helper_v1.to_owned(),
-                        digest: notarium_syntax::content_digest(helper_v1),
-                    }],
-                    expected_package_revision: None,
-                    expected_entrypoint_revision: None,
-                    requires_explicit_binding: false,
-                },
-            ),
-        )
-        .await
-        .expect("publish_ability_package v1");
-    let published_entrypoint = store
-        .get_note(
-            ctx.clone(),
-            GetNote {
-                note: skill_entry_note.clone(),
-                revision: None,
-                causal: CausalBasis::Exact(ReceiptSet::default()),
-            },
-        )
-        .await
-        .unwrap()
-        .document
-        .revision()
-        .clone();
-    let guarded_trash = |package_revision| {
-        next_mutation(
-            scope,
-            owner,
-            TrashAbilityPackage {
-                ability: ability_id.clone(),
-                entrypoint: skill_entry_note.clone(),
-                package_revision,
-            },
-        )
+    let account = |reader: &SpaceContext| {
+        notarium_core::ports::AccountContext::new(reader.auth().clone(), make_budget())
     };
-    assert_validation_err(
-        &store
-            .trash_ability_package(ctx.clone(), guarded_trash(pkg_v1.value.revision.clone()))
-            .await,
-        ValidationReason::InvalidState,
-    );
+    let listed = store
+        .list_space_abilities(ctx.clone(), Some(proj_a.clone()))
+        .await
+        .expect("list_space_abilities");
+    let expected_identity = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: skill_entry_note.clone(),
+        },
+    };
+    let expected_ref = AbilityRef {
+        identity: expected_identity.clone(),
+        scope: AbilityScope::Project(FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
+        revision: created.value.revision.clone(),
+    };
+    assert!(listed.iter().any(|item| {
+        item.reference == expected_ref
+            && item.kind == AbilityKind::Skill
+            && item.name == "audit-skill"
+            && item.healthy
+    }));
+
+    let summary = store
+        .ability_summary(account(ctx), expected_identity.clone())
+        .await
+        .expect("ability_summary");
+    assert_eq!(summary.name, "audit-skill");
+    assert!(summary.healthy);
 
     let project_b = sample_folder_id(95);
     store
@@ -1674,43 +1620,6 @@ async fn check_ability_packages(
         })
         .await
         .unwrap();
-    let relocate = |parent: &FolderId| {
-        store.move_note(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                owner,
-                MoveNote {
-                    note: skill_entry_note.clone(),
-                    parent: Some(parent.clone()),
-                    slug: "audit-skill".into(),
-                },
-            ),
-        )
-    };
-    relocate(&project_b).await.unwrap();
-    assert!(matches!(
-        store
-            .publish_ability_package(
-                ctx.clone(),
-                next_mutation(
-                    scope,
-                    owner,
-                    PublishAbilityPackage {
-                        attached_skills: vec![],
-                        ability: ability_id.clone(),
-                        kind: AbilityKind::Skill,
-                        entrypoint: skill_entry_note.clone(),
-                        files: vec![],
-                        expected_package_revision: Some(pkg_v1.value.revision.clone()),
-                        expected_entrypoint_revision: Some(published_entrypoint),
-                        requires_explicit_binding: false,
-                    }
-                )
-            )
-            .await,
-        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
-    ));
 
     let project_reader = |project: &FolderId| {
         make_human_ctx(
@@ -1727,37 +1636,194 @@ async fn check_ability_packages(
         )
     };
     let b_reader = project_reader(&project_b);
-    let placed = |revision: &RevisionId| notarium_core::ports::AbilityRef {
-        id: ability_id.clone(),
-        revision: revision.clone(),
-        placement: notarium_core::ports::AbilityPlacement::OwnedProject(FolderRef {
-            space_id: scope.space_id.clone(),
-            folder_id: project_b.clone(),
-        }),
-    };
-    let account = |reader: &SpaceContext| {
-        notarium_core::ports::AccountContext::new(reader.auth().clone(), make_budget())
-    };
-    let historical_resource = ReadAbilityResource {
-        ability: ability_id.clone(),
-        package_revision: pkg_v1.value.revision.clone(),
-        resource: AbilityResourceName::Auxiliary("scripts/helper.py".into()),
-    };
-    let authorized = store
-        .read_ability_resource(ctx.clone(), historical_resource.clone())
+    assert!(matches!(
+        store
+            .ability_summary(account(&b_reader), expected_identity.clone())
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let a_reader = project_reader(proj_a);
+    assert_eq!(
+        store
+            .ability_summary(account(&a_reader), expected_identity.clone())
+            .await
+            .expect("project A reader sees project A ability")
+            .reference,
+        expected_ref
+    );
+
+    let keeper_auth = ctx
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([0x41; 16]),
+            scope.space_id.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: skill_entry_note.clone(),
+            }]),
+        )
+        .expect("keeper auth");
+    let lease = store
+        .pin_schedule_abilities(
+            notarium_core::ports::AccountContext::new(keeper_auth, make_budget()),
+            vec![expected_ref.clone()],
+        )
         .await
-        .unwrap();
-    assert_eq!(authorized.explicit_read(ctx.auth()).unwrap(), helper_v1);
+        .expect("pin_schedule_abilities");
+    assert_eq!(lease.abilities().len(), 1);
+    assert_eq!(lease.abilities()[0].reference, expected_ref);
+    drop(lease);
+
+    // Instance Space enforces DocClass::Skill-only writes and exposes Instance-scoped abilities.
+    let instance_space_id = sample_space_id(99);
+    let instance_scope = HistoryScope {
+        space_id: instance_space_id.clone(),
+        incarnation: sample_incarnation(99),
+    };
+    let instance_root = sample_folder_id(99);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: instance_space_id.clone(),
+            incarnation: instance_scope.incarnation,
+            root_folder_id: instance_root,
+            slug: "instance".into(),
+            kind: SpaceKind::Instance,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .expect("create singleton Instance Space");
+    let inst_admin = SpaceContext::new(
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([99; 16]),
+                BTreeMap::from([(
+                    instance_space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Editor,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::from([DocClass::Skill]),
+                        project_root: None,
+                    },
+                )]),
+                true,
+            )
+            .with_human_management(true)
+            .with_instance_space(Some(instance_space_id.clone())),
+        ),
+        instance_scope.clone(),
+        make_budget(),
+    )
+    .expect("instance admin ctx");
+    let bad_user_doc = store
+        .create_note(
+            inst_admin.clone(),
+            next_mutation(
+                &instance_scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(98),
+                    parent: None,
+                    slug: "not-allowed".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Not Allowed\n".into(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        bad_user_doc,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    let inst_skill = sample_note_id(97);
+    let inst_created = store
+        .create_note_at(
+            inst_admin.clone(),
+            next_mutation(
+                &instance_scope,
+                owner,
+                CreateNoteAt {
+                    folder_page: false,
+                    note: inst_skill.clone(),
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    slug: "shared-rule".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\nkind: skill\nname: shared-rule\ndescription: Global rule\n---\n# Global Rule\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create skill in Instance Space");
+    let inst_listed = store
+        .list_space_abilities(inst_admin.clone(), None)
+        .await
+        .expect("list Instance Space abilities");
+    assert!(inst_listed.iter().any(|item| {
+        item.reference.scope == AbilityScope::Instance
+            && item.reference.revision == inst_created.value.revision
+            && item.name == "shared-rule"
+            && item.healthy
+    }));
+
+    // Verify ProviderEgressCatalogPort accepts a DocClass::Skill note from Instance Space under project scope.
+    let doc = store
+        .get_note(
+            inst_admin.clone(),
+            GetNote {
+                note: inst_skill,
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            },
+        )
+        .await
+        .expect("read Instance skill note")
+        .document;
+    let combined_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([98; 16]),
+            BTreeMap::from([
+                (
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                ),
+                (
+                    instance_space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Viewer,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::new(),
+                        project_root: None,
+                    },
+                ),
+            ]),
+            false,
+        )
+        .with_instance_space(Some(instance_space_id)),
+    );
     let current_project = FolderRef {
         space_id: scope.space_id.clone(),
-        folder_id: project_b.clone(),
+        folder_id: project_b,
     };
-    assert!(!authorized.in_project(&current_project));
-    let lease = store
+    assert!(doc.in_project(&current_project));
+    let egress = store
         .acquire_egress(
-            account(ctx),
+            notarium_core::ports::AccountContext::new(combined_auth, make_budget()),
             ProviderEgressRequest {
-                origins: vec![authorized.origin()],
+                origins: vec![doc.origin()],
                 primary: scope.clone(),
                 project: Some(current_project.clone()),
                 project_folders: BTreeSet::new(),
@@ -1766,129 +1832,11 @@ async fn check_ability_packages(
             Cancellation::default(),
         )
         .await
-        .unwrap();
-    assert!(!lease.current()[0].in_project(&current_project));
-    drop(lease);
-    for reader in [project_reader(proj_a), b_reader.clone()] {
-        let descriptor = notarium_core::ports::ControlCatalogPort::ability(
-            store,
-            account(&reader),
-            placed(&pkg_v1.value.revision),
-        )
-        .await;
-        assert!(matches!(
-            descriptor,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-        let denied = store
-            .read_ability_resource(reader.clone(), historical_resource.clone())
-            .await;
-        assert!(matches!(
-            denied,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-        assert!(matches!(
-            authorized.explicit_read(reader.auth()),
-            Err(DomainError::ResourceNotFound)
-        ));
-    }
+        .expect("acquire egress for Instance skill note");
+    assert!(egress.current()[0].in_project(&current_project));
+    drop(egress);
 
-    let pkg_v2 = store
-        .publish_ability_package(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                owner,
-                PublishAbilityPackage {
-                    attached_skills: vec![],
-                    ability: ability_id.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill_entry_note.clone(),
-                    files: vec![],
-                    expected_package_revision: Some(pkg_v1.value.revision.clone()),
-                    expected_entrypoint_revision: None,
-                    requires_explicit_binding: false,
-                },
-            ),
-        )
-        .await
-        .expect("publish_ability_package v2 without helper.py");
-    assert!(matches!(
-        store.trash_ability_package(ctx.clone(), guarded_trash(pkg_v1.value.revision.clone())).await,
-        Err(PortError::Domain(DomainError::RevisionConflict { current, .. }))
-            if current == pkg_v2.value.revision
-    ));
-
-    notarium_core::ports::ControlCatalogPort::ability(
-        store,
-        account(&b_reader),
-        placed(&pkg_v2.value.revision),
-    )
-    .await
-    .unwrap();
-    let current = store
-        .read_ability_resource(
-            b_reader.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v2.value.revision.clone(),
-                resource: AbilityResourceName::Entrypoint,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(current.explicit_read(b_reader.auth()).unwrap(), skill_md_v1);
-    relocate(proj_a).await.unwrap();
-
-    // Exact package_revision read: v1 serves Entrypoint + `scripts/helper.py`, while v2 returns `ResourceNotFound` for `scripts/helper.py`!
-    let res_v1_entry = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v1.value.revision.clone(),
-                resource: AbilityResourceName::Entrypoint,
-            },
-        )
-        .await
-        .expect("read v1 Entrypoint");
-    assert_eq!(
-        res_v1_entry.digest(),
-        notarium_syntax::content_digest(skill_md_v1)
-    );
-
-    let res_v1_aux = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v1.value.revision.clone(),
-                resource: AbilityResourceName::Auxiliary("scripts/helper.py".to_owned()),
-            },
-        )
-        .await
-        .expect("read v1 helper.py");
-    assert_eq!(
-        res_v1_aux.digest(),
-        notarium_syntax::content_digest(helper_v1)
-    );
-
-    let res_v2_missing_aux = store
-        .read_ability_resource(
-            ctx.clone(),
-            ReadAbilityResource {
-                ability: ability_id.clone(),
-                package_revision: pkg_v2.value.revision,
-                resource: AbilityResourceName::Auxiliary("scripts/helper.py".to_owned()),
-            },
-        )
-        .await;
-    assert!(matches!(
-        res_v2_missing_aux,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
-    ));
-
-    (ability_id, skill_entry_note, pkg_v1.value.revision)
+    skill_entry_note
 }
 
 async fn check_mutation_authority(
@@ -2283,8 +2231,9 @@ async fn run_domain_and_security_suite(
     let schema_revision =
         check_batch_and_document_mutations(store, &ctx, &proj_a, &note_1, gate.is_some()).await;
 
-    let (ability_id, skill_entry_note, package_revision) =
-        check_ability_packages(store, &ctx, &proj_a, &viewer, gate, local, epoch).await;
+    let skill_entry_note =
+        check_ability_notes_and_instance_space(store, &ctx, &proj_a, &viewer, gate, local, epoch)
+            .await;
     let viewer_ctx = check_mutation_authority(
         store,
         &ctx,
@@ -2369,9 +2318,8 @@ async fn run_domain_and_security_suite(
         enum Reader {
             Note,
             Seed,
-            Ability,
         }
-        for operation in [Reader::Note, Reader::Seed, Reader::Ability] {
+        for operation in [Reader::Note, Reader::Seed] {
             gate.armed.store(true, Ordering::SeqCst);
             let read = async {
                 match operation {
@@ -2393,19 +2341,6 @@ async fn run_domain_and_security_suite(
                                 scope: scope.clone(),
                                 cutoff: None,
                                 limit: PageLimit::new(200).unwrap(),
-                            },
-                        )
-                        .await
-                        .map(|_| ()),
-                    Reader::Ability => store
-                        .read_ability_resource(
-                            restricted.clone(),
-                            ReadAbilityResource {
-                                ability: ability_id.clone(),
-                                package_revision: package_revision.clone(),
-                                resource: AbilityResourceName::Auxiliary(
-                                    "scripts/helper.py".into(),
-                                ),
                             },
                         )
                         .await

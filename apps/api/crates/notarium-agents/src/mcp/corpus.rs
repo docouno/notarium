@@ -311,13 +311,22 @@ async fn note_policy(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(None);
     }
-    let admitted = source_policy(
-        call,
-        scope,
-        metadata.current_project(),
-        Some(&call.policies),
-        |project| metadata.in_project(project),
-    )
+    let project = metadata.current_project().or_else(|| {
+        if metadata.class() == DocClass::Skill && metadata.current_class() == DocClass::Skill {
+            match &call.target {
+                EgressTarget::InAppProvider {
+                    primary_project: Some(primary),
+                    ..
+                } if primary.space_id == scope.scope().space_id => Some(primary.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    let admitted = source_policy(call, scope, project, Some(&call.policies), |project| {
+        metadata.in_project(project)
+    })
     .await?;
     if admitted.as_ref().is_some_and(|rule| {
         !rule
@@ -399,41 +408,6 @@ pub(super) async fn note_metadata_visible_preflight(
         let _ = ClassEgressFence::search_preflight(metadata.clone(), scope.auth())?;
     }
     Ok(())
-}
-
-pub(super) async fn skill_selection(
-    call: &ToolCallContext<'_>,
-    space_id: &SpaceId,
-    project: Option<FolderRef>,
-) -> Result<Option<ProviderSelection>, PortError> {
-    let scope = match session::space(call, space_id).await {
-        Ok(scope) => scope,
-        Err(error) if hidden(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Some(selection) = (match select_source(call, &scope, project, Some(&call.policies)).await {
-        Ok(selection) => selection,
-        Err(error) if hidden(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    }) else {
-        return Ok(None);
-    };
-    Ok(selection
-        .policy
-        .allowed_classes
-        .contains(&DocClass::Skill)
-        .then_some(selection))
-}
-
-pub(super) async fn space_admits_skill(
-    call: &ToolCallContext<'_>,
-    space_id: &SpaceId,
-    project: Option<FolderRef>,
-) -> Result<bool, PortError> {
-    if matches!(call.target, EgressTarget::ExternalMcp) {
-        return Ok(true);
-    }
-    Ok(skill_selection(call, space_id, project).await?.is_some())
 }
 
 pub(super) async fn note_metadata_origin(

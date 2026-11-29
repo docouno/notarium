@@ -15,7 +15,7 @@ use notarium_core::{
     auth::ResourceFacts,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{AbilityId, FolderId, NoteId, ProjectionGeneration, SpaceSeq},
+    ids::{FolderId, NoteId, ProjectionGeneration, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::{BoardDelta, PageLimit, SpaceContext, ViewRef},
 };
@@ -75,8 +75,8 @@ impl AffectedBoards {
 }
 
 struct BoardNoteFacts {
+    note: NoteId,
     class: DocClass,
-    ability: Option<AbilityId>,
     ancestors: Vec<FolderId>,
     project: Option<FolderId>,
     write_locked: bool,
@@ -85,8 +85,8 @@ struct BoardNoteFacts {
 impl BoardNoteFacts {
     fn new(note: &ProjectedNote, location: FolderLocation) -> Self {
         Self {
+            note: note.note_id.clone(),
             class: note.doc_class,
-            ability: note.ability_id.clone(),
             ancestors: location.ids,
             project: location.project,
             write_locked: location.write_locked,
@@ -101,7 +101,7 @@ impl BoardNoteFacts {
                 project: self.project.clone(),
                 ancestor_folders: self.ancestors.clone(),
                 folder_write_locked: self.write_locked,
-                ability_package: self.ability.clone(),
+                note: Some(self.note.clone()),
             })
             .is_ok()
     }
@@ -748,7 +748,6 @@ mod tests {
                     trashed_ancestor: false,
                     fields: &empty_fields,
                     tags: &tags,
-                    ability: None,
                 })
                 .unwrap();
         }
@@ -764,7 +763,6 @@ mod tests {
                 trashed_ancestor: false,
                 fields: &status_fields,
                 tags: &alpha_tags,
-                ability: None,
             })
             .unwrap();
 
@@ -789,7 +787,6 @@ mod tests {
                 trashed_ancestor: false,
                 fields: &status_fields,
                 tags: &colliding_tags,
-                ability: None,
             })
             .unwrap();
 
@@ -837,7 +834,6 @@ mod tests {
             rev_id: rev.clone(),
             parent_folder_id: folder.clone(),
             dense_folder_id: 0,
-            ability_id: None,
             slug: format!("card-{dense}"),
             slug_fold: format!("card-{dense}"),
             title: format!("Card {dense}"),

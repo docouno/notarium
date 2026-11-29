@@ -262,6 +262,9 @@ impl ControlService {
                         .resolve_episode_catalog_cached(&current, loaded_ep, &mut space_cache)
                         .await?;
                     let selected = if let Some(space) = space {
+                        if current.auth().is_instance_space(&space) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         let Some(grant) = current.auth().spaces().get(&space) else {
                             return Err(DomainError::ResourceNotFound.into());
                         };
@@ -351,16 +354,13 @@ impl ControlService {
         let second_db = budget
             .run(
                 async {
-                    let role_enabled = if let Some((reference, raw)) = role_to_overlay {
-                        if self
-                            .overlay(
-                                rtx.inner_mut(),
-                                &current,
-                                raw,
-                                episode.project_hint.as_ref(),
-                            )
-                            .await?
-                            .enabled
+                    let role_enabled = if let Some(reference) = role_to_overlay {
+                        if !super::super::abilities::is_ability_muted_db(
+                            rtx.inner_mut(),
+                            current.auth().principal(),
+                            &reference.identity,
+                        )
+                        .await?
                         {
                             Some(reference)
                         } else {
@@ -556,7 +556,9 @@ impl ControlService {
             .auth()
             .spaces()
             .iter()
-            .filter(|(_, grant)| !grant.read_classes.is_empty())
+            .filter(|(space, grant)| {
+                !current.auth().is_instance_space(space) && !grant.read_classes.is_empty()
+            })
             .map(|(space, _)| space.clone())
             .collect();
         Ok(BootstrapContext {

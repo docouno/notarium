@@ -191,12 +191,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -254,12 +254,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
+                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -322,7 +322,6 @@ impl CanonicalStore {
                                 slug_fold,
                                 title: spec.title,
                                 doc_class: spec.doc_class,
-                                ability_id: None,
                                 lifecycle: spec.lifecycle,
                                 visibility_mask: 0,
                                 byte_size,

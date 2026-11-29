@@ -1,6 +1,6 @@
 use super::{PortFuture, PortStream, context::*, provider::*, types::*};
 use crate::{auth::*, classes::*, ids::*, model::*, receipt::*, value::Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Opaque continuation bound by the producer to scope, filters and revisions.
 #[derive(Clone, Debug)]
@@ -97,187 +97,151 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityPlacement {
-    OwnedProject(FolderRef),
-    OwnedSpace(SpaceId),
-    OwnedPersonal(PrincipalId),
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum AbilityScope {
+    Project(FolderRef),
+    Space(SpaceId),
+    Instance,
     System,
 }
-impl AbilityPlacement {
+impl AbilityScope {
     pub fn precedence(&self) -> u8 {
         match self {
-            Self::OwnedProject(_) => 0,
-            Self::OwnedSpace(_) => 1,
-            Self::OwnedPersonal(_) => 2,
+            Self::Project(_) => 0,
+            Self::Space(_) => 1,
+            Self::Instance => 2,
             Self::System => 3,
+        }
+    }
+
+    /// Directional attachment rule: a Role may only attach Skills at the same
+    /// or broader visible scope, never crossing Spaces or leaking downward.
+    pub fn can_attach(&self, skill_scope: &Self) -> bool {
+        match (self, skill_scope) {
+            (Self::System, Self::System) => true,
+            (Self::Instance, Self::Instance | Self::System) => true,
+            (Self::Space(s), Self::Space(t)) => s == t,
+            (Self::Space(_), Self::Instance | Self::System) => true,
+            (Self::Project(p), Self::Project(q)) => p == q,
+            (Self::Project(p), Self::Space(t)) => &p.space_id == t,
+            (Self::Project(_), Self::Instance | Self::System) => true,
+            _ => false,
         }
     }
 
     pub fn in_project(&self, project: &FolderRef) -> bool {
         match self {
-            Self::OwnedProject(folder) => folder == project,
-            Self::OwnedSpace(space) => space == &project.space_id,
-            Self::OwnedPersonal(_) | Self::System => false,
+            Self::Project(folder) => folder == project,
+            Self::Space(space) => space == &project.space_id,
+            Self::Instance | Self::System => true,
         }
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct AbilityIdentity {
-    pub id: AbilityId,
-    pub placement: AbilityPlacement,
+
+/// Stable logical identity of an ability across note revisions.
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AbilityIdentity {
+    System { name: String },
+    Note { note: NoteRef },
 }
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+impl AbilityIdentity {
+    pub fn validate_system_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    }
+
+    pub fn mute_key(&self) -> String {
+        match self {
+            Self::System { name } => format!("system:{name}"),
+            Self::Note { note } => {
+                format!("note:{}:{}", note.space_id.as_str(), note.note_id.as_str())
+            }
+        }
+    }
+
+    pub fn parse_mute_key(raw: &str) -> crate::DomainResult<Self> {
+        if let Some(name) = raw.strip_prefix("system:") {
+            if !Self::validate_system_name(name) {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::InvalidState,
+                ));
+            }
+            return Ok(Self::System {
+                name: name.to_owned(),
+            });
+        }
+        if let Some(rest) = raw.strip_prefix("note:")
+            && let Some((space, note)) = rest.split_once(':')
+        {
+            return Ok(Self::Note {
+                note: NoteRef {
+                    space_id: SpaceId::parse(space)?,
+                    note_id: NoteId::parse(note)?,
+                },
+            });
+        }
+        Err(crate::DomainError::validation(
+            crate::error::ValidationReason::InvalidState,
+        ))
+    }
+}
+
+/// Revision-pinned reference to a Role or Skill (used in episodes and schedules).
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct AbilityRef {
-    pub id: AbilityId,
-    pub placement: AbilityPlacement,
+    pub identity: AbilityIdentity,
+    pub scope: AbilityScope,
     pub revision: RevisionId,
 }
 impl AbilityRef {
-    pub fn identity(&self) -> AbilityIdentity {
-        AbilityIdentity {
-            id: self.id.clone(),
-            placement: self.placement.clone(),
+    pub fn identity(&self) -> &AbilityIdentity {
+        &self.identity
+    }
+
+    pub fn note_ref(&self) -> Option<&NoteRef> {
+        match &self.identity {
+            AbilityIdentity::Note { note } => Some(note),
+            AbilityIdentity::System { .. } => None,
+        }
+    }
+
+    pub fn system_name(&self) -> Option<&str> {
+        match &self.identity {
+            AbilityIdentity::System { name } => Some(name.as_str()),
+            AbilityIdentity::Note { .. } => None,
         }
     }
 }
-/// Maximum number of auxiliary resource names in a published ability descriptor.
-pub const MAX_ABILITY_AUX_FILES: usize = 256;
-pub const MAX_ABILITY_AUX_PATH_BYTES: usize = 1024;
+
+/// Frontmatter skill link parsed from a Role note.
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum AbilitySkillLink {
+    System(String),
+    Note {
+        space_id: Option<SpaceId>,
+        note_id: NoteId,
+    },
+    Slug(String),
+}
+
 pub const MAX_ATTACHED_SKILLS: usize = 32;
 
-#[derive(Clone, Debug)]
-pub struct AbilityDescriptor {
-    pub reference: AbilityRef,
-    pub kind: AbilityKind,
-    pub name: String,
-    pub description: Option<String>,
-    pub enabled: bool,
-    pub healthy: bool,
-    pub lifecycle: Lifecycle,
-    /// The canonical entrypoint of an owned package. Built-ins have no note.
-    pub entrypoint: Option<NoteRef>,
-    pub auxiliary_files: Vec<String>,
-    pub attached_skills: Vec<AbilityRef>,
-    /// Scope of the old publication when an ability was promoted to its Space.
-    pub promoted_from: Option<AbilityRef>,
-    /// Activation requires a Control binding even before the first binding commit.
-    pub requires_explicit_binding: bool,
-}
-#[derive(Clone, Debug)]
-pub struct AbilityQuery {
-    pub page: ControlPageRequest,
-    pub project: Option<FolderRef>,
-    pub kind: Option<AbilityKind>,
-    pub name: Option<String>,
-    pub authoring: bool,
-}
-#[derive(Clone, Debug)]
-pub enum AbilityResolution {
-    Resolved(Box<AbilityDescriptor>),
-    Missing,
-    Disabled,
-    Unhealthy,
-    WrongKind,
-    OutOfScope,
-    Stale,
-}
-#[derive(Clone, Debug)]
-pub enum AbilitySelection {
-    Exact {
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    },
-    Name {
-        kind: AbilityKind,
-        name: String,
-        project: Option<FolderRef>,
-    },
-}
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityProjects {
-    All,
-    Selected(Vec<FolderRef>),
-}
-#[derive(Clone, Debug)]
-pub struct AbilityInspection {
-    pub descriptor: AbilityDescriptor,
-    pub availability: AbilityProjects,
-    pub binding_enabled: bool,
-    pub preference_enabled: bool,
-    pub binding_revision: ControlRevision,
-    pub overlays: AbilityOverlayState,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityOverlayGuard {
-    /// Enforce the account revision alongside the target binding revision.
-    Account(ControlRevision),
-    /// Authored per-overlay CAS (`None` requires absence of a binding row).
-    Authored(Option<ControlRevision>),
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityBindingUpdate {
-    pub ability: AbilityRef,
-    pub enabled: bool,
-    pub expected: AbilityOverlayGuard,
-    pub projects: AbilityProjects,
-}
-#[derive(Clone, Debug)]
-pub struct AbilityBindingResult {
-    pub reference: AbilityRef,
-    pub descriptor: Option<AbilityDescriptor>,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityPreferenceUpdate {
-    pub ability: AbilityRef,
-    pub enabled: bool,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityPreferenceGuard {
-    /// Enforce the owner's account revision; allows human management without `Cap::AbilityWrite`.
-    Account,
-    /// Authored per-overlay CAS (`None` requires absence of a preference row); requires `Cap::AbilityWrite`.
-    Authored(Option<ControlRevision>),
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityPreferenceChange {
-    pub preference: AbilityPreferenceUpdate,
-    pub expected: AbilityPreferenceGuard,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityTrailUpdate {
-    pub source: AbilityRef,
-    pub expected_destination: Option<AbilityRef>,
-    pub destination: Option<AbilityRef>,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AdoptAbilityPromotion {
-    pub source: AbilityRef,
-    pub destination: AbilityRef,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum AbilityTrailMutation {
-    Set(AbilityTrailUpdate),
-    AdoptPromotion(AdoptAbilityPromotion),
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityOverlayState {
-    pub binding_revision: Option<ControlRevision>,
-    pub binding_enabled: bool,
-    pub preference_revision: Option<ControlRevision>,
-    pub preference_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub availability: Option<AbilityProjects>,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityPromotionResult {
-    pub source: AbilityOverlayState,
-    pub destination: AbilityOverlayState,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum AbilityTrailResult {
-    Updated(Box<AbilityTrailUpdate>),
-    Promoted(AbilityPromotionResult),
+pub struct SetAbilityMute {
+    pub ability: AbilityIdentity,
+    pub muted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -555,47 +519,17 @@ pub trait ControlPort: Send + Sync {
         space: Option<SpaceId>,
         page: ControlPageRequest,
     ) -> PortFuture<'_, BootstrapContext>;
-    fn discover_abilities(
+    fn list_ability_mutes(&self, ctx: AccountContext) -> PortFuture<'_, BTreeSet<AbilityIdentity>>;
+    fn set_ability_mute(
         &self,
         ctx: AccountContext,
-        request: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityInspection>>;
-    fn resolve_ability(
+        request: AccountMutation<SetAbilityMute>,
+    ) -> PortFuture<'_, ControlCommit<SetAbilityMute>>;
+    fn narrow_auth_for_provider(
         &self,
         ctx: AccountContext,
-        request: AbilitySelection,
-    ) -> PortFuture<'_, AbilityResolution>;
-    fn get_ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    ) -> PortFuture<'_, AbilityDescriptor>;
-    fn inspect_ability(
-        &self,
-        ctx: AccountContext,
-        identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityInspection>;
-    fn follow_ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityRef>;
-    fn update_ability_binding(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityBindingUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityBindingResult>>;
-    fn set_ability_preference(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityPreferenceChange>,
-    ) -> PortFuture<'_, ControlCommit<AbilityPreferenceUpdate>>;
-    fn set_ability_trail(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityTrailMutation>,
-    ) -> PortFuture<'_, ControlCommit<AbilityTrailResult>>;
+        request: NarrowProviderAuth,
+    ) -> PortFuture<'_, EngineAuthContext>;
     fn lookup_mcp_dedup(
         &self,
         ctx: AccountContext,

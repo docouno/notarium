@@ -353,41 +353,6 @@ pub struct Link {
 pub struct LinkBatch {
     pub items: Vec<Mutation<Link>>,
 }
-#[derive(Clone, Debug)]
-pub struct AbilityFile {
-    pub path: String,
-    pub content: String,
-    pub digest: ContentDigest,
-}
-#[derive(Clone, Debug)]
-pub struct PublishAbilityPackage {
-    pub ability: AbilityId,
-    pub kind: AbilityKind,
-    pub entrypoint: NoteId,
-    pub files: Vec<AbilityFile>,
-    pub attached_skills: Vec<super::AbilityRef>,
-    pub expected_package_revision: Option<RevisionId>,
-    pub expected_entrypoint_revision: Option<RevisionId>,
-    pub requires_explicit_binding: bool,
-}
-#[derive(Clone, Debug)]
-pub struct TrashAbilityPackage {
-    pub ability: AbilityId,
-    pub entrypoint: NoteId,
-    pub package_revision: RevisionId,
-}
-#[derive(Clone, Debug)]
-pub struct AbilityPackageRevision {
-    pub ability: AbilityId,
-    pub revision: RevisionId,
-    pub manifest: BTreeMap<String, ContentDigest>,
-}
-#[derive(Clone, Debug)]
-pub struct ReadAbilityResource {
-    pub ability: AbilityId,
-    pub package_revision: RevisionId,
-    pub resource: AbilityResourceName,
-}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "revision", rename_all = "snake_case")]
 pub enum RankExpectation {
@@ -407,7 +372,6 @@ pub enum EntityId {
     Folder(FolderId),
     Thread(ChatThreadId),
     Job(JobId),
-    Ability(AbilityId),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChangeKind {

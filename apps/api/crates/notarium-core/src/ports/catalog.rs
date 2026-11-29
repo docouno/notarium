@@ -1,6 +1,6 @@
 //! Metadata-only canonical ownership consumed by control. No document bodies or SQL.
 use super::{PortFuture, context::*, control::*, types::*};
-use crate::classes::CanonicalMetadataContent;
+use crate::classes::{AbilityKind, CanonicalMetadataContent, ClassifiedMetadata};
 use crate::{
     DomainError, auth::*, error::PortError, ids::*, model::*, receipt::AccountCommandIdentity,
 };
@@ -50,11 +50,25 @@ pub struct EnsureCatalogSpace {
     pub space: CreateSpace,
 }
 
-/// The owner holds these current package tips stable for the lifetime of the
+/// Metadata-only summary of an ability note (`.abilities/*.md` of `DocClass::Skill`)
+/// or built-in system ability, used for discovery, activation, and schedule pinning.
+#[derive(Clone, Debug)]
+pub struct AbilitySummary {
+    pub reference: AbilityRef,
+    pub kind: AbilityKind,
+    pub name: String,
+    pub description: Option<String>,
+    pub lifecycle: Lifecycle,
+    pub healthy: bool,
+    pub skill_links: Vec<AbilitySkillLink>,
+    pub metadata: Option<ClassifiedMetadata>,
+}
+
+/// The owner holds these current ability note tips stable for the lifetime of the
 /// lease. Control uses it through the commit that binds scheduling authority.
 pub trait ScheduleAbilityLease: Send {
     fn history(&self) -> &HistoryScope;
-    fn abilities(&self) -> &[AbilityDescriptor];
+    fn abilities(&self) -> &[AbilitySummary];
     /// Explicitly roll back and recycle any pinned storage snapshot connection.
     fn close(&mut self) -> PortFuture<'_, ()>;
 }
@@ -174,34 +188,23 @@ pub trait ControlCatalogPort: Send + Sync {
     /// Look up the active project handle in one admitted Space. A current
     /// exact slug takes precedence over an authorized historical alias.
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo>;
-    fn abilities(
+    /// List active `.abilities/*.md` (`DocClass::Skill`) notes at the Space root
+    /// and (when `project` is `Some`) at `<project>/.abilities/` in one Space.
+    fn list_space_abilities(
         &self,
-        ctx: AccountContext,
-        query: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>>;
-    fn ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-    ) -> PortFuture<'_, AbilityDescriptor>;
-    /// Current tip of an identity, distinct from an immutable revision lookup.
-    fn current_ability(
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>>;
+    /// Inspect the live tip of a single note-backed or system ability.
+    fn ability_summary(
         &self,
         ctx: AccountContext,
         identity: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityDescriptor>;
-    /// Locate active ability packages matching `id` across the caller's
-    /// authorized Spaces in a single bounded read (up to 200 entries, used for
-    /// raw-ID lookup and ambiguity detection after control/provider filtering).
-    fn locate_ability(
-        &self,
-        ctx: AccountContext,
-        id: AbilityId,
-    ) -> PortFuture<'_, Vec<AbilityDescriptor>>;
-    /// Pin current exact package tips together with the context's single Space
-    /// and its optional project. A missing project or changed or unreadable
-    /// package makes the entire acquisition fail. Empty references still pin
-    /// the scope for a schedule composed entirely of built-in abilities.
+    ) -> PortFuture<'_, AbilitySummary>;
+    /// Pin current exact ability note tips together with the target Space (and
+    /// Instance Space when referenced) and optional project. A missing project or
+    /// changed/unreadable ability makes acquisition fail. Empty references still
+    /// pin the scope for a schedule composed entirely of built-in abilities.
     fn pin_schedule_abilities(
         &self,
         ctx: AccountContext,
@@ -264,7 +267,7 @@ pub trait ControlCatalogPort: Send + Sync {
                 project: None,
                 ancestor_folders: facts.ancestor_folders,
                 folder_write_locked: facts.write_locked,
-                ability_package: None,
+                note: None,
             };
             ctx.auth().authorize_direct_write(&resource, &resource)?;
             Ok(())

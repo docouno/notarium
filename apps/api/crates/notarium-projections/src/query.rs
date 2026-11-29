@@ -10,7 +10,7 @@ use croaring::Bitmap;
 use notarium_canonical::codec::{encode_msgpack, group_key_hex, internal_not_committed};
 use notarium_core::{
     DomainError, DomainResult,
-    auth::{EngineAuthContext, Space, SpaceGrant, SpaceLifecycle},
+    auth::{EngineAuthContext, Space, SpaceGrant, SpaceKind, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
@@ -201,10 +201,17 @@ pub fn note_universe(
         .get(&space.id)
         .ok_or(DomainError::ResourceNotFound)?;
     let mut classes = class_union(index, &grant.read_classes)?;
+    if space.kind == SpaceKind::Instance {
+        classes.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+    }
     if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
         let mut unpinned = posting(index, &PostingKey::DocClass(DocClass::Skill))?;
-        for ability in auth.readonly_abilities() {
-            unpinned.andnot_inplace(&posting(index, &PostingKey::Ability(ability.clone()))?);
+        for note_ref in auth.readonly_abilities() {
+            if note_ref.space_id == space.id
+                && let Some(dense) = index.dense_id(&note_ref.note_id)
+            {
+                unpinned.remove(dense);
+            }
         }
         classes.andnot_inplace(&unpinned);
     }
@@ -212,15 +219,59 @@ pub fn note_universe(
         None => classes,
         Some(folder) => {
             let mut visible = folder_notes(index, folder, true)?;
-            if grant.read_classes.contains(&DocClass::Skill) {
-                for ability in auth.readonly_abilities() {
-                    visible.or_inplace(&posting(index, &PostingKey::Ability(ability.clone()))?);
+            if grant.read_classes.contains(&DocClass::Skill)
+                && !auth.readonly_abilities_in_project_only()
+            {
+                for note_ref in auth.readonly_abilities() {
+                    if note_ref.space_id == space.id
+                        && let Some(dense) = index.dense_id(&note_ref.note_id)
+                    {
+                        visible.add(dense);
+                    }
                 }
             }
             visible.and_inplace(&classes);
             visible
         }
     };
+    if let Some(scope) = auth.in_app_provider() {
+        if space.kind == SpaceKind::Instance {
+            if !scope.primary_classes.contains(&DocClass::Skill) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            visible.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+        } else {
+            let ceiling = scope
+                .spaces
+                .get(&space.id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let mut allowed = match &ceiling.space_wide {
+                Some(space_wide) => class_union(index, space_wide)?,
+                None => Bitmap::new(),
+            };
+            let mut any_project_skill = false;
+            for (project, project_classes) in &ceiling.projects {
+                if project_classes.contains(&DocClass::Skill) {
+                    any_project_skill = true;
+                }
+                let mut project_notes = folder_notes(index, project, true)?;
+                project_notes.and_inplace(&class_union(index, project_classes)?);
+                allowed.or_inplace(&project_notes);
+            }
+            if any_project_skill
+                && ceiling
+                    .space_wide
+                    .as_ref()
+                    .is_none_or(|space_wide| !space_wide.contains(&DocClass::Skill))
+            {
+                allowed.or_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+            }
+            index
+                .andnot_posting_inplace(&mut allowed, &PostingKey::Encrypted)
+                .map_err(index_failure)?;
+            visible.and_inplace(&allowed);
+        }
+    }
     match lifecycle {
         LifecycleMask::Active => {
             index

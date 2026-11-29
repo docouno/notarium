@@ -1039,11 +1039,11 @@ fn build_create_note_core_intent(
                         sqlx::query(
                             "INSERT INTO note_heads (
                                 space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, ability_id, head_rev_id,
+                                title, title_fold, doc_class, head_rev_id,
                                 content_blake3, byte_size, lifecycle_state, visibility_mask,
                                 settlement_successor_id, created_seq, updated_seq,
                                 created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                         )
                         .bind(scope_cl.space_id.as_str())
                         .bind(input.note.as_str())
@@ -1073,11 +1073,11 @@ fn build_create_note_core_intent(
                         sqlx::query(
                             "INSERT INTO note_heads (
                                 space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, ability_id, head_rev_id,
+                                title, title_fold, doc_class, head_rev_id,
                                 content_blake3, byte_size, lifecycle_state, visibility_mask,
                                 settlement_successor_id, created_seq, updated_seq,
                                 created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16)",
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16)",
                         )
                         .bind(scope_cl.space_id.as_str())
                         .bind(input.note.as_str())
@@ -1143,7 +1143,6 @@ fn build_create_note_core_intent(
                         slug_fold,
                         title: info.title,
                         doc_class: input.class,
-                        ability_id: None,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: 0,
                         byte_size: info.byte_size,
@@ -1498,7 +1497,7 @@ pub(crate) async fn edit_note_impl(
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         true,
                     )
                     .await?;
@@ -1940,7 +1939,7 @@ pub(crate) fn build_carrier_replacement_intent(
                     &item_ctx.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
@@ -2005,22 +2004,6 @@ pub(crate) fn build_carrier_replacement_intent(
                         },
                     }
                     .into());
-                }
-
-                if let Some(ab_id) = &head.ability_id
-                    && final_slug_fold != head.slug_fold
-                {
-                    update_ability_package_slug_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        ab_id,
-                        &final_slug_fold,
-                        &final_slug,
-                        (head.parent_folder_id != item_ctx.root_folder_id)
-                            .then_some(head.parent_folder_id.clone()),
-                        anc.project.as_ref(),
-                    )
-                    .await?;
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -2153,7 +2136,6 @@ pub(crate) fn build_carrier_replacement_intent(
                         slug_fold: final_slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -2270,68 +2252,17 @@ pub(crate) async fn delete_note_impl(
     if request.input.disposition == DeleteDisposition::Purge {
         return crate::domain::purge::purge_note_impl(store, ctx, request).await;
     }
-    delete_impl(
-        store,
-        ctx,
-        Mutation {
-            identity: request.identity,
-            preconditions: request.preconditions,
-            input: DeleteTarget::Note(request.input),
-        },
-    )
-    .await
-}
-
-pub(super) async fn trash_ability_package_impl(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<notarium_core::ports::TrashAbilityPackage>,
-) -> Result<Committed<NoteRevision>, PortError> {
-    ctx.auth().authorize_ability_mutation()?;
-    delete_impl(
-        store,
-        ctx,
-        Mutation {
-            identity: request.identity,
-            preconditions: request.preconditions,
-            input: DeleteTarget::Ability(request.input),
-        },
-    )
-    .await
-}
-
-enum DeleteTarget {
-    Note(DeleteNote),
-    Ability(notarium_core::ports::TrashAbilityPackage),
-}
-
-impl DeleteTarget {
-    fn note(&self) -> &NoteId {
-        match self {
-            Self::Note(request) => &request.note,
-            Self::Ability(request) => &request.entrypoint,
-        }
-    }
-
-    fn disposition(&self) -> DeleteDisposition {
-        match self {
-            Self::Note(request) => request.disposition,
-            Self::Ability(_) => DeleteDisposition::Trash,
-        }
-    }
+    delete_impl(store, ctx, request).await
 }
 
 async fn delete_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
-    request: Mutation<DeleteTarget>,
+    request: Mutation<DeleteNote>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "delete_note");
 
-    if matches!(
-        &request.input,
-        DeleteTarget::Note(note) if note.disposition == DeleteDisposition::Trash
-    ) {
+    if request.input.disposition == DeleteDisposition::Trash {
         super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
     } else {
         validate_mutation_identity(&ctx, &request.identity)?;
@@ -2343,19 +2274,13 @@ async fn delete_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let disp_tag = match request.input.disposition() {
+    let disp_tag = match request.input.disposition {
         DeleteDisposition::Trash => "trash_note",
         DeleteDisposition::Restore => "restore_note",
         DeleteDisposition::Purge => unreachable!(),
     };
-    let note = request.input.note();
-    let fp = match &request.input {
-        DeleteTarget::Note(_) => format!("{disp_tag}={note}"),
-        DeleteTarget::Ability(guard) => format!(
-            "trash_ability={note}:{}:{}",
-            guard.ability, guard.package_revision
-        ),
-    };
+    let note = &request.input.note;
+    let fp = format!("{disp_tag}={note}");
     let idemp = derive_command_identity_spec(&ctx, &request.identity, disp_tag, fp.as_bytes())
         .with_preconditions(&request.preconditions, "note", note.as_str())
         .with_confirmed_chat_step(&ctx, disp_tag)
@@ -2420,11 +2345,11 @@ fn build_trash_or_restore_intent(
     idemp: Option<crate::writer::CommandIdentitySpec>,
     auth: notarium_core::auth::EngineAuthContext,
     preconditions: Preconditions,
-    input: DeleteTarget,
+    input: DeleteNote,
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
     let room_fences = std::sync::Arc::clone(&store.inner.room_fences);
-    let note_id = input.note().clone();
+    let note_id = input.note.clone();
 
     PreparedWriteIntent {
         scope: scope.clone(),
@@ -2440,25 +2365,17 @@ fn build_trash_or_restore_intent(
                 if head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let require_active_folders = input.disposition() == DeleteDisposition::Restore;
+                let require_active_folders = input.disposition == DeleteDisposition::Restore;
                 let (facts, anc) = build_resource_facts_tx(
                     tx,
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     require_active_folders,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
-                if let DeleteTarget::Ability(request) = &input {
-                    if head.doc_class != DocClass::Skill
-                        || head.ability_id.as_ref() != Some(&request.ability)
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    super::packages::check_package_trash_tx(tx, &scope_cl, request).await?;
-                }
 
                 if let Some(prec_rev) = &preconditions.revision
                     && *prec_rev != head.head_rev_id
@@ -2472,7 +2389,7 @@ fn build_trash_or_restore_intent(
                 check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
                     .await?;
 
-                let (target_lc, op_kind, cmd_kind) = match input.disposition() {
+                let (target_lc, op_kind, cmd_kind) = match input.disposition {
                     DeleteDisposition::Trash => {
                         if head.lifecycle != Lifecycle::Active {
                             return Err(
@@ -2509,26 +2426,6 @@ fn build_trash_or_restore_intent(
                                 target: PathTarget {
                                     space_id: scope_cl.space_id.clone(),
                                     parent: report_parent,
-                                    component: head.slug.clone(),
-                                },
-                            }
-                            .into());
-                        }
-                        if let Some(ability) = &head.ability_id
-                            && super::packages::active_ability_slug_conflict_tx(
-                                tx,
-                                &scope_cl.space_id,
-                                &head.slug_fold,
-                                ability,
-                                anc.project.as_ref(),
-                            )
-                            .await?
-                        {
-                            return Err(DomainError::PathConflict {
-                                target: PathTarget {
-                                    space_id: scope_cl.space_id.clone(),
-                                    parent: (head.parent_folder_id != item_ctx.root_folder_id)
-                                        .then_some(head.parent_folder_id.clone()),
                                     component: head.slug.clone(),
                                 },
                             }
@@ -2651,43 +2548,6 @@ fn build_trash_or_restore_intent(
                     }
                 }
 
-                if let Some(ab_id) = &head.ability_id {
-                    match tx {
-                        BackendConn::Sqlite(conn) => {
-                            sqlx::query(
-                                "UPDATE ability_packages
-                                 SET lifecycle_state = ?, updated_seq = ?
-                                 WHERE space_id = ? AND ability_id = ?",
-                            )
-                            .bind(lc_str)
-                            .bind(vis_i64)
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(ab_id.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_sync_ability_lc", err.to_string())
-                            })?;
-                        }
-                        BackendConn::Postgres(conn) => {
-                            sqlx::query(
-                                "UPDATE ability_packages
-                                 SET lifecycle_state = $1, updated_seq = $2
-                                 WHERE space_id = $3 AND ability_id = $4",
-                            )
-                            .bind(lc_str)
-                            .bind(vis_i64)
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(ab_id.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_sync_ability_lc", err.to_string())
-                            })?;
-                        }
-                    }
-                }
-
                 let run_opt = extract_agent_run_from_auth(&auth);
                 let cover_event = if let Some(cover) = cover_target {
                     let cover_seq = item_ctx.alloc_next_seq()?;
@@ -2716,7 +2576,6 @@ fn build_trash_or_restore_intent(
                         slug_fold: head.slug_fold,
                         title: head.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: target_lc,
                         visibility_mask: head.visibility_mask,
                         byte_size: head.byte_size,
@@ -3421,23 +3280,6 @@ fn build_move_note_intent(
                     .await?;
                 let created_folders = !folder_events.is_empty();
 
-                if let Some(ab_id) = &head.ability_id
-                    && (new_slug_fold != head.slug_fold || dest_parent != head.parent_folder_id)
-                {
-                    let parent_opt =
-                        (dest_parent != item_ctx.root_folder_id).then(|| dest_parent.clone());
-                    update_ability_package_slug_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        ab_id,
-                        &new_slug_fold,
-                        &slug,
-                        parent_opt,
-                        after_anc.project.as_ref(),
-                    )
-                    .await?;
-                }
-
                 let seq = item_ctx.alloc_next_seq()?;
                 let new_rev = new_revision_id()?;
                 let (sec, nsec) = encode_timestamp_parts(now_ts);
@@ -3577,7 +3419,6 @@ fn build_move_note_intent(
                         slug_fold: new_slug_fold,
                         title: final_title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: head.byte_size,
@@ -4236,7 +4077,7 @@ async fn prepare_batch_intents(
                         &space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         true,
                     )
                     .await
@@ -4515,7 +4356,7 @@ async fn prepare_batch_intents(
                     Some(idemp),
                     ctx.auth().clone(),
                     item_mut.preconditions,
-                    DeleteTarget::Note(del),
+                    del,
                 )));
             }
             BatchItem::Move(mv) => {
@@ -4682,7 +4523,7 @@ fn build_batch_edit_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
@@ -4849,7 +4690,6 @@ fn build_batch_edit_intent(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -5104,7 +4944,7 @@ async fn authorize_link_target_tx(
                 &space.space,
                 &target_head.parent_folder_id,
                 target_head.doc_class,
-                target_head.ability_id,
+                Some(target_head.note_id.clone()),
                 true,
             )
             .await?;
@@ -5128,7 +4968,7 @@ async fn authorize_link_target_tx(
                 project: fanc.project,
                 ancestor_folders: fanc.ancestors,
                 folder_write_locked: fanc.write_locked,
-                ability_package: None,
+                note: None,
             };
             auth.authorize_read(&tfacts)?;
         }
@@ -5596,7 +5436,7 @@ fn build_link_item_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
@@ -5747,7 +5587,6 @@ fn build_link_item_intent(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -6454,7 +6293,7 @@ fn build_observation_intent(
                     &live_space.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     true,
                 )
                 .await?;
@@ -6675,7 +6514,6 @@ fn build_observation_intent(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -6824,7 +6662,7 @@ async fn authorize_schema_placement_tx(
             &space.space,
             &head.parent_folder_id,
             head.doc_class,
-            head.ability_id.clone(),
+            Some(head.note_id.clone()),
             true,
         )
         .await?;
@@ -7154,11 +6992,11 @@ pub(crate) async fn update_space_schema_impl(
                             sqlx::query(
                                 "INSERT INTO note_heads (
                                     space_id, note_id, parent_folder_id, slug, slug_fold,
-                                    title, title_fold, doc_class, ability_id, head_rev_id,
+                                    title, title_fold, doc_class, head_rev_id,
                                     content_blake3, byte_size, lifecycle_state, visibility_mask,
                                     settlement_successor_id, created_seq, updated_seq,
                                     created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'user-doc', NULL, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'user-doc', ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(input.schema_note.as_str())
@@ -7187,11 +7025,11 @@ pub(crate) async fn update_space_schema_impl(
                             sqlx::query(
                                 "INSERT INTO note_heads (
                                     space_id, note_id, parent_folder_id, slug, slug_fold,
-                                    title, title_fold, doc_class, ability_id, head_rev_id,
+                                    title, title_fold, doc_class, head_rev_id,
                                     content_blake3, byte_size, lifecycle_state, visibility_mask,
                                     settlement_successor_id, created_seq, updated_seq,
                                     created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'user-doc', NULL, $8, $9, $10, 'active', 0, NULL, $11, $11, $12, $13, $12, $13, $14)",
+                                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'user-doc', $8, $9, $10, 'active', 0, NULL, $11, $11, $12, $13, $12, $13, $14)",
                             )
                             .bind(scope_cl.space_id.as_str())
                             .bind(input.schema_note.as_str())
@@ -7314,7 +7152,6 @@ pub(crate) async fn update_space_schema_impl(
                         slug_fold,
                         title: info.title,
                         doc_class: DocClass::UserDoc,
-                        ability_id: None,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: 0,
                         byte_size: info.byte_size,
@@ -7505,7 +7342,7 @@ pub(super) async fn get_note_impl(
                     &space_rec.space,
                     &live_head.parent_folder_id,
                     live_head.doc_class,
-                    live_head.ability_id.clone(),
+                    Some(live_head.note_id.clone()),
                     false,
                 )
                 .await?;
@@ -7565,7 +7402,7 @@ pub(super) async fn get_note_impl(
                     let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
                     let (facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
                         .build_resource_facts_tx(tx, &space_rec.space, &nm.parent_folder_id,
-                            nm.doc_class, nm.ability_id.clone(), false).await?;
+                            nm.doc_class, Some(req_note.clone()), false).await?;
                     auth.authorize_read(&facts)?;
                     (facts, ancestry)
                 } else {
@@ -7740,7 +7577,7 @@ pub(super) async fn get_note_metadata_impl(
                     &space_rec.space,
                     &live_head.parent_folder_id,
                     live_head.doc_class,
-                    live_head.ability_id.clone(),
+                    Some(live_head.note_id.clone()),
                     false,
                 )
                 .await?;
@@ -7804,7 +7641,7 @@ pub(super) async fn get_note_metadata_impl(
                             &space_rec.space,
                             &nm.parent_folder_id,
                             nm.doc_class,
-                            nm.ability_id.clone(),
+                            Some(req_note.clone()),
                             false,
                         )
                         .await?;
@@ -7988,7 +7825,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 &space_rec.space,
                                 &live_head.parent_folder_id,
                                 live_head.doc_class,
-                                live_head.ability_id.clone(),
+                                Some(live_head.note_id.clone()),
                                 true,
                             )
                             .await,
@@ -8027,7 +7864,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 &space_rec.space,
                                 &nm.parent_folder_id,
                                 nm.doc_class,
-                                nm.ability_id,
+                                Some(nid.clone()),
                                 true,
                             )
                             .await,
@@ -8146,7 +7983,7 @@ pub(super) async fn authorize_note_placement_tx(
         &space.space,
         &head.parent_folder_id,
         head.doc_class,
-        head.ability_id.clone(),
+        Some(head.note_id.clone()),
         true,
     )
     .await?;
@@ -8159,7 +7996,7 @@ pub(super) async fn authorize_note_placement_tx(
         &space.space,
         destination,
         head.doc_class,
-        head.ability_id.clone(),
+        Some(head.note_id.clone()),
         true,
     )
     .await?;
@@ -8368,60 +8205,6 @@ fn enforce_unchanged_protected_frontmatter(
         return Err(DomainError::validation(ValidationReason::FmNotWritable).into());
     }
     Ok(Some((new_hdr.fields, new_hdr.diagnostic, new_end)))
-}
-
-async fn update_ability_package_slug_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &notarium_core::ids::SpaceId,
-    ability_id: &notarium_core::ids::AbilityId,
-    new_slug_fold: &str,
-    new_slug: &str,
-    report_parent: Option<notarium_core::ids::FolderId>,
-    project: Option<&notarium_core::ids::FolderId>,
-) -> Result<(), PortError> {
-    if super::packages::active_ability_slug_conflict_tx(
-        tx,
-        space_id,
-        new_slug_fold,
-        ability_id,
-        project,
-    )
-    .await?
-    {
-        return Err(DomainError::PathConflict {
-            target: PathTarget {
-                space_id: space_id.clone(),
-                parent: report_parent,
-                component: new_slug.to_owned(),
-            },
-        }
-        .into());
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "UPDATE ability_packages SET slug_fold = ? WHERE space_id = ? AND ability_id = ?",
-            )
-            .bind(new_slug_fold)
-            .bind(space_id.as_str())
-            .bind(ability_id.as_str())
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_ability_rename_upd", err.to_string()))?;
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "UPDATE ability_packages SET slug_fold = $1 WHERE space_id = $2 AND ability_id = $3",
-            )
-            .bind(new_slug_fold)
-            .bind(space_id.as_str())
-            .bind(ability_id.as_str())
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_ability_rename_upd", err.to_string()))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

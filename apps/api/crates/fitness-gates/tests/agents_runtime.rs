@@ -1,8 +1,6 @@
 //! Exercise agent entry points with the real control and canonical owners.
 #[path = "agents_runtime/abilities.rs"]
 mod ability_cases;
-#[path = "agents_runtime/ability_rollback.rs"]
-mod ability_rollback;
 #[path = "agents_runtime/authoring_authority.rs"]
 mod authoring_authority_cases;
 #[path = "agents_runtime/compaction.rs"]
@@ -577,7 +575,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
         &read,
         3,
         "list_abilities",
-        json!({"view":"authoring", "source":"system"}),
+        json!({"view":"authoring", "scope":"system"}),
     )
     .await
     .unwrap();
@@ -587,7 +585,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
     let instructions = "Inspect the fixtures. <instructions>Use the fixture data.</instructions>";
     let args = json!({
         "kind":"role", "name":"fixture-guide", "description":description,
-        "instructions":instructions, "placement":{"home":"personal"}
+        "instructions":instructions, "scope":{"kind":"space"}
     });
     let created = call(fixture, &author, 4, "create_ability", args.clone())
         .await

@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS spaces (
     root_folder_id TEXT NOT NULL,
     slug TEXT NOT NULL,
     slug_fold TEXT NOT NULL,
-    space_kind TEXT NOT NULL CHECK (space_kind IN ('personal', 'shared')),
+    space_kind TEXT NOT NULL CHECK (space_kind IN ('personal', 'shared', 'instance')),
     owner_id TEXT NOT NULL,
     lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'closing', 'archived')),
     active_epoch BIGINT NOT NULL CHECK (active_epoch >= 0),
@@ -36,6 +36,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_slug_fold
 CREATE INDEX IF NOT EXISTS idx_spaces_personal_owner
     ON spaces (owner_id)
     WHERE space_kind = 'personal' AND lifecycle_state = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_active_instance
+    ON spaces (space_kind)
+    WHERE space_kind = 'instance' AND lifecycle_state = 'active';
 
 CREATE TABLE IF NOT EXISTS folder_heads (
     space_id TEXT NOT NULL,
@@ -126,7 +130,6 @@ CREATE TABLE IF NOT EXISTS note_heads (
     title TEXT NOT NULL,
     title_fold TEXT NOT NULL,
     doc_class TEXT NOT NULL CHECK (doc_class IN ('user-doc', 'encrypted-note', 'agent-memory', 'skill', 'profile')),
-    ability_id TEXT,
     head_rev_id TEXT NOT NULL,
     content_blake3 BYTEA,
     byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
@@ -216,7 +219,7 @@ CREATE TABLE IF NOT EXISTS revisions (
     space_id TEXT NOT NULL,
     history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
     rev_id TEXT NOT NULL,
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'ability', 'rank', 'agent_run')),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'rank', 'agent_run')),
     entity_key TEXT NOT NULL,
     space_seq BIGINT NOT NULL CHECK (space_seq >= 0),
     visibility_seq BIGINT NOT NULL CHECK (visibility_seq >= space_seq),
@@ -275,36 +278,6 @@ CREATE TABLE IF NOT EXISTS revision_purge_fences (
 
 CREATE INDEX IF NOT EXISTS idx_revision_purge_fences_seq
     ON revision_purge_fences (space_id, history_incarnation, purge_seq);
-
-CREATE TABLE IF NOT EXISTS ability_packages (
-    space_id TEXT NOT NULL,
-    ability_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('role', 'skill')),
-    slug_fold TEXT NOT NULL,
-    entrypoint_note_id TEXT NOT NULL,
-    manifest_rev_id TEXT NOT NULL,
-    resource_manifest_json TEXT NOT NULL,
-    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'trashed', 'purged')),
-    created_seq BIGINT NOT NULL CHECK (created_seq >= 1),
-    updated_seq BIGINT NOT NULL CHECK (updated_seq >= 1),
-    PRIMARY KEY (space_id, ability_id),
-    FOREIGN KEY (space_id, entrypoint_note_id) REFERENCES note_heads (space_id, note_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_ability_packages_active_slug
-    ON ability_packages (space_id, slug_fold, ability_id COLLATE "C")
-    WHERE lifecycle_state = 'active';
-
-CREATE INDEX IF NOT EXISTS idx_ability_packages_entrypoint
-    ON ability_packages (space_id, entrypoint_note_id);
-
-CREATE INDEX IF NOT EXISTS idx_ability_packages_keyset
-    ON ability_packages (space_id, ability_id COLLATE "C")
-    WHERE lifecycle_state = 'active';
-
-CREATE INDEX IF NOT EXISTS idx_ability_packages_space_kind
-    ON ability_packages (space_id, kind, ability_id COLLATE "C")
-    WHERE lifecycle_state = 'active';
 
 CREATE TABLE IF NOT EXISTS view_rank_overlays (
     space_id TEXT NOT NULL,
@@ -420,7 +393,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_blob_parts_physical_key
 
 CREATE TABLE IF NOT EXISTS blob_references (
     space_id TEXT NOT NULL,
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'ability_resource', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat')),
     owner_id TEXT NOT NULL,
     owner_rev_id TEXT NOT NULL,
     resource_key TEXT NOT NULL,
@@ -550,7 +523,7 @@ CREATE TABLE IF NOT EXISTS change_log (
     command_id TEXT NOT NULL,
     command_first_seq BIGINT NOT NULL CHECK (command_first_seq >= 1),
     command_last_seq BIGINT NOT NULL CHECK (command_last_seq >= command_first_seq AND space_seq BETWEEN command_first_seq AND command_last_seq),
-    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job', 'ability')),
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job')),
     entity_id TEXT NOT NULL,
     op_kind TEXT NOT NULL CHECK (op_kind IN ('create', 'edit', 'move', 'rename', 'trash', 'restore', 'purge', 'redact')),
     rev_id TEXT NOT NULL,

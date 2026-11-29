@@ -219,7 +219,7 @@ fn build(
                 class: DocClass::UserDoc,
                 ancestor_folders: vec![folder_id.clone(), fixture.root_folder.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: Some(note.clone()),
             },
             Lifecycle::Active,
             carrier,

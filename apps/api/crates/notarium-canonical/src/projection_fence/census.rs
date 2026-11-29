@@ -1,8 +1,8 @@
 //! Synthetic scale fixture for the production compact visibility backing.
 
 use super::{
-    AbilityId, Arc, DocClass, FenceMemoryUsage, FolderId, FolderRow, Lifecycle, LiveDenseLookup,
-    LiveState, NoteId, NoteRow, PortError, SpaceRecord, not_ready,
+    Arc, DocClass, FenceMemoryUsage, FolderId, FolderRow, Lifecycle, LiveDenseLookup, LiveState,
+    NoteId, NoteRow, PortError, SpaceRecord, not_ready,
 };
 
 /// An isolated backing for an allocation census. This fixture does not create
@@ -34,14 +34,12 @@ impl FenceCensusFixture {
         id: NoteId,
         parent: FolderId,
         class: DocClass,
-        ability: Option<AbilityId>,
     ) -> Result<(), PortError> {
         self.0.apply_note(NoteRow {
             id,
             parent: Some(parent),
             class,
             lifecycle: Lifecycle::Active,
-            ability,
         })
     }
 

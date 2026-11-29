@@ -50,15 +50,15 @@ async fn state_import(pg: bool) {
         space_id: space.clone(),
         note_id: NoteId::from_bytes([11; 16]),
     };
-    let placement = AbilityPlacement::OwnedPersonal(ctx.auth().principal().clone());
     let role = AbilityRef {
-        id: AbilityId::from_bytes([12; 16]),
-        placement: placement.clone(),
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: space.clone(),
+                note_id: NoteId::from_bytes([12; 16]),
+            },
+        },
+        scope: AbilityScope::Space(space.clone()),
         revision: RevisionId::from_bytes([12; 16]),
-    };
-    let destination = AbilityRef {
-        id: AbilityId::from_bytes([13; 16]),
-        ..role.clone()
     };
     let space_info = f.catalog.entries.lock().unwrap()[&space].2.space.clone();
     f.catalog.project_entries.lock().unwrap().insert(
@@ -80,7 +80,7 @@ async fn state_import(pg: bool) {
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: Some(note.note_id.clone()),
             },
         },
     );
@@ -136,23 +136,10 @@ async fn state_import(pg: bool) {
         revision: 1,
         created_at: 0,
     };
-    let placement_json = serde_json::to_string(&placement).unwrap();
-    let availability = |placement: String| TargetRecord::AbilityAvailability {
-        placement,
-        ability_id: role.id.to_string(),
-        mode: "all-projects".into(),
-        enabled: 0,
-        revision: 1,
-    };
-    let trail_manifest =
-        serde_json::json!({"source": role, "destination": destination}).to_string();
-    let trail = |ability_id: String, manifest_ref: String| TargetRecord::AbilityPlacementTrail {
-        source_placement: placement_json.clone(),
+    let mute = |ability_id: String| TargetRecord::AbilityMutes {
+        owner_id: owner.clone(),
         ability_id,
-        destination_placement: placement_json.clone(),
-        destination_id: destination.id.to_string(),
-        manifest_ref,
-        created_at: 0,
+        muted_at: 0,
     };
     f.observer
         .execute("UPDATE v1_storage_epoch SET state='migrating' WHERE singleton=1")
@@ -170,8 +157,7 @@ async fn state_import(pg: bool) {
                     Some(serde_json::to_string(&role).unwrap()),
                 ),
                 pin(serde_json::to_string(&project).unwrap()),
-                availability(placement_json.clone()),
-                trail(role.id.to_string(), trail_manifest.clone()),
+                mute(role.identity.mute_key()),
                 TargetRecord::ProviderCallLog {
                     call_id: RequestId::from_bytes([25; 16]).to_string(),
                     owner_id: owner.clone(),
@@ -227,18 +213,10 @@ async fn state_import(pg: bool) {
                 Some("{}".into()),
             ),
         ),
-        ("ability placement", availability("{}".into())),
+        ("ability mute key", mute("invalid-key".into())),
         (
-            "formatted placement key",
-            availability(serde_json::to_string_pretty(&placement).unwrap()),
-        ),
-        (
-            "ability trail payload",
-            trail(AbilityId::from_bytes([32; 16]).to_string(), "{}".into()),
-        ),
-        (
-            "ability trail identity",
-            trail(AbilityId::from_bytes([33; 16]).to_string(), trail_manifest),
+            "ability mute bad system name",
+            mute("system:BAD NAME!".into()),
         ),
         (
             "formatted project key",

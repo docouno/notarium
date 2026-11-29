@@ -435,7 +435,7 @@ async fn authorize_resource(
             &srec.space,
             &head.parent_folder_id,
             head.doc_class,
-            head.ability_id,
+            Some(head.note_id.clone()),
             false,
         )
         .await?;

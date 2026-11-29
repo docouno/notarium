@@ -25,25 +25,25 @@ use notarium_core::{
         ChatAudience, EngineAuthContext, SecretString, SpaceGrant, SpaceKind, SpaceRole,
         VerifiedHuman,
     },
-    classes::{AbilityKind, DocClass},
+    classes::DocClass,
     epoch::{DataRoot, EpochClassification, EpochReason, StorageEpochState},
     error::PortError,
     ids::*,
-    model::{FolderRef, HistoryScope, Lifecycle},
+    model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
-        AbilityPreferenceUpdate, AbilityResolution, AbilitySelection, AccountContext, AppendChat,
-        ApproveProviderAttachment, AuthEvidence, AuthEvidenceKind, BearerScope, BootstrapAccount,
-        CallBudget, ChangePassword, ChatEntryKind, ChatInputBody, ChatPort, ChatThreadKind,
-        ClaimSchedule, CreateChat, CreateNote, CreatePat, CreateSchedule, CreateSpace,
-        EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest, EmptyRootAuthorization,
-        MaintenanceContext, MembershipChange, MoveFolder, Mutation, NewAccount, NoteWritePort,
-        PageLimit, PasswordLogin, PortFuture, PreAuthContext, PreferenceModelKind,
-        ProviderAttachmentTarget, ProviderDisclosure, ProviderDisclosureConsent, ProviderLimits,
-        ProviderModelKind, ProviderModelSpec, ProviderPreferenceScope, ProviderResourceSpec,
-        ProviderWireKind, PublishAbilityPackage, PutProviderModel, RecallQuery,
-        RequestProviderAttachment, ScheduleClaim, ScheduleDefinition, SearchDegradation,
-        SearchPort, SearchQuery, SearchResult, ServiceAuthority, ServicePurpose,
-        SetAccountDisabled, SetProviderPreference, SpaceContext, TokenAccountingProfile,
+        AbilityIdentity, AccountContext, AppendChat, ApproveProviderAttachment, AuthEvidence,
+        AuthEvidenceKind, BearerScope, BootstrapAccount, CallBudget, ChangePassword, ChatEntryKind,
+        ChatInputBody, ChatPort, ChatThreadKind, ClaimSchedule, CreateChat, CreateNote, CreatePat,
+        CreateSchedule, CreateSpace, EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest,
+        EmptyRootAuthorization, MaintenanceContext, MembershipChange, MoveFolder, Mutation,
+        NewAccount, NoteWritePort, PageLimit, PasswordLogin, PortFuture, PreAuthContext,
+        PreferenceModelKind, ProviderAttachmentTarget, ProviderDisclosure,
+        ProviderDisclosureConsent, ProviderLimits, ProviderModelKind, ProviderModelSpec,
+        ProviderPreferenceScope, ProviderResourceSpec, ProviderWireKind, PutProviderModel,
+        RecallQuery, RequestProviderAttachment, ScheduleClaim, ScheduleDefinition,
+        SearchDegradation, SearchPort, SearchQuery, SearchResult, ServiceAuthority, ServicePurpose,
+        SetAbilityMute, SetAccountDisabled, SetProviderPreference, SpaceContext,
+        TokenAccountingProfile,
         control::{AccountMutation, ControlPageRequest, RunLimits},
     },
     query::{FieldFilterAstV1, FieldSchema, FieldType, Predicate, ScalarType},
@@ -266,26 +266,6 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         "---\nclass: skill\ntitle: Handbook\n---\npinnedhandbook\n",
     )
     .await;
-    let ability = AbilityId::from_bytes(random_bytes_16());
-    store
-        .publish_ability_package(
-            owner.clone(),
-            mutation(
-                &owner,
-                PublishAbilityPackage {
-                    attached_skills: Vec::new(),
-                    expected_entrypoint_revision: None,
-                    requires_explicit_binding: false,
-                    ability: ability.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill.clone(),
-                    files: Vec::new(),
-                    expected_package_revision: None,
-                },
-            ),
-        )
-        .await
-        .unwrap();
 
     let (hop_three, _) = create_note(
         &store,
@@ -681,7 +661,11 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
                 AgentRunId::from_bytes(random_bytes_16()),
                 space.scope.space_id.clone(),
                 Some(project.clone()),
-                [ability].into(),
+                [NoteRef {
+                    space_id: space.scope.space_id.clone(),
+                    note_id: skill.clone(),
+                }]
+                .into(),
             )
             .unwrap(),
         space.scope.clone(),
@@ -1109,27 +1093,15 @@ async fn claim_search_keeper(
     notarium_core::ports::AbilityRef,
     ControlRevision,
 ) {
-    let role = control
-        .resolve_ability(
-            account.clone(),
-            AbilitySelection::Name {
-                name: "research".into(),
-                kind: AbilityKind::Role,
-                project: Some(project.clone()),
-            },
-        )
-        .await
-        .unwrap();
-    let AbilityResolution::Resolved(role) = role else {
-        panic!("expected the built-in research role")
-    };
     let approval = control
         .schedule_ability_candidate(
             account.clone(),
             notarium_core::ports::ScheduleAbilitySelection {
                 space: project.space_id.clone(),
                 project: Some(project.clone()),
-                role: role.reference.identity(),
+                role: AbilityIdentity::System {
+                    name: "research".into(),
+                },
             },
         )
         .await
@@ -1242,7 +1214,7 @@ async fn verify_run_query_disclosure(
         .auth()
         .spaces()
         .keys()
-        .find(|space| *space != &owner.scope().space_id)
+        .find(|space| *space != &owner.scope().space_id && !owner.auth().is_instance_space(space))
         .expect("the owner also has a Personal Space")
         .clone();
     let foreign = run(foreign_pin, ChatAudience::Personal);
@@ -1330,16 +1302,13 @@ async fn verify_run_query_disclosure(
     assert!(!result.hits.is_empty());
 
     control
-        .set_ability_preference(
+        .set_ability_mute(
             account.clone(),
             AccountMutation {
                 identity: account_command(account.auth().principal(), revision),
-                input: notarium_core::ports::AbilityPreferenceChange {
-                    preference: AbilityPreferenceUpdate {
-                        ability: skill,
-                        enabled: false,
-                    },
-                    expected: notarium_core::ports::AbilityPreferenceGuard::Account,
+                input: SetAbilityMute {
+                    ability: skill.identity,
+                    muted: true,
                 },
             },
         )

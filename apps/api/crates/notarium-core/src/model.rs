@@ -20,12 +20,12 @@ impl HistoryScope {
         Ok(())
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct NoteRef {
     pub space_id: SpaceId,
     pub note_id: NoteId,
 }
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct FolderRef {
     pub space_id: SpaceId,
     pub folder_id: FolderId,
@@ -59,19 +59,6 @@ impl LifecycleMask {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-pub enum AbilityResourceName {
-    Entrypoint,
-    /// An exact package manifest key, never a filesystem path to resolve.
-    Auxiliary(String),
-}
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AbilityResourceRef {
-    pub space: SpaceId,
-    pub ability: AbilityId,
-    pub package_revision: RevisionId,
-    pub resource: AbilityResourceName,
-}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotCut {
     pub scope: HistoryScope,

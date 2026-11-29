@@ -1,25 +1,27 @@
-//! Resolve runtime ability packages and keep their canonical provenance through dispatch.
-use std::collections::BTreeMap;
+//! Resolve runtime abilities (`.abilities/*.md` notes and system built-ins)
+//! while preserving canonical provenance and egress fences through dispatch.
+use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     DomainError,
     auth::{PrincipalKind, SpaceLifecycle},
-    classes::{AbilityKind, ClassEgressFence, ProviderAudience, ProviderMessage},
+    classes::{AbilityKind, ClassEgressFence, DocClass, ProviderAudience, ProviderMessage},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, SpaceId},
-    model::{AbilityResourceName, FolderRef, Lifecycle},
+    model::{FolderRef, Lifecycle, NoteRef},
     ports::{
-        AbilityDescriptor, AbilityPlacement, AbilityProjects, AbilityRef, AccountContext,
-        CallBudget, EpisodeDiagnostic, EpisodeLifecycle, MAX_ATTACHED_SKILLS,
+        AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, AccountContext, CallBudget,
+        EpisodeDiagnostic, EpisodeLifecycle, GetNote, MAX_ATTACHED_SKILLS,
         MAX_PROVIDER_SECONDARY_PROJECTS, PreferenceModelKind, ProviderSelection, SelectProvider,
-        SpaceContext,
+        SpaceContext, catalog::AbilitySummary,
     },
+    receipt::CausalBasis,
 };
 use tokio::time::Instant;
 
-use crate::abilities::read_system_ability;
+use crate::abilities::{list_system_abilities, read_system_ability};
 
-use super::{ToolRegistry, ability_tools::read_exact_resource, corpus, invalid};
+use super::{ToolRegistry, corpus, invalid};
 
 #[derive(Default)]
 pub struct RuntimeAbilities {
@@ -27,8 +29,7 @@ pub struct RuntimeAbilities {
     pub secondary_projects: Vec<FolderRef>,
 }
 
-/// The episode projection follows the committed placement trail and overlays
-/// current bindings and preferences before returning the effective role.
+/// Resolves the episode's active role and its visible, unmuted attached skills.
 pub async fn interactive(
     registry: &ToolRegistry,
     primary: &SpaceContext,
@@ -61,79 +62,46 @@ pub async fn interactive(
     let Some(reference) = current.active_role else {
         return Ok(RuntimeAbilities::default());
     };
-    let hint = current.project_hint.as_ref().or(selection.project.as_ref());
-    let role_project = match &reference.placement {
-        AbilityPlacement::OwnedProject(project) => Some(project),
-        AbilityPlacement::OwnedSpace(space) => hint.filter(|project| &project.space_id == space),
-        _ => hint,
-    };
-    let role = registry
+    let mutes = registry
         .control
-        .get_ability(reader.account(), reference.clone(), role_project.cloned())
+        .list_ability_mutes(reader.account())
         .await?;
-    validate_descriptor(&role, AbilityKind::Role)?;
-    validate_attachments(&role.attached_skills)?;
-
-    let mut descriptors = Vec::with_capacity(role.attached_skills.len() + 1);
-    for dependency in &role.attached_skills {
-        let terminal = match registry
-            .control
-            .follow_ability(reader.account(), dependency.clone())
-            .await
-        {
-            Ok(target) => target,
-            Err(error) if corpus::hidden(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let inspection = match registry
-            .control
-            .inspect_ability(reader.account(), terminal.identity())
-            .await
-        {
-            Ok(inspection) => inspection,
-            Err(error) if corpus::hidden(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        if inspection.descriptor.reference.identity() != terminal.identity() {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        if !inspection.binding_enabled
-            || !inspection.preference_enabled
-            || !inspection.descriptor.enabled
-            || !inspection.descriptor.healthy
-            || matches!(&inspection.availability, AbilityProjects::Selected(projects)
-                if !role_project.is_some_and(|project| projects.contains(project)))
-        {
-            continue;
-        }
-        validate_descriptor(&inspection.descriptor, AbilityKind::Skill)?;
-        descriptors.push(inspection.descriptor);
+    if mutes.contains(&reference.identity) {
+        return Err(DomainError::ResourceNotFound.into());
     }
-    reader.load(role, descriptors, role_project, true).await
+    let role = registry
+        .catalog
+        .ability_summary(reader.account(), reference.identity.clone())
+        .await?;
+    validate_summary(&role, AbilityKind::Role)?;
+    let hint = current.project_hint.as_ref().or(selection.project.as_ref());
+    let is_shared = matches!(selection.policy.audience, ProviderAudience::Shared { .. });
+    if !role_scope_matches_interactive(
+        &role.reference.scope,
+        &primary.scope().space_id,
+        is_shared,
+        hint,
+    ) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let skills = reader.resolve_role_skills(&role, &mutes, hint).await?;
+    reader.load(role, skills, hint, true).await
 }
 
-/// Validate that a role can be loaded and admitted for `selection` before
-/// durably binding it onto the chat episode. Runs on a detached preflight taint
-/// so a rejected role never taints the active run or poisons subsequent turns.
+/// Validates that a role can be loaded and admitted for `selection` before
+/// durably binding it onto a chat episode. Uses detached preflight taint so a
+/// rejected role never taints the active run or poisons subsequent turns.
 pub(super) async fn preflight_role(
     registry: &ToolRegistry,
     primary: &SpaceContext,
     selection: &ProviderSelection,
-    role: &AbilityDescriptor,
+    role: &AbilitySummary,
     hint: Option<&FolderRef>,
 ) -> Result<(), PortError> {
-    validate_descriptor(role, AbilityKind::Role)?;
-    validate_attachments(&role.attached_skills)?;
+    validate_summary(role, AbilityKind::Role)?;
     let preflight_primary = primary.with_preflight_taint();
     let reader = Reader::new(registry, &preflight_primary, selection)?;
-    let role_project = match &role.reference.placement {
-        AbilityPlacement::OwnedProject(project) => Some(project),
-        AbilityPlacement::OwnedSpace(space) => hint.filter(|project| &project.space_id == space),
-        _ => hint,
-    };
-    let _ = reader
-        .load(role.clone(), Vec::new(), role_project, false)
-        .await?;
+    let _ = reader.load(role.clone(), Vec::new(), hint, false).await?;
     if matches!(selection.policy.audience, ProviderAudience::Shared { .. })
         && preflight_primary.auth().taint().is_tainted()
     {
@@ -142,8 +110,8 @@ pub(super) async fn preflight_role(
     Ok(())
 }
 
-/// A scheduled run already carries exact approved references and its scoped
-/// credential. Reading it never opens a human account session or episode.
+/// Loads a scheduled Keeper run's exact approved role and attached skills.
+/// Fails with `RoleModifiedReconsent` on any tip or scope drift.
 pub async fn keeper(
     registry: &ToolRegistry,
     primary: &SpaceContext,
@@ -166,52 +134,115 @@ pub async fn keeper(
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
     let reader = Reader::new(registry, primary, selection)?;
-    validate_attachments(skills)?;
-    let role = reader.approved(role, AbilityKind::Role).await?;
-    validate_attachments(&role.attached_skills)?;
-    if role.attached_skills.len() != skills.len()
-        || !role.attached_skills.iter().all(|attached| {
-            skills
-                .iter()
-                .any(|approved| approved.identity() == attached.identity())
-        })
-    {
+    validate_ref_list(skills)?;
+    let role_summary = reader.approved(role, AbilityKind::Role).await?;
+    let mut skill_summaries = Vec::with_capacity(skills.len());
+    for approved in skills {
+        let summary = reader.approved(approved, AbilityKind::Skill).await?;
+        if !role_summary
+            .reference
+            .scope
+            .can_attach(&summary.reference.scope)
+        {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        skill_summaries.push(summary);
+    }
+    if !links_match_approved(&role_summary, &skill_summaries) {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    let mut descriptors = Vec::with_capacity(skills.len());
-    for approved in skills {
-        descriptors.push(reader.approved(approved, AbilityKind::Skill).await?);
-    }
     reader
-        .load(role, descriptors, selection.project.as_ref(), false)
+        .load(
+            role_summary,
+            skill_summaries,
+            selection.project.as_ref(),
+            false,
+        )
         .await
 }
 
-fn validate_descriptor(descriptor: &AbilityDescriptor, kind: AbilityKind) -> Result<(), PortError> {
-    if descriptor.kind != kind
-        || (descriptor.reference.placement == AbilityPlacement::System)
-            != descriptor.entrypoint.is_none()
-        || kind == AbilityKind::Skill && !descriptor.attached_skills.is_empty()
+pub(super) fn validate_summary(
+    summary: &AbilitySummary,
+    kind: AbilityKind,
+) -> Result<(), PortError> {
+    if summary.kind != kind
+        || matches!(summary.reference.identity, AbilityIdentity::System { .. })
+            != (summary.reference.scope == AbilityScope::System)
+        || (kind == AbilityKind::Skill && !summary.skill_links.is_empty())
+        || summary.skill_links.len() > MAX_ATTACHED_SKILLS
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if descriptor.lifecycle != Lifecycle::Active || !descriptor.enabled || !descriptor.healthy {
+    if summary.lifecycle != Lifecycle::Active || !summary.healthy {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(())
 }
 
-fn validate_attachments(skills: &[AbilityRef]) -> Result<(), PortError> {
-    if skills.len() > MAX_ATTACHED_SKILLS
-        || skills.iter().enumerate().any(|(index, skill)| {
-            skills[..index]
-                .iter()
-                .any(|other| other.identity() == skill.identity())
-        })
-    {
+fn validate_ref_list(skills: &[AbilityRef]) -> Result<(), PortError> {
+    if skills.len() > MAX_ATTACHED_SKILLS {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
+    let mut seen = BTreeSet::new();
+    for skill in skills {
+        if !seen.insert(&skill.identity) {
+            return Err(invalid(ValidationReason::InvalidLimit));
+        }
+    }
     Ok(())
+}
+
+fn role_scope_matches_interactive(
+    scope: &AbilityScope,
+    primary_space: &SpaceId,
+    is_shared: bool,
+    project: Option<&FolderRef>,
+) -> bool {
+    match scope {
+        AbilityScope::System | AbilityScope::Instance => true,
+        AbilityScope::Space(space) => !is_shared || space == primary_space,
+        AbilityScope::Project(folder) => {
+            (!is_shared || &folder.space_id == primary_space) && project == Some(folder)
+        }
+    }
+}
+
+fn links_match_approved(role: &AbilitySummary, skills: &[AbilitySummary]) -> bool {
+    if role.skill_links.len() != skills.len() {
+        return false;
+    }
+    let mut used = vec![false; skills.len()];
+    for link in &role.skill_links {
+        let Some(pos) = skills.iter().enumerate().position(|(idx, skill)| {
+            !used[idx] && link_matches_summary(link, &role.reference.scope, skill)
+        }) else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    used.into_iter().all(|v| v)
+}
+
+fn link_matches_summary(
+    link: &AbilitySkillLink,
+    role_scope: &AbilityScope,
+    skill: &AbilitySummary,
+) -> bool {
+    if !role_scope.can_attach(&skill.reference.scope) {
+        return false;
+    }
+    match link {
+        AbilitySkillLink::System(name) => {
+            matches!(&skill.reference.identity, AbilityIdentity::System { name: n } if n == name)
+        }
+        AbilitySkillLink::Note { space_id, note_id } => matches!(
+            &skill.reference.identity,
+            AbilityIdentity::Note { note }
+                if &note.note_id == note_id
+                    && space_id.as_ref().is_none_or(|space| space == &note.space_id)
+        ),
+        AbilitySkillLink::Slug(slug) => skill.name == *slug,
+    }
 }
 
 struct Reader<'a> {
@@ -278,17 +309,16 @@ impl<'a> Reader<'a> {
         &self,
         reference: &AbilityRef,
         kind: AbilityKind,
-    ) -> Result<AbilityDescriptor, PortError> {
-        let is_approved = if reference.placement == AbilityPlacement::System {
-            self.primary
+    ) -> Result<AbilitySummary, PortError> {
+        let is_approved = match &reference.identity {
+            AbilityIdentity::System { name } => self
+                .primary
                 .auth()
                 .readonly_system_abilities()
-                .contains(&reference.id)
-        } else {
-            self.primary
-                .auth()
-                .readonly_abilities()
-                .contains(&reference.id)
+                .contains(name),
+            AbilityIdentity::Note { note } => {
+                self.primary.auth().readonly_abilities().contains(note)
+            }
         };
         if !is_approved {
             return Err(DomainError::ResourceNotFound.into());
@@ -296,44 +326,225 @@ impl<'a> Reader<'a> {
         let current = self
             .registry
             .catalog
-            .current_ability(self.account(), reference.identity())
+            .ability_summary(self.account(), reference.identity.clone())
             .await?;
-        if current.reference.identity() != reference.identity() {
+        if current.reference.identity != reference.identity {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
-        if current.reference.revision != reference.revision {
+        if current.reference.revision != reference.revision
+            || current.reference.scope != reference.scope
+        {
             return Err(DomainError::RoleModifiedReconsent {
                 approved: reference.revision.clone(),
                 current: current.reference.revision,
             }
             .into());
         }
-        validate_descriptor(&current, kind)?;
-        if current
-            .entrypoint
-            .as_ref()
-            .is_some_and(|entry| entry.space_id != self.primary.scope().space_id)
-            || matches!(&reference.placement, AbilityPlacement::OwnedProject(project) if self.selection.project.as_ref() != Some(project))
-        {
-            return Err(DomainError::ResourceNotFound.into());
+        validate_summary(&current, kind)?;
+        match &reference.scope {
+            AbilityScope::System | AbilityScope::Instance => {}
+            AbilityScope::Space(space) if space == &self.primary.scope().space_id => {}
+            AbilityScope::Project(project)
+                if project.space_id == self.primary.scope().space_id
+                    && self.selection.project.as_ref() == Some(project) => {}
+            _ => return Err(DomainError::ResourceNotFound.into()),
         }
         Ok(current)
     }
 
+    async fn resolve_role_skills(
+        &self,
+        role: &AbilitySummary,
+        mutes: &BTreeSet<AbilityIdentity>,
+        hint: Option<&FolderRef>,
+    ) -> Result<Vec<AbilitySummary>, PortError> {
+        if role.skill_links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slug_pool: Option<Vec<AbilitySummary>> = None;
+        let mut out = Vec::with_capacity(role.skill_links.len());
+        let mut seen = BTreeSet::new();
+        for link in &role.skill_links {
+            let resolved = match link {
+                AbilitySkillLink::System(name) => {
+                    let identity = AbilityIdentity::System { name: name.clone() };
+                    if mutes.contains(&identity) {
+                        continue;
+                    }
+                    match self
+                        .registry
+                        .catalog
+                        .ability_summary(self.account(), identity)
+                        .await
+                    {
+                        Ok(summary) => Some(summary),
+                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) => return Err(err),
+                    }
+                }
+                AbilitySkillLink::Note { space_id, note_id } => {
+                    self.resolve_note_link(space_id.as_ref(), note_id, &role.reference.scope, mutes)
+                        .await?
+                }
+                AbilitySkillLink::Slug(slug) => {
+                    let pool = match &slug_pool {
+                        Some(pool) => pool,
+                        None => {
+                            let loaded = self
+                                .load_visible_skills(&role.reference.scope, mutes, hint)
+                                .await?;
+                            slug_pool.insert(loaded)
+                        }
+                    };
+                    pool.iter()
+                        .filter(|cand| cand.name == *slug)
+                        .min_by_key(|cand| cand.reference.scope.precedence())
+                        .cloned()
+                }
+            };
+            let Some(skill) = resolved else {
+                continue;
+            };
+            if validate_summary(&skill, AbilityKind::Skill).is_err()
+                || !role.reference.scope.can_attach(&skill.reference.scope)
+                || mutes.contains(&skill.reference.identity)
+            {
+                continue;
+            }
+            if seen.insert(skill.reference.identity.clone()) {
+                out.push(skill);
+                if out.len() >= MAX_ATTACHED_SKILLS {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve_note_link(
+        &self,
+        space_id: Option<&SpaceId>,
+        note_id: &notarium_core::ids::NoteId,
+        role_scope: &AbilityScope,
+        mutes: &BTreeSet<AbilityIdentity>,
+    ) -> Result<Option<AbilitySummary>, PortError> {
+        let mut spaces = Vec::new();
+        if let Some(space) = space_id {
+            spaces.push(space.clone());
+        } else {
+            match role_scope {
+                AbilityScope::Project(project) => spaces.push(project.space_id.clone()),
+                AbilityScope::Space(space) => spaces.push(space.clone()),
+                AbilityScope::Instance | AbilityScope::System => {}
+            }
+            if let Some(instance) = self.primary.auth().instance_space()
+                && !spaces.contains(instance)
+            {
+                spaces.push(instance.clone());
+            }
+        }
+        for space in spaces {
+            let identity = AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space,
+                    note_id: note_id.clone(),
+                },
+            };
+            if mutes.contains(&identity) {
+                return Ok(None);
+            }
+            match self
+                .registry
+                .catalog
+                .ability_summary(self.account(), identity)
+                .await
+            {
+                Ok(summary) => return Ok(Some(summary)),
+                Err(err) if corpus::hidden(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn load_visible_skills(
+        &self,
+        role_scope: &AbilityScope,
+        mutes: &BTreeSet<AbilityIdentity>,
+        hint: Option<&FolderRef>,
+    ) -> Result<Vec<AbilitySummary>, PortError> {
+        let mut out = Vec::new();
+        for sys in list_system_abilities(&self.account()) {
+            if sys.kind == AbilityKind::Skill
+                && role_scope.can_attach(&sys.reference.scope)
+                && !mutes.contains(&sys.reference.identity)
+            {
+                out.push(sys);
+            }
+        }
+        if let Some(instance) = self.primary.auth().instance_space()
+            && role_scope.can_attach(&AbilityScope::Instance)
+            && let Ok(ctx) = self.source(instance).await
+        {
+            match self.registry.catalog.list_space_abilities(ctx, None).await {
+                Ok(items) => out.extend(items.into_iter().filter(|item| {
+                    item.kind == AbilityKind::Skill
+                        && item.healthy
+                        && item.lifecycle == Lifecycle::Active
+                        && !mutes.contains(&item.reference.identity)
+                })),
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let space_and_project = match role_scope {
+            AbilityScope::Project(project) => {
+                Some((project.space_id.clone(), Some(project.folder_id.clone())))
+            }
+            AbilityScope::Space(space) => Some((
+                space.clone(),
+                hint.filter(|p| &p.space_id == space)
+                    .map(|p| p.folder_id.clone()),
+            )),
+            AbilityScope::Instance | AbilityScope::System => None,
+        };
+        if let Some((space, project)) = space_and_project
+            && let Ok(ctx) = self.source(&space).await
+        {
+            match self
+                .registry
+                .catalog
+                .list_space_abilities(ctx, project)
+                .await
+            {
+                Ok(items) => out.extend(items.into_iter().filter(|item| {
+                    item.kind == AbilityKind::Skill
+                        && item.healthy
+                        && item.lifecycle == Lifecycle::Active
+                        && role_scope.can_attach(&item.reference.scope)
+                        && !mutes.contains(&item.reference.identity)
+                })),
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
     async fn load(
         &self,
-        role: AbilityDescriptor,
-        skills: Vec<AbilityDescriptor>,
+        role: AbilitySummary,
+        skills: Vec<AbilitySummary>,
         hint: Option<&FolderRef>,
         omit_hidden_skills: bool,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
         let mut secondary = BTreeMap::<(SpaceId, Option<FolderId>), ProviderSelection>::new();
-        for (index, descriptor) in std::iter::once(role).chain(skills).enumerate() {
+        for (index, summary) in std::iter::once(role).chain(skills).enumerate() {
             let omit_hidden = omit_hidden_skills && index > 0;
             let loaded = self
                 .load_one(
-                    &descriptor,
+                    &summary,
                     hint,
                     &mut secondary,
                     &mut result.secondary_projects,
@@ -352,34 +563,50 @@ impl<'a> Reader<'a> {
 
     async fn load_one(
         &self,
-        descriptor: &AbilityDescriptor,
+        summary: &AbilitySummary,
         hint: Option<&FolderRef>,
         secondary: &mut BTreeMap<(SpaceId, Option<FolderId>), ProviderSelection>,
         secondary_projects: &mut Vec<FolderRef>,
         omit_hidden: bool,
     ) -> Result<Option<ProviderMessage>, PortError> {
-        let Some(entry) = &descriptor.entrypoint else {
-            let builtin = read_system_ability(&self.account(), &descriptor.reference)?;
-            let fenced = ClassEgressFence::system_ability(builtin, &self.selection.policy)?;
-            return Ok(Some(ProviderMessage::SystemAbility(fenced)));
+        let note_ref = match &summary.reference.identity {
+            AbilityIdentity::System { .. } => {
+                let builtin = read_system_ability(&self.account(), &summary.reference)?;
+                let fenced = ClassEgressFence::system_ability(builtin, &self.selection.policy)?;
+                return Ok(Some(ProviderMessage::SystemAbility(fenced)));
+            }
+            AbilityIdentity::Note { note } => note,
         };
-        let mut source = self.source(&entry.space_id).await?;
-        let project = ability_project(&descriptor.reference.placement, &entry.space_id, hint)?;
-        if matches!(
-            self.selection.policy.audience,
-            ProviderAudience::Shared { .. }
-        ) && source.scope().space_id != self.primary.scope().space_id
+        let is_instance = self.primary.auth().is_instance_space(&note_ref.space_id);
+        let is_primary = note_ref.space_id == self.primary.scope().space_id;
+        let mut source = self.source(&note_ref.space_id).await?;
+        let project = match &summary.reference.scope {
+            AbilityScope::Project(project) if project.space_id == note_ref.space_id => {
+                Some(project)
+            }
+            AbilityScope::Space(space) if space == &note_ref.space_id => {
+                hint.filter(|p| &p.space_id == space)
+            }
+            AbilityScope::Instance if is_instance => None,
+            _ => return Err(invalid(ValidationReason::SourceMismatch)),
+        };
+        if !is_primary
+            && !is_instance
+            && matches!(
+                self.selection.policy.audience,
+                ProviderAudience::Shared { .. }
+            )
         {
             if omit_hidden {
                 return Ok(None);
             }
             return Err(DomainError::CrossSpaceTainted.into());
         }
-        let (pending_key, selection) = if source.scope().space_id == self.primary.scope().space_id {
+        let (pending_key, selection) = if is_primary || is_instance {
             (None, self.selection.clone())
         } else {
             let key = (
-                entry.space_id.clone(),
+                note_ref.space_id.clone(),
                 project.map(|project| project.folder_id.clone()),
             );
             if let Some(existing) = secondary.get(&key) {
@@ -415,47 +642,54 @@ impl<'a> Reader<'a> {
                 (Some(key), chosen)
             }
         };
-        if let Some(project) = &selection.project_only
-            && (!descriptor.reference.placement.in_project(project)
-                || descriptor
-                    .promoted_from
-                    .as_ref()
-                    .is_some_and(|prev| !prev.placement.in_project(project)))
+        if let Some(limit_project) = &selection.project_only
+            && !summary.reference.scope.in_project(limit_project)
         {
             return Err(DomainError::AccessDenied.into());
         }
         source.budget = self.budget();
-        let body = read_exact_resource(
-            self.registry,
-            &source.with_preflight_taint(),
-            descriptor,
-            AbilityResourceName::Entrypoint,
-        )
-        .await?;
+        let snapshot = self
+            .registry
+            .engine
+            .get_note(
+                source.with_preflight_taint(),
+                GetNote {
+                    note: note_ref.note_id.clone(),
+                    revision: Some(summary.reference.revision.clone()),
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await?;
+        if snapshot.document.reference() != note_ref
+            || snapshot.document.revision() != &summary.reference.revision
+            || snapshot.document.class() != DocClass::Skill
+            || snapshot.document.lifecycle() != Lifecycle::Active
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         if selection
             .project_only
             .as_ref()
-            .is_some_and(|project| !body.in_project(project))
+            .is_some_and(|project| !snapshot.document.in_project(project))
         {
             return Err(DomainError::AccessDenied.into());
         }
         if omit_hidden {
-            // Preflight egress on detached taint so an omitted skill never taints
-            // the branch or leaks into secondary_projects.
-            let _ = ClassEgressFence::ability(
-                body.clone(),
+            let _ = ClassEgressFence::provider(
+                snapshot.document.clone(),
                 &source.auth().with_preflight_taint(),
                 &selection.policy,
             )?;
         }
-        let admitted = ClassEgressFence::ability(body, source.auth(), &selection.policy)?;
+        let admitted =
+            ClassEgressFence::provider(snapshot.document, source.auth(), &selection.policy)?;
         if let Some(key) = pending_key {
             if let Some(project) = &selection.project {
                 secondary_projects.push(project.clone());
             }
             secondary.insert(key, selection);
         }
-        Ok(Some(ProviderMessage::Ability(Box::new(admitted))))
+        Ok(Some(ProviderMessage::Document(admitted)))
     }
 }
 
@@ -478,21 +712,4 @@ fn check_selection(
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     Ok(())
-}
-
-fn ability_project<'a>(
-    placement: &'a AbilityPlacement,
-    space: &SpaceId,
-    hint: Option<&'a FolderRef>,
-) -> Result<Option<&'a FolderRef>, PortError> {
-    match placement {
-        AbilityPlacement::OwnedProject(project) if &project.space_id == space => Ok(Some(project)),
-        AbilityPlacement::OwnedProject(_) | AbilityPlacement::System => {
-            Err(invalid(ValidationReason::SourceMismatch))
-        }
-        AbilityPlacement::OwnedSpace(owner) if owner != space => {
-            Err(invalid(ValidationReason::SourceMismatch))
-        }
-        _ => Ok(hint.filter(|project| &project.space_id == space)),
-    }
 }

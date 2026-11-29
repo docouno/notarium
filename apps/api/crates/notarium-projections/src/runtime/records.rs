@@ -237,7 +237,6 @@ pub(super) fn project_note(
             .dense
             .first()
             .ok_or(DomainError::ResourceNotFound)?,
-        ability_id: m.ability_id,
         slug: m.slug,
         slug_fold: m.slug_fold,
         title_fold: if plain {
@@ -458,7 +457,6 @@ pub(super) fn index_note_with_parts(
         trashed_ancestor: location.trashed,
         fields,
         tags,
-        ability: row.ability_id.as_ref(),
     })
     .map_err(checkpoint_error)
 }

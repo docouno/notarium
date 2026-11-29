@@ -178,7 +178,7 @@ async fn execute(
                                 .ok_or(DomainError::ResourceNotFound)?;
                             rec.scope.check(&scope)?;
                             inner.check_writer_epoch(&scope.space_id, rec.active_epoch)?;
-                            if rec.space.kind == SpaceKind::Personal
+                            if matches!(rec.space.kind, SpaceKind::Personal | SpaceKind::Instance)
                                 && lifecycle != SpaceLifecycle::Active
                             {
                                 return Err(DomainError::AccessDenied.into());

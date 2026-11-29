@@ -1081,7 +1081,7 @@ async fn authorize_export_notes_tx(
                 space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(head.note_id.clone()),
                 true,
             )
             .await?;
@@ -3876,7 +3876,7 @@ async fn settle_and_update_collab_session(
                     &item_ctx.space,
                     &head.parent_folder_id,
                     head.doc_class,
-                    head.ability_id.clone(),
+                    Some(head.note_id.clone()),
                     require_active_folders,
                 )
                 .await?;
@@ -4003,7 +4003,6 @@ async fn settle_and_update_collab_session(
                         slug_fold: head.slug_fold,
                         title: info.title,
                         doc_class: head.doc_class,
-                        ability_id: head.ability_id,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: head.visibility_mask,
                         byte_size: info.byte_size,
@@ -4189,7 +4188,7 @@ impl RoomCarrierTransition {
                         &srec.space,
                         &head.parent_folder_id,
                         head.doc_class,
-                        head.ability_id.clone(),
+                        Some(head.note_id.clone()),
                         require_active_folders,
                     )
                     .await?;

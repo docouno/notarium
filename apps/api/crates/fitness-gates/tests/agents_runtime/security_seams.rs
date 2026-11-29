@@ -10,7 +10,7 @@ use notarium_canonical::CreateFolderSpec;
 use notarium_collab::CollabSessionAuth;
 use notarium_core::{
     auth::{ChatAudience, SpaceKind},
-    classes::{AbilityKind, DocClass},
+    classes::DocClass,
     model::FolderRef,
     ports::provider::{ProviderToolCall, ProviderToolCallId},
 };
@@ -167,7 +167,7 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
         .unwrap()
         .to_owned();
 
-    // Publish two OwnedSpace skills: one restricted to P2, one disabled.
+    // Publish two skills: one scoped to P2, one muted Space-level skill.
     let p2_skill = call(
         fixture,
         &human,
@@ -178,8 +178,7 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
             "name": "beta-only-skill",
             "description": "Only for beta project",
             "instructions": "Secret beta instructions.",
-            "placement": { "home": "space", "space": shared.slug },
-            "availability": { "mode": "selected-projects", "projects": [p2_handle] }
+            "scope": { "kind": "project", "project": p2_handle }
         }),
     )
     .await
@@ -195,51 +194,24 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
             "name": "disabled-space-skill",
             "description": "Disabled skill",
             "instructions": "Should never leak to provider.",
-            "placement": { "home": "space", "space": shared.slug }
+            "scope": { "kind": "space", "space": shared.slug }
         }),
     )
     .await
     .unwrap()
     .structured_content;
-    let disabled_id = fixture
-        .control
-        .discover_abilities(
-            human.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(10, None).unwrap(),
-                project: None,
-                kind: Some(notarium_core::classes::AbilityKind::Skill),
-                name: Some("disabled-space-skill".into()),
-                authoring: true,
-            },
-        )
-        .await
-        .unwrap()
-        .items[0]
-        .descriptor
-        .reference
-        .clone();
-    let inspected = fixture
-        .control
-        .inspect_ability(human.clone(), disabled_id.identity())
-        .await
-        .unwrap();
-    fixture
-        .control
-        .update_ability_binding(
-            human.clone(),
-            AccountMutation {
-                identity: identity(fixture, &human, 9).await,
-                input: AbilityBindingUpdate {
-                    ability: disabled_id,
-                    enabled: false,
-                    expected: AbilityOverlayGuard::Account(inspected.binding_revision),
-                    projects: AbilityProjects::All,
-                },
-            },
-        )
-        .await
-        .unwrap();
+    call(
+        fixture,
+        &human,
+        9,
+        "edit_ability",
+        json!({
+            "ref": disabled_skill["ref"],
+            "muted": true
+        }),
+    )
+    .await
+    .unwrap();
 
     // Approve provider consent restricted to P1 only.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -381,11 +353,15 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
     );
     for (tag, tool, args) in [
         (30, "get_ability", json!({"ref": p2_skill["ref"]})),
-        (31, "get_ability", json!({"ref": disabled_skill["ref"]})),
         (
             32,
             "use_skill",
             json!({"name": "beta-only-skill", "project": p2_handle}),
+        ),
+        (
+            35,
+            "use_skill",
+            json!({"name": "disabled-space-skill", "space": shared.slug}),
         ),
     ] {
         let err = provider_call(tag, tool, args).await.err().expect(tool);
@@ -395,7 +371,6 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
         );
     }
 
-    // Unfiltered empty list_abilities omits meaningless `zero_results` nextAction.
     let filtered_empty = call(
         fixture,
         &human,
@@ -406,7 +381,7 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
     .await
     .unwrap()
     .structured_content;
-    assert_eq!(filtered_empty["nextAction"]["reason"], "zero_results");
+    assert!(filtered_empty["items"].as_array().unwrap().is_empty());
     let unfiltered = call(
         fixture,
         &human,
@@ -417,7 +392,7 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
     .await
     .unwrap()
     .structured_content;
-    assert_ne!(unfiltered["nextAction"]["reason"], "zero_results");
+    assert!(!unfiltered["items"].as_array().unwrap().is_empty());
 }
 
 async fn unconsented_proposal_fails_closed_with_taint(
@@ -1250,23 +1225,17 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
         .unwrap();
     let shared_ctx = AccountContext::new(shared_run, budget());
     let role_ref = fixture
-        .control
-        .discover_abilities(
+        .registry
+        .catalog()
+        .ability_summary(
             owner.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(10, None).unwrap(),
-                project: None,
-                kind: Some(notarium_core::classes::AbilityKind::Role),
-                name: Some("research".into()),
-                authoring: false,
+            AbilityIdentity::System {
+                name: "research".into(),
             },
         )
         .await
         .unwrap()
-        .items[0]
-        .descriptor
-        .reference
-        .clone();
+        .reference;
     let keeper_ctx = AccountContext::new(
         owner
             .auth()
@@ -1496,39 +1465,19 @@ async fn exact_causal_graph_and_control_replay_seams(
         .unwrap();
     assert_eq!(first_ep.revision, replayed_ep.revision);
 
-    let owned_ability = fixture
-        .control
-        .discover_abilities(
-            owner.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(50, None).unwrap(),
-                project: None,
-                kind: None,
-                name: None,
-                authoring: true,
-            },
-        )
-        .await
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|item| item.descriptor.reference.placement != AbilityPlacement::System)
-        .expect("owned ability present")
-        .descriptor
-        .reference;
+    let owned_ability = AbilityIdentity::System {
+        name: "research".into(),
+    };
     let pref_identity = identity(fixture, owner, 124).await;
     let first_pref = fixture
         .control
-        .set_ability_preference(
+        .set_ability_mute(
             owner.clone(),
             AccountMutation {
                 identity: pref_identity.clone(),
-                input: AbilityPreferenceChange {
-                    preference: AbilityPreferenceUpdate {
-                        ability: owned_ability.clone(),
-                        enabled: true,
-                    },
-                    expected: AbilityPreferenceGuard::Account,
+                input: SetAbilityMute {
+                    ability: owned_ability.clone(),
+                    muted: false,
                 },
             },
         )
@@ -1536,16 +1485,13 @@ async fn exact_causal_graph_and_control_replay_seams(
         .unwrap();
     let mismatched_kind = fixture
         .control
-        .set_ability_preference(
+        .set_ability_mute(
             owner.clone(),
             AccountMutation {
                 identity: pref_identity.clone(),
-                input: AbilityPreferenceChange {
-                    preference: AbilityPreferenceUpdate {
-                        ability: owned_ability.clone(),
-                        enabled: true,
-                    },
-                    expected: AbilityPreferenceGuard::Authored(None),
+                input: SetAbilityMute {
+                    ability: owned_ability.clone(),
+                    muted: true,
                 },
             },
         )
@@ -1555,20 +1501,17 @@ async fn exact_causal_graph_and_control_replay_seams(
             mismatched_kind,
             Err(PortError::Domain(DomainError::IdempotencyKeyReused))
         ),
-        "reusing an Account preference key for Authored CAS must reject: {mismatched_kind:?}"
+        "reusing a set_ability_mute key with different payload must reject: {mismatched_kind:?}"
     );
     let replayed_pref = fixture
         .control
-        .set_ability_preference(
+        .set_ability_mute(
             owner.clone(),
             AccountMutation {
                 identity: pref_identity,
-                input: AbilityPreferenceChange {
-                    preference: AbilityPreferenceUpdate {
-                        ability: owned_ability.clone(),
-                        enabled: true,
-                    },
-                    expected: AbilityPreferenceGuard::Account,
+                input: SetAbilityMute {
+                    ability: owned_ability.clone(),
+                    muted: false,
                 },
             },
         )
@@ -1576,8 +1519,8 @@ async fn exact_causal_graph_and_control_replay_seams(
         .unwrap();
     assert_eq!(first_pref.revision, replayed_pref.revision);
 
-    // Tainted caller must be rejected on touch_episode, ability overlay mutations,
-    // and overlay-only edit_ability before any control DB write or journal entry.
+    // Tainted caller must be rejected on touch_episode, ability mute mutations,
+    // and mute-only edit_ability before any control DB write or journal entry.
     assert!(
         tainted_owner.auth().taint().is_tainted(),
         "tainted_owner must be tainted at this stage"
@@ -1589,65 +1532,14 @@ async fn exact_causal_graph_and_control_replay_seams(
             .await,
         fixture
             .control
-            .update_ability_binding(
-                tainted_owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, tainted_owner, 125).await,
-                    input: AbilityBindingUpdate {
-                        ability: owned_ability.clone(),
-                        enabled: true,
-                        expected: AbilityOverlayGuard::Authored(None),
-                        projects: AbilityProjects::All,
-                    },
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .set_ability_preference(
+            .set_ability_mute(
                 tainted_owner.clone(),
                 AccountMutation {
                     identity: identity(fixture, tainted_owner, 126).await,
-                    input: AbilityPreferenceChange {
-                        preference: AbilityPreferenceUpdate {
-                            ability: owned_ability.clone(),
-                            enabled: false,
-                        },
-                        expected: AbilityPreferenceGuard::Account,
+                    input: SetAbilityMute {
+                        ability: owned_ability.clone(),
+                        muted: true,
                     },
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .set_ability_preference(
-                tainted_owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, tainted_owner, 127).await,
-                    input: AbilityPreferenceChange {
-                        preference: AbilityPreferenceUpdate {
-                            ability: owned_ability.clone(),
-                            enabled: false,
-                        },
-                        expected: AbilityPreferenceGuard::Authored(Some(first_pref.revision)),
-                    },
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .set_ability_trail(
-                tainted_owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, tainted_owner, 128).await,
-                    input: AbilityTrailMutation::Set(AbilityTrailUpdate {
-                        source: owned_ability.clone(),
-                        expected_destination: None,
-                        destination: Some(owned_ability.clone()),
-                    }),
                 },
             )
             .await
@@ -1658,8 +1550,8 @@ async fn exact_causal_graph_and_control_replay_seams(
             129,
             "edit_ability",
             json!({
-                "ref": owned_ability.id,
-                "enabled": false,
+                "ref": owned_ability.mute_key(),
+                "muted": true,
             }),
         )
         .await
@@ -1712,8 +1604,8 @@ async fn exact_causal_graph_and_control_replay_seams(
         129,
         "edit_ability",
         json!({
-            "ref": owned_ability.id,
-            "enabled": true,
+            "ref": owned_ability.mute_key(),
+            "muted": false,
         }),
     )
     .await
@@ -1772,8 +1664,8 @@ async fn exact_causal_graph_and_control_replay_seams(
         136,
         "edit_ability",
         json!({
-            "ref": owned_ability.id,
-            "enabled": false,
+            "ref": owned_ability.mute_key(),
+            "muted": true,
             "session": ep_id.to_string(),
         }),
     )
@@ -2584,7 +2476,7 @@ async fn contract_and_seams_regressions(fixture: &RuntimeFixture, personal: &Spa
                 "name": name,
                 "description": "Digest checklist",
                 "instructions": format!("# {name}\n\n{marker}"),
-                "placement": {"home": "personal"},
+                "scope": {"kind": "space"},
             }),
         )
         .await
@@ -2882,22 +2774,18 @@ async fn episode_project_and_folder_journal_regressions(
 
     // Direct Control BindRole { project_hint: None } on a ProjectUnavailable episode must
     // also fail closed with ResourceNotFound while keeping ProjectUnavailable intact.
-    let research_role = match fixture
-        .control
-        .resolve_ability(
+    let research_role = fixture
+        .registry
+        .catalog()
+        .ability_summary(
             owner.clone(),
-            AbilitySelection::Name {
+            AbilityIdentity::System {
                 name: "research".into(),
-                kind: AbilityKind::Role,
-                project: None,
             },
         )
         .await
         .unwrap()
-    {
-        AbilityResolution::Resolved(desc) => desc.reference,
-        other => panic!("expected system research role, got {other:?}"),
-    };
+        .reference;
     let direct_gone_bind = fixture
         .control
         .update_episode(
@@ -3129,7 +3017,7 @@ async fn episode_project_and_folder_journal_regressions(
         panic!("expected new episode for live-project-bind-guard");
     };
     let shared_space_id = SpaceId::from_bytes([1; 16]);
-    call_tool(
+    let created_other = call_tool(
         &owner,
         27,
         "create_ability",
@@ -3138,12 +3026,12 @@ async fn episode_project_and_folder_journal_regressions(
             "name": "other-space-bind-role",
             "description": "Role confined to shared Space",
             "instructions": "# Shared Space Role\n",
-            "placement": {"home": "space", "space": shared_space_id.as_str()},
+            "scope": {"kind": "space", "space": shared_space_id.as_str()},
         }),
     )
     .await
     .unwrap();
-    call_tool(
+    let created_same = call_tool(
         &owner,
         28,
         "create_ability",
@@ -3152,43 +3040,37 @@ async fn episode_project_and_folder_journal_regressions(
             "name": "same-project-bind-role",
             "description": "Role confined to preserved project",
             "instructions": "# Same Project Role\n",
-            "placement": {"home": "project", "project": renamed_proj_handle},
+            "scope": {"kind": "project", "project": renamed_proj_handle},
         }),
     )
     .await
     .unwrap();
-    let other_space_role = match fixture
-        .control
-        .resolve_ability(
+    let other_space_role = fixture
+        .registry
+        .catalog()
+        .ability_summary(
             owner.clone(),
-            AbilitySelection::Name {
-                name: "other-space-bind-role".into(),
-                kind: AbilityKind::Role,
-                project: None,
-            },
+            AbilityIdentity::parse_mute_key(
+                created_other.structured_content["ref"].as_str().unwrap(),
+            )
+            .unwrap(),
         )
         .await
         .unwrap()
-    {
-        AbilityResolution::Resolved(desc) => desc.reference,
-        other => panic!("expected other-space-bind-role, got {other:?}"),
-    };
-    let same_proj_role = match fixture
-        .control
-        .resolve_ability(
+        .reference;
+    let same_proj_role = fixture
+        .registry
+        .catalog()
+        .ability_summary(
             owner.clone(),
-            AbilitySelection::Name {
-                name: "same-project-bind-role".into(),
-                kind: AbilityKind::Role,
-                project: Some(live_proj_ref.clone()),
-            },
+            AbilityIdentity::parse_mute_key(
+                created_same.structured_content["ref"].as_str().unwrap(),
+            )
+            .unwrap(),
         )
         .await
         .unwrap()
-    {
-        AbilityResolution::Resolved(desc) => desc.reference,
-        other => panic!("expected same-project-bind-role, got {other:?}"),
-    };
+        .reference;
     let cross_space_bind = fixture
         .control
         .update_episode(
@@ -3395,25 +3277,8 @@ async fn episode_project_and_folder_journal_regressions(
         "replayed explicit BindRole projection after project trash must report ProjectUnavailable"
     );
 
-    // start_session on an episode with ProjectUnavailable and >20 abilities must surface
-    // `project_unavailable` in session.diagnostics and emit a working list_abilities
-    // nextAction without the broken session parameter.
-    for idx in 0..21u8 {
-        call_tool(
-            &owner,
-            40 + idx,
-            "create_ability",
-            json!({
-                "kind": "skill",
-                "name": format!("bootstrap-page-skill-{idx:02}"),
-                "description": format!("Pagination test skill {idx}"),
-                "instructions": format!("# Page Skill {idx}\n"),
-                "placement": {"home": "personal"},
-            }),
-        )
-        .await
-        .unwrap();
-    }
+    // start_session on an episode with ProjectUnavailable surfaces `project_unavailable`
+    // in session.diagnostics while explicit list_abilities(session) fails closed.
     let started_unavailable = call_tool(
         &owner,
         80,
@@ -3430,27 +3295,6 @@ async fn episode_project_and_folder_journal_regressions(
             .iter()
             .any(|v| v.as_str() == Some("project_unavailable")),
         "expected project_unavailable diagnostic in start_session: {session_diag:?}"
-    );
-    let next_action = &started_unavailable.structured_content["nextAction"];
-    assert_eq!(next_action["tool"], "list_abilities");
-    assert!(
-        next_action["arguments"].get("session").is_none(),
-        "nextAction for ProjectUnavailable session must omit session so pagination works: {next_action:?}"
-    );
-    let next_page = call_tool(
-        &owner,
-        81,
-        "list_abilities",
-        next_action["arguments"].clone(),
-    )
-    .await
-    .expect("executing start_session nextAction must succeed");
-    assert!(
-        !next_page.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "nextAction follow-up page must return remaining abilities"
     );
     let direct_with_broken_session = call_tool(
         &owner,
@@ -3482,7 +3326,6 @@ async fn role_cursor_and_schema_regressions(fixture: &RuntimeFixture, personal: 
             .unwrap(),
         budget(),
     );
-    let actor = owner.auth().principal().clone();
     let call_tool = |account: &AccountContext, seq: u8, tool: &str, args: Value| {
         let mut key = [0xE4; 16];
         key[15] = seq;
@@ -3515,7 +3358,7 @@ async fn role_cursor_and_schema_regressions(fixture: &RuntimeFixture, personal: 
             "name": "large-bound-role",
             "description": "Large role body",
             "instructions": big_body,
-            "placement": {"home": "personal"},
+            "scope": {"kind": "space"},
         }),
     )
     .await
@@ -3560,374 +3403,6 @@ async fn role_cursor_and_schema_regressions(fixture: &RuntimeFixture, personal: 
             >= 5_000
     );
     assert!(reopened.structured_content.get("delta").is_some());
-
-    // 4. list_abilities cursor:
-    //    (a) opaque server-side token ("ac1:<32-hex>") hides unconsented Space IDs from providers;
-    //    (b) cursor is bound to caller actor/egress target (cannot be reused across targets);
-    //    (c) unrelated chat writes in the same Space do NOT invalidate ability pagination;
-    //    (d) actual ability mutations DO invalidate the cursor with CursorStale.
-    call_tool(
-        &owner,
-        1,
-        "create_ability",
-        json!({
-            "kind": "skill",
-            "name": "cursor-skill-alpha",
-            "description": "Cursor skill A",
-            "instructions": "# Cursor A\n",
-            "placement": {"home": "personal"},
-        }),
-    )
-    .await
-    .unwrap();
-    let page1 = call_tool(
-        &owner,
-        2,
-        "list_abilities",
-        json!({"view": "authoring", "limit": 1}),
-    )
-    .await
-    .unwrap();
-    let cursor1 = page1.structured_content["nextCursor"]
-        .as_str()
-        .expect("owned abilities page 1 must emit continuation")
-        .to_owned();
-    assert!(
-        cursor1.starts_with("ac1:")
-            && cursor1.len() == 36
-            && cursor1[4..]
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "ability cursor must be an opaque lowercase hex token, got {cursor1:?}"
-    );
-    assert!(
-        !cursor1.contains(personal.scope().space_id.as_str()),
-        "ability cursor must not expose SpaceId"
-    );
-
-    // Deterministically reject uppercase/non-canonical hex token.
-    let upper_cursor = format!("ac1:A{}", &cursor1[5..]);
-    let bad_hex = call_tool(
-        &owner,
-        26,
-        "list_abilities",
-        json!({"view": "authoring", "limit": 1, "cursor": upper_cursor}),
-    )
-    .await
-    .map(|_| ());
-    assert!(
-        matches!(
-            bad_hex,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
-        ),
-        "uppercase hex cursor must fail with InvalidId: {bad_hex:?}"
-    );
-
-    // Verify unconsented InAppProvider receives only an opaque token, never SpaceId,
-    // even when the underlying catalog continuation points into an unconsented Space, and
-    // verify cursor scope binding on the SAME ToolRegistry instance in both directions.
-    let unconsented_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unconsented = loopback_provider(fixture, &owner, &unconsented_listener, 195, true).await;
-    let same_reg_ext_page = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: owner.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1}),
-        )
-        .await
-        .unwrap();
-    let same_reg_ext_cursor = same_reg_ext_page.structured_content["nextCursor"]
-        .as_str()
-        .expect("ExternalMcp page on unconsented.registry must emit cursor")
-        .to_owned();
-    // Confirm the cursor is live in `unconsented.registry.ability_cursors` under ExternalMcp.
-    let same_reg_ext_next = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: owner.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1, "cursor": same_reg_ext_cursor}),
-        )
-        .await
-        .expect("cursor must redeem on the same registry under the same ExternalMcp target");
-    assert_eq!(
-        same_reg_ext_next.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let unconsented_run_auth = owner
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([195; 16]),
-            personal.scope().space_id.clone(),
-            ChatAudience::Personal,
-            owner.auth().spaces().clone(),
-        )
-        .unwrap();
-    let cross_target = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(unconsented_run_auth.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: unconsented.resource.id.clone(),
-                    model: unconsented.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1, "cursor": same_reg_ext_cursor}),
-        )
-        .await
-        .map(|_| ());
-    assert!(
-        matches!(
-            cross_target,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
-        ),
-        "ability cursor minted for ExternalMcp must be rejected by InAppProvider on same registry: {cross_target:?}"
-    );
-    let provider_page = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(unconsented_run_auth.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: unconsented.resource.id.clone(),
-                    model: unconsented.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        provider_page.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "unconsented Space abilities must be filtered from provider page"
-    );
-    assert!(
-        provider_page.structured_content["nextCursor"].is_null(),
-        "unconsented Space abilities must not emit a continuation oracle cursor: {}",
-        provider_page.structured_content
-    );
-    // Once Personal Skill disclosure is approved, InAppProvider emits an opaque
-    // server-side cursor that never leaks SpaceId and stays bound to InAppProvider.
-    approve_disclosure(
-        fixture,
-        &owner,
-        &unconsented,
-        197,
-        ProviderAttachmentTarget::Personal {
-            owner: owner.auth().principal().clone(),
-            space: personal.scope().space_id.clone(),
-        },
-        [DocClass::Skill].into(),
-    )
-    .await;
-    let consented_page = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(unconsented_run_auth, budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: unconsented.resource.id.clone(),
-                    model: unconsented.model.clone(),
-                    primary_project: None,
-                },
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        consented_page.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let prov_cursor = consented_page.structured_content["nextCursor"]
-        .as_str()
-        .expect("consented authoring page with remaining abilities must emit opaque continuation");
-    assert!(
-        prov_cursor.starts_with("ac1:")
-            && prov_cursor.len() == 36
-            && prov_cursor[4..]
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "provider ability cursor must stay opaque: {prov_cursor:?}"
-    );
-    assert!(
-        !prov_cursor.contains(personal.scope().space_id.as_str()),
-        "provider ability cursor must not leak unconsented SpaceId"
-    );
-    let reverse_cross_target = unconsented
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: owner.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE4, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
-                ]),
-            },
-            "list_abilities",
-            json!({"view": "authoring", "limit": 1, "cursor": prov_cursor}),
-        )
-        .await
-        .map(|_| ());
-    assert!(
-        matches!(
-            reverse_cross_target,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
-        ),
-        "ability cursor minted for InAppProvider must be rejected by ExternalMcp on same registry: {reverse_cross_target:?}"
-    );
-
-    // Write a chat message in the same Space (advances space.last_seq) and confirm cursor1 still works.
-    let seq_before_chat = fixture
-        .canonical
-        .read_space(&personal.scope().space_id)
-        .await
-        .unwrap()
-        .last_seq;
-    let chat_thread = ChatThreadId::from_bytes([0xE4; 16]);
-    fixture
-        .canonical
-        .create_chat(
-            personal.clone(),
-            Mutation {
-                identity: CommandIdentity {
-                    scope: personal.scope().clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xE4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xE4; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: CreateChat {
-                    thread: chat_thread.clone(),
-                    kind: ChatThreadKind::Personal,
-                    owner: actor.clone(),
-                    project_folder: None,
-                    title: "Pagination survival chat".into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-    fixture
-        .canonical
-        .submit_user_chat_input(
-            personal.clone(),
-            SubmitUserChatInput {
-                identity: CommandIdentity {
-                    scope: personal.scope().clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xE4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xE5; 32]),
-                },
-                id: PendingInputId::from_bytes([0xE5; 16]),
-                thread: chat_thread,
-                expected_leaf: ThreadEntrySeq::ZERO,
-                body: "Chat write advancing space.last_seq".into(),
-                mentions_agent: false,
-            },
-        )
-        .await
-        .unwrap();
-    let seq_after_chat = fixture
-        .canonical
-        .read_space(&personal.scope().space_id)
-        .await
-        .unwrap()
-        .last_seq;
-    assert!(seq_after_chat > seq_before_chat);
-
-    let page2 = call_tool(
-        &owner,
-        6,
-        "list_abilities",
-        json!({"view": "authoring", "limit": 1, "cursor": cursor1}),
-    )
-    .await
-    .expect("chat write in same Space must not invalidate list_abilities cursor");
-    assert_eq!(
-        page2.structured_content["items"].as_array().unwrap().len(),
-        1
-    );
-    assert_ne!(
-        page2.structured_content["items"][0]["ref"],
-        page1.structured_content["items"][0]["ref"]
-    );
-
-    // An actual ability mutation in the Space must invalidate cursor1 with CursorStale.
-    call_tool(
-        &owner,
-        7,
-        "create_ability",
-        json!({
-            "kind": "skill",
-            "name": "cursor-skill-beta",
-            "description": "Invalidates cursor",
-            "instructions": "# Cursor B\n",
-            "placement": {"home": "personal"},
-        }),
-    )
-    .await
-    .unwrap();
-    let stale_after_ability = call_tool(
-        &owner,
-        8,
-        "list_abilities",
-        json!({"view": "authoring", "limit": 1, "cursor": cursor1}),
-    )
-    .await
-    .map(|_| ());
-    assert!(
-        matches!(
-            stale_after_ability,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
-        ),
-        "ability mutation must invalidate ability cursor with CursorStale: {stale_after_ability:?}"
-    );
 
     // 5. Provider tool schemas preserve integer bounds and const boolean constraints.
     let provider_run_auth = owner

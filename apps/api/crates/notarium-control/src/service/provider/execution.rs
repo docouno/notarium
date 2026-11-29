@@ -270,9 +270,6 @@ impl Job {
         }
         for part in parts {
             let origin = part.origin();
-            if let Some(project) = origin.owning_project() {
-                add_project(project);
-            }
             origins.insert(json(&origin)?, origin);
             if let Some(proof) = part.provenance() {
                 if proof.origins.len() > MAX_PROVIDER_ORIGINS
@@ -281,9 +278,6 @@ impl Job {
                     return Err(invalid(ValidationReason::InvalidLimit));
                 }
                 for origin in &proof.origins {
-                    if let Some(project) = origin.owning_project() {
-                        add_project(project);
-                    }
                     origins.insert(json(origin)?, origin.clone());
                     if origins.len() > MAX_PROVIDER_ORIGINS {
                         return Err(invalid(ValidationReason::InvalidLimit));
@@ -295,9 +289,6 @@ impl Job {
             }
         }
         for dependency in dependencies.origins {
-            if let Some(project) = dependency.owning_project() {
-                add_project(project);
-            }
             origins.insert(json(&dependency)?, dependency);
         }
         for project in &dependencies.projects {

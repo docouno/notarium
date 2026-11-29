@@ -19,7 +19,7 @@ use crate::{
         target::*,
     },
 };
-use approvals::{ScheduleScope, package_ids, system_package_ids};
+use approvals::{ScheduleScope, note_refs, system_names};
 use calendar::Calendar;
 pub use calendar::compute_next_slot;
 pub(crate) use calendar::validate_stored_calendar;
@@ -29,7 +29,7 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, HistoryScope},
+    model::{FolderRef, HistoryScope, NoteRef},
     ports::{control::*, *},
     value::Timestamp,
 };
@@ -219,11 +219,11 @@ pub(super) struct PrecheckedKeeper {
     pub(super) project: Option<FolderId>,
     config_revision: i64,
     budget: CallBudget,
-    descriptors: Vec<AbilityDescriptor>,
+    summaries: Vec<AbilitySummary>,
 }
 impl PrecheckedKeeper {
     pub(super) fn approved(&self) -> impl Iterator<Item = &AbilityRef> {
-        self.descriptors.iter().map(|item| &item.reference)
+        self.summaries.iter().map(|item| &item.reference)
     }
 }
 impl ControlService {
@@ -241,10 +241,23 @@ impl ControlService {
         else {
             return Ok(None);
         };
-        if auth.spaces().len() != 1 {
-            return Err(denied());
+        let mut target: Option<(&SpaceId, &SpaceGrant)> = None;
+        for (id, grant) in auth.spaces() {
+            if auth.is_instance_space(id) {
+                if grant.role != SpaceRole::Viewer
+                    || !grant.write_classes.is_empty()
+                    || grant.project_root.is_some()
+                {
+                    return Err(denied());
+                }
+                continue;
+            }
+            if target.is_some() {
+                return Err(denied());
+            }
+            target = Some((id, grant));
         }
-        let (space, grant) = auth.spaces().iter().next().ok_or_else(denied)?;
+        let (space, grant) = target.ok_or_else(denied)?;
         let expected_log = schedule_log_id(
             schedule,
             auth.principal().as_str(),
@@ -284,7 +297,7 @@ impl ControlService {
                     }
                     let ctx = AccountContext::new(auth.clone(), budget.context(request.clone()));
                     let history = self.schedule_history(&ctx, scope).await?;
-                    let descriptors = self
+                    let summaries = self
                         .probe_schedule_approval(
                             &ctx,
                             scope,
@@ -298,7 +311,7 @@ impl ControlService {
                         project: grant.project_root.clone(),
                         config_revision: observed.config_revision,
                         budget: ctx.budget,
-                        descriptors,
+                        summaries,
                     }))
                 },
                 CommitEffect::NotCommitted,
@@ -353,26 +366,38 @@ impl ControlService {
         } else {
             SpaceRole::Editor
         };
+        let instance_space = Self::active_instance_space(tx, lock).await?;
+        if instance_space.as_ref() == Some(space) {
+            return Ok(None);
+        }
         let mut read_classes = DocClass::all();
         if owner.personal_space_id.as_deref() != Some(space.as_str()) {
             read_classes.remove(&DocClass::Profile);
         }
+        let mut spaces = BTreeMap::from([(
+            space.clone(),
+            SpaceGrant {
+                role,
+                read_classes,
+                write_classes: BTreeSet::from([DocClass::AgentMemory]),
+                project_root: None,
+            },
+        )]);
+        if let Some(inst) = &instance_space {
+            spaces.insert(
+                inst.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Viewer,
+                    read_classes: BTreeSet::from([DocClass::Skill]),
+                    write_classes: BTreeSet::new(),
+                    project_root: None,
+                },
+            );
+        }
         let auth = EngineAuthContext::for_human(
-            VerifiedHuman::attest(
-                PrincipalId::parse(&owner.user_id)?,
-                source,
-                BTreeMap::from([(
-                    space.clone(),
-                    SpaceGrant {
-                        role,
-                        read_classes,
-                        write_classes: BTreeSet::from([DocClass::AgentMemory]),
-                        project_root: None,
-                    },
-                )]),
-                false,
-            )
-            .with_credential(credential),
+            VerifiedHuman::attest(PrincipalId::parse(&owner.user_id)?, source, spaces, false)
+                .with_credential(credential)
+                .with_instance_space(instance_space),
         )
         .mark_spaces_narrowed();
         Ok(Some((auth, admission)))
@@ -453,8 +478,8 @@ impl ControlService {
             .keeper(
                 &source,
                 run.clone(),
-                package_ids(&info.definition.approved_role, &skills),
-                system_package_ids(&info.definition.approved_role, &skills),
+                note_refs(&info.definition.approved_role, &skills),
+                system_names(&info.definition.approved_role, &skills),
             )?
             .with_verified_keeper_log(log)?;
         let history: HistoryScope = parse(&running.history_scope)?;
@@ -468,7 +493,7 @@ impl ControlService {
         prechecked.history.check(&history)?;
         let ctx = AccountContext::new(auth.clone(), prechecked.budget.clone());
         if !self
-            .verify_schedule_approval_db(tx, &ctx, scope, &prechecked.descriptors)
+            .verify_schedule_approval_db(tx, &ctx, scope, &prechecked.summaries)
             .await?
         {
             return Err(denied());

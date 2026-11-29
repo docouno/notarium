@@ -4,7 +4,7 @@ use notarium_core::{
     DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{AbilityId, ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::PageLimit,
 };
@@ -21,7 +21,6 @@ pub(crate) struct ListCardRow {
     pub note_id: NoteId,
     pub rev_id: RevisionId,
     pub parent_folder_id: FolderId,
-    pub ability_id: Option<AbilityId>,
     pub doc_class: DocClass,
     pub lifecycle: Lifecycle,
     pub content_digest: Option<ContentDigest>,
@@ -197,7 +196,6 @@ impl DerivedStore {
             Kind::Text,
             Kind::Text,
             Kind::Text,
-            Kind::Text,
             Kind::Bytes,
             Kind::Text,
             Kind::Text,
@@ -215,7 +213,7 @@ impl DerivedStore {
                     let rows = if tx.postgres() {
                         let pg_ids = req_ids.iter().map(|&id| i64::from(id)).collect();
                         tx.select(
-                            "SELECT dense_id, note_id, rev_id, parent_folder_id, ability_id,
+                            "SELECT dense_id, note_id, rev_id, parent_folder_id,
                                     doc_class, lifecycle, content_digest, title, slug,
                                     tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
                              FROM projected_notes
@@ -227,7 +225,7 @@ impl DerivedStore {
                     } else {
                         let padded = pad_sqlite_in(&req_ids);
                         let sql = format!(
-                            "SELECT dense_id, note_id, rev_id, parent_folder_id, ability_id,
+                            "SELECT dense_id, note_id, rev_id, parent_folder_id,
                                     doc_class, lifecycle, content_digest, title, slug,
                                     tags_msgpack, raw_fields_msgpack, view_blocks_msgpack
                              FROM projected_notes
@@ -250,7 +248,6 @@ impl DerivedStore {
                                 note_id: take(&mut cols)?,
                                 rev_id: take(&mut cols)?,
                                 parent_folder_id: take(&mut cols)?,
-                                ability_id: take(&mut cols)?,
                                 doc_class: take(&mut cols)?,
                                 lifecycle: take(&mut cols)?,
                                 content_digest: take(&mut cols)?,

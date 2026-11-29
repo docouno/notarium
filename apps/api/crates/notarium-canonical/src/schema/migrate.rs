@@ -240,6 +240,20 @@ const PG_UPGRADE_CHAT_INLINE_LIMIT_V10: &str = "DO $migration$
             (inline_text IS NOT NULL AND octet_length(inline_text) <= 32768 AND payload_blake3 IS NULL)
             OR (inline_text IS NULL AND payload_blake3 IS NOT NULL)
         );
+        FOR cname IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'spaces'::regclass AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%space_kind%'
+        LOOP
+            EXECUTE format('ALTER TABLE spaces DROP CONSTRAINT %I', cname);
+        END LOOP;
+        ALTER TABLE spaces ADD CONSTRAINT spaces_space_kind_check
+            CHECK (space_kind IN ('personal', 'shared', 'instance'));
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_active_instance
+            ON spaces (space_kind)
+            WHERE space_kind = 'instance' AND lifecycle_state = 'active';
+        DROP TABLE IF EXISTS ability_packages;
+        ALTER TABLE note_heads DROP COLUMN IF EXISTS ability_id;
     END $migration$";
 
 async fn retire_legacy_staged_chat_refs(
@@ -352,9 +366,23 @@ async fn upgrade_chat_inline_limit_v10(
         |e: sqlx::Error| internal_not_committed("migration_v10_chat_inline_limit", e.to_string());
     match conn {
         BackendConn::Sqlite(c) => {
+            let create_spaces = create_new_table(SQLITE_BASELINE_DDL, "spaces")?;
             let create_entries = create_new_table(SQLITE_BASELINE_DDL, "chat_entries")?;
             let create_pending = create_new_table(SQLITE_BASELINE_DDL, "chat_pending_inputs")?;
             for statement in [
+                "DROP TABLE IF EXISTS ability_packages",
+                "ALTER TABLE spaces RENAME TO spaces_v9",
+                &create_spaces,
+                "INSERT INTO spaces(
+                    space_id, history_incarnation, root_folder_id, slug, slug_fold,
+                    space_kind, owner_id, lifecycle_state, active_epoch, last_seq,
+                    settings_json, created_at_sec, created_at_nsec
+                 )
+                 SELECT space_id, history_incarnation, root_folder_id, slug, slug_fold,
+                    space_kind, owner_id, lifecycle_state, active_epoch, last_seq,
+                    settings_json, created_at_sec, created_at_nsec
+                 FROM spaces_v9",
+                "DROP TABLE spaces_v9",
                 "ALTER TABLE chat_entries RENAME TO chat_entries_v9",
                 &create_entries,
                 "INSERT INTO chat_entries(
@@ -389,7 +417,22 @@ async fn upgrade_chat_inline_limit_v10(
                     .await
                     .map_err(fail)?;
             }
+            let has_ability_col: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM pragma_table_info('note_heads') WHERE name = 'ability_id' LIMIT 1",
+            )
+            .fetch_optional(&mut **c)
+            .await
+            .map_err(fail)?;
+            if has_ability_col.is_some() {
+                sqlx::query("ALTER TABLE note_heads DROP COLUMN ability_id")
+                    .execute(&mut **c)
+                    .await
+                    .map_err(fail)?;
+            }
             for prefix in [
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_slug_fold",
+                "CREATE INDEX IF NOT EXISTS idx_spaces_personal_owner",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_spaces_active_instance",
                 "CREATE INDEX IF NOT EXISTS idx_chat_entries_parent",
                 "CREATE INDEX IF NOT EXISTS idx_chat_entries_compaction",
                 "CREATE INDEX IF NOT EXISTS idx_chat_entries_tainted",
@@ -599,8 +642,6 @@ macro_rules! upgrade {
                     "CREATE INDEX IF NOT EXISTS idx_chat_pending_inputs_consumed",
                     "CREATE INDEX IF NOT EXISTS idx_chat_threads_active_run",
                     "CREATE INDEX IF NOT EXISTS idx_chat_threads_keyset",
-                    "CREATE INDEX IF NOT EXISTS idx_ability_packages_active_slug",
-                    "CREATE INDEX IF NOT EXISTS idx_ability_packages_keyset",
                     "CREATE INDEX IF NOT EXISTS idx_note_heads_keyset",
                     "CREATE INDEX IF NOT EXISTS idx_spaces_personal_owner",
                     "CREATE INDEX IF NOT EXISTS idx_folder_heads_active_projects_id",
@@ -609,7 +650,6 @@ macro_rules! upgrade {
                     "CREATE INDEX IF NOT EXISTS idx_folder_aliases_parent_seq",
                     "CREATE INDEX IF NOT EXISTS idx_note_heads_space_title_fold",
                     "CREATE INDEX IF NOT EXISTS idx_revision_purge_fences_seq",
-                    "CREATE INDEX IF NOT EXISTS idx_ability_packages_space_kind",
                     "CREATE INDEX IF NOT EXISTS idx_pending_purges_successor",
                 ] {
                     sqlx::query(sqlx::AssertSqlSafe(baseline_statement($ddl, prefix)?))

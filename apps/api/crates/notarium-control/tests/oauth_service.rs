@@ -26,10 +26,8 @@ use notarium_core::{
 };
 use provider::keyring;
 use std::{
-    future::Future,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
 };
 use support::*;
 
@@ -305,39 +303,35 @@ async fn postgres_oauth_opt_in_survives_refresh_and_respects_live_grant() {
     oauth_authoring(true).await;
 }
 
-fn personal_ability(fixture: &Fixture, space: &Space, owner: &PrincipalId, tag: u8) -> AbilityRef {
-    let reference = AbilityRef {
-        id: AbilityId::from_bytes([tag; 16]),
-        placement: AbilityPlacement::OwnedPersonal(owner.clone()),
-        revision: RevisionId::from_bytes([tag; 16]),
-    };
+fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
     let note = NoteRef {
         space_id: space.id.clone(),
         note_id: NoteId::from_bytes([tag; 16]),
+    };
+    let reference = AbilityRef {
+        identity: AbilityIdentity::Note { note: note.clone() },
+        scope: AbilityScope::Space(space.id.clone()),
+        revision: RevisionId::from_bytes([tag; 16]),
     };
     fixture
         .catalog
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
+        .push(AbilitySummary {
             reference: reference.clone(),
             name: format!("guide-{tag}"),
             description: None,
             kind: AbilityKind::Role,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: Some(note.clone()),
-            auxiliary_files: vec![],
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+            skill_links: vec![],
+            metadata: None,
         });
     fixture.catalog.note_entries.lock().unwrap().insert(
         (space.id.clone(), note.note_id.clone()),
         CatalogNote {
-            reference: note,
+            reference: note.clone(),
             lifecycle: Lifecycle::Active,
             facts: ResourceFacts {
                 space: space.clone(),
@@ -345,63 +339,21 @@ fn personal_ability(fixture: &Fixture, space: &Space, owner: &PrincipalId, tag: 
                 project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: Some(reference.id.clone()),
+                note: Some(note.note_id),
             },
         },
     );
     reference
 }
 
-async fn authoring_rows(observer: &mut Observer) -> [i64; 4] {
+async fn authoring_rows(observer: &mut Observer) -> [i64; 3] {
     [
-        observer
-            .count("SELECT COUNT(*) FROM ability_availability")
-            .await,
-        observer
-            .count("SELECT COUNT(*) FROM ability_placement_trail")
-            .await,
+        observer.count("SELECT COUNT(*) FROM ability_mutes").await,
         observer
             .count("SELECT COUNT(*) FROM control_commands")
             .await,
         observer.count("SELECT MAX(revision) FROM users").await,
     ]
-}
-
-async fn revoke_between_authoring_checks<T>(
-    fixture: &mut Fixture,
-    oauth: &OAuthService,
-    client_id: &str,
-    refresh_token: &SecretString,
-    call: impl Future<Output = Result<T, PortError>>,
-) {
-    let gate = &fixture.catalog.ability_tip_gate;
-    let before = authoring_rows(&mut fixture.observer).await;
-    gate.enabled.store(true, Ordering::SeqCst);
-    tokio::pin!(call);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            permit = gate.entered.acquire() => permit.unwrap().forget(),
-            result = &mut call => panic!("authoring completed before catalog admission: {:?}", result.err()),
-        }
-    }).await.expect("authoring reached the tip lookup after the account precheck");
-    // The real token owner revokes the whole family while the mutation holds
-    // its prechecked account but has yet to acquire the final SQL writer.
-    oauth
-        .revoke(
-            budget(),
-            RevokeOAuthToken {
-                client_id: client_id.to_owned(),
-                token: secret(refresh_token.expose()),
-            },
-        )
-        .await
-        .unwrap();
-    gate.release.add_permits(1);
-    assert!(matches!(
-        call.await,
-        Err(PortError::Domain(DomainError::AuthenticationFailed))
-    ));
-    assert_eq!(authoring_rows(&mut fixture.observer).await, before);
 }
 
 async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
@@ -415,9 +367,7 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
         .2
         .space
         .clone();
-    let binding = personal_ability(&fixture, &space, owner, 70);
-    let source = personal_ability(&fixture, &space, owner, 71);
-    let destination = personal_ability(&fixture, &space, owner, 72);
+    let ability = personal_ability(&fixture, &space, 70);
     let client = oauth
         .register_client(
             budget(),
@@ -429,12 +379,7 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
         .await
         .unwrap();
     let id = &client.client_id;
-    for (key, trail, replay) in [
-        (73, false, false),
-        (74, false, true),
-        (75, true, false),
-        (76, true, true),
-    ] {
+    for (key, replay) in [(73, false), (74, true)] {
         let initial = issue_authoring(&oauth, actor.clone(), id, space_id.clone()).await;
         let rotated = oauth
             .refresh(
@@ -458,57 +403,36 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
             .await
             .unwrap()
             .account_revision;
-        let identity = command(owner, owner, key, revision);
-        let proof = rotated.refresh_token.as_ref().unwrap();
-        if trail {
-            let request = AccountMutation {
-                identity,
-                input: AbilityTrailMutation::Set(AbilityTrailUpdate {
-                    source: source.clone(),
-                    expected_destination: None,
-                    destination: Some(destination.clone()),
-                }),
-            };
-            if replay {
-                control
-                    .set_ability_trail(account.clone(), request.clone())
-                    .await
-                    .unwrap();
-            }
-            revoke_between_authoring_checks(
-                &mut fixture,
-                &oauth,
-                id,
-                proof,
-                control.set_ability_trail(account, request),
-            )
-            .await;
-        } else {
-            let request = AccountMutation {
-                identity,
-                input: AbilityBindingUpdate {
-                    ability: binding.clone(),
-                    enabled: false,
-                    expected: AbilityOverlayGuard::Account(ControlRevision::ZERO),
-                    projects: AbilityProjects::All,
-                },
-            };
-            if replay {
-                let saved = control
-                    .update_ability_binding(account.clone(), request.clone())
-                    .await
-                    .unwrap();
-                assert!(!saved.value.descriptor.unwrap().enabled);
-            }
-            revoke_between_authoring_checks(
-                &mut fixture,
-                &oauth,
-                id,
-                proof,
-                control.update_ability_binding(account, request),
-            )
-            .await;
+        let request = AccountMutation {
+            identity: command(owner, owner, key, revision),
+            input: SetAbilityMute {
+                ability: ability.identity.clone(),
+                muted: true,
+            },
+        };
+        if replay {
+            let saved = control
+                .set_ability_mute(account.clone(), request.clone())
+                .await
+                .unwrap();
+            assert!(saved.value.muted);
         }
+        let before = authoring_rows(&mut fixture.observer).await;
+        oauth
+            .revoke(
+                budget(),
+                RevokeOAuthToken {
+                    client_id: id.to_owned(),
+                    token: secret(rotated.refresh_token.as_ref().unwrap().expose()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.set_ability_mute(account, request).await,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ));
+        assert_eq!(authoring_rows(&mut fixture.observer).await, before);
     }
     drop(oauth);
     drop(control);

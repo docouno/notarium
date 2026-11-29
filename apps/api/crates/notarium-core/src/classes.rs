@@ -5,11 +5,11 @@ use crate::{
     document::{ChunkDescriptor, render_chunk},
     error::ValidationReason,
     ids::{
-        AbilityId, ChatThreadId, ContentDigest, FolderId, ModelProfileId, PrincipalId,
-        ProviderResourceId, RevisionId, SpaceId, ThreadEntrySeq,
+        ChatThreadId, ContentDigest, FolderId, ModelProfileId, PrincipalId, ProviderResourceId,
+        RevisionId, SpaceId, ThreadEntrySeq,
     },
-    model::{AbilityResourceRef, FolderRef, HistoryScope, Lifecycle, NoteRef},
-    ports::{AbilityPlacement, ChatProvenance, ServiceAuthority, ServicePurpose},
+    model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
+    ports::{ChatProvenance, ServiceAuthority, ServicePurpose},
     span::ByteSpan,
 };
 use serde::{Deserialize, Serialize};
@@ -86,11 +86,20 @@ impl DocumentFacts {
     fn bind_current(
         &mut self,
         recorded_lifecycle: Lifecycle,
-        facts: ResourceFacts,
+        mut facts: ResourceFacts,
         lifecycle: Lifecycle,
     ) -> DomainResult<()> {
         if self.recorded.space.id != facts.space.id || self.current.is_some() {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if let Some(expected) = &self.recorded.note {
+            if let Some(actual) = &facts.note {
+                if actual != expected {
+                    return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+                }
+            } else {
+                facts.note = Some(expected.clone());
+            }
         }
         if self.recorded != facts || recorded_lifecycle != lifecycle {
             self.current = Some(Box::new((facts, lifecycle)));
@@ -99,10 +108,18 @@ impl DocumentFacts {
     }
 
     fn in_project(&self, project: &crate::model::FolderRef) -> bool {
-        self.recorded.space.id == project.space_id
-            && self
-                .iter()
-                .all(|facts| facts.ancestor_folders.contains(&project.folder_id))
+        self.iter().all(|facts| {
+            if facts.class == DocClass::Skill {
+                if facts.space.kind == SpaceKind::Instance {
+                    return true;
+                }
+                if facts.space.id == project.space_id && facts.project.is_none() {
+                    return true;
+                }
+            }
+            facts.space.id == project.space_id
+                && facts.ancestor_folders.contains(&project.folder_id)
+        })
     }
 
     fn authorize(&self, auth: &EngineAuthContext) -> DomainResult<()> {
@@ -195,12 +212,19 @@ impl ClassifiedMetadata {
     pub fn from_canonical(
         reference: NoteRef,
         revision: RevisionId,
-        facts: ResourceFacts,
+        mut facts: ResourceFacts,
         lifecycle: Lifecycle,
         digest: ContentDigest,
     ) -> DomainResult<Self> {
         if reference.space_id != facts.space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if let Some(note_id) = &facts.note {
+            if note_id != &reference.note_id {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+        } else {
+            facts.note = Some(reference.note_id.clone());
         }
         Ok(Self {
             reference,
@@ -266,9 +290,6 @@ impl ClassifiedMetadata {
         let current = self.facts.current();
         auth.authorize_direct_write(current, current)
     }
-    pub fn current_has_ability_package(&self) -> bool {
-        self.facts.current().ability_package.is_some()
-    }
 }
 
 /// An active, readable secondary card; it conveys no whole-text capability.
@@ -307,13 +328,20 @@ impl ClassifiedDocument {
     pub fn from_canonical(
         reference: NoteRef,
         revision: RevisionId,
-        facts: ResourceFacts,
+        mut facts: ResourceFacts,
         lifecycle: Lifecycle,
         content: String,
         digest: ContentDigest,
     ) -> DomainResult<Self> {
         if reference.space_id != facts.space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if let Some(note_id) = &facts.note {
+            if note_id != &reference.note_id {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+        } else {
+            facts.note = Some(reference.note_id.clone());
         }
         Ok(Self {
             reference,
@@ -395,152 +423,6 @@ impl ListedDocument {
     }
     pub fn provenance(&self) -> &ClassifiedMetadata {
         &self.0
-    }
-}
-
-/// Protected auxiliary files retain package provenance without inventing NoteIds.
-#[derive(Clone)]
-pub struct ClassifiedAbilityResource {
-    reference: AbilityResourceRef,
-    provenance: AbilityResourceProvenance,
-    lifecycle: Lifecycle,
-    content: String,
-    digest: ContentDigest,
-}
-impl ClassifiedAbilityResource {
-    pub fn from_canonical(
-        reference: AbilityResourceRef,
-        provenance: AbilityResourceProvenance,
-        lifecycle: Lifecycle,
-        content: String,
-        digest: ContentDigest,
-    ) -> DomainResult<Self> {
-        provenance.validate(&reference)?;
-        Ok(Self {
-            reference,
-            provenance,
-            lifecycle,
-            content,
-            digest,
-        })
-    }
-    pub fn reference(&self) -> &AbilityResourceRef {
-        &self.reference
-    }
-    pub fn placement(&self) -> &AbilityPlacement {
-        &self.provenance.current.placement
-    }
-    pub fn in_project(&self, project: &FolderRef) -> bool {
-        self.provenance.in_project(project)
-    }
-    pub fn digest(&self) -> ContentDigest {
-        self.digest
-    }
-    pub fn origin(&self) -> ProviderOrigin {
-        ProviderOrigin::Ability {
-            reference: self.reference.clone(),
-            placement: self.placement().clone(),
-            digest: self.digest,
-        }
-    }
-    pub fn lifecycle(&self) -> Lifecycle {
-        self.lifecycle
-    }
-    pub fn content_bytes(&self) -> usize {
-        self.content.len()
-    }
-    pub fn explicit_read<'a>(&'a self, auth: &EngineAuthContext) -> DomainResult<&'a str> {
-        if self.lifecycle == Lifecycle::Purged {
-            return Err(DomainError::ResourceNotFound);
-        }
-        self.provenance.authorize(auth)?;
-        Ok(&self.content)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct AbilityResourceLocation {
-    pub placement: AbilityPlacement,
-    pub facts: ResourceFacts,
-}
-
-/// An immutable package may have been published at a different location from
-/// its current entrypoint, or promoted from an earlier project-scoped home.
-/// Reading or disclosing it requires rights across all of those locations.
-#[derive(Clone, Debug)]
-pub struct AbilityResourceProvenance {
-    pub current: AbilityResourceLocation,
-    pub published: AbilityResourceLocation,
-    pub promoted_from: Option<crate::ports::AbilityRef>,
-}
-
-impl AbilityResourceProvenance {
-    fn locations(&self) -> [&AbilityResourceLocation; 2] {
-        [&self.current, &self.published]
-    }
-
-    fn validate(&self, reference: &AbilityResourceRef) -> DomainResult<()> {
-        if self.locations().into_iter().all(|location| {
-            let facts = &location.facts;
-            facts.space.id == reference.space
-                && facts.class == DocClass::Skill
-                && facts.ability_package.as_ref() == Some(&reference.ability)
-                && ability_placement_matches(&location.placement, facts)
-        }) && self
-            .promoted_from
-            .as_ref()
-            .is_none_or(|prev| prev.id == reference.ability)
-        {
-            Ok(())
-        } else {
-            Err(DomainError::validation(ValidationReason::ScopeMismatch))
-        }
-    }
-
-    fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
-        if self.locations().into_iter().any(|location| {
-            matches!(&location.placement, AbilityPlacement::OwnedPersonal(owner) if owner != auth.principal())
-        }) {
-            return Err(DomainError::ResourceNotFound);
-        }
-        auth.can_view_resource(&self.current.facts)?;
-        auth.can_view_resource(&self.published.facts)
-    }
-
-    fn authorize(&self, auth: &EngineAuthContext) -> DomainResult<()> {
-        self.can_view(auth)?;
-        auth.authorize_read(&self.published.facts)
-    }
-
-    fn in_project(&self, project: &FolderRef) -> bool {
-        self.locations()
-            .into_iter()
-            .all(|location| location.placement.in_project(project))
-            && self
-                .promoted_from
-                .as_ref()
-                .is_none_or(|prev| prev.placement.in_project(project))
-    }
-}
-
-fn ability_placement_matches(placement: &AbilityPlacement, facts: &ResourceFacts) -> bool {
-    match placement {
-        AbilityPlacement::OwnedProject(project) => {
-            project.space_id == facts.space.id
-                && facts.ancestor_folders.contains(&project.folder_id)
-        }
-        AbilityPlacement::OwnedSpace(space) => {
-            *space == facts.space.id && facts.space.kind == SpaceKind::Shared
-        }
-        AbilityPlacement::OwnedPersonal(_) => facts.space.kind == SpaceKind::Personal,
-        AbilityPlacement::System => false,
-    }
-}
-impl fmt::Debug for ClassifiedAbilityResource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClassifiedAbilityResource")
-            .field("reference", &self.reference)
-            .finish_non_exhaustive()
     }
 }
 
@@ -815,7 +697,6 @@ pub enum ProviderMessage {
     Document(ProviderContent),
     Part(ProviderPart),
     Chat(ProviderChatContent),
-    Ability(Box<ProviderAbilityContent>),
     SystemAbility(ProviderSystemAbilityContent),
     Metadata(ProviderMetadataContent),
 }
@@ -838,11 +719,6 @@ pub enum ProviderOrigin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placement: Option<NoteDisclosurePlacement>,
     },
-    Ability {
-        reference: AbilityResourceRef,
-        placement: AbilityPlacement,
-        digest: ContentDigest,
-    },
     Chat {
         space: SpaceId,
         thread: ChatThreadId,
@@ -851,7 +727,7 @@ pub enum ProviderOrigin {
         project: Option<crate::ids::FolderId>,
     },
     SystemAbility {
-        ability: AbilityId,
+        ability: String,
         revision: RevisionId,
         digest: ContentDigest,
     },
@@ -871,20 +747,9 @@ pub enum ProviderOrigin {
     },
 }
 impl ProviderOrigin {
-    pub fn owning_project(&self) -> Option<&FolderRef> {
-        match self {
-            Self::Ability {
-                placement: AbilityPlacement::OwnedProject(project),
-                ..
-            } => Some(project),
-            _ => None,
-        }
-    }
-
     pub fn space_id(&self) -> Option<&SpaceId> {
         match self {
             Self::Note { reference, .. } => Some(&reference.space_id),
-            Self::Ability { reference, .. } => Some(&reference.space),
             Self::Chat { space, .. } => Some(space),
             Self::Folder { history, .. }
             | Self::Space { history, .. }
@@ -896,14 +761,6 @@ impl ProviderOrigin {
 #[derive(Clone, Debug)]
 pub enum ProviderCurrentContent {
     Note(ClassifiedMetadata),
-    Ability {
-        reference: AbilityResourceRef,
-        digest: ContentDigest,
-        provenance: Box<AbilityResourceProvenance>,
-        lifecycle: Lifecycle,
-        promoted_from: Option<crate::ports::AbilityRef>,
-        requires_explicit_binding: bool,
-    },
     Chat {
         space: Space,
         thread: ChatThreadId,
@@ -916,7 +773,7 @@ pub enum ProviderCurrentContent {
         group_author: Option<PrincipalId>,
     },
     SystemAbility {
-        ability: AbilityId,
+        ability: String,
         revision: RevisionId,
         digest: ContentDigest,
     },
@@ -946,16 +803,6 @@ impl ProviderCurrentContent {
     pub fn origin(&self) -> ProviderOrigin {
         match self {
             Self::Note(value) => value.origin(),
-            Self::Ability {
-                reference,
-                provenance,
-                digest,
-                ..
-            } => ProviderOrigin::Ability {
-                reference: reference.clone(),
-                placement: provenance.current.placement.clone(),
-                digest: *digest,
-            },
             Self::Chat {
                 space,
                 thread,
@@ -1008,7 +855,6 @@ impl ProviderCurrentContent {
     pub fn space(&self) -> Option<&Space> {
         match self {
             Self::Note(value) => Some(&value.facts.recorded.space),
-            Self::Ability { provenance, .. } => Some(&provenance.current.facts.space),
             Self::Chat { space, .. }
             | Self::Folder { space, .. }
             | Self::Space { space, .. }
@@ -1020,16 +866,6 @@ impl ProviderCurrentContent {
     pub fn in_project(&self, project: &crate::model::FolderRef) -> bool {
         match self {
             Self::Note(value) => value.in_project(project),
-            Self::Ability {
-                provenance,
-                promoted_from,
-                ..
-            } => {
-                provenance.in_project(project)
-                    && promoted_from
-                        .as_ref()
-                        .is_none_or(|prev| prev.placement.in_project(project))
-            }
             Self::Chat {
                 space,
                 project: current,
@@ -1038,13 +874,17 @@ impl ProviderCurrentContent {
             Self::Folder {
                 reference,
                 ancestor_folders,
+                space,
                 ..
             } => {
-                reference.space_id == project.space_id
-                    && (reference == project || ancestor_folders.contains(&project.folder_id))
+                space.kind == SpaceKind::Instance
+                    || (reference.space_id == project.space_id
+                        && (reference == project || ancestor_folders.contains(&project.folder_id)))
             }
             Self::SystemAbility { .. } => true,
-            Self::Space { .. } | Self::SpaceProjects { .. } => false,
+            Self::Space { space, .. } | Self::SpaceProjects { space, .. } => {
+                space.kind == SpaceKind::Instance
+            }
         }
     }
     pub fn provenance(&self) -> Option<&ChatProvenance> {
@@ -1060,7 +900,6 @@ impl ProviderMessage {
         match self {
             Self::Document(value) => value.provenance().in_project(project),
             Self::Part(value) => value.provenance().in_project(project),
-            Self::Ability(value) => value.resource.in_project(project),
             Self::Chat(value) => {
                 value.entry.space.id == project.space_id
                     && value.entry.project.as_ref() == Some(&project.folder_id)
@@ -1074,7 +913,6 @@ impl ProviderMessage {
         match self {
             Self::Document(value) => value.provenance().origin(),
             Self::Part(value) => value.provenance().origin(),
-            Self::Ability(value) => value.resource.origin(),
             Self::Chat(value) => value.entry.origin(),
             Self::SystemAbility(value) => value.content.origin(),
             Self::Metadata(value) => value.content.current.origin(),
@@ -1085,7 +923,6 @@ impl ProviderMessage {
             Self::Document(value) => value.text(),
             Self::Part(value) => value.text(),
             Self::Chat(value) => value.text(),
-            Self::Ability(value) => value.text(),
             Self::SystemAbility(value) => value.text(),
             Self::Metadata(value) => &value.content.text,
         }
@@ -1095,7 +932,6 @@ impl ProviderMessage {
             Self::Document(value) => value.provider(),
             Self::Part(value) => value.provider(),
             Self::Chat(value) => value.provider(),
-            Self::Ability(value) => value.provider(),
             Self::SystemAbility(value) => value.provider(),
             Self::Metadata(value) => &value.provider,
         }
@@ -1107,28 +943,12 @@ impl ProviderMessage {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct ProviderAbilityContent {
-    resource: ClassifiedAbilityResource,
-    provider: ProviderResourceId,
-}
-impl ProviderAbilityContent {
-    pub fn text(&self) -> &str {
-        &self.resource.content
-    }
-    pub fn provenance(&self) -> &ClassifiedAbilityResource {
-        &self.resource
-    }
-    pub fn provider(&self) -> &ProviderResourceId {
-        &self.provider
-    }
-}
 
-/// An immutable package shipped with the application. The catalog verifies
-/// the revision and digest against the shipped inventory again at dispatch.
+/// An immutable built-in ability shipped with the application. The catalog
+/// verifies the revision and digest against the shipped inventory at dispatch.
 #[derive(Clone)]
 pub struct SystemAbilityContent {
-    ability: AbilityId,
+    ability: String,
     revision: RevisionId,
     digest: ContentDigest,
     text: &'static str,
@@ -1136,12 +956,15 @@ pub struct SystemAbilityContent {
 
 impl SystemAbilityContent {
     pub fn new(
-        ability: AbilityId,
+        ability: String,
         revision: RevisionId,
         digest: ContentDigest,
         text: &'static str,
     ) -> DomainResult<Self> {
-        if text.len() > 256 * 1024 || text.contains('\0') {
+        if !crate::ports::AbilityIdentity::validate_system_name(&ability)
+            || text.len() > 256 * 1024
+            || text.contains('\0')
+        {
             return Err(DomainError::validation(ValidationReason::InvalidLimit));
         }
         Ok(Self {
@@ -1268,14 +1091,6 @@ impl ClassEgressFence {
     ) -> DomainResult<ProviderOrigin> {
         metadata.facts.allow_egress(metadata.lifecycle, auth)?;
         Ok(metadata.origin())
-    }
-
-    pub fn mcp_ability<'a>(
-        resource: &'a ClassifiedAbilityResource,
-        auth: &EngineAuthContext,
-    ) -> DomainResult<&'a str> {
-        Self::check_ability_resource(resource, auth)?;
-        Ok(&resource.content)
     }
 
     pub fn chat_transcript<'a>(
@@ -1407,20 +1222,6 @@ impl ClassEgressFence {
                 value.facts.allow_provider(policy)?;
                 value.facts.allow_egress(value.lifecycle, auth)
             }
-            ProviderCurrentContent::Ability {
-                reference,
-                provenance,
-                lifecycle,
-                ..
-            } => {
-                if *lifecycle != Lifecycle::Active {
-                    return Err(DomainError::ResourceNotFound);
-                }
-                provenance.validate(reference)?;
-                provenance.can_view(auth)?;
-                Self::ability_provider_policy(provenance, policy)?;
-                provenance.authorize(auth)
-            }
             ProviderCurrentContent::Chat {
                 space,
                 project,
@@ -1438,7 +1239,11 @@ impl ClassEgressFence {
             | ProviderCurrentContent::Space { space, .. }
             | ProviderCurrentContent::SpaceProjects { space, .. } => {
                 Self::can_view_metadata(current, auth)?;
-                Self::authorize_audience(Some(space), &policy.audience)?;
+                if space.kind == SpaceKind::Instance {
+                    Self::check_system_policy(policy)?;
+                } else {
+                    Self::authorize_audience(Some(space), &policy.audience)?;
+                }
                 Self::authorize_metadata(current, auth)
             }
         }
@@ -1490,8 +1295,7 @@ impl ClassEgressFence {
                     policy,
                 )
             }
-            (ProviderMessage::Ability(_), ProviderCurrentContent::Ability { .. })
-            | (ProviderMessage::SystemAbility(_), ProviderCurrentContent::SystemAbility { .. })
+            (ProviderMessage::SystemAbility(_), ProviderCurrentContent::SystemAbility { .. })
             | (
                 ProviderMessage::Metadata(_),
                 ProviderCurrentContent::Folder { .. }
@@ -1557,39 +1361,6 @@ impl ClassEgressFence {
         Ok(ProviderPart {
             part,
             provider: policy.provider.clone(),
-        })
-    }
-    pub fn ability(
-        resource: ClassifiedAbilityResource,
-        auth: &EngineAuthContext,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<ProviderAbilityContent> {
-        if resource.lifecycle != Lifecycle::Active {
-            return Err(DomainError::ResourceNotFound);
-        }
-        resource.provenance.can_view(auth)?;
-        Self::ability_provider_policy(&resource.provenance, policy)?;
-        Self::check_ability_resource(&resource, auth)?;
-        Ok(ProviderAbilityContent {
-            resource,
-            provider: policy.provider.clone(),
-        })
-    }
-    fn check_ability_resource(
-        resource: &ClassifiedAbilityResource,
-        auth: &EngineAuthContext,
-    ) -> DomainResult<()> {
-        if resource.lifecycle != Lifecycle::Active {
-            return Err(DomainError::ResourceNotFound);
-        }
-        resource.provenance.authorize(auth)
-    }
-    fn ability_provider_policy(
-        provenance: &AbilityResourceProvenance,
-        policy: &ProviderPolicy,
-    ) -> DomainResult<()> {
-        provenance.locations().into_iter().try_for_each(|location| {
-            Self::provider_policy(&location.facts.space, DocClass::Skill, policy)
         })
     }
     pub fn chat(
@@ -1712,7 +1483,9 @@ impl ClassEgressFence {
         class: DocClass,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        if !policy.allowed_classes.contains(&class) {
+        if !policy.allowed_classes.contains(&class)
+            || (space.kind == SpaceKind::Instance && class != DocClass::Skill)
+        {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
@@ -1723,7 +1496,11 @@ impl ClassEgressFence {
                 ValidationReason::ProviderConsentRequired,
             ));
         }
-        Self::authorize_audience(Some(space), &policy.audience)
+        if space.kind == SpaceKind::Instance {
+            Self::authorize_audience(None, &policy.audience)
+        } else {
+            Self::authorize_audience(Some(space), &policy.audience)
+        }
     }
     fn authorize_audience(space: Option<&Space>, audience: &ProviderAudience) -> DomainResult<()> {
         let permitted = match audience {
@@ -1787,7 +1564,7 @@ fn content_part_releases_full_document_arc_immediately() {
                 project: None,
                 ancestor_folders: vec![FolderId::from_bytes([4; 16])],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
             Lifecycle::Active,
             text,
@@ -1834,7 +1611,7 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([4; 16])],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     };
     let doc = ClassifiedDocument::from_canonical(
         reference.clone(),

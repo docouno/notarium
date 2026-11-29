@@ -973,12 +973,6 @@ impl CanonicalStore {
             BlobOwnerKind::NoteRevision | BlobOwnerKind::CollabSnapshot => {
                 ("note", NoteId::parse(&claim.owner_id)?.as_str().to_owned())
             }
-            BlobOwnerKind::AbilityResource => (
-                "ability",
-                notarium_core::ids::AbilityId::parse(&claim.owner_id)?
-                    .as_str()
-                    .to_owned(),
-            ),
             BlobOwnerKind::ChatEntry | BlobOwnerKind::ChatPendingInput => {
                 let (thread, _) = claim
                     .owner_id
@@ -2473,6 +2467,7 @@ pub(crate) async fn create_space_tx(
     let kind_str = match spec.kind {
         SpaceKind::Personal => "personal",
         SpaceKind::Shared => "shared",
+        SpaceKind::Instance => "instance",
     };
     let active_epoch_i64 = spec.active_epoch.get() as i64;
     let last_seq_i64 = spec.initial_last_seq.get() as i64;
@@ -2737,6 +2732,7 @@ pub(crate) async fn load_space_record(
     let kind = match kind_raw.as_str() {
         "personal" => SpaceKind::Personal,
         "shared" => SpaceKind::Shared,
+        "instance" => SpaceKind::Instance,
         other => {
             return Err(internal_not_committed(
                 "corrupt_space_kind",
@@ -2828,6 +2824,7 @@ pub(crate) async fn load_space_record_for_update_opt(
             let kind = match kind_raw.as_str() {
                 "personal" => SpaceKind::Personal,
                 "shared" => SpaceKind::Shared,
+                "instance" => SpaceKind::Instance,
                 other => {
                     return Err(internal_not_committed(
                         "corrupt_space_kind",

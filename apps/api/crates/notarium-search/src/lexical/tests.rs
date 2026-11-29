@@ -194,7 +194,7 @@ fn note_with_id(
             class,
             ancestor_folders: vec![],
             folder_write_locked: false,
-            ability_package: None,
+            note: None,
         },
         Lifecycle::Active,
         source.to_owned(),

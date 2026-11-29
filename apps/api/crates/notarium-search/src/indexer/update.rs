@@ -94,7 +94,7 @@ pub(super) async fn apply(
                     disk.request_full_sweep();
                 }
             }
-            EntityId::Ability(_) | EntityId::Job(_) => {}
+            EntityId::Job(_) => {}
         }
     }
     let old_folder_count = disk.folders.len();

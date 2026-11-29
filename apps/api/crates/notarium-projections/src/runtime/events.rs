@@ -850,7 +850,7 @@ fn can_confirm_change_at_current_head(
                 .can_view_folder(permit.space(), folder, &facts.ancestor_folders)
                 .is_ok()
         })),
-        EntityId::Ability(_) | EntityId::Thread(_) | EntityId::Job(_) => Ok(false),
+        EntityId::Thread(_) | EntityId::Job(_) => Ok(false),
     }
 }
 

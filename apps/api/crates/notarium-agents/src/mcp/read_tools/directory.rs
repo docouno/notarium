@@ -63,6 +63,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     }
     let mut scope = call.space(target.scope.clone())?;
     let foreign_space = !external
+        && !scope.auth().is_instance_space(&scope.scope().space_id)
         && scope
             .auth()
             .pinned_write_space()
@@ -680,7 +681,7 @@ async fn folder_page(
             project: None,
             ancestor_folders: facts.ancestor_folders,
             folder_write_locked: facts.write_locked,
-            ability_package: None,
+            note: None,
         };
         if scope
             .auth()

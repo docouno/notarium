@@ -15,13 +15,17 @@ use crate::{
 };
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, Space, SpaceKind, SpaceLifecycle},
-    classes::{ProviderAudience, ProviderPolicy},
+    auth::{
+        EngineAuthContext, InAppProviderCeiling, InAppProviderScope, Space, SpaceKind,
+        SpaceLifecycle,
+    },
+    classes::{DocClass, ProviderAudience, ProviderPolicy},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
     model::{FolderRef, HistoryScope},
     ports::{control::*, *},
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn unavailable() -> PortError {
     DomainError::Provider {
@@ -309,6 +313,9 @@ pub(super) async fn search_default(
     personal_owner: Option<&str>,
     now: i64,
 ) -> Result<Option<ResolvedSearchEmbeddingModel>, PortError> {
+    if space.kind == SpaceKind::Instance {
+        return Ok(None);
+    }
     // Step 1: Space-level preference, or Personal Space owner preference fallback.
     let space_prefs = rows!(
         tx,
@@ -427,7 +434,7 @@ pub(super) async fn policy(
     {
         return Err(DomainError::AccessDenied.into());
     }
-    if space.lifecycle != SpaceLifecycle::Active {
+    if space.lifecycle != SpaceLifecycle::Active || space.kind == SpaceKind::Instance {
         return Err(unavailable());
     }
     let personal = if lock {
@@ -689,7 +696,10 @@ impl ProviderService {
             )
             .await?;
         scope.check(&space.history)?;
-        if space.space.id != scope.space_id || space.space.lifecycle != SpaceLifecycle::Active {
+        if space.space.id != scope.space_id
+            || space.space.lifecycle != SpaceLifecycle::Active
+            || space.space.kind == SpaceKind::Instance
+        {
             return Ok(None);
         }
         let mut tx = self.control.store.read(budget.clone()).await?;
@@ -835,7 +845,9 @@ impl ProviderService {
             )
             .await?;
         ctx.check_current(&space.history)?;
-        if space.space.id != ctx.scope().space_id || space.space.lifecycle != SpaceLifecycle::Active
+        if space.space.id != ctx.scope().space_id
+            || space.space.lifecycle != SpaceLifecycle::Active
+            || space.space.kind == SpaceKind::Instance
         {
             return Err(unavailable());
         }
@@ -870,6 +882,9 @@ impl ProviderService {
         let result = budget
             .run(
                 async {
+                    if auth.is_instance_space(&ctx.scope().space_id) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let grant = auth
                         .spaces()
                         .get(&ctx.scope().space_id)
@@ -1078,6 +1093,268 @@ impl ProviderService {
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
         Ok(selected)
+    }
+
+    pub async fn narrow_auth_for_provider(
+        &self,
+        ctx: AccountContext,
+        request: NarrowProviderAuth,
+    ) -> Result<EngineAuthContext, PortError> {
+        self.control.reject_search_indexing(ctx.auth())?;
+        if request
+            .primary_project
+            .as_ref()
+            .is_some_and(|project| project.space_id != request.primary_space)
+        {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let (mut tx, auth) = self
+            .control
+            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+            .await?;
+        let narrowed = budget
+            .run(
+                async {
+                    if auth.is_instance_space(&request.primary_space) {
+                        return Err(unavailable());
+                    }
+                    let primary_grant = auth
+                        .spaces()
+                        .get(&request.primary_space)
+                        .ok_or_else(unavailable)?;
+                    if let Some(project) = &request.primary_project
+                        && primary_grant
+                            .project_root
+                            .as_ref()
+                            .is_some_and(|root| root != &project.folder_id)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let now = self.control.clock.now_ms()?;
+                    let owner = super::super::authority::user_read(
+                        tx.inner_mut(),
+                        auth.principal().as_str(),
+                    )
+                    .await?;
+                    let resource = resource_read(tx.inner_mut(), request.resource.as_str())
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if resource.disabled_at.is_some() {
+                        return Err(unavailable());
+                    }
+                    let owner_active = rows!(
+                        tx.inner_mut(),
+                        (i64,),
+                        fetch_one,
+                        "SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL",
+                        "SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
+                        &resource.owner_id
+                    )?
+                    .0;
+                    if owner_active != 1 {
+                        return Err(unavailable());
+                    }
+                    let credential = credential_for_selection(tx.inner_mut(), &resource)
+                        .await
+                        .map_err(|_| unavailable())?;
+                    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
+                    let loaded = model_info(
+                        &model_read(tx.inner_mut(), &resource.id, request.model.as_str())
+                            .await
+                            .map_err(|_| unavailable())?,
+                    )?;
+                    if loaded.model.kind != ProviderModelKind::Completion {
+                        return Err(unavailable());
+                    }
+                    let candidate_spaces: Vec<String> = auth
+                        .spaces()
+                        .keys()
+                        .filter(|id| !auth.is_instance_space(id))
+                        .map(|id| id.as_str().to_owned())
+                        .collect();
+                    let attachment_rows: Vec<ProviderAttachmentsRow> = if candidate_spaces.is_empty()
+                    {
+                        Vec::new()
+                    } else {
+                        match tx.inner_mut() {
+                            Transaction::Sqlite(conn) => {
+                                let encoded = serde_json::to_string(&candidate_spaces)
+                                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                                sqlx::query_as::<_, ProviderAttachmentsRow>(
+                                    "SELECT * FROM provider_attachments \
+                                     WHERE resource_id=$1 \
+                                       AND target_space IN (SELECT value FROM json_each($2)) \
+                                       AND state='approved' \
+                                       AND resource_epoch=$3 \
+                                       AND (($4 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
+                                       AND (expires_at IS NULL OR expires_at>$5) \
+                                       AND ((target_kind='personal' AND target_owner=$6) OR target_kind IN ('space','project'))",
+                                )
+                                .bind(&resource.id)
+                                .bind(&encoded)
+                                .bind(resource.consent_epoch)
+                                .bind(credential_epoch)
+                                .bind(now)
+                                .bind(auth.principal().as_str())
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(crate::error::database_not_committed)?
+                            }
+                            Transaction::Postgres(conn) => {
+                                sqlx::query_as::<_, ProviderAttachmentsRow>(
+                                    "SELECT * FROM v1_control.provider_attachments \
+                                     WHERE resource_id=$1 \
+                                       AND target_space = ANY($2) \
+                                       AND state='approved' \
+                                       AND resource_epoch=$3 \
+                                       AND (($4::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
+                                       AND (expires_at IS NULL OR expires_at>$5) \
+                                       AND ((target_kind='personal' AND target_owner=$6) OR target_kind IN ('space','project'))",
+                                )
+                                .bind(&resource.id)
+                                .bind(&candidate_spaces)
+                                .bind(resource.consent_epoch)
+                                .bind(credential_epoch)
+                                .bind(now)
+                                .bind(auth.principal().as_str())
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(crate::error::database_not_committed)?
+                            }
+                        }
+                    };
+                    let mut personal_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> =
+                        BTreeMap::new();
+                    let mut space_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> = BTreeMap::new();
+                    let mut projects_by_space: BTreeMap<
+                        SpaceId,
+                        BTreeMap<FolderId, BTreeSet<DocClass>>,
+                    > = BTreeMap::new();
+                    for row in attachment_rows {
+                        let space_id = SpaceId::parse(&row.target_space)?;
+                        let mut classes = parse::<ProviderDisclosure>(&row.disclosure)?.classes;
+                        classes.remove(&DocClass::EncryptedNote);
+                        if classes.is_empty() {
+                            continue;
+                        }
+                        match row.target_kind.as_str() {
+                            "personal" => {
+                                personal_by_space.insert(space_id, classes);
+                            }
+                            "space" => {
+                                space_by_space.insert(space_id, classes);
+                            }
+                            "project" => {
+                                if let Some(proj) = row.target_project.as_deref() {
+                                    projects_by_space
+                                        .entry(space_id)
+                                        .or_default()
+                                        .insert(FolderId::parse(proj)?, classes);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut ceilings = BTreeMap::new();
+                    for (space_id, grant) in auth.spaces() {
+                        if auth.is_instance_space(space_id) {
+                            continue;
+                        }
+                        let Some(mut personal_classes) = personal_by_space.remove(space_id) else {
+                            continue;
+                        };
+                        if owner.personal_space_id.as_deref() == Some(space_id.as_str()) {
+                            ceilings.insert(
+                                space_id.clone(),
+                                InAppProviderCeiling {
+                                    space_wide: Some(personal_classes),
+                                    projects: BTreeMap::new(),
+                                },
+                            );
+                        } else {
+                            personal_classes.remove(&DocClass::Profile);
+                            if personal_classes.is_empty() {
+                                continue;
+                            }
+                            let space_wide = space_by_space.remove(space_id).and_then(|shared| {
+                                let mut inter: BTreeSet<DocClass> =
+                                    personal_classes.intersection(&shared).copied().collect();
+                                inter.remove(&DocClass::EncryptedNote);
+                                inter.remove(&DocClass::Profile);
+                                (!inter.is_empty()).then_some(inter)
+                            });
+                            let mut projects = BTreeMap::new();
+                            if let Some(proj_map) = projects_by_space.remove(space_id) {
+                                for (proj_id, shared) in proj_map {
+                                    if grant
+                                        .project_root
+                                        .as_ref()
+                                        .is_some_and(|root| root != &proj_id)
+                                    {
+                                        continue;
+                                    }
+                                    let mut inter: BTreeSet<DocClass> =
+                                        personal_classes.intersection(&shared).copied().collect();
+                                    inter.remove(&DocClass::EncryptedNote);
+                                    inter.remove(&DocClass::Profile);
+                                    if !inter.is_empty() {
+                                        projects.insert(proj_id, inter);
+                                    }
+                                }
+                            }
+                            let ceiling = InAppProviderCeiling {
+                                space_wide,
+                                projects,
+                            };
+                            if !ceiling.is_empty() {
+                                ceilings.insert(space_id.clone(), ceiling);
+                            }
+                        }
+                    }
+                    let primary_ceiling = ceilings.get(&request.primary_space).ok_or_else(|| {
+                        DomainError::validation(ValidationReason::ProviderConsentRequired)
+                    })?;
+                    let effective_primary_project = request
+                        .primary_project
+                        .as_ref()
+                        .map(|project| &project.folder_id)
+                        .or(primary_grant.project_root.as_ref());
+                    let primary_classes = if let Some(project) = effective_primary_project {
+                        primary_ceiling.classes_for_project(Some(project))
+                    } else if let Some(wide) = &primary_ceiling.space_wide {
+                        wide.clone()
+                    } else if primary_ceiling.projects.len() == 1 {
+                        primary_ceiling
+                            .projects
+                            .values()
+                            .next()
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if primary_classes.is_empty() {
+                        return Err(
+                            DomainError::validation(ValidationReason::ProviderConsentRequired)
+                                .into(),
+                        );
+                    }
+                    let scope = InAppProviderScope {
+                        provider: request.resource,
+                        model: request.model,
+                        primary_space: request.primary_space,
+                        primary_project: request.primary_project,
+                        primary_classes,
+                        spaces: ceilings,
+                    };
+                    auth.for_in_app_provider(scope).map_err(PortError::from)
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await;
+        budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+        narrowed
     }
     async fn preference(
         &self,

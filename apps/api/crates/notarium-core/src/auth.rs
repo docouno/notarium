@@ -5,7 +5,7 @@ use crate::{
     classes::DocClass,
     error::ValidationReason,
     ids::*,
-    model::FolderRef,
+    model::{FolderRef, NoteRef},
     ports::{BearerScope, RevocationSelector},
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,7 @@ pub enum SpaceLifecycle {
 pub enum SpaceKind {
     Personal,
     Shared,
+    Instance,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Space {
@@ -122,6 +123,7 @@ pub struct VerifiedHuman {
     principal: PrincipalId,
     grant: GrantId,
     spaces: BTreeMap<SpaceId, SpaceGrant>,
+    instance_space: Option<SpaceId>,
     human_management: bool,
     ability_write: bool,
     credential: Option<AuthenticatedCredential>,
@@ -137,10 +139,15 @@ impl VerifiedHuman {
             principal,
             grant,
             spaces,
+            instance_space: None,
             human_management: false,
             ability_write: explicitly_authorized_ability_write,
             credential: None,
         }
+    }
+    pub fn with_instance_space(mut self, instance_space: Option<SpaceId>) -> Self {
+        self.instance_space = instance_space;
+        self
     }
     pub fn with_human_management(mut self, human_management: bool) -> Self {
         self.human_management = human_management;
@@ -169,6 +176,7 @@ pub struct VerifiedBearer {
     grant: GrantId,
     credential: BearerCredential,
     spaces: BTreeMap<SpaceId, SpaceGrant>,
+    instance_space: Option<SpaceId>,
     scope: BearerScope,
     ability_write: bool,
 }
@@ -187,9 +195,14 @@ impl VerifiedBearer {
             grant,
             credential,
             spaces,
+            instance_space: None,
             scope,
             ability_write: approved_ability_write,
         }
+    }
+    pub fn with_instance_space(mut self, instance_space: Option<SpaceId>) -> Self {
+        self.instance_space = instance_space;
+        self
     }
 }
 
@@ -213,14 +226,207 @@ impl BranchTaint {
     }
 }
 
-static EMPTY_ABILITIES: BTreeSet<AbilityId> = BTreeSet::new();
+static EMPTY_NOTE_ABILITIES: BTreeSet<NoteRef> = BTreeSet::new();
+static EMPTY_SYSTEM_ABILITIES: BTreeSet<String> = BTreeSet::new();
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct KeeperAuthScope {
-    readonly_abilities: BTreeSet<AbilityId>,
-    readonly_system_abilities: BTreeSet<AbilityId>,
+    readonly_abilities: BTreeSet<NoteRef>,
+    readonly_system_abilities: BTreeSet<String>,
     readonly_abilities_in_project_only: bool,
     keeper_log: Option<ChatThreadId>,
+}
+
+/// Per-Space disclosure ceiling for an active in-app model provider, preserving
+/// exact per-project class consent when a secondary Shared Space has multiple
+/// project-only attachments.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InAppProviderCeiling {
+    pub space_wide: Option<BTreeSet<DocClass>>,
+    pub projects: BTreeMap<FolderId, BTreeSet<DocClass>>,
+}
+impl InAppProviderCeiling {
+    pub fn union_classes(&self) -> BTreeSet<DocClass> {
+        let mut out = self.space_wide.clone().unwrap_or_default();
+        for classes in self.projects.values() {
+            out.extend(classes.iter().copied());
+        }
+        out.remove(&DocClass::EncryptedNote);
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
+            && self.projects.values().all(BTreeSet::is_empty)
+    }
+
+    pub fn allows_folder(&self, folder: &FolderId, ancestors: &[FolderId]) -> bool {
+        if self.space_wide.as_ref().is_some_and(|c| !c.is_empty()) {
+            return true;
+        }
+        self.projects.iter().any(|(project, classes)| {
+            !classes.is_empty() && (project == folder || ancestors.contains(project))
+        })
+    }
+
+    pub fn allows_resource(&self, resource: &ResourceFacts) -> bool {
+        if resource.class == DocClass::EncryptedNote {
+            return false;
+        }
+        if self
+            .space_wide
+            .as_ref()
+            .is_some_and(|classes| classes.contains(&resource.class))
+        {
+            return true;
+        }
+        if let Some(project) = &resource.project
+            && self
+                .projects
+                .get(project)
+                .is_some_and(|classes| classes.contains(&resource.class))
+        {
+            return true;
+        }
+        if resource.class == DocClass::Skill
+            && resource.project.is_none()
+            && self
+                .projects
+                .values()
+                .any(|classes| classes.contains(&DocClass::Skill))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn classes_for_project(&self, project: Option<&FolderId>) -> BTreeSet<DocClass> {
+        let mut out = self.space_wide.clone().unwrap_or_default();
+        if let Some(project) = project
+            && let Some(classes) = self.projects.get(project)
+        {
+            out.extend(classes.iter().copied());
+        }
+        out.remove(&DocClass::EncryptedNote);
+        out
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        let space_wide = match (&self.space_wide, &other.space_wide) {
+            (Some(a), Some(b)) => {
+                let mut set: BTreeSet<DocClass> = a.intersection(b).copied().collect();
+                set.remove(&DocClass::EncryptedNote);
+                (!set.is_empty()).then_some(set)
+            }
+            _ => None,
+        };
+        let mut projects = BTreeMap::new();
+        let all_keys: BTreeSet<&FolderId> =
+            self.projects.keys().chain(other.projects.keys()).collect();
+        for key in all_keys {
+            let a = self.classes_for_project(Some(key));
+            let b = other.classes_for_project(Some(key));
+            let inter: BTreeSet<DocClass> = a.intersection(&b).copied().collect();
+            if !inter.is_empty() {
+                projects.insert(key.clone(), inter);
+            }
+        }
+        Self {
+            space_wide,
+            projects,
+        }
+    }
+}
+
+/// Monotonic provider-consent narrowing attached to `EngineAuthContext` at the
+/// tool-call boundary for `EgressTarget::InAppProvider`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InAppProviderScope {
+    pub provider: ProviderResourceId,
+    pub model: ModelProfileId,
+    pub primary_space: SpaceId,
+    pub primary_project: Option<FolderRef>,
+    pub primary_classes: BTreeSet<DocClass>,
+    pub spaces: BTreeMap<SpaceId, InAppProviderCeiling>,
+}
+impl InAppProviderScope {
+    pub fn intersect(&self, other: &Self) -> DomainResult<Self> {
+        if self.provider != other.provider
+            || self.model != other.model
+            || self.primary_space != other.primary_space
+        {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        let primary_project = match (&self.primary_project, &other.primary_project) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+            (Some(a), _) | (_, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        let mut primary_classes: BTreeSet<DocClass> = self
+            .primary_classes
+            .intersection(&other.primary_classes)
+            .copied()
+            .collect();
+        primary_classes.remove(&DocClass::EncryptedNote);
+        let mut spaces = BTreeMap::new();
+        for (space, a) in &self.spaces {
+            if let Some(b) = other.spaces.get(space) {
+                let inter = a.intersect(b);
+                if !inter.is_empty() {
+                    spaces.insert(space.clone(), inter);
+                }
+            }
+        }
+        Ok(Self {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            primary_space: self.primary_space.clone(),
+            primary_project,
+            primary_classes,
+            spaces,
+        })
+    }
+
+    pub fn allows_class(
+        &self,
+        space: &SpaceId,
+        is_instance: bool,
+        project: Option<&FolderId>,
+        class: DocClass,
+    ) -> bool {
+        if class == DocClass::EncryptedNote {
+            return false;
+        }
+        if is_instance {
+            return class == DocClass::Skill && self.primary_classes.contains(&DocClass::Skill);
+        }
+        let Some(ceiling) = self.spaces.get(space) else {
+            return false;
+        };
+        if ceiling
+            .space_wide
+            .as_ref()
+            .is_some_and(|classes| classes.contains(&class))
+        {
+            return true;
+        }
+        if let Some(project) = project
+            && ceiling
+                .projects
+                .get(project)
+                .is_some_and(|classes| classes.contains(&class))
+        {
+            return true;
+        }
+        class == DocClass::Skill
+            && project.is_none()
+            && ceiling
+                .projects
+                .values()
+                .any(|classes| classes.contains(&DocClass::Skill))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +435,7 @@ pub struct EngineAuthContext {
     grant: GrantId,
     kind: PrincipalKind,
     spaces: BTreeMap<SpaceId, SpaceGrant>,
+    instance_space: Option<SpaceId>,
     spaces_narrowed: bool,
     human_management: bool,
     proposal_read: bool,
@@ -238,6 +445,7 @@ pub struct EngineAuthContext {
     chat_episode: Option<EpisodeId>,
     taint: BranchTaint,
     keeper: Option<Box<KeeperAuthScope>>,
+    in_app_provider: Option<Box<InAppProviderScope>>,
     credential: Option<AuthenticatedCredential>,
     bearer_scope: Option<BearerScope>,
 }
@@ -258,7 +466,7 @@ pub struct ResourceFacts {
     pub project: Option<FolderId>,
     pub ancestor_folders: Vec<FolderId>,
     pub folder_write_locked: bool,
-    pub ability_package: Option<AbilityId>,
+    pub note: Option<NoteId>,
 }
 
 impl EngineAuthContext {
@@ -268,6 +476,7 @@ impl EngineAuthContext {
             grant: verified.grant,
             kind: PrincipalKind::DirectHuman,
             spaces: verified.spaces,
+            instance_space: verified.instance_space,
             spaces_narrowed: false,
             human_management: verified.human_management,
             proposal_read: false,
@@ -277,6 +486,7 @@ impl EngineAuthContext {
             chat_episode: None,
             taint: BranchTaint::default(),
             keeper: None,
+            in_app_provider: None,
             credential: verified.credential,
             bearer_scope: None,
         }
@@ -314,6 +524,7 @@ impl EngineAuthContext {
                 && verified.ability_write
                 && Self::has_writable_space(&spaces),
             spaces,
+            instance_space: verified.instance_space,
             spaces_narrowed: false,
             human_management: false,
             proposal_read: false,
@@ -322,6 +533,7 @@ impl EngineAuthContext {
             chat_episode: None,
             taint: BranchTaint::default(),
             keeper: None,
+            in_app_provider: None,
             credential: Some(credential),
             bearer_scope: Some(verified.scope),
         }
@@ -330,6 +542,22 @@ impl EngineAuthContext {
         spaces
             .values()
             .any(|grant| grant.role != SpaceRole::Viewer && !grant.write_classes.is_empty())
+    }
+    fn readonly_instance_grant(&self) -> Option<(SpaceId, SpaceGrant)> {
+        let inst = self.instance_space.as_ref()?;
+        let grant = self.spaces.get(inst)?;
+        if !grant.read_classes.contains(&DocClass::Skill) {
+            return None;
+        }
+        Some((
+            inst.clone(),
+            SpaceGrant {
+                role: SpaceRole::Viewer,
+                read_classes: BTreeSet::from([DocClass::Skill]),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        ))
     }
     /// Internal read-only context scoped to one Space for remote search indexing.
     /// Never carries human management, write privileges, or encrypted-note reads.
@@ -354,6 +582,7 @@ impl EngineAuthContext {
                     project_root: None,
                 },
             )]),
+            instance_space: None,
             spaces_narrowed: true,
             human_management: false,
             proposal_read: false,
@@ -363,6 +592,7 @@ impl EngineAuthContext {
             chat_episode: None,
             taint: BranchTaint::default(),
             keeper: None,
+            in_app_provider: None,
             bearer_scope: None,
             credential: Some(AuthenticatedCredential::SearchIndexing { space, provider }),
         }
@@ -396,7 +626,7 @@ impl EngineAuthContext {
         if self.keeper_log().is_some() {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() {
+        if self.is_search_indexing() || self.is_instance_space(&thread_space) {
             return Err(DomainError::AccessDenied);
         }
         let mut derived = self.narrow(requested)?;
@@ -416,6 +646,15 @@ impl EngineAuthContext {
                 grant.read_classes.remove(&DocClass::Profile);
                 grant.write_classes.remove(&DocClass::Profile);
             }
+            if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+                && inst_id != thread_space
+            {
+                derived.spaces.insert(inst_id, inst_grant);
+            }
+        } else if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+            && inst_id != thread_space
+        {
+            derived.spaces.entry(inst_id).or_insert(inst_grant);
         }
         // A nested run cannot choose a new write Space outside its parent's pin.
         if self
@@ -441,7 +680,7 @@ impl EngineAuthContext {
         run: AgentRunId,
         space: SpaceId,
         project_root: Option<FolderId>,
-        readonly_abilities: BTreeSet<AbilityId>,
+        readonly_abilities: BTreeSet<NoteRef>,
     ) -> DomainResult<Self> {
         self.for_keeper_with_abilities(
             run,
@@ -456,8 +695,8 @@ impl EngineAuthContext {
         run: AgentRunId,
         space: SpaceId,
         project_root: Option<FolderId>,
-        readonly_abilities: BTreeSet<AbilityId>,
-        readonly_system_abilities: BTreeSet<AbilityId>,
+        readonly_abilities: BTreeSet<NoteRef>,
+        readonly_system_abilities: BTreeSet<String>,
     ) -> DomainResult<Self> {
         if matches!(self.kind, PrincipalKind::AgentRun(_))
             || self.chat_episode.is_some()
@@ -470,7 +709,7 @@ impl EngineAuthContext {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() {
+        if self.is_search_indexing() || self.is_instance_space(&space) {
             return Err(DomainError::AccessDenied);
         }
         let mut grant = self
@@ -489,12 +728,14 @@ impl EngineAuthContext {
         grant
             .write_classes
             .retain(|class| *class == DocClass::AgentMemory);
-        let mut derived = self.for_agent_run_inner(
-            run.clone(),
-            space.clone(),
-            ChatAudience::Personal,
-            BTreeMap::from([(space, grant)]),
-        )?;
+        let mut requested = BTreeMap::from([(space.clone(), grant)]);
+        if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+            && inst_id != space
+        {
+            requested.insert(inst_id, inst_grant);
+        }
+        let mut derived =
+            self.for_agent_run_inner(run.clone(), space, ChatAudience::Personal, requested)?;
         derived.kind = PrincipalKind::Keeper(run);
         derived.spaces_narrowed = true;
         let (owned, in_project_only) = if may_pin_outside_project {
@@ -502,7 +743,7 @@ impl EngineAuthContext {
         } else if may_pin_in_project {
             (readonly_abilities, true)
         } else {
-            // A delegated run can retain an approved package exception, never
+            // A delegated run can retain an approved ability exception, never
             // create a new exception to its parent's project boundary.
             (
                 readonly_abilities
@@ -590,6 +831,9 @@ impl EngineAuthContext {
     /// Keep the same authenticated credential and confine this operation to one
     /// project. Canonical writes check live folder ancestry against this pin.
     pub fn restrict_to_project(&self, project: &FolderRef) -> DomainResult<Self> {
+        if self.is_instance_space(&project.space_id) {
+            return Err(DomainError::AccessDenied);
+        }
         let mut grant = self
             .spaces
             .get(&project.space_id)
@@ -603,13 +847,92 @@ impl EngineAuthContext {
             return Err(DomainError::SpaceReadOnly);
         }
         grant.project_root = Some(project.folder_id.clone());
-        let spaces = BTreeMap::from([(project.space_id.clone(), grant)]);
+        let mut spaces = BTreeMap::from([(project.space_id.clone(), grant)]);
+        if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+            && inst_id != project.space_id
+        {
+            spaces.insert(inst_id, inst_grant);
+        }
         let spaces_narrowed = true;
         let ability_write = self.ability_write && Self::has_writable_space(&spaces);
         Ok(Self {
             spaces,
             spaces_narrowed,
             ability_write,
+            ..self.clone()
+        })
+    }
+    /// Monotonically narrow this context for an active in-app model provider
+    /// using consent ceilings computed by Control in one read transaction.
+    pub fn for_in_app_provider(&self, scope: InAppProviderScope) -> DomainResult<Self> {
+        let effective = match &self.in_app_provider {
+            Some(existing) => existing.intersect(&scope)?,
+            None => scope,
+        };
+        if !self.spaces.contains_key(&effective.primary_space)
+            || !effective.spaces.contains_key(&effective.primary_space)
+        {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
+        }
+        let mut spaces = BTreeMap::new();
+        for (space_id, grant) in &self.spaces {
+            if self.is_instance_space(space_id) {
+                if effective.primary_classes.contains(&DocClass::Skill)
+                    && grant.read_classes.contains(&DocClass::Skill)
+                {
+                    let mut narrowed = grant.clone();
+                    narrowed.read_classes.retain(|c| *c == DocClass::Skill);
+                    narrowed.write_classes.retain(|c| *c == DocClass::Skill);
+                    spaces.insert(space_id.clone(), narrowed);
+                }
+                continue;
+            }
+            let Some(ceiling) = effective.spaces.get(space_id) else {
+                continue;
+            };
+            let mut narrowed = grant.clone();
+            if let Some(root) = &narrowed.project_root {
+                let allowed = ceiling.classes_for_project(Some(root));
+                if allowed.is_empty() {
+                    continue;
+                }
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+            } else if ceiling.space_wide.is_none() && ceiling.projects.len() == 1 {
+                let (only_project, classes) = ceiling.projects.iter().next().expect("single");
+                let mut allowed = classes.clone();
+                allowed.remove(&DocClass::EncryptedNote);
+                if allowed.is_empty() {
+                    continue;
+                }
+                narrowed.project_root = Some(only_project.clone());
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+            } else {
+                let allowed = ceiling.union_classes();
+                if allowed.is_empty() {
+                    continue;
+                }
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+            }
+            narrowed.read_classes.remove(&DocClass::EncryptedNote);
+            if narrowed.read_classes.is_empty() && narrowed.write_classes.is_empty() {
+                continue;
+            }
+            spaces.insert(space_id.clone(), narrowed);
+        }
+        if !spaces.contains_key(&effective.primary_space) {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
+        }
+        let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
+        let ability_write = self.ability_write && Self::has_writable_space(&spaces);
+        Ok(Self {
+            spaces,
+            spaces_narrowed,
+            ability_write,
+            in_app_provider: Some(Box::new(effective)),
             ..self.clone()
         })
     }
@@ -750,7 +1073,13 @@ impl EngineAuthContext {
             .get(space)
             .ok_or(DomainError::ResourceNotFound)?;
         let mut scoped = self.clone();
-        scoped.spaces = BTreeMap::from([(space.clone(), grant.clone())]);
+        let mut spaces = BTreeMap::from([(space.clone(), grant.clone())]);
+        if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+            && &inst_id != space
+        {
+            spaces.insert(inst_id, inst_grant);
+        }
+        scoped.spaces = spaces;
         scoped.spaces_narrowed = true;
         scoped.ability_write &= Self::has_writable_space(&scoped.spaces);
         Ok(scoped)
@@ -785,6 +1114,16 @@ impl EngineAuthContext {
             })
             .collect();
         let mut result = self.narrow(requested)?;
+        result.instance_space = match (&self.instance_space, &current.instance_space) {
+            (Some(a), Some(b)) if a == b => Some(a.clone()),
+            _ => None,
+        };
+        result.in_app_provider = match (&self.in_app_provider, &current.in_app_provider) {
+            (Some(a), Some(b)) => Some(Box::new(a.intersect(b)?)),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
         if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
             result.keeper = Some(Box::new(KeeperAuthScope {
                 readonly_abilities: self
@@ -854,20 +1193,34 @@ impl EngineAuthContext {
     pub fn kind(&self) -> &PrincipalKind {
         &self.kind
     }
-    pub fn readonly_abilities(&self) -> &BTreeSet<AbilityId> {
+    pub fn readonly_abilities(&self) -> &BTreeSet<NoteRef> {
         self.keeper
             .as_deref()
-            .map_or(&EMPTY_ABILITIES, |k| &k.readonly_abilities)
+            .map_or(&EMPTY_NOTE_ABILITIES, |k| &k.readonly_abilities)
     }
-    pub fn readonly_system_abilities(&self) -> &BTreeSet<AbilityId> {
+    pub fn readonly_system_abilities(&self) -> &BTreeSet<String> {
         self.keeper
             .as_deref()
-            .map_or(&EMPTY_ABILITIES, |k| &k.readonly_system_abilities)
+            .map_or(&EMPTY_SYSTEM_ABILITIES, |k| &k.readonly_system_abilities)
+    }
+    pub fn has_readonly_abilities_in_space(&self, space: &SpaceId) -> bool {
+        self.readonly_abilities()
+            .iter()
+            .any(|note| &note.space_id == space)
     }
     pub fn readonly_abilities_in_project_only(&self) -> bool {
         self.keeper
             .as_deref()
             .is_some_and(|k| k.readonly_abilities_in_project_only)
+    }
+    pub fn instance_space(&self) -> Option<&SpaceId> {
+        self.instance_space.as_ref()
+    }
+    pub fn is_instance_space(&self, space: &SpaceId) -> bool {
+        self.instance_space.as_ref() == Some(space)
+    }
+    pub fn in_app_provider(&self) -> Option<&InAppProviderScope> {
+        self.in_app_provider.as_deref()
     }
     pub fn keeper_log(&self) -> Option<&ChatThreadId> {
         self.keeper.as_deref().and_then(|k| k.keeper_log.as_ref())
@@ -1003,9 +1356,11 @@ impl EngineAuthContext {
         fresh.authorize_proposal_confirmation()?;
         let narrowed = prior.intersect_current(&fresh)?;
         fresh.spaces = narrowed.spaces;
+        fresh.instance_space = narrowed.instance_space;
         fresh.spaces_narrowed = narrowed.spaces_narrowed;
         fresh.write_space = narrowed.write_space;
         fresh.ability_write = false;
+        fresh.in_app_provider = None;
         if access == ProposalHumanAccess::ReadOnly {
             fresh.human_management = false;
             fresh.proposal_read = true;
@@ -1067,6 +1422,21 @@ impl EngineAuthContext {
         {
             return Err(DomainError::ResourceNotFound);
         }
+        if let Some(scope) = self.in_app_provider.as_deref() {
+            if space.kind == SpaceKind::Instance {
+                if !scope.primary_classes.contains(&DocClass::Skill) {
+                    return Err(DomainError::ResourceNotFound);
+                }
+            } else {
+                let ceiling = scope
+                    .spaces
+                    .get(&space.id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if !ceiling.allows_folder(folder, ancestors) {
+                    return Err(DomainError::ResourceNotFound);
+                }
+            }
+        }
         Ok(())
     }
     /// Metadata visibility check that never mutates shared branch taint.
@@ -1078,13 +1448,16 @@ impl EngineAuthContext {
             .ok_or(DomainError::ResourceNotFound)?;
         if resource.space.lifecycle != SpaceLifecycle::Active
             || !grant.read_classes.contains(&resource.class)
+            || (resource.space.kind == SpaceKind::Instance && resource.class != DocClass::Skill)
         {
             return Err(DomainError::ResourceNotFound);
         }
-        let is_pinned_ability = resource
-            .ability_package
-            .as_ref()
-            .is_some_and(|id| self.readonly_abilities().contains(id));
+        let is_pinned_ability = resource.note.as_ref().is_some_and(|note_id| {
+            self.readonly_abilities().contains(&NoteRef {
+                space_id: resource.space.id.clone(),
+                note_id: note_id.clone(),
+            })
+        });
         if matches!(self.kind, PrincipalKind::Keeper(_))
             && resource.class == DocClass::Skill
             && !is_pinned_ability
@@ -1096,13 +1469,34 @@ impl EngineAuthContext {
             .as_ref()
             .is_some_and(|root| !resource.ancestor_folders.contains(root))
             && !(is_pinned_ability && !self.readonly_abilities_in_project_only())
+            && !(self.in_app_provider.is_some()
+                && resource.class == DocClass::Skill
+                && resource.project.is_none())
         {
             return Err(DomainError::ResourceNotFound);
+        }
+        if let Some(scope) = self.in_app_provider.as_deref() {
+            if resource.space.kind == SpaceKind::Instance {
+                if resource.class != DocClass::Skill
+                    || !scope.primary_classes.contains(&DocClass::Skill)
+                {
+                    return Err(DomainError::ResourceNotFound);
+                }
+            } else {
+                let ceiling = scope
+                    .spaces
+                    .get(&resource.space.id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if !ceiling.allows_resource(resource) {
+                    return Err(DomainError::ResourceNotFound);
+                }
+            }
         }
         Ok(())
     }
     /// Folder metadata has no document class. It still requires a nonempty read
     /// grant and current ancestry, and participates in the same branch taint.
+    /// `SpaceKind::Instance` reads are exempt from cross-space branch taint.
     pub fn authorize_folder_read(
         &self,
         space: &Space,
@@ -1110,17 +1504,20 @@ impl EngineAuthContext {
         ancestors: &[FolderId],
     ) -> DomainResult<()> {
         self.can_view_folder(space, folder, ancestors)?;
-        if self.write_space.as_ref().is_some_and(|id| id != &space.id) {
+        if space.kind != SpaceKind::Instance
+            && self.write_space.as_ref().is_some_and(|id| id != &space.id)
+        {
             self.taint.mark_external_read();
         }
         Ok(())
     }
     pub fn authorize_read(&self, resource: &ResourceFacts) -> DomainResult<()> {
         self.can_view_resource(resource)?;
-        if self
-            .write_space
-            .as_ref()
-            .is_some_and(|space| space != &resource.space.id)
+        if resource.space.kind != SpaceKind::Instance
+            && self
+                .write_space
+                .as_ref()
+                .is_some_and(|space| space != &resource.space.id)
         {
             self.taint.mark_external_read();
         }
@@ -1220,7 +1617,7 @@ impl EngineAuthContext {
         project: Option<&FolderId>,
         tainted: bool,
     ) -> DomainResult<()> {
-        if self.is_search_indexing() {
+        if self.is_search_indexing() || space.kind == SpaceKind::Instance {
             return Err(DomainError::ResourceNotFound);
         }
         let grant = self
@@ -1237,6 +1634,15 @@ impl EngineAuthContext {
         }
         if tainted && space.kind == SpaceKind::Shared {
             return Err(DomainError::CrossSpaceTainted);
+        }
+        if let Some(scope) = self.in_app_provider.as_deref() {
+            let ceiling = scope
+                .spaces
+                .get(&space.id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            if ceiling.classes_for_project(project).is_empty() {
+                return Err(DomainError::ResourceNotFound);
+            }
         }
         Ok(())
     }
@@ -1280,10 +1686,12 @@ impl EngineAuthContext {
                 .spaces
                 .get(&resource.space.id)
                 .ok_or(DomainError::ResourceNotFound)?;
-            let is_pinned_ability = resource
-                .ability_package
-                .as_ref()
-                .is_some_and(|id| self.readonly_abilities().contains(id));
+            let is_pinned_ability = resource.note.as_ref().is_some_and(|note_id| {
+                self.readonly_abilities().contains(&NoteRef {
+                    space_id: resource.space.id.clone(),
+                    note_id: note_id.clone(),
+                })
+            });
             if resource.space.lifecycle == SpaceLifecycle::Active
                 && (grant
                     .project_root
@@ -1296,10 +1704,13 @@ impl EngineAuthContext {
                 return Err(DomainError::ResourceNotFound);
             }
             self.authorize_space_write(&resource.space)?;
-            if resource.folder_write_locked || !grant.write_classes.contains(&resource.class) {
+            if resource.folder_write_locked
+                || !grant.write_classes.contains(&resource.class)
+                || (resource.space.kind == SpaceKind::Instance && resource.class != DocClass::Skill)
+            {
                 return Err(DomainError::SpaceReadOnly);
             }
-            if resource.class == DocClass::Skill || resource.ability_package.is_some() {
+            if resource.class == DocClass::Skill {
                 self.authorize_ability_mutation()?;
             }
         }
@@ -1341,8 +1752,14 @@ mod keeper_narrowing_tests {
     #[test]
     fn keeper_without_keeper_log_cannot_mint_sub_principals_and_preserves_readonly_abilities() {
         let (space, human) = sample_human();
-        let allowed_ability = AbilityId::from_bytes([0x44; 16]);
-        let dropped_ability = AbilityId::from_bytes([0x49; 16]);
+        let allowed_ability = NoteRef {
+            space_id: space.clone(),
+            note_id: NoteId::from_bytes([0x44; 16]),
+        };
+        let dropped_ability = NoteRef {
+            space_id: space.clone(),
+            note_id: NoteId::from_bytes([0x49; 16]),
+        };
         let run = AgentRunId::from_bytes([0x45; 16]);
         let keeper = human
             .for_keeper(

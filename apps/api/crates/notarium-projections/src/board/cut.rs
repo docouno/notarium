@@ -18,7 +18,7 @@ use notarium_core::{
     auth::{ResourceFacts, Space, SpaceLifecycle},
     classes::DocClass,
     error::{Diagnostic, PortError, ValidationReason},
-    ids::{AbilityId, ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::{Cancellation, PageLimit, SpaceContext, ViewRef},
     query::{FieldObservation, FieldSchema, FieldValue},
@@ -57,7 +57,6 @@ pub(super) struct BoardNote {
     pub(super) revision: RevisionId,
     pub(super) parent_folder: FolderId,
     pub(super) class: DocClass,
-    ability: Option<AbilityId>,
     pub(super) lifecycle: Lifecycle,
     pub(super) updated_at: Timestamp,
     digest: Option<ContentDigest>,
@@ -499,11 +498,6 @@ impl BoardCut {
                     ProjectionDelta::Note(note) => {
                         changed.insert(note.metadata.note_id.clone(), note);
                     }
-                    ProjectionDelta::Ability(ability) => {
-                        if let Some(note) = ability.note {
-                            changed.insert(note.metadata.note_id.clone(), note);
-                        }
-                    }
                     ProjectionDelta::Rank { rank, .. } => self.apply_rank(views, rank)?,
                     ProjectionDelta::Schema(_) => replayed.schema_changed = true,
                     ProjectionDelta::Purge(note) => {
@@ -786,7 +780,7 @@ impl BoardCut {
         ctx: &SpaceContext,
         parent: &FolderId,
         class: DocClass,
-        ability: Option<AbilityId>,
+        note: Option<NoteId>,
     ) -> Result<(), PortError> {
         let ancestry = self.ancestry(parent)?;
         if !ancestry.active {
@@ -807,7 +801,7 @@ impl BoardCut {
                     .cloned(),
                 ancestor_folders: ancestry.ids,
                 folder_write_locked: ancestry.locked,
-                ability_package: ability,
+                note,
             })
             .map_err(|_| DomainError::ResourceNotFound.into())
     }
@@ -815,9 +809,10 @@ impl BoardCut {
     pub(super) fn authorize_note(
         &self,
         ctx: &SpaceContext,
+        id: &NoteId,
         note: &BoardNote,
     ) -> Result<(), PortError> {
-        self.authorize_placement(ctx, &note.parent_folder, note.class, note.ability.clone())
+        self.authorize_placement(ctx, &note.parent_folder, note.class, Some(id.clone()))
     }
 
     pub(super) fn active_note(
@@ -832,7 +827,7 @@ impl BoardCut {
                 note.lifecycle == Lifecycle::Active && note.class != DocClass::EncryptedNote
             })
             .ok_or(DomainError::ResourceNotFound)?;
-        self.authorize_note(ctx, note)?;
+        self.authorize_note(ctx, id, note)?;
         Ok(note)
     }
 
@@ -926,7 +921,6 @@ impl BoardNote {
             revision: row.rev_id,
             parent_folder: row.parent_folder_id,
             class: row.doc_class,
-            ability: row.ability_id,
             lifecycle: row.lifecycle,
             updated_at,
             digest: row.content_digest,
@@ -963,7 +957,6 @@ impl BoardNote {
             revision: note.revision_id,
             parent_folder: meta.parent_folder_id,
             class: meta.doc_class,
-            ability: meta.ability_id,
             lifecycle: meta.lifecycle,
             updated_at: note.updated_at,
             digest: meta.content_digest,
@@ -1119,7 +1112,6 @@ mod tests {
                 revision: RevisionId::from_bytes([8; 16]),
                 parent_folder: parent.clone(),
                 class,
-                ability: None,
                 lifecycle: Lifecycle::Active,
                 updated_at: Timestamp::from_unix_parts(1, 0).unwrap(),
                 digest: None,

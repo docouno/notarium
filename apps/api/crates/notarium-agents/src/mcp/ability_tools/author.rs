@@ -1,124 +1,94 @@
-use std::collections::BTreeMap;
+//! Authoring operations (`create_ability`, `edit_ability`, `delete_ability`)
+//! backed by ordinary `.abilities/*.md` (`DocClass::Skill`) notes and
+//! per-account `ability_mutes`.
+use std::collections::BTreeSet;
 
 use notarium_core::{
-    auth::{SpaceKind, SpaceRole},
-    model::{HistoryScope, NoteRef},
+    DomainError,
+    auth::SpaceRole,
+    classes::{AbilityKind, DocClass},
+    error::{PortError, ValidationReason},
+    ids::*,
+    model::{HistoryScope, Lifecycle},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
-    receipt::{CausalBasis, ReceiptSet},
+    ports::{
+        AbilityIdentity, AbilityScope, AccountMutation, CanonicalEffect, CreateNoteAt,
+        DeleteDisposition, DeleteNote, EditNote, GetNote, MAX_ATTACHED_SKILLS, Mutation,
+        NoteDestination, Preconditions, SetAbilityMute, SpaceContext,
+    },
+    receipt::CausalBasis,
+    value::YamlValue,
 };
-use notarium_syntax::{carrier::Carrier, frontmatter::FieldEdit, patch, unicode};
+use notarium_syntax::{
+    ability::{
+        ABILITIES_FOLDER_SLUG, MAX_ABILITY_DESCRIPTION_BYTES, format_skill_link,
+        normalize_ability_name, parse_ability_frontmatter, render_ability_markdown,
+    },
+    carrier::Carrier,
+    frontmatter::{self, FieldEdit},
+    patch,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    Kind, ToolCallContext, invalid, parse_explicit_identity, scope_json, session, validate_summary,
+};
 use crate::abilities::is_reserved_ability_name;
 
 #[derive(Deserialize)]
-#[serde(tag = "home", rename_all = "lowercase")]
-enum Placement {
-    Personal,
-    Space { space: String },
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ScopeTarget {
+    Instance,
+    Space { space: Option<String> },
     Project { project: String },
 }
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
-enum Availability {
-    AllProjects,
-    SelectedProjects { projects: Vec<String> },
-}
-#[derive(Deserialize)]
-struct Attachment {
-    #[serde(rename = "ref")]
-    reference: String,
-    label: Option<String>,
-}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CreateArgs {
     kind: Kind,
     name: String,
-    description: String,
+    description: Option<String>,
     instructions: String,
-    placement: Placement,
-    attachments: Option<Vec<Attachment>>,
-    availability: Option<Availability>,
+    scope: ScopeTarget,
+    skills: Option<Vec<String>>,
+    #[allow(dead_code)]
+    idempotency_key: Option<String>,
+    #[allow(dead_code)]
     session: Option<EpisodeId>,
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Home {
-    Space,
-}
-#[derive(Deserialize)]
-struct Destination {
-    home: Home,
-}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EditArgs {
     #[serde(rename = "ref")]
     reference: String,
-    version_token: Option<String>,
-    description: Option<String>,
+    version_token: Option<RevisionId>,
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    description: Option<Option<String>>,
     instructions: Option<String>,
-    attachments: Option<Vec<Attachment>>,
-    availability: Option<Availability>,
-    enabled: Option<bool>,
-    home: Option<Destination>,
+    skills: Option<Vec<String>>,
+    muted: Option<bool>,
+    #[allow(dead_code)]
     session: Option<EpisodeId>,
 }
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct DeleteArgs {
     #[serde(rename = "ref")]
     reference: String,
+    #[allow(dead_code)]
     session: Option<EpisodeId>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct NewHome {
-    scope: HistoryScope,
-    parent: Option<FolderId>,
-    placement: AbilityPlacement,
-}
-
-async fn new_home(call: &ToolCallContext<'_>, input: &Placement) -> Result<NewHome, PortError> {
-    let (scope, placement) = match input {
-        Placement::Personal => {
-            let principal = call.registry.control.whoami(call.account()).await?;
-            let space = principal
-                .personal_space
-                .ok_or(DomainError::ResourceNotFound)?;
-            let scope = session::space(call, &space).await?;
-            (scope, AbilityPlacement::OwnedPersonal(principal.principal))
-        }
-        Placement::Space { space } => {
-            let scope = session::resolve_space(call, space).await?;
-            let record = call
-                .registry
-                .catalog
-                .space(call.budget(), scope.scope().space_id.clone())
-                .await?;
-            scope.check_current(&record.history)?;
-            if record.space.kind != SpaceKind::Shared {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-            let placement = AbilityPlacement::OwnedSpace(record.space.id);
-            (scope, placement)
-        }
-        Placement::Project { project } => {
-            let project = session::resolve_project(call, project).await?.folder;
-            let scope = session::space(call, &project.space_id).await?;
-            (scope, AbilityPlacement::OwnedProject(project))
-        }
-    };
-    let parent = match &placement {
-        AbilityPlacement::OwnedProject(project) => Some(project.folder_id.clone()),
-        _ => None,
-    };
-    require_skill_write(scope.auth(), &scope.scope().space_id)?;
-    Ok(NewHome {
-        scope: scope.scope().clone(),
-        parent,
-        placement,
-    })
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 fn require_skill_write(
@@ -150,1411 +120,730 @@ async fn writer(
         .await
 }
 
-async fn select_projects(
-    call: &ToolCallContext<'_>,
-    selection: Option<&Availability>,
-    space: &SpaceId,
-) -> Result<AbilityProjects, PortError> {
-    match selection {
-        Some(Availability::SelectedProjects { projects }) => {
-            if projects.len() > 200 {
-                return Err(invalid(ValidationReason::InvalidLimit));
-            }
-            let target_space = session::readable_space(call, space).await?;
-            let mut resolved = Vec::with_capacity(projects.len());
-            for handle in projects {
-                let project =
-                    match session::resolve_project_in_space(call, &target_space, handle).await? {
-                        Some(project) => project.folder,
-                        None => session::resolve_project(call, handle).await?.folder,
-                    };
-                if &project.space_id != space || resolved.contains(&project) {
-                    return Err(invalid(ValidationReason::ScopeMismatch));
-                }
-                resolved.push(project);
-            }
-            resolved.sort_by(|left, right| {
-                (&left.space_id, &left.folder_id).cmp(&(&right.space_id, &right.folder_id))
-            });
-            Ok(AbilityProjects::Selected(resolved))
-        }
-        Some(Availability::AllProjects) | None => Ok(AbilityProjects::All),
+fn validate_description(raw: Option<&str>) -> Result<Option<String>, PortError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    notarium_syntax::unicode::validate_content(raw)?;
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
     }
-}
-
-async fn resolve_skills(
-    call: &ToolCallContext<'_>,
-    requested: &[Attachment],
-) -> Result<Vec<AbilityRef>, PortError> {
-    if requested.len() > MAX_ATTACHED_SKILLS {
+    if text.len() > MAX_ABILITY_DESCRIPTION_BYTES {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
-    let mut skills: Vec<AbilityRef> = Vec::with_capacity(requested.len());
-    for attachment in requested {
-        let inspection = inspect(call, &attachment.reference).await?;
-        let descriptor = inspection.descriptor;
-        if descriptor.kind != AbilityKind::Skill || !descriptor.healthy {
+    Ok(Some(text.to_owned()))
+}
+
+fn validate_instructions(raw: &str) -> Result<&str, PortError> {
+    notarium_syntax::unicode::validate_content(raw)?;
+    if raw.trim().is_empty() || raw.len() > 262_144 {
+        return Err(invalid(ValidationReason::InvalidLimit));
+    }
+    Ok(raw)
+}
+
+fn validate_authored_name(raw: &str) -> Result<String, PortError> {
+    let name = normalize_ability_name(raw)?;
+    notarium_syntax::unicode::validate_component(&name)?;
+    if name.eq_ignore_ascii_case("index") {
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
+    Ok(name)
+}
+
+async fn resolve_target_scope(
+    call: &ToolCallContext<'_>,
+    target: &ScopeTarget,
+) -> Result<(SpaceContext, AbilityScope, Option<FolderId>), PortError> {
+    match target {
+        ScopeTarget::Instance => {
+            let instance_id = call
+                .auth
+                .instance_space()
+                .cloned()
+                .ok_or(DomainError::ResourceNotFound)?;
+            require_skill_write(&call.auth, &instance_id)?;
+            let ctx = session::space(call, &instance_id).await?;
+            Ok((ctx, AbilityScope::Instance, None))
+        }
+        ScopeTarget::Space { space } => {
+            let ctx = match space {
+                Some(selector) => session::resolve_space(call, selector).await?,
+                None => {
+                    let principal = call.registry.control.whoami(call.account()).await?;
+                    let space_id = principal
+                        .personal_space
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    session::space(call, &space_id).await?
+                }
+            };
+            if call.auth.is_instance_space(&ctx.scope().space_id) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            require_skill_write(&call.auth, &ctx.scope().space_id)?;
+            let scope = AbilityScope::Space(ctx.scope().space_id.clone());
+            Ok((ctx, scope, None))
+        }
+        ScopeTarget::Project { project } => {
+            let info = session::resolve_project(call, project).await?;
+            if call.auth.is_instance_space(&info.folder.space_id) {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            require_skill_write(&call.auth, &info.folder.space_id)?;
+            let ctx = session::space(call, &info.folder.space_id).await?;
+            let folder_id = info.folder.folder_id.clone();
+            Ok((ctx, AbilityScope::Project(info.folder), Some(folder_id)))
+        }
+    }
+}
+
+async fn resolve_role_skill_refs(
+    call: &ToolCallContext<'_>,
+    role_scope: &AbilityScope,
+    raw_skills: &[String],
+    self_identity: Option<&AbilityIdentity>,
+) -> Result<Vec<AbilityIdentity>, PortError> {
+    if raw_skills.len() > MAX_ATTACHED_SKILLS {
+        return Err(invalid(ValidationReason::InvalidLimit));
+    }
+    let mut out = Vec::with_capacity(raw_skills.len());
+    let mut seen = BTreeSet::new();
+    for raw in raw_skills {
+        let trimmed = raw.trim();
+        let summary = if let Some(identity) = parse_explicit_identity(call, trimmed).await? {
+            call.registry
+                .catalog
+                .ability_summary(call.account(), identity)
+                .await?
+        } else {
+            let wanted = normalize_ability_name(trimmed)?;
+            let mut candidates = crate::abilities::list_system_abilities(&call.account());
+            if let Some(instance_id) = call.auth.instance_space()
+                && let Ok(ctx) = session::space(call, instance_id).await
+                && let Ok(items) = call.registry.catalog.list_space_abilities(ctx, None).await
+            {
+                candidates.extend(items);
+            }
+            match role_scope {
+                AbilityScope::Space(space) => {
+                    if let Ok(ctx) = session::space(call, space).await
+                        && let Ok(items) =
+                            call.registry.catalog.list_space_abilities(ctx, None).await
+                    {
+                        candidates.extend(items);
+                    }
+                }
+                AbilityScope::Project(project) => {
+                    if let Ok(ctx) = session::space(call, &project.space_id).await
+                        && let Ok(items) = call
+                            .registry
+                            .catalog
+                            .list_space_abilities(ctx, Some(project.folder_id.clone()))
+                            .await
+                    {
+                        candidates.extend(items);
+                    }
+                }
+                AbilityScope::Instance | AbilityScope::System => {}
+            }
+            candidates
+                .into_iter()
+                .filter(|item| {
+                    item.kind == AbilityKind::Skill
+                        && item.name == wanted
+                        && item.healthy
+                        && item.lifecycle == Lifecycle::Active
+                        && role_scope.can_attach(&item.reference.scope)
+                })
+                .min_by_key(|item| item.reference.scope.precedence())
+                .ok_or(DomainError::ResourceNotFound)?
+        };
+        validate_summary(&summary, AbilityKind::Skill)?;
+        if !role_scope.can_attach(&summary.reference.scope) {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        if self_identity == Some(&summary.reference.identity) {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        if skills
-            .iter()
-            .any(|other| other.identity() == descriptor.reference.identity())
-        {
-            return Err(invalid(ValidationReason::DuplicateKey));
+        if seen.insert(summary.reference.identity.clone()) {
+            out.push(summary.reference.identity);
+            if out.len() > MAX_ATTACHED_SKILLS {
+                return Err(invalid(ValidationReason::InvalidLimit));
+            }
         }
-        skills.push(descriptor.reference);
     }
-    Ok(skills)
+    Ok(out)
 }
 
-fn format_attachments(
-    requested: &[Attachment],
-    skills: &[AbilityRef],
-) -> Result<Vec<AuthoredAttachment>, PortError> {
-    if requested.len() != skills.len() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(requested
-        .iter()
-        .zip(skills)
-        .map(|(input, skill)| AuthoredAttachment {
-            identity: skill.identity(),
-            label: input.label.clone(),
-        })
-        .collect())
-}
-
-fn set(key: &str, value: YamlValue) -> FieldEdit {
-    FieldEdit::Set {
-        key: key.into(),
-        value,
-    }
-}
-
-fn json_as_yaml(value: Value) -> Result<YamlValue, PortError> {
-    Ok(match value {
-        Value::Null => YamlValue::Null,
-        Value::Bool(value) => YamlValue::Bool(value),
-        Value::String(value) => YamlValue::String(value),
-        Value::Array(values) => YamlValue::Sequence(
-            values
-                .into_iter()
-                .map(json_as_yaml)
-                .collect::<Result<_, _>>()?,
-        ),
-        Value::Object(values) => YamlValue::Mapping(
-            values
-                .into_iter()
-                .map(|(key, value)| Ok((key, json_as_yaml(value)?)))
-                .collect::<Result<_, PortError>>()?,
-        ),
-        Value::Number(_) => return Err(invalid(ValidationReason::InvalidState)),
-    })
-}
-
-fn metadata_edit(
-    existing: Option<&YamlValue>,
-    kind: AbilityKind,
-    attachments: &[AuthoredAttachment],
-) -> Result<FieldEdit, PortError> {
-    let mut metadata = match existing {
-        None => BTreeMap::new(),
-        Some(YamlValue::Mapping(value)) => value.clone(),
-        Some(_) => return Err(invalid(ValidationReason::FmNotWritable)),
-    };
-    let mut notarium = match metadata.remove("notarium") {
-        None => BTreeMap::new(),
-        Some(YamlValue::Mapping(value)) => value,
-        Some(_) => return Err(invalid(ValidationReason::FmNotWritable)),
-    };
-    notarium.insert("kind".into(), YamlValue::String(kind_name(kind).into()));
-    if kind == AbilityKind::Role {
-        let value = serde_json::to_value(attachments)
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        notarium.insert("skills".into(), json_as_yaml(value)?);
-    }
-    metadata.insert("notarium".into(), YamlValue::Mapping(notarium));
-    Ok(set("metadata", YamlValue::Mapping(metadata)))
-}
-
-fn created_carrier(
-    args: &CreateArgs,
-    kind: AbilityKind,
-    attachments: &[AuthoredAttachment],
-) -> Result<String, PortError> {
-    let initial = format!("---\n---\n{}", args.instructions);
-    let plan = frontmatter::patch_frontmatter(
-        &initial,
-        DocClass::Skill,
-        &[
-            set("name", YamlValue::String(args.name.clone())),
-            set("description", YamlValue::String(args.description.clone())),
-            metadata_edit(None, kind, attachments)?,
-        ],
-    )?;
-    Ok(patch::apply(&initial, &plan)?)
-}
-
-fn authored_patch(
-    source: &str,
-    args: &EditArgs,
-    kind: AbilityKind,
-    attachments: Option<&[AuthoredAttachment]>,
-) -> Result<CarrierPatchPlan, PortError> {
-    let mut edited = Vec::new();
-    if let Some(description) = &args.description {
-        edited.push(set("description", YamlValue::String(description.clone())));
-    }
-    if let Some(attachments) = attachments {
-        let original = frontmatter::analyze(source, DocClass::Skill)?;
-        edited.push(metadata_edit(
-            original
-                .fields
-                .as_ref()
-                .and_then(|fields| fields.get("metadata")),
-            kind,
-            attachments,
-        )?);
-    }
-    let carrier = Carrier::scan(source)?;
-    let mut changes = if edited.is_empty() {
-        Vec::new()
-    } else {
-        frontmatter::patch_frontmatter(source, DocClass::Skill, &edited)?
-            .edits
-            .into_iter()
-            .map(|edit| (edit.origin, edit.bytes.0, edit.replacement))
-            .collect()
-    };
-    if let Some(instructions) = &args.instructions {
-        changes.push((CarrierEditOrigin::Body, carrier.body, instructions.clone()));
-    }
-    Ok(patch::plan(source, carrier.body, changes)?)
-}
-
-fn stable_id(call: &ToolCallContext<'_>, label: &str) -> [u8; 16] {
-    let key = call.command_key(label, 0);
-    let hash = blake3::hash(key.as_str().as_bytes());
+fn stable_note_id(call: &ToolCallContext<'_>, label: &str) -> NoteId {
+    let digest = super::super::derive_digest(
+        "notarium.mcp.ability-note-id.v1",
+        &[call.request_key.as_str().as_bytes(), label.as_bytes()],
+    );
     let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&hash.as_bytes()[..16]);
-    bytes
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    NoteId::from_bytes(bytes)
 }
 
-fn post_commit_step_error(label: &str, error: PortError, committed: bool) -> PortError {
-    if committed && matches!(error, PortError::Domain(DomainError::RateLimited { .. })) {
-        return super::super::note_tools::post_commit_error(label, error);
-    }
-    super::super::note_tools::batch_operational_error(label, error, committed)
-}
-
-fn post_commit_ability_error(label: &str, error: PortError) -> PortError {
-    if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
-        return error;
-    }
-    super::super::note_tools::post_commit_error(label, error)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn committed_response(
-    reference: &AbilityRef,
-    binding_revision: ControlRevision,
-    preference_revision: Option<ControlRevision>,
-    name: &str,
-    kind: AbilityKind,
-    projects: &AbilityProjects,
-    enabled: bool,
-    healthy: bool,
-    outcome: &str,
-) -> Result<Value, PortError> {
-    let version = Version {
-        package: reference.revision.clone(),
-        binding: binding_revision,
-        preference: preference_revision,
-    };
-    Ok(json!({
-        "ref": reference_token(reference)?,
-        "versionToken": version.encode()?,
-        "name": name,
-        "kind": kind_name(kind),
-        "availability": availability(projects),
-        "enabled": enabled,
-        "healthy": healthy,
-        "outcome": outcome,
-    }))
-}
-
-#[derive(Serialize, Deserialize)]
-struct CreatePlan {
-    home: NewHome,
-    skills: Vec<AbilityRef>,
-    availability: AbilityProjects,
-    account_revision: ControlRevision,
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CreateAbilityPlan {
+    space_id: SpaceId,
+    scope: AbilityScope,
+    base_folder: Option<FolderId>,
+    note_id: NoteId,
+    resolved_skills: Vec<AbilityIdentity>,
 }
 
 pub(super) async fn create(
-    call: &ToolCallContext<'_>,
+    call: &mut ToolCallContext<'_>,
     args: CreateArgs,
 ) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    if call.auth.taint().is_tainted() {
-        return Err(DomainError::CrossSpaceTainted.into());
-    }
     let kind = AbilityKind::from(args.kind);
-    let slug = unicode::lookup_key(&args.name);
-    unicode::validate_component(&slug)?;
-    if slug == "index" {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
+    let name = validate_authored_name(&args.name)?;
+    if is_reserved_ability_name(&name) {
+        return Err(invalid(ValidationReason::DuplicateKey));
     }
-    if slug.is_empty() || slug.len() > 128 || is_reserved_ability_name(&slug) {
-        return Err(invalid(ValidationReason::InvalidQuery));
+    let description = validate_description(args.description.as_deref())?;
+    let instructions = validate_instructions(&args.instructions)?;
+    let raw_skills = args.skills.unwrap_or_default();
+    if kind == AbilityKind::Skill && !raw_skills.is_empty() {
+        return Err(invalid(ValidationReason::InvalidState));
     }
-    if args.description.trim().is_empty() {
-        return Err(invalid(ValidationReason::InvalidQuery));
-    }
-    unicode::validate_content(&args.description)?;
-    unicode::validate_content(&args.instructions)?;
-    let attachments = args.attachments.as_deref().unwrap_or_default();
-    if kind == AbilityKind::Skill
-        && (!attachments.is_empty() || matches!(args.placement, Placement::Project { .. }))
+
+    let plan = match call
+        .lookup_journal::<CreateAbilityPlan>("create-ability-plan")
+        .await?
     {
-        return Err(invalid(ValidationReason::ScopeMismatch));
-    }
-    for attachment in attachments {
-        if let Some(label) = &attachment.label {
-            unicode::validate_content(label)?;
+        Some(saved) => {
+            require_skill_write(&call.auth, &saved.space_id)?;
+            saved
         }
-    }
-    load_episode(call, args.session.as_ref()).await?;
-    let (plan, plan_replayed): (CreatePlan, bool) = {
-        let mut invoked_fresh = false;
-        let plan = call
-            .journal("create-ability-plan", || async {
-                invoked_fresh = true;
-                let home = new_home(call, &args.placement).await?;
-                if let AbilityPlacement::OwnedProject(project) = &home.placement {
-                    session::project_for_folder(call, project).await?;
-                }
-                let skills = resolve_skills(call, attachments).await?;
-                let availability =
-                    select_projects(call, args.availability.as_ref(), &home.scope.space_id).await?;
-                // Pre-check active ability slug conflicts in the target placement
-                // BEFORE journaling the plan or creating `.abilities/` / the
-                // entrypoint note, so a deterministic `PathConflict` never persists
-                // a journal record that would skip the pre-check on retry.
-                let slot_project = match &home.placement {
-                    AbilityPlacement::OwnedProject(project) => Some(project.clone()),
-                    _ => None,
-                };
-                let space_account = notarium_core::ports::AccountContext::new(
-                    call.auth.restrict_to_space(&home.scope.space_id)?,
-                    call.budget(),
-                );
-                const MAX_SLUG_CHECK_PAGES: usize = 64;
-                let mut cursor: Option<String> = None;
-                for _ in 0..MAX_SLUG_CHECK_PAGES {
-                    let existing_same_slug = call
-                        .registry
-                        .catalog
-                        .abilities(
-                            space_account.clone(),
-                            AbilityQuery {
-                                page: ControlPageRequest::new(200, cursor.clone())?,
-                                project: slot_project.clone(),
-                                kind: None,
-                                name: Some(slug.clone()),
-                                authoring: true,
-                            },
-                        )
-                        .await?;
-                    if existing_same_slug
-                        .items
-                        .iter()
-                        .any(|item| item.reference.placement == home.placement)
-                    {
-                        return Err(DomainError::PathConflict {
-                            target: notarium_core::model::PathTarget {
-                                space_id: home.scope.space_id.clone(),
-                                parent: home.parent.clone(),
-                                component: slug.clone(),
-                            },
-                        }
-                        .into());
-                    }
-                    match existing_same_slug.continuation {
-                        Some(next) => {
-                            if cursor.as_ref() == Some(&next) {
-                                return Err(invalid(ValidationReason::InvalidState));
-                            }
-                            cursor = Some(next);
-                        }
-                        None => {
-                            cursor = None;
-                            break;
-                        }
-                    }
-                }
-                if cursor.is_some() {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
-                }
-                Ok(CreatePlan {
-                    home,
-                    skills,
-                    availability,
-                    account_revision: ControlRevision::ZERO,
-                })
-            })
-            .await?;
-        (plan, !invoked_fresh)
-    };
-    const CREATE_LABEL: &str = "notarium.mcp.create-ability.v1";
-    if plan_replayed && let AbilityPlacement::OwnedProject(project) = &plan.home.placement {
-        let live_opt = match call
-            .registry
-            .catalog
-            .folder(call.account(), project.clone())
-            .await
-        {
-            Ok(folder) => Some(folder),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
-            Err(error) => {
-                return Err(super::super::note_tools::batch_operational_error(
-                    CREATE_LABEL,
-                    error,
-                    true,
-                ));
-            }
-        };
-        if let Some(folder) = live_opt {
-            if folder.reference != *project
-                || folder.lifecycle == notarium_core::model::Lifecycle::Purged
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        } else {
-            let trashed = call
+        None => {
+            let (space_ctx, scope, base_folder) = resolve_target_scope(call, &args.scope).await?;
+            let resolved_skills = if kind == AbilityKind::Role {
+                resolve_role_skill_refs(call, &scope, &raw_skills, None).await?
+            } else {
+                Vec::new()
+            };
+            let note_id = stable_note_id(call, "create-ability");
+            // Guard against logical name collisions in the same scope before writing.
+            let existing = call
                 .registry
                 .catalog
-                .trashed_folder_ancestry(call.account(), project.clone())
-                .await
-                .map_err(|error| {
-                    super::super::note_tools::batch_operational_error(CREATE_LABEL, error, true)
-                })?;
-            if trashed.reference != *project {
-                return Err(DomainError::ResourceNotFound.into());
+                .list_space_abilities(space_ctx.clone(), base_folder.clone())
+                .await?;
+            if existing.iter().any(|item| {
+                item.reference.scope == scope
+                    && item.name == name
+                    && item.reference.note_ref().map(|r| &r.note_id) != Some(&note_id)
+            }) {
+                return Err(invalid(ValidationReason::DuplicateKey));
             }
+            let prepared = CreateAbilityPlan {
+                space_id: space_ctx.scope().space_id.clone(),
+                scope,
+                base_folder,
+                note_id,
+                resolved_skills,
+            };
+            call.journal("create-ability-plan", || async move { Ok(prepared) })
+                .await?
         }
-    }
-    let carrier = created_carrier(&args, kind, &format_attachments(attachments, &plan.skills)?)?;
-    let prior_committed = plan_replayed;
-    let note_id = NoteId::from_bytes(stable_id(call, "ability-entrypoint-id"));
-    let ability_id = AbilityId::from_bytes(stable_id(call, "ability-package-id"));
-    let entrypoint = call
+    };
+
+    let space_ctx = session::space(call, &plan.space_id).await?;
+    let carrier = render_ability_markdown(
+        kind,
+        &name,
+        description.as_deref(),
+        &plan.resolved_skills,
+        instructions,
+    );
+    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let committed = call
         .registry
         .engine
         .create_note_at(
-            writer(call, &plan.home.scope).await.map_err(|error| {
-                super::super::note_tools::batch_operational_error(
-                    CREATE_LABEL,
-                    error,
-                    prior_committed,
-                )
-            })?,
+            write_ctx,
             Mutation {
-                identity: call.command_identity(&plan.home.scope, "create-ability-entrypoint", 0),
+                identity: call.command_identity(space_ctx.scope(), "create-ability-note", 0),
                 preconditions: Preconditions::default(),
-                input: notarium_core::ports::CreateNoteAt {
-                    note: note_id.clone(),
-                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
-                        base: plan.home.parent.clone(),
-                        suffix: ".abilities".to_owned(),
+                input: CreateNoteAt {
+                    note: plan.note_id,
+                    destination: NoteDestination::EnsureSuffix {
+                        base: plan.base_folder,
+                        suffix: ABILITIES_FOLDER_SLUG.to_owned(),
                     },
+                    slug: name.clone(),
                     class: DocClass::Skill,
-                    slug: slug.clone(),
                     carrier,
                     folder_page: false,
                 },
             },
         )
-        .await
-        .map_err(|error| {
-            super::super::note_tools::batch_operational_error(CREATE_LABEL, error, prior_committed)
-        })?;
-    let created = call
-        .registry
-        .engine
-        .publish_ability_package(
-            writer(call, &plan.home.scope)
-                .await
-                .map_err(|error| post_commit_ability_error(CREATE_LABEL, error))?,
-            Mutation {
-                identity: call.command_identity(&plan.home.scope, "publish-ability-package", 0),
-                preconditions: Preconditions::default(),
-                input: PublishAbilityPackage {
-                    ability: ability_id.clone(),
-                    kind,
-                    entrypoint: note_id,
-                    files: vec![],
-                    attached_skills: plan.skills,
-                    expected_package_revision: None,
-                    expected_entrypoint_revision: Some(entrypoint.value.revision),
-                    requires_explicit_binding: matches!(
-                        plan.availability,
-                        AbilityProjects::Selected(_)
-                    ),
-                },
-            },
-        )
-        .await
-        .map_err(|error| post_commit_ability_error(CREATE_LABEL, error))?;
-    let reference = AbilityRef {
-        id: ability_id,
-        placement: plan.home.placement,
-        revision: created.value.revision,
-    };
-    call.registry
-        .control
-        .update_ability_binding(
-            call.account(),
-            AccountMutation {
-                identity: call.account_identity(
-                    plan.account_revision,
-                    "initial-ability-binding",
-                    0,
-                ),
-                input: AbilityBindingUpdate {
-                    ability: reference.clone(),
-                    enabled: true,
-                    projects: plan.availability.clone(),
-                    expected: AbilityOverlayGuard::Authored(None),
-                },
-            },
-        )
-        .await
-        .map_err(|error| post_commit_ability_error(CREATE_LABEL, error))?;
-    committed_response(
-        &reference,
-        ControlRevision::new(1)?,
-        None,
-        &slug,
-        kind,
-        &plan.availability,
-        true,
-        true,
-        "created",
-    )
-}
-
-#[derive(Serialize, Deserialize)]
-struct EditPlan {
-    scope: HistoryScope,
-    entrypoint: NoteId,
-    original: AbilityRef,
-    previous_note: RevisionId,
-    kind: Kind,
-    overlays: AbilityOverlayState,
-    initial_availability: AbilityProjects,
-    initial_healthy: bool,
-    #[serde(default)]
-    initial_attached_skills: Vec<AbilityRef>,
-    #[serde(default)]
-    has_auxiliary_files: bool,
-    requested_skills: Option<Vec<AbilityRef>>,
-    requested_availability: Option<AbilityProjects>,
-    account_revision: ControlRevision,
-    promote: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PackageReplayOutcome {
-    revision: RevisionId,
-    authored_changed: bool,
-}
-
-fn kind_value(kind: AbilityKind) -> Kind {
-    match kind {
-        AbilityKind::Role => Kind::Role,
-        AbilityKind::Skill => Kind::Skill,
-    }
-}
-
-fn read_note_request(note: NoteId, revision: Option<RevisionId>) -> GetNote {
-    GetNote {
-        note,
-        revision,
-        causal: CausalBasis::Exact(ReceiptSet::default()),
-    }
-}
-
-async fn edit_plan(call: &ToolCallContext<'_>, args: &EditArgs) -> Result<EditPlan, PortError> {
-    let inspection = inspect(call, &args.reference).await?;
-    let descriptor = inspection.descriptor.clone();
-    let entry = descriptor
-        .entrypoint
-        .as_ref()
-        .ok_or(DomainError::AbilityWriteForbidden)?;
-    let scope = session::space(call, &entry.space_id).await?;
-    require_skill_write(scope.auth(), &entry.space_id)?;
-    if let Some(token) = &args.version_token {
-        let supplied = Version::decode(token)?;
-        let current = Version::from_inspection(&inspection);
-        if supplied.package != current.package {
-            return Err(DomainError::RevisionConflict {
-                current: current.package,
-                lineage: None,
-            }
-            .into());
-        }
-        if supplied.binding != current.binding {
-            return Err(DomainError::ControlRevisionConflict {
-                current: current.binding,
-            }
-            .into());
-        }
-        if supplied.preference != current.preference {
-            return Err(DomainError::ControlRevisionConflict {
-                current: current.preference.unwrap_or(ControlRevision::ZERO),
-            }
-            .into());
-        }
-    }
-    let authored =
-        args.description.is_some() || args.instructions.is_some() || args.attachments.is_some();
-    if authored && args.version_token.is_none() {
-        return Err(invalid(ValidationReason::InvalidQuery));
-    }
-    if !descriptor.healthy && (authored || args.home.is_some()) {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    let promote = if let Some(Destination { home: Home::Space }) = args.home {
-        match &descriptor.reference.placement {
-            AbilityPlacement::OwnedSpace(_) => false,
-            AbilityPlacement::OwnedProject(project) => {
-                let record = call
-                    .registry
-                    .catalog
-                    .space(call.budget(), project.space_id.clone())
-                    .await?;
-                scope.check_current(&record.history)?;
-                if record.space.kind != SpaceKind::Shared {
-                    return Err(invalid(ValidationReason::ScopeMismatch));
-                }
-                true
-            }
-            _ => return Err(invalid(ValidationReason::ScopeMismatch)),
-        }
-    } else {
-        false
-    };
-    let requested_skills = match &args.attachments {
-        Some(attachments) => {
-            if descriptor.kind == AbilityKind::Skill && !attachments.is_empty() {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-            Some(resolve_skills(call, attachments).await?)
-        }
-        None => None,
-    };
-    let requested_availability = if let Some(value) = &args.availability {
-        let projects = select_projects(call, Some(value), &entry.space_id).await?;
-        (promote || projects != inspection.availability).then_some(projects)
-    } else {
-        None
-    };
-    let note = call
-        .registry
-        .engine
-        .get_note_metadata(
-            scope.clone(),
-            read_note_request(entry.note_id.clone(), None),
-        )
         .await?;
-    ClassEgressFence::mcp_note_metadata(&note.metadata, scope.auth())?;
-    Ok(EditPlan {
-        scope: scope.scope().clone(),
-        entrypoint: entry.note_id.clone(),
-        original: descriptor.reference,
-        previous_note: note.metadata.revision().clone(),
-        kind: kind_value(descriptor.kind),
-        overlays: inspection.overlays,
-        initial_availability: inspection.availability,
-        initial_healthy: descriptor.healthy,
-        initial_attached_skills: descriptor.attached_skills,
-        has_auxiliary_files: !descriptor.auxiliary_files.is_empty(),
-        requested_skills,
-        requested_availability,
-        account_revision: ControlRevision::ZERO,
-        promote,
-    })
-}
 
-async fn original_package(
-    call: &ToolCallContext<'_>,
-    plan: &EditPlan,
-    allow_promoted: bool,
-) -> Result<AbilityDescriptor, PortError> {
-    if (plan.promote || allow_promoted)
-        && matches!(plan.original.placement, AbilityPlacement::OwnedProject(_))
-    {
-        let relocated = AbilityRef {
-            placement: AbilityPlacement::OwnedSpace(plan.scope.space_id.clone()),
-            ..plan.original.clone()
-        };
-        match call
-            .registry
-            .catalog
-            .ability(call.account(), relocated)
-            .await
-        {
-            Ok(value) => return Ok(value),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => (),
-            Err(error) => return Err(error),
-        }
-    }
-    call.registry
-        .catalog
-        .ability(call.account(), plan.original.clone())
-        .await
-}
-
-async fn original_slug(
-    call: &ToolCallContext<'_>,
-    plan: &EditPlan,
-    allow_promoted: bool,
-) -> Result<String, PortError> {
-    match original_package(call, plan, allow_promoted).await {
-        Ok(package) => return Ok(package.name),
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => (),
-        Err(error) => return Err(error),
-    }
-    let scope = call.space(plan.scope.clone())?;
-    let note = call
-        .registry
-        .engine
-        .get_note_metadata(
-            scope.clone(),
-            read_note_request(plan.entrypoint.clone(), Some(plan.previous_note.clone())),
-        )
-        .await?;
-    note.metadata.listing(scope.auth())?;
-    let path = note
-        .provenance
-        .as_ref()
-        .map(|meta| meta.path.as_str())
-        .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let stem = file.strip_suffix(".md").unwrap_or(file);
-    Ok(notarium_syntax::unicode::lookup_key(stem))
-}
-
-async fn auxiliary_files(
-    call: &ToolCallContext<'_>,
-    plan: &EditPlan,
-    package: &AbilityDescriptor,
-) -> Result<Vec<AbilityFile>, PortError> {
-    let mut files = Vec::with_capacity(package.auxiliary_files.len());
-    for path in &package.auxiliary_files {
-        let scope = call.space(plan.scope.clone())?;
-        let resource = call
-            .registry
-            .engine
-            .read_ability_resource(
-                scope.clone(),
-                ReadAbilityResource {
-                    ability: plan.original.id.clone(),
-                    package_revision: plan.original.revision.clone(),
-                    resource: AbilityResourceName::Auxiliary(path.clone()),
-                },
-            )
-            .await?;
-        files.push(AbilityFile {
-            path: path.clone(),
-            content: ClassEgressFence::mcp_ability(&resource, scope.auth())?.to_owned(),
-            digest: resource.digest(),
-        });
-    }
-    Ok(files)
-}
-
-fn change_step(step: &str, outcome: &str, error: Option<&PortError>) -> Value {
-    let mut value = json!({"step":step,"outcome":outcome});
-    if let Some(error) = error {
-        value["error"] = json!({"code":error.code()});
-        if let PortError::Domain(DomainError::ValidationFailed { diagnostic }) = error {
-            value["error"]["reason"] = json!(diagnostic.reason);
-        }
-    }
-    value
-}
-
-fn is_partial_step_error(error: &PortError) -> bool {
-    matches!(
-        error,
-        PortError::Domain(domain)
-            if !matches!(
-                domain,
-                DomainError::RateLimited { .. } | DomainError::AuthenticationFailed
-            )
-    )
-}
-
-fn edit_result(
-    reference: &AbilityRef,
-    binding_revision: ControlRevision,
-    preference_revision: Option<ControlRevision>,
-    steps: Vec<Value>,
-    error: Option<&PortError>,
-) -> Result<Value, PortError> {
-    let version = Version {
-        package: reference.revision.clone(),
-        binding: binding_revision,
-        preference: preference_revision,
+    let note_ref = notarium_core::model::NoteRef {
+        space_id: space_ctx.scope().space_id.clone(),
+        note_id: committed.value.note,
     };
+    let identity = AbilityIdentity::Note {
+        note: note_ref.clone(),
+    };
+
     Ok(json!({
-        "ref": reference_token(reference)?,
-        "versionToken": version.encode()?,
-        "steps": steps,
-        "outcome": if error.is_some() { "partial" } else { "updated" },
+        "ref": identity.mute_key(),
+        "noteId": note_ref.note_id,
+        "spaceId": note_ref.space_id,
+        "versionToken": committed.value.revision,
+        "kind": super::kind_name(kind),
+        "name": name,
+        "description": description,
+        "scope": scope_json(&plan.scope),
+        "skills": plan.resolved_skills.iter().map(AbilityIdentity::mute_key).collect::<Vec<_>>(),
     }))
 }
 
-pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<Value, PortError> {
+fn build_edit_plan(
+    source: &str,
+    name: Option<&str>,
+    description: Option<Option<&str>>,
+    skills: Option<&[AbilityIdentity]>,
+    instructions: Option<&str>,
+) -> Result<CarrierPatchPlan, PortError> {
+    let mut edits = Vec::new();
+    if let Some(name) = name {
+        edits.push(FieldEdit::Set {
+            key: "name".to_owned(),
+            value: YamlValue::String(name.to_owned()),
+        });
+    }
+    if let Some(desc) = description {
+        match desc {
+            Some(text) => edits.push(FieldEdit::Set {
+                key: "description".to_owned(),
+                value: YamlValue::String(text.to_owned()),
+            }),
+            None => edits.push(FieldEdit::Unset {
+                key: "description".to_owned(),
+            }),
+        }
+    }
+    if let Some(skills) = skills {
+        if skills.is_empty() {
+            edits.push(FieldEdit::Unset {
+                key: "skills".to_owned(),
+            });
+        } else {
+            edits.push(FieldEdit::Set {
+                key: "skills".to_owned(),
+                value: YamlValue::Sequence(
+                    skills
+                        .iter()
+                        .map(|id| YamlValue::String(format_skill_link(id)))
+                        .collect(),
+                ),
+            });
+        }
+    }
+    let carrier = Carrier::scan(source)?;
+    let mut changes = if edits.is_empty() {
+        Vec::new()
+    } else {
+        frontmatter::patch_frontmatter(source, DocClass::Skill, &edits)?
+            .edits
+            .into_iter()
+            .map(|edit| (edit.origin, edit.bytes.0, edit.replacement))
+            .collect()
+    };
+    if let Some(instructions) = instructions {
+        let body = if instructions.ends_with('\n') {
+            instructions.to_owned()
+        } else {
+            format!("{instructions}\n")
+        };
+        changes.push((CarrierEditOrigin::Body, carrier.body, body));
+    }
+    Ok(patch::plan(source, carrier.body, changes)?)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditAbilityPlan {
+    kind: AbilityKind,
+    scope: AbilityScope,
+    base_revision: RevisionId,
+    resolved_skills: Option<Vec<AbilityIdentity>>,
+}
+
+pub(super) async fn edit(
+    call: &mut ToolCallContext<'_>,
+    args: EditArgs,
+) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    if call.auth.taint().is_tainted() {
-        return Err(DomainError::CrossSpaceTainted.into());
-    }
-    let authored =
-        args.description.is_some() || args.instructions.is_some() || args.attachments.is_some();
-    if let Some(token) = &args.version_token {
-        let _ = Version::decode(token)?;
-    }
-    if authored && args.version_token.is_none() {
+    let identity = parse_explicit_identity(call, &args.reference)
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    let has_content_edit = args.name.is_some()
+        || args.description.is_some()
+        || args.instructions.is_some()
+        || args.skills.is_some();
+    if !has_content_edit && args.muted.is_none() {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
-    if let Some(description) = &args.description {
-        if description.trim().is_empty() {
-            return Err(invalid(ValidationReason::InvalidQuery));
-        }
-        unicode::validate_content(description)?;
-    }
-    if let Some(instructions) = &args.instructions {
-        unicode::validate_content(instructions)?;
-    }
-    if let Some(attachments) = &args.attachments {
-        for attachment in attachments {
-            if let Some(label) = &attachment.label {
-                unicode::validate_content(label)?;
-            }
-        }
-    }
-    load_episode(call, args.session.as_ref()).await?;
-    let (plan, plan_replayed): (EditPlan, bool) = {
-        let mut invoked_fresh = false;
-        let plan = call
-            .journal("edit-ability-plan", || async {
-                invoked_fresh = true;
-                edit_plan(call, &args).await
-            })
-            .await?;
-        (plan, !invoked_fresh)
-    };
-    let mut reference = plan.original.clone();
-    let mut steps = Vec::new();
-    let mut authored_changed = false;
-    let mut carrier_edited = false;
-    let mut carrier_moved = false;
-    let mut published = false;
-    let mut promotion = None;
-    let mut resolved_slug: Option<String> = None;
-    let mut phase = if authored { "authored" } else { "home" };
-    let package_result: Result<(), PortError> = async {
-        if !authored && !plan.promote {
-            return Ok(());
-        }
-        let mut trashed_replay = false;
-        let journaled_outcome = if plan_replayed {
-            call.lookup_journal_with_key::<PackageReplayOutcome>(
-                "edit-ability-package-outcome",
-                &call.request_key,
-                call.request_hash,
-            )
-            .await?
-        } else {
-            None
-        };
-        if let Some(done) = &journaled_outcome {
-            // Package publication already committed before a prior failure;
-            // mark `published` before any follow-up read so a transient failure
-            // in `original_package` still escalates to `CommitEffect::Unknown`.
-            authored_changed = done.authored_changed;
-            published = authored_changed || plan.promote;
-        }
-        let (orig_slug, orig_attached_skills, files, already_published) =
-            match original_package(call, &plan, plan_replayed).await {
-                Ok(original) => {
-                    if let Some(done) = journaled_outcome {
-                        (
-                            original.name,
-                            original.attached_skills,
-                            Vec::new(),
-                            Some(done),
-                        )
-                    } else {
-                        let files = auxiliary_files(call, &plan, &original).await?;
-                        (original.name, original.attached_skills, files, None)
-                    }
-                }
-                Err(PortError::Domain(DomainError::ResourceNotFound)) if plan_replayed => {
-                    let scope = call.space(plan.scope.clone())?;
-                    require_skill_write(scope.auth(), &plan.scope.space_id)?;
-                    let live = call
-                        .registry
-                        .engine
-                        .get_note_metadata(
-                            scope.clone(),
-                            GetNote {
-                                note: plan.entrypoint.clone(),
-                                revision: None,
-                                causal: CausalBasis::Await(Default::default()),
-                            },
-                        )
-                        .await?;
-                    if live.metadata.lifecycle() != notarium_core::model::Lifecycle::Trashed {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    live.metadata.listing(scope.auth())?;
-                    let slug = original_slug(call, &plan, plan_replayed).await?;
-                    trashed_replay = true;
-                    (
-                        slug,
-                        plan.initial_attached_skills.clone(),
-                        Vec::new(),
-                        journaled_outcome,
-                    )
-                }
-                Err(error) => return Err(error),
-            };
-        resolved_slug = Some(orig_slug.clone());
-        if let Some(done) = already_published {
-            authored_changed = done.authored_changed;
-            reference.revision = done.revision;
-            published = authored_changed || plan.promote;
-            if plan.promote {
-                phase = "home";
-            }
-        } else {
-            let attachments = args
-                .attachments
-                .as_deref()
-                .zip(plan.requested_skills.as_deref())
-                .map(|(inputs, skills)| format_attachments(inputs, skills))
-                .transpose()?;
-            let skills = plan
-                .requested_skills
-                .clone()
-                .unwrap_or(orig_attached_skills.clone());
-            if skills.iter().any(|skill| skill.id == plan.original.id) {
+    let validated_name = match args.name.as_deref() {
+        Some(raw) => {
+            let name = validate_authored_name(raw)?;
+            if is_reserved_ability_name(&name) {
                 return Err(invalid(ValidationReason::DuplicateKey));
             }
-            let mut note_revision = plan.previous_note.clone();
-            let pending_patch = if authored {
-                let scope = call.space(plan.scope.clone())?;
-                let snapshot = call
-                    .registry
-                    .engine
-                    .get_note(
-                        scope.clone(),
-                        read_note_request(plan.entrypoint.clone(), Some(note_revision.clone())),
-                    )
-                    .await?;
-                let source = if trashed_replay {
-                    snapshot.document.explicit_read(scope.auth())?
-                } else {
-                    if plan.promote {
-                        // Verify source carrier writability (including folder write-locks)
-                        // before promote creates a Space-root `.abilities` folder.
-                        snapshot
-                            .document
-                            .metadata()
-                            .authorize_current_write(scope.auth())?;
-                    }
-                    ClassEgressFence::mcp_note(&snapshot.document, scope.auth())?
-                };
-                let patch =
-                    authored_patch(source, &args, plan.kind.into(), attachments.as_deref())?;
-                authored_changed = !patch.edits.is_empty() || skills != orig_attached_skills;
-                (!patch.edits.is_empty()).then_some(patch)
-            } else {
-                None
-            };
-            if plan.promote {
-                phase = "home";
-                if !authored && !trashed_replay {
-                    let scope = call.space(plan.scope.clone())?;
-                    let live = call
-                        .registry
-                        .engine
-                        .get_note_metadata(
-                            scope.clone(),
-                            GetNote {
-                                note: plan.entrypoint.clone(),
-                                revision: None,
-                                causal: CausalBasis::Await(Default::default()),
-                            },
-                        )
-                        .await?;
-                    live.metadata.authorize_current_write(scope.auth())?;
-                }
-                let settled = call
-                    .registry
-                    .engine
-                    .move_note_to(
-                        writer(call, &plan.scope).await?,
-                        Mutation {
-                            identity: call.command_identity(&plan.scope, "move-ability-carrier", 0),
-                            preconditions: Preconditions {
-                                revision: Some(note_revision.clone()),
-                                ..Default::default()
-                            },
-                            input: notarium_core::ports::MoveNoteTo {
-                                note: plan.entrypoint.clone(),
-                                destination: notarium_core::ports::NoteDestination::EnsureSuffix {
-                                    base: None,
-                                    suffix: ".abilities".to_owned(),
-                                },
-                                slug: orig_slug,
-                            },
-                        },
-                    )
-                    .await?;
-                note_revision = settled.value.revision;
-                carrier_moved = true;
-            }
-            if let Some(patch) = pending_patch {
-                phase = "authored";
-                let edited = call
-                    .registry
-                    .engine
-                    .edit_note(
-                        writer(call, &plan.scope).await?,
-                        Mutation {
-                            identity: call.command_identity(&plan.scope, "edit-ability-carrier", 0),
-                            preconditions: Preconditions {
-                                revision: Some(note_revision),
-                                ..Default::default()
-                            },
-                            input: EditNote {
-                                note: plan.entrypoint.clone(),
-                                plan: patch,
-                            },
-                        },
-                    )
-                    .await?;
-                note_revision = edited.value.revision;
-                carrier_edited = true;
-                if plan.promote {
-                    phase = "home";
-                }
-            }
-            if authored_changed || plan.promote {
-                if trashed_replay && plan.has_auxiliary_files {
-                    return Err(super::super::note_tools::post_commit_error(
-                        "notarium.mcp.edit-ability.v1",
-                        DomainError::ResourceNotFound.into(),
-                    ));
-                }
-                let package = call
-                    .registry
-                    .engine
-                    .publish_ability_package(
-                        writer(call, &plan.scope).await?,
-                        Mutation {
-                            identity: call.command_identity(
-                                &plan.scope,
-                                "republish-ability-package",
-                                0,
-                            ),
-                            preconditions: Preconditions::default(),
-                            input: PublishAbilityPackage {
-                                ability: plan.original.id.clone(),
-                                kind: plan.kind.into(),
-                                entrypoint: plan.entrypoint.clone(),
-                                files,
-                                attached_skills: skills,
-                                expected_package_revision: Some(plan.original.revision.clone()),
-                                expected_entrypoint_revision: Some(note_revision),
-                                requires_explicit_binding: false,
-                            },
-                        },
-                    )
-                    .await?;
-                reference.revision = package.value.revision.clone();
-                published = true;
-                let _ = call
-                    .record_journal_with_key(
-                        "edit-ability-package-outcome",
-                        &call.request_key,
-                        call.request_hash,
-                        &PackageReplayOutcome {
-                            revision: package.value.revision,
-                            authored_changed,
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        post_commit_ability_error("notarium.mcp.edit-ability.v1", error)
-                    })?;
-            }
+            Some(name)
         }
-        if plan.promote {
-            let destination = AbilityRef {
-                placement: AbilityPlacement::OwnedSpace(plan.scope.space_id.clone()),
-                ..reference.clone()
-            };
-            let result = call
+        None => None,
+    };
+    let validated_desc = match args.description.as_ref() {
+        Some(Some(raw)) => Some(validate_description(Some(raw.as_str()))?),
+        Some(None) => Some(None),
+        None => None,
+    };
+    let validated_inst = match args.instructions.as_deref() {
+        Some(raw) => Some(validate_instructions(raw)?),
+        None => None,
+    };
+
+    let existing_plan = if has_content_edit {
+        call.lookup_journal::<EditAbilityPlan>("edit-ability-plan")
+            .await?
+    } else {
+        None
+    };
+
+    let (kind, scope, mut version_token, mut final_name, mut final_description, mut final_skills) =
+        if let Some(saved) = &existing_plan {
+            (
+                saved.kind,
+                saved.scope.clone(),
+                saved.base_revision.clone(),
+                String::new(),
+                None,
+                Vec::new(),
+            )
+        } else {
+            let summary = call
                 .registry
-                .control
-                .set_ability_trail(
-                    call.account(),
-                    AccountMutation {
-                        identity: call.account_identity(
-                            plan.account_revision,
-                            "adopt-promoted-ability",
-                            0,
-                        ),
-                        input: AbilityTrailMutation::AdoptPromotion(AdoptAbilityPromotion {
-                            source: plan.original.clone(),
-                            destination: destination.clone(),
-                        }),
+                .catalog
+                .ability_summary(call.account(), identity.clone())
+                .await?;
+            let skills = summary
+                .skill_links
+                .iter()
+                .map(super::format_skill_link_json)
+                .collect();
+            (
+                summary.kind,
+                summary.reference.scope,
+                summary.reference.revision,
+                summary.name,
+                summary.description,
+                skills,
+            )
+        };
+
+    if has_content_edit {
+        let AbilityIdentity::Note { note } = &identity else {
+            return Err(DomainError::AbilityWriteForbidden.into());
+        };
+        require_skill_write(&call.auth, &note.space_id)?;
+        let space_ctx = session::space(call, &note.space_id).await?;
+
+        let (base_rev, source, new_name, new_description, new_skills) = if let Some(saved) =
+            existing_plan
+        {
+            let snapshot = call
+                .registry
+                .engine
+                .get_note(
+                    space_ctx.clone(),
+                    GetNote {
+                        note: note.note_id.clone(),
+                        revision: Some(saved.base_revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
                     },
                 )
                 .await?;
-            let AbilityTrailResult::Promoted(promoted) = result.value else {
-                return Err(invalid(ValidationReason::InvalidState));
+            if snapshot.document.class() != DocClass::Skill {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let source = snapshot
+                .document
+                .explicit_read(space_ctx.auth())?
+                .to_owned();
+            let header = frontmatter::analyze(&source, DocClass::Skill)?;
+            let parsed = parse_ability_frontmatter(header.fields.as_ref(), note.note_id.as_str())?;
+            final_name = validated_name.clone().unwrap_or(parsed.name);
+            final_description = match &validated_desc {
+                Some(val) => val.clone(),
+                None => parsed.description,
             };
-            reference = destination;
-            promotion = Some(promoted);
-        }
-        Ok(())
-    }
-    .await;
-    const EDIT_LABEL: &str = "notarium.mcp.edit-ability.v1";
-    if let Err(error) = package_result {
-        let partial_package = carrier_edited || carrier_moved || published;
-        if !partial_package || !is_partial_step_error(&error) {
-            return Err(post_commit_step_error(
-                EDIT_LABEL,
-                error,
-                partial_package || plan_replayed,
-            ));
-        }
-        let uncommitted_promotion = plan.promote && promotion.is_none();
-        let report_ref = if uncommitted_promotion {
-            &plan.original
+            final_skills = match &saved.resolved_skills {
+                Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
+                None => parsed
+                    .skills
+                    .iter()
+                    .map(super::format_skill_link_json)
+                    .collect(),
+            };
+            (
+                saved.base_revision,
+                source,
+                validated_name,
+                validated_desc,
+                saved.resolved_skills,
+            )
         } else {
-            &reference
+            let snapshot = call
+                .registry
+                .engine
+                .get_note(
+                    space_ctx.clone(),
+                    GetNote {
+                        note: note.note_id.clone(),
+                        revision: None,
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await?;
+            if snapshot.document.class() != DocClass::Skill
+                || snapshot.document.lifecycle() != Lifecycle::Active
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let current_rev = snapshot.document.revision().clone();
+            if let Some(expected) = &args.version_token
+                && expected != &current_rev
+            {
+                return Err(DomainError::RevisionConflict {
+                    current: current_rev,
+                    lineage: None,
+                }
+                .into());
+            }
+            let source = snapshot
+                .document
+                .explicit_read(space_ctx.auth())?
+                .to_owned();
+            let header = frontmatter::analyze(&source, DocClass::Skill)?;
+            let parsed = parse_ability_frontmatter(header.fields.as_ref(), &final_name)?;
+
+            let new_name = match validated_name {
+                Some(normalized) => {
+                    if normalized != final_name {
+                        let project_folder = match &scope {
+                            AbilityScope::Project(p) => Some(p.folder_id.clone()),
+                            _ => None,
+                        };
+                        let existing = call
+                            .registry
+                            .catalog
+                            .list_space_abilities(space_ctx.clone(), project_folder)
+                            .await?;
+                        if existing.iter().any(|item| {
+                            item.reference.scope == scope
+                                && item.name == normalized
+                                && item.reference.identity != identity
+                        }) {
+                            return Err(invalid(ValidationReason::DuplicateKey));
+                        }
+                    }
+                    final_name = normalized.clone();
+                    Some(normalized)
+                }
+                None => None,
+            };
+
+            let new_description = match validated_desc {
+                Some(validated) => {
+                    final_description = validated.clone();
+                    Some(validated)
+                }
+                None => None,
+            };
+
+            let new_skills = match &args.skills {
+                Some(raw_skills) => {
+                    if parsed.kind == AbilityKind::Skill && !raw_skills.is_empty() {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    let resolved =
+                        resolve_role_skill_refs(call, &scope, raw_skills, Some(&identity)).await?;
+                    final_skills = resolved.iter().map(AbilityIdentity::mute_key).collect();
+                    Some(resolved)
+                }
+                None => None,
+            };
+
+            let _ = build_edit_plan(
+                &source,
+                new_name.as_deref(),
+                new_description.as_ref().map(|inner| inner.as_deref()),
+                new_skills.as_deref(),
+                validated_inst,
+            )?;
+            let prepared = EditAbilityPlan {
+                kind,
+                scope: scope.clone(),
+                base_revision: current_rev.clone(),
+                resolved_skills: new_skills.clone(),
+            };
+            let saved = call
+                .journal("edit-ability-plan", || async move { Ok(prepared) })
+                .await?;
+            (
+                saved.base_revision,
+                source,
+                new_name,
+                new_description,
+                saved.resolved_skills,
+            )
         };
-        for step in ["authored", "home", "availability", "enabled"] {
-            steps.push(
-                if step == "authored" && authored_changed && published && !uncommitted_promotion {
-                    change_step(step, "applied", None)
-                } else if step == phase
-                    || (step == "authored"
-                        && (carrier_edited || (authored_changed && uncommitted_promotion)))
-                {
-                    change_step(step, "failed", Some(&error))
-                } else {
-                    change_step(step, "skipped", None)
+
+        let plan = build_edit_plan(
+            &source,
+            new_name.as_deref(),
+            new_description.as_ref().map(|inner| inner.as_deref()),
+            new_skills.as_deref(),
+            validated_inst,
+        )?;
+        let write_ctx = writer(call, space_ctx.scope()).await?;
+        let committed = call
+            .registry
+            .engine
+            .edit_note(
+                write_ctx,
+                Mutation {
+                    identity: call.command_identity(space_ctx.scope(), "edit-ability-note", 0),
+                    preconditions: Preconditions {
+                        revision: Some(base_rev),
+                        ..Preconditions::default()
+                    },
+                    input: EditNote {
+                        note: note.note_id.clone(),
+                        plan,
+                    },
                 },
-            );
-        }
-        let partial_overlays = promotion
-            .as_ref()
-            .map_or(&plan.overlays, |settled| &settled.destination);
-        let partial_binding_rev = partial_overlays
-            .binding_revision
-            .unwrap_or(ControlRevision::ZERO);
-        return edit_result(
-            report_ref,
-            partial_binding_rev,
-            partial_overlays.preference_revision,
-            steps,
-            Some(&error),
-        );
-    }
-    let mut applied_any = authored_changed || promotion.is_some();
-    steps.push(change_step(
-        "authored",
-        if authored_changed {
-            "applied"
-        } else {
-            "skipped"
-        },
-        None,
-    ));
-    steps.push(change_step(
-        "home",
-        if promotion.is_some() {
-            "applied"
-        } else {
-            "skipped"
-        },
-        None,
-    ));
-
-    let overlays = promotion
-        .as_ref()
-        .map_or(&plan.overlays, |settled| &settled.destination);
-    let mut committed_binding_rev = overlays.binding_revision.unwrap_or(ControlRevision::ZERO);
-    let mut committed_availability = promotion
-        .as_ref()
-        .and_then(|settled| settled.destination.availability.clone())
-        .unwrap_or_else(|| plan.initial_availability.clone());
-    if let Some(availability) = plan.requested_availability.clone() {
-        let result = if let Some(promotion) = &promotion
-            && promotion.source.binding_revision != plan.overlays.binding_revision
-        {
-            Err(DomainError::ControlRevisionConflict {
-                current: promotion
-                    .source
-                    .binding_revision
-                    .unwrap_or(ControlRevision::ZERO),
-            }
-            .into())
-        } else {
-            call.registry
-                .control
-                .update_ability_binding(
-                    call.account(),
-                    AccountMutation {
-                        identity: call.account_identity(
-                            plan.account_revision,
-                            "edit-ability-binding",
-                            0,
-                        ),
-                        input: AbilityBindingUpdate {
-                            ability: reference.clone(),
-                            enabled: overlays.binding_enabled,
-                            projects: availability.clone(),
-                            expected: AbilityOverlayGuard::Authored(overlays.binding_revision),
-                        },
-                    },
-                )
-                .await
-        };
-        match result {
-            Ok(_) => {
-                applied_any = true;
-                let next_rev = overlays
-                    .binding_revision
-                    .map_or(0, ControlRevision::get)
-                    .checked_add(1)
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                committed_binding_rev = ControlRevision::new(next_rev)?;
-                committed_availability = availability;
-                steps.push(change_step("availability", "applied", None));
-            }
-            Err(error) => {
-                if !applied_any || !is_partial_step_error(&error) {
-                    return Err(post_commit_step_error(
-                        EDIT_LABEL,
-                        error,
-                        applied_any || plan_replayed,
-                    ));
-                }
-                steps.push(change_step("availability", "failed", Some(&error)));
-                steps.push(change_step("enabled", "skipped", None));
-                return edit_result(
-                    &reference,
-                    committed_binding_rev,
-                    overlays.preference_revision,
-                    steps,
-                    Some(&error),
-                );
-            }
-        }
-    } else {
-        steps.push(change_step("availability", "skipped", None));
+            )
+            .await?;
+        version_token = committed.value.revision;
     }
 
-    let mut committed_preference_enabled = overlays.preference_enabled;
-    let mut committed_preference_rev = overlays.preference_revision;
-    let promotion_preference_conflict = promotion
-        .as_ref()
-        .filter(|settled| settled.source.preference_revision != plan.overlays.preference_revision)
-        .map(|settled| {
-            settled
-                .source
-                .preference_revision
-                .unwrap_or(ControlRevision::ZERO)
-        });
-    if let Some(enabled) = args.enabled.filter(|enabled| {
-        promotion_preference_conflict.is_some() || *enabled != overlays.preference_enabled
-    }) {
-        let result = async {
-            if let Some(current) = promotion_preference_conflict {
-                return Err(DomainError::ControlRevisionConflict { current }.into());
-            }
-            call.registry
-                .control
-                .set_ability_preference(
-                    call.account(),
-                    AccountMutation {
-                        identity: call.account_identity(
-                            plan.account_revision,
-                            "edit-ability-preference",
-                            0,
-                        ),
-                        input: AbilityPreferenceChange {
-                            preference: AbilityPreferenceUpdate {
-                                ability: reference.clone(),
-                                enabled,
-                            },
-                            expected: AbilityPreferenceGuard::Authored(
-                                overlays.preference_revision,
-                            ),
-                        },
+    let muted = if let Some(muted_flag) = args.muted {
+        let res = call
+            .registry
+            .control
+            .set_ability_mute(
+                call.account(),
+                AccountMutation {
+                    identity: call.account_identity(ControlRevision::ZERO, "set-ability-mute", 0),
+                    input: SetAbilityMute {
+                        ability: identity.clone(),
+                        muted: muted_flag,
                     },
-                )
-                .await
-        }
-        .await;
-        match result {
-            Ok(commit) => {
-                applied_any = true;
-                committed_preference_enabled = enabled;
-                committed_preference_rev = Some(commit.revision);
-                steps.push(change_step("enabled", "applied", None));
-            }
-            Err(error) => {
-                if !applied_any || !is_partial_step_error(&error) {
-                    return Err(post_commit_step_error(
-                        EDIT_LABEL,
-                        error,
-                        applied_any || plan_replayed,
-                    ));
-                }
-                steps.push(change_step("enabled", "failed", Some(&error)));
-                return edit_result(
-                    &reference,
-                    committed_binding_rev,
-                    committed_preference_rev,
-                    steps,
-                    Some(&error),
-                );
-            }
-        }
+                },
+            )
+            .await?;
+        res.value.muted
     } else {
-        steps.push(change_step("enabled", "skipped", None));
+        call.registry
+            .control
+            .list_ability_mutes(call.account())
+            .await?
+            .contains(&identity)
+    };
+
+    let mut payload = json!({
+        "outcome": "updated",
+        "ref": identity.mute_key(),
+        "versionToken": version_token,
+        "kind": super::kind_name(kind),
+        "name": final_name,
+        "description": final_description,
+        "scope": scope_json(&scope),
+        "muted": muted,
+        "skills": final_skills,
+    });
+    if let AbilityIdentity::Note { note } = &identity {
+        payload["noteId"] = json!(note.note_id);
+        payload["spaceId"] = json!(note.space_id);
     }
-    let committed_healthy = if authored_changed || promotion.is_some() {
-        true
-    } else {
-        plan.initial_healthy
-    };
-    let committed_enabled = overlays.binding_enabled && committed_preference_enabled;
-    let slug = match resolved_slug {
-        Some(slug) => slug,
-        None => original_slug(call, &plan, plan_replayed)
-            .await
-            .map_err(|error| {
-                if applied_any {
-                    post_commit_ability_error(EDIT_LABEL, error)
-                } else {
-                    post_commit_step_error(EDIT_LABEL, error, false)
-                }
-            })?,
-    };
-    let mut result = committed_response(
-        &reference,
-        committed_binding_rev,
-        committed_preference_rev,
-        &slug,
-        AbilityKind::from(plan.kind),
-        &committed_availability,
-        committed_enabled,
-        committed_healthy,
-        "updated",
-    )?;
-    result["steps"] = json!(steps);
-    Ok(result)
+    Ok(payload)
 }
 
-#[derive(Serialize, Deserialize)]
-struct TrashPlan {
-    scope: HistoryScope,
-    reference: AbilityRef,
-    entrypoint: NoteRef,
-    note_revision: RevisionId,
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeleteAbilityPlan {
+    space_id: SpaceId,
+    note_id: NoteId,
+    revision: RevisionId,
 }
 
-pub(super) async fn trash(
-    call: &ToolCallContext<'_>,
+pub(super) async fn delete(
+    call: &mut ToolCallContext<'_>,
     args: DeleteArgs,
 ) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    if call.auth.taint().is_tainted() {
-        return Err(DomainError::CrossSpaceTainted.into());
-    }
-    load_episode(call, args.session.as_ref()).await?;
-    let plan: TrashPlan = call
-        .journal("trash-ability-plan", || async {
-            let inspected = inspect(call, &args.reference).await?;
-            let descriptor = inspected.descriptor;
-            let entrypoint = descriptor
-                .entrypoint
-                .ok_or(DomainError::AbilityWriteForbidden)?;
-            if !descriptor.auxiliary_files.is_empty() {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            let scope = session::space(call, &entrypoint.space_id).await?;
-            require_skill_write(scope.auth(), &entrypoint.space_id)?;
-            let note = call
+    let identity = parse_explicit_identity(call, &args.reference)
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    let AbilityIdentity::Note { note } = &identity else {
+        return Err(DomainError::AbilityWriteForbidden.into());
+    };
+    require_skill_write(&call.auth, &note.space_id)?;
+    let plan = match call
+        .lookup_journal::<DeleteAbilityPlan>("delete-ability-plan")
+        .await?
+    {
+        Some(saved) => saved,
+        None => {
+            let summary = call
                 .registry
-                .engine
-                .get_note_metadata(
-                    scope.clone(),
-                    read_note_request(entrypoint.note_id.clone(), None),
-                )
+                .catalog
+                .ability_summary(call.account(), identity.clone())
                 .await?;
-            ClassEgressFence::mcp_note_metadata(&note.metadata, scope.auth())?;
-            Ok(TrashPlan {
-                scope: scope.scope().clone(),
-                reference: descriptor.reference,
-                entrypoint,
-                note_revision: note.metadata.revision().clone(),
-            })
-        })
-        .await?;
-    let result = call
+            let prepared = DeleteAbilityPlan {
+                space_id: note.space_id.clone(),
+                note_id: note.note_id.clone(),
+                revision: summary.reference.revision,
+            };
+            call.journal("delete-ability-plan", || async move { Ok(prepared) })
+                .await?
+        }
+    };
+    let space_ctx = session::space(call, &plan.space_id).await?;
+    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let committed = call
         .registry
         .engine
-        .trash_ability_package(
-            writer(call, &plan.scope).await?,
+        .delete_note(
+            write_ctx,
             Mutation {
-                identity: call.command_identity(&plan.scope, "trash-ability-package", 0),
+                identity: call.command_identity(space_ctx.scope(), "delete-ability-note", 0),
                 preconditions: Preconditions {
-                    revision: Some(plan.note_revision),
-                    ..Default::default()
+                    revision: Some(plan.revision),
+                    ..Preconditions::default()
                 },
-                input: TrashAbilityPackage {
-                    ability: plan.reference.id.clone(),
-                    entrypoint: plan.entrypoint.note_id.clone(),
-                    package_revision: plan.reference.revision.clone(),
+                input: DeleteNote {
+                    note: plan.note_id.clone(),
+                    disposition: DeleteDisposition::Trash,
                 },
             },
         )
         .await?;
-    const TRASH_LABEL: &str = "notarium.mcp.trash-ability-receipt.v1";
-    plan.scope
-        .check(result.receipt.scope())
-        .map_err(|error| super::super::note_tools::post_commit_error(TRASH_LABEL, error.into()))?;
-    if result.value.note != plan.entrypoint.note_id {
-        return Err(super::super::note_tools::post_commit_error(
-            TRASH_LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
-    Ok(
-        json!({"ref":reference_token(&plan.reference)?,"noteId":plan.entrypoint.note_id,"versionToken":result.value.revision,"outcome":"trashed"}),
-    )
+
+    Ok(json!({
+        "ref": identity.mute_key(),
+        "noteId": plan.note_id,
+        "spaceId": plan.space_id,
+        "versionToken": committed.value.revision,
+        "deleted": true,
+    }))
 }

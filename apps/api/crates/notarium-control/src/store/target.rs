@@ -95,7 +95,6 @@ impl_parse_brand!(
     ModelProfileId,
     FolderId,
     AgentRunId,
-    AbilityId,
     NoteId,
     ChatThreadId,
     ScheduleId,
@@ -146,14 +145,6 @@ macro_rules! check_col {
             Ok(0)
         }
     }};
-}
-
-/// The typed payload of `AbilityPlacementTrailRow::manifest_ref`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AbilityTrailPayload {
-    pub(crate) source: notarium_core::ports::control::AbilityRef,
-    pub(crate) destination: notarium_core::ports::control::AbilityRef,
 }
 
 pub struct TargetPage {
@@ -520,6 +511,19 @@ target_tables! {
             space_id: String,
         ]
         indexes(|r| { validate_index(r.space_id.len())?; })
+    },
+    InstanceSpace (InstanceSpaceRow, "instance_space") {
+        cols("singleton,space_id", "$1,$2"): [
+            singleton: i64 => num,
+            space_id: String => id(SpaceId),
+        ]
+        pk(sqlite_order: "singleton", pg_order: "singleton", sqlite_gt: "singleton > $1", pg_gt: "singleton > $1", limit_param: "$2"): [
+            singleton: i64,
+        ]
+        indexes(|r| {
+            validate_index(8)?;
+            validate_index(r.space_id.len())?;
+        })
     },
     SpaceMembers (SpaceMembersRow, "space_members") {
         cols("space_id,user_id,role,admission,revision,created_at", "$1,$2,$3,$4,$5,$6"): [
@@ -959,76 +963,17 @@ target_tables! {
             }
         })
     },
-    AbilityAvailability (AbilityAvailabilityRow, "ability_availability") {
-        cols("placement,ability_id,mode,enabled,revision", "$1,$2,$3,$4,$5"): [
-            placement: String => text,
-            ability_id: String => id(AbilityId),
-            mode: String => text,
-            enabled: i64 => num,
-            revision: i64 => num,
-        ]
-        pk(sqlite_order: "placement,ability_id", pg_order: "placement COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(placement,ability_id) > ($1,$2)", pg_gt: "(placement COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            placement: String,
-            ability_id: String,
-        ]
-        indexes(|r| { validate_index(r.placement.len() + r.ability_id.len())?; })
-    },
-    AbilityProjectBindings (AbilityProjectBindingsRow, "ability_project_bindings") {
-        cols("placement,ability_id,target_space,project_id", "$1,$2,$3,$4"): [
-            placement: String => text,
-            ability_id: String => id(AbilityId),
-            target_space: String => id(SpaceId),
-            project_id: String => id(FolderId),
-        ]
-        pk(
-            sqlite_order: "placement,ability_id,target_space,project_id",
-            pg_order: "placement COLLATE \"C\",ability_id COLLATE \"C\",target_space COLLATE \"C\",project_id COLLATE \"C\"",
-            sqlite_gt: "(placement,ability_id,target_space,project_id) > ($1,$2,$3,$4)",
-            pg_gt: "(placement COLLATE \"C\",ability_id COLLATE \"C\",target_space COLLATE \"C\",project_id COLLATE \"C\") > ($1,$2,$3,$4)",
-            limit_param: "$5"
-        ): [
-            placement: String,
-            ability_id: String,
-            target_space: String,
-            project_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.placement.len() + r.ability_id.len() + r.target_space.len() + r.project_id.len())?;
-            validate_index(r.target_space.len() + r.project_id.len())?;
-        })
-    },
-    AbilityPreferences (AbilityPreferencesRow, "ability_preferences") {
-        cols("owner_id,ability_id,placement,enabled,revision", "$1,$2,$3,$4,$5"): [
+    AbilityMutes (AbilityMutesRow, "ability_mutes") {
+        cols("owner_id,ability_id,muted_at", "$1,$2,$3"): [
             owner_id: String => id(PrincipalId),
-            ability_id: String => id(AbilityId),
-            placement: String => text,
-            enabled: i64 => num,
-            revision: i64 => num,
+            ability_id: String => text,
+            muted_at: i64 => num,
         ]
-        pk(sqlite_order: "owner_id,ability_id,placement", pg_order: "owner_id COLLATE \"C\",ability_id COLLATE \"C\",placement COLLATE \"C\"", sqlite_gt: "(owner_id,ability_id,placement) > ($1,$2,$3)", pg_gt: "(owner_id COLLATE \"C\",ability_id COLLATE \"C\",placement COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
+        pk(sqlite_order: "owner_id,ability_id", pg_order: "owner_id COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(owner_id,ability_id) > ($1,$2)", pg_gt: "(owner_id COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
             owner_id: String,
             ability_id: String,
-            placement: String,
         ]
-        indexes(|r| { validate_index(r.owner_id.len() + r.ability_id.len() + r.placement.len())?; })
-    },
-    AbilityPlacementTrail (AbilityPlacementTrailRow, "ability_placement_trail") {
-        cols("source_placement,ability_id,destination_placement,destination_id,manifest_ref,created_at", "$1,$2,$3,$4,$5,$6"): [
-            source_placement: String => text,
-            ability_id: String => id(AbilityId),
-            destination_placement: String => text,
-            destination_id: String => text,
-            manifest_ref: String => text,
-            created_at: i64 => num,
-        ]
-        pk(sqlite_order: "source_placement,ability_id", pg_order: "source_placement COLLATE \"C\",ability_id COLLATE \"C\"", sqlite_gt: "(source_placement,ability_id) > ($1,$2)", pg_gt: "(source_placement COLLATE \"C\",ability_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            source_placement: String,
-            ability_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.source_placement.len() + r.ability_id.len())?;
-            validate_index(r.destination_placement.len() + r.destination_id.len())?;
-        })
+        indexes(|r| { validate_index(r.owner_id.len() + r.ability_id.len())?; })
     },
     Favorites (FavoritesRow, "favorites") {
         cols("owner_id,space_id,entity_kind,entity_id,rank,created_at", "$1,$2,$3,$4,$5,$6"): [

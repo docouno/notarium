@@ -1,5 +1,5 @@
 //! Typed account-state payloads have the same import and service invariants.
-use super::target::{AbilityTrailPayload, TargetRecord};
+use super::target::TargetRecord;
 use super::values::{closed_json as parse, schedule_timestamp};
 use crate::{error::invalid, service::validate_stored_calendar};
 use notarium_core::{
@@ -22,6 +22,29 @@ fn canonical<T: DeserializeOwned + Serialize>(s: &str) -> Result<T, PortError> {
     Ok(value)
 }
 
+fn validate_ability_ref(reference: &AbilityRef) -> Result<(), PortError> {
+    match (&reference.identity, &reference.scope) {
+        (AbilityIdentity::System { name }, AbilityScope::System) => {
+            if !AbilityIdentity::validate_system_name(name) {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
+            if &note.space_id != space {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+        }
+        (AbilityIdentity::Note { note }, AbilityScope::Project(project)) => {
+            if note.space_id != project.space_id {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+        }
+        (AbilityIdentity::Note { .. }, AbilityScope::Instance) => {}
+        _ => return Err(invalid(ValidationReason::ScopeMismatch)),
+    }
+    Ok(())
+}
+
 fn skill_pins(value: &str) -> Result<(), PortError> {
     if value.len() > 65_536 {
         return Err(invalid(ValidationReason::InvalidState));
@@ -35,6 +58,9 @@ fn skill_pins(value: &str) -> Result<(), PortError> {
         })
     {
         return Err(invalid(ValidationReason::InvalidState));
+    }
+    for reference in &refs {
+        validate_ability_ref(reference)?;
     }
     Ok(())
 }
@@ -94,7 +120,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 EpisodeId::parse(parent)?;
             }
             if let Some(role) = active_role {
-                parse::<AbilityRef>(role)?;
+                let reference: AbilityRef = parse(role)?;
+                validate_ability_ref(&reference)?;
             }
             if name
                 .as_ref()
@@ -103,34 +130,17 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
         }
-        TargetRecord::AbilityAvailability { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityProjectBindings { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityPreferences { placement, .. } => {
-            canonical::<AbilityPlacement>(placement)?;
-        }
-        TargetRecord::AbilityPlacementTrail {
-            source_placement,
-            ability_id,
-            destination_placement,
-            destination_id,
-            manifest_ref,
-            ..
+        TargetRecord::InstanceSpace {
+            singleton,
+            space_id,
         } => {
-            let source: AbilityPlacement = canonical(source_placement)?;
-            let destination: AbilityPlacement = canonical(destination_placement)?;
-            let trail: AbilityTrailPayload = parse(manifest_ref)?;
-            if trail.source.placement != source
-                || trail.source.id.as_str() != ability_id
-                || trail.destination.placement != destination
-                || trail.destination.id.as_str() != destination_id
-                || trail.source.identity() == trail.destination.identity()
-            {
-                return Err(invalid(ValidationReason::ScopeMismatch));
+            if *singleton != 1 {
+                return Err(invalid(ValidationReason::InvalidState));
             }
+            SpaceId::parse(space_id)?;
+        }
+        TargetRecord::AbilityMutes { ability_id, .. } => {
+            AbilityIdentity::parse_mute_key(ability_id)?;
         }
         TargetRecord::AgentTelemetryConfig {
             compact_retention_days,
@@ -327,7 +337,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             revision,
             ..
         } => {
-            let _: AbilityRef = parse(approved_role)?;
+            let role: AbilityRef = parse(approved_role)?;
+            validate_ability_ref(&role)?;
             skill_pins(approved_skills)?;
             let limits: RunLimits = parse(budgets)?;
             let title_invalid = if deleted_at.is_some() {

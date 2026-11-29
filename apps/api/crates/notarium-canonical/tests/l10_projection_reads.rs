@@ -12,16 +12,15 @@ use notarium_canonical::{
 };
 use notarium_core::{
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
-    classes::{AbilityKind, DocClass},
+    classes::DocClass,
     error::ValidationReason,
     ids::{
-        AbilityId, AgentRunId, CommandKey, ContentDigest, GrantId, LeaseEpoch,
-        ProjectionGeneration, SpaceSeq,
+        AgentRunId, CommandKey, ContentDigest, GrantId, LeaseEpoch, ProjectionGeneration, SpaceSeq,
     },
-    model::{Lifecycle, SnapshotCut},
+    model::{Lifecycle, NoteRef, SnapshotCut},
     ports::{
         CreateNote, DeleteDisposition, DeleteNote, MoveFolder, MoveNote, Mutation, NoteWritePort,
-        PageLimit, Preconditions, PublishAbilityPackage, RenameNote, ServicePurpose, SpaceContext,
+        PageLimit, Preconditions, RenameNote, ServicePurpose, SpaceContext,
     },
     query::{FieldObservation, FieldSchema, FieldType, FieldValue, ScalarType},
     receipt::{CommandIdentity, MutationEffect, ReceiptSet},
@@ -285,42 +284,15 @@ async fn run_projection_reads(store: &CanonicalStore) {
         )
         .await
         .unwrap();
-    let ability = AbilityId::from_bytes([9; 16]);
-    let published = store
-        .publish_ability_package(
-            human.clone(),
-            Mutation {
-                identity: identity(3),
-                preconditions: Preconditions::default(),
-                input: PublishAbilityPackage {
-                    attached_skills: Vec::new(),
-                    expected_entrypoint_revision: Some(skill_create.value.revision.clone()),
-                    requires_explicit_binding: false,
-                    ability: ability.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: skill.clone(),
-                    files: vec![],
-                    expected_package_revision: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
+    let skill_ref = NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: skill.clone(),
+    };
     let old = store
         .read_projection_note(&projection, scope, skill_create.receipt.seq(), &skill)
         .await
         .unwrap()
         .unwrap();
-    let new = store
-        .read_projection_note(&projection, scope, published.receipt.seq(), &skill)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(old.metadata.ability_id.is_none());
-    assert_eq!(new.metadata.ability_id, Some(ability.clone()));
-    assert_eq!(old.revision_id, new.revision_id);
-    assert_ne!(old.rank_version, new.rank_version);
-
     let keeper = SpaceContext::new(
         human
             .auth()
@@ -328,19 +300,19 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 AgentRunId::from_bytes([4; 16]),
                 scope.space_id.clone(),
                 Some(keeper_project.clone()),
-                BTreeSet::from([ability]),
+                BTreeSet::from([skill_ref]),
             )
             .unwrap(),
         scope.clone(),
         projection.budget.clone(),
     )
     .unwrap();
-    for (receipt, visible) in [(&skill_create.receipt, false), (&published.receipt, true)] {
+    {
         let cut = SnapshotCut {
             scope: scope.clone(),
             generation: ProjectionGeneration::new(1).unwrap(),
-            projected_seq: receipt.seq(),
-            canonical_seq: receipt.seq(),
+            projected_seq: skill_create.receipt.seq(),
+            canonical_seq: skill_create.receipt.seq(),
         };
         let cards = store
             .hydrate_cards(keeper.clone(), cut, vec![skill.clone()])
@@ -352,23 +324,22 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 vec![notarium_canonical::changes::search::SearchDocumentTarget {
                     note_id: skill.clone(),
                     revision: old.revision_id.clone(),
-                    projected_at: Some(receipt.seq()),
+                    projected_at: Some(skill_create.receipt.seq()),
                 }],
             )
             .await
             .unwrap();
-        assert_eq!(carriers[0].is_some(), visible);
-        assert_eq!(
+        assert!(carriers[0].is_some());
+        assert!(
             cards[0].is_some(),
-            visible,
-            "historical cards must bind the ability visible at the command cut"
+            "historical cards must bind the skill note visible at the command cut"
         );
     }
 
     let effects = store
         .resolve_receipt_effects(
             scope,
-            &ReceiptSet::new([skill_create.receipt.clone(), published.receipt.clone()]).unwrap(),
+            &ReceiptSet::new([skill_create.receipt.clone()]).unwrap(),
         )
         .await
         .unwrap();
@@ -405,10 +376,6 @@ async fn run_projection_reads(store: &CanonicalStore) {
             .unwrap();
         assert_eq!(exact[0].note.rank_version, chosen.version.rank_version);
         assert_eq!(exact[0].receipt, chosen.receipt);
-        assert_eq!(
-            exact[0].note.metadata.ability_id.is_some(),
-            chosen.receipt == published.receipt
-        );
         assert!(exact[0].ranks.is_empty());
         let mut mismatch = chosen;
         mismatch.version.rank_version = ContentDigest::from_bytes([1; 32]);
@@ -421,8 +388,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
         );
     }
 
-    // A later receipt for another note must not pull the skill forward through
-    // the unrelated publication of its package at an intermediate command.
+    // A later receipt for another note must preserve each receipt's exact note version.
     let later = store
         .create_note(
             human.clone(),
@@ -463,7 +429,6 @@ async fn run_projection_reads(store: &CanonicalStore) {
         .unwrap()
         .unwrap();
     assert_eq!(exact[0].receipt, skill_create.receipt);
-    assert!(exact[0].note.metadata.ability_id.is_none());
     assert_eq!(exact[1].receipt, later.receipt);
 
     let fields = BTreeMap::from([(
@@ -685,13 +650,6 @@ async fn run_projection_reads(store: &CanonicalStore) {
             .rows
             .iter()
             .any(|row| matches!(row, ProjectionDelta::Purge(id) if *id == skill))
-    );
-    assert!(
-        !delta_across_purged_ability
-            .rows
-            .iter()
-            .any(|row| matches!(row, ProjectionDelta::Ability(ability) if ability.note.is_some())),
-        "purged ability delta must not surface a hydrated note snapshot"
     );
 
     // Search folder-placement & trashed-folder regressions:

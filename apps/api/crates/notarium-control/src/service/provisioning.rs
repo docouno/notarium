@@ -87,6 +87,16 @@ fn identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdentity {
         expected: ControlRevision::ZERO,
     }
 }
+fn instance_identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdentity {
+    let bytes = token::digest(format!("notarium:instance-space:v1:{user}:{space}").as_bytes());
+    AccountCommandIdentity {
+        owner: user.clone(),
+        actor: user.clone(),
+        key: CommandKey::from_bytes(bytes[..16].try_into().expect("digest prefix")),
+        hash: ContentDigest::from_bytes(bytes),
+        expected: ControlRevision::ZERO,
+    }
+}
 fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
     let bytes = token::digest(
         format!(
@@ -96,6 +106,58 @@ fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
         .as_bytes(),
     );
     RequestId::from_bytes(bytes[..16].try_into().expect("digest prefix"))
+}
+pub(super) async fn stage_instance(
+    tx: &mut Transaction,
+    current: &UsersRow,
+    space: SpaceId,
+    now: i64,
+) -> Result<RequestId, PortError> {
+    let owner = PrincipalId::parse(&current.user_id)?;
+    let identity = instance_identity(&owner, &space);
+    let id = operation_id(&identity);
+    let data = PendingSpace {
+        version: 1,
+        owner: identity.owner.clone(),
+        actor: identity.actor,
+        key: identity.key,
+        hash: identity.hash,
+        expected: identity.expected,
+        space: space.clone(),
+        kind: SpaceKind::Instance,
+        name: "Instance".into(),
+    };
+    let payload =
+        serde_json::to_string(&data).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let rows = [
+        TargetRecord::from(SpaceAdmissionRow {
+            space_id: space.to_string(),
+            state: "pending".into(),
+            admission_epoch: 0,
+            revision: 0,
+        }),
+        TargetRecord::from(InstanceSpaceRow {
+            singleton: 1,
+            space_id: space.to_string(),
+        }),
+        TargetRecord::from(ControlOperationsRow {
+            operation_id: id.to_string(),
+            command_key: id.to_string(),
+            kind: "create-space".into(),
+            target_space: space.to_string(),
+            state: "pending".into(),
+            payload_hash: blake3::hash(payload.as_bytes()).as_bytes().to_vec(),
+            payload,
+            canonical_receipt: None,
+            next_action: "ensure-space".into(),
+            updated_at: now,
+        }),
+    ];
+    for record in rows {
+        record.validate()?;
+        record.insert_or_conflict(tx).await?;
+    }
+    Ok(id)
 }
 pub(super) async fn stage_personal(
     tx: &mut Transaction,
@@ -258,7 +320,9 @@ impl ControlService {
                 if current.state=="committed" {return Ok(());}
                 let changed=execute!(tx.inner_mut(),"UPDATE space_admission SET state='active' WHERE space_id=$1 AND state='pending'","UPDATE v1_control.space_admission SET state='active' WHERE space_id=$1 AND state='pending'";pending.space.as_str())?;
                 if changed!=1 {return Err(invalid(ValidationReason::InvalidState));}
-                execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
+                if pending.kind!=SpaceKind::Instance {
+                    execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
+                }
                 execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,self.clock.now_ms()?,id.as_str())?;
                 Ok(())
             },CommitEffect::Unknown).await?;
@@ -315,7 +379,7 @@ impl ControlService {
             }
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let (account,operation,auth_version,original_hash)=budget.run(async {
+        let (account,operation,instance_operation,auth_version,original_hash)=budget.run(async {
             if let Transaction::Postgres(inner)=tx.inner_mut() {
                 sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(0x4e54_424f_4f54_i64).execute(&mut **inner).await.map_err(database)?;
             }
@@ -326,10 +390,14 @@ impl ControlService {
             record.validate()?;
             record.insert_or_conflict(tx.inner_mut()).await?;
             let operation=stage_personal(tx.inner_mut(),&row,row.created_at).await?;
-            Ok((account_info(&row)?,operation,row.auth_version,row.password_hash))
+            let instance_space_id=SpaceId::from_bytes(token::random()?);
+            let instance_operation=stage_instance(tx.inner_mut(),&row,instance_space_id,row.created_at).await?;
+            Ok((account_info(&row)?,operation,instance_operation,row.auth_version,row.password_hash))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         self.finish_space_operation(&budget, &operation).await?;
+        self.finish_space_operation(&budget, &instance_operation)
+            .await?;
         let session = if matches!(self.config.authentication, AuthenticationMode::Password) {
             let work = async {
                 let mut tx = self.store.write(budget.clone()).await?;

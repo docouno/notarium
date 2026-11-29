@@ -700,9 +700,6 @@ async fn snapshot(
                 )
                 .await?
             }
-            ProviderOrigin::Ability { reference, .. } => {
-                abilities::egress_current(tx, ctx.auth(), record, reference).await?
-            }
             ProviderOrigin::Chat { thread, entry, .. } => {
                 crate::chats::load_current_chat_for_egress_tx(
                     tx,
@@ -768,7 +765,7 @@ async fn note_current(
             &space.space,
             &live_row.parent_folder_id,
             live_row.doc_class,
-            live_row.ability_id,
+            Some(reference.note_id.clone()),
             true,
         )
         .await?;
@@ -805,7 +802,7 @@ async fn note_current(
             live_ancestry,
             &snapshot.parent_folder_id,
             snapshot.doc_class,
-            snapshot.ability_id,
+            Some(reference.note_id.clone()),
             true,
         )
         .await?;
@@ -1005,6 +1002,7 @@ async fn space_projects_content(
     let kind_str = match space.space.kind {
         notarium_core::auth::SpaceKind::Personal => "personal",
         notarium_core::auth::SpaceKind::Shared => "shared",
+        notarium_core::auth::SpaceKind::Instance => "instance",
     };
     for header in [space.space.id.as_str(), space.slug.as_str(), kind_str] {
         hasher.update(&(header.len() as u64).to_le_bytes());

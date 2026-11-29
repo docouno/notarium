@@ -616,7 +616,9 @@ impl AgentRunSupervisor {
             .catalog()
             .space(account.budget.clone(), scope.space_id.clone())
             .await?;
-        if space_record.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active {
+        if space_record.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
+            || space_record.space.kind == notarium_core::auth::SpaceKind::Instance
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         scope.check(&space_record.history)?;

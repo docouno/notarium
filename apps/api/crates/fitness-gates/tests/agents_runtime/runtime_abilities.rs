@@ -94,17 +94,30 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
     let project_handle = format!("{}/runtime", shared.slug);
     let skill = call(fixture, &human, 222, "create_ability", json!({
         "kind":"skill", "name":"runtime-shared-skill", "description":"A scoped skill",
-        "instructions":"Instructions from the Space skill.", "placement":{"home":"space","space":shared.slug},
+        "instructions":"Instructions from the Space skill.", "scope":{"kind":"space","space":shared.slug},
     })).await.unwrap();
     call(fixture, &human, 223, "create_ability", json!({
         "kind":"role", "name":"runtime-project-role", "description":"A scoped role",
-        "instructions":"Instructions from the project role.", "placement":{"home":"project","project":project_handle},
-        "attachments":[{"ref":skill.structured_content["ref"]}],
+        "instructions":"Instructions from the project role.", "scope":{"kind":"project","project":project_handle},
+        "skills":[skill.structured_content["ref"]],
     })).await.unwrap();
     call(fixture, &human, 224, "create_ability", json!({
         "kind":"role", "name":"runtime-space-role", "description":"A Space-level role",
-        "instructions":"Instructions from the Space role.", "placement":{"home":"space","space":shared.slug},
+        "instructions":"Instructions from the Space role.", "scope":{"kind":"space","space":shared.slug},
     })).await.unwrap();
+    let inst_role = call(
+        fixture,
+        &human,
+        241,
+        "create_ability",
+        json!({
+            "kind":"role", "name":"runtime-instance-role", "description":"An instance role",
+            "instructions":"Instructions from the Instance role.", "scope":{"kind":"instance"},
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inst_role.structured_content["scope"]["kind"], "instance");
     let episode = EpisodeId::from_bytes([221; 16]);
     let opened = fixture
         .control
@@ -196,11 +209,12 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
         .unwrap();
     assert!(run.taint().is_tainted());
     assert_eq!(first.secondary_projects, std::slice::from_ref(&project));
-    assert!(
-        matches!(first.parts.as_slice(), [ProviderMessage::Ability(role), ProviderMessage::Ability(skill)]
-        if role.provenance().placement() == &AbilityPlacement::OwnedProject(project.clone())
-            && skill.provenance().placement() == &AbilityPlacement::OwnedSpace(project.space_id.clone()))
-    );
+    assert!(matches!(
+        first.parts.as_slice(),
+        [ProviderMessage::Document(role), ProviderMessage::Document(skill)]
+            if role.provenance().class() == DocClass::Skill
+                && skill.provenance().class() == DocClass::Skill
+    ));
     let initial_request = request(226, selection.clone(), first);
     assert_denied(
         provider,
@@ -229,7 +243,7 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
     assert_eq!(second.secondary_projects, std::slice::from_ref(&project));
     assert!(matches!(
         second.parts.as_slice(),
-        [ProviderMessage::Ability(_)]
+        [ProviderMessage::Document(_)]
     ));
     let space_request = request(230, selection.clone(), second);
     // The Space role has no project in its canonical origin. Its chosen

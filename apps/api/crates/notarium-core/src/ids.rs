@@ -66,7 +66,7 @@ ids! {
     SpaceId => "sp_", FolderId => "fld_", NoteId => "nt_", RevisionId => "rev_",
     ViewKey => "v_", ChatThreadId => "thr_", AgentRunId => "run_", ScheduleId => "sch_",
     JobId => "job_", EpisodeId => "ses_" => valid_legacy_episode,
-    AbilityId => "ab_", ProviderResourceId => "prv_",
+    ProviderResourceId => "prv_",
     CredentialId => "crd_", PrincipalId => "principal_", InstallationId => "install_",
     GrantId => "grant_", AuthSessionId => "auth_", RequestId => "request_",
     CommandKey => "cmd_", ModelProfileId => "model_", BodyIdentity => "body_",

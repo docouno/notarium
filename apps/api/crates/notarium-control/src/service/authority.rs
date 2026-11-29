@@ -302,7 +302,7 @@ impl ControlService {
         ability_write: bool,
         lock: bool,
     ) -> Result<EngineAuthContext, PortError> {
-        let spaces = self.active_space_grants(tx, user, lock).await?;
+        let (spaces, instance_space) = self.active_space_grants(tx, user, lock).await?;
         Ok(EngineAuthContext::for_human(
             VerifiedHuman::attest(
                 PrincipalId::parse(&user.user_id)?,
@@ -311,15 +311,40 @@ impl ControlService {
                 ability_write,
             )
             .with_human_management(human_management)
-            .with_credential(credential),
+            .with_credential(credential)
+            .with_instance_space(instance_space),
         ))
+    }
+    pub(super) async fn active_instance_space(
+        tx: &mut Transaction,
+        lock: bool,
+    ) -> Result<Option<SpaceId>, PortError> {
+        let row = if lock {
+            rows!(
+                tx,
+                (String,),
+                fetch_optional,
+                "SELECT i.space_id FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active' FOR SHARE OF i,s";
+            )?
+        } else {
+            rows!(
+                tx,
+                (String,),
+                fetch_optional,
+                "SELECT i.space_id FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'";
+            )?
+        };
+        row.map(|(id,)| SpaceId::parse(&id).map_err(PortError::from))
+            .transpose()
     }
     pub(super) async fn active_space_grants(
         &self,
         tx: &mut Transaction,
         user: &UsersRow,
         lock: bool,
-    ) -> Result<BTreeMap<SpaceId, SpaceGrant>, PortError> {
+    ) -> Result<(BTreeMap<SpaceId, SpaceGrant>, Option<SpaceId>), PortError> {
         if user.disabled_at.is_some() {
             return Err(denied());
         }
@@ -360,7 +385,27 @@ impl ControlService {
                 },
             );
         }
-        Ok(spaces)
+        let instance_space = Self::active_instance_space(tx, lock).await?;
+        if let Some(inst) = &instance_space {
+            let skill_only = std::collections::BTreeSet::from([DocClass::Skill]);
+            let grant = if user.is_admin == 1 {
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: skill_only.clone(),
+                    write_classes: skill_only,
+                    project_root: None,
+                }
+            } else {
+                SpaceGrant {
+                    role: SpaceRole::Viewer,
+                    read_classes: skill_only,
+                    write_classes: Default::default(),
+                    project_root: None,
+                }
+            };
+            spaces.insert(inst.clone(), grant);
+        }
+        Ok((spaces, instance_space))
     }
     pub(super) async fn revoke_principal(
         &self,

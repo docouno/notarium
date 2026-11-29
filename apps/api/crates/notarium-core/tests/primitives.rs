@@ -37,7 +37,6 @@ fn all_domain_brands_preserve_v1_and_legacy_identity() {
         ScheduleId,
         JobId,
         EpisodeId,
-        AbilityId,
         ProviderResourceId,
         CredentialId,
         ClusterId

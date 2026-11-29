@@ -128,12 +128,8 @@ impl CanonicalStore {
                 }
                 let mut effects = Vec::with_capacity(selected.len());
                 for receipt in selected {
-                    let (kind, effect) =
+                    let (_kind, effect) =
                         super::resolve_receipt_effect_tx(tx, &scope, receipt.seq()).await?;
-                    // The package binding can change without a new note revision.
-                    if kind.as_deref() == Some("publish_ability_package") {
-                        return Ok(None);
-                    }
                     effects.push(TrustedMutationEffect { receipt, effect });
                 }
                 match plan_overlay(
@@ -619,7 +615,7 @@ impl CanonicalStore {
                                 &space.space,
                                 &meta.parent_folder_id,
                                 meta.doc_class,
-                                meta.ability_id.clone(),
+                                Some(meta.note_id.clone()),
                                 false,
                             )
                             .await?;
@@ -752,21 +748,6 @@ fn refresh_overlay_fields(
     }
 }
 
-// Package publications can change a skill's binding without a new note revision.
-async fn bind_search_ability(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    cutoff: SpaceSeq,
-    meta: &mut NoteRevisionMetadata,
-) -> Result<(), PortError> {
-    if matches!(meta.doc_class, DocClass::Skill | DocClass::Profile) {
-        meta.ability_id = crate::projection_read::note_at(tx, scope, cutoff, &meta.note_id)
-            .await?
-            .and_then(|note| note.metadata.ability_id);
-    }
-    Ok(())
-}
-
 const SEARCH_REDACTION_AFTER_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
     WHERE space_id = $1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $2)";
 
@@ -801,7 +782,7 @@ async fn load_exact_note(
     let Some((bytes, visibility, actor)) = row else {
         return Ok(None);
     };
-    let RevisionMetadataPayload::Note(mut meta) = RevisionMetadataEnvelope::decode(&bytes)?.payload
+    let RevisionMetadataPayload::Note(meta) = RevisionMetadataEnvelope::decode(&bytes)?.payload
     else {
         return Err(internal_not_committed(
             "search_exact_revision",
@@ -818,7 +799,6 @@ async fn load_exact_note(
         )
     })?;
     let cutoff = i64_to_space_seq(visibility)?;
-    bind_search_ability(tx, &space.scope, cutoff, &mut meta).await?;
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
     let (facts, ancestry) = history
         .build_resource_facts_tx(
@@ -826,7 +806,7 @@ async fn load_exact_note(
             &space.space,
             &meta.parent_folder_id,
             meta.doc_class,
-            meta.ability_id.clone(),
+            Some(meta.note_id.clone()),
             false,
         )
         .await?;
@@ -879,7 +859,7 @@ async fn load_projected_search_rows(
                 &space.space,
                 &meta.parent_folder_id,
                 meta.doc_class,
-                meta.ability_id.clone(),
+                Some(meta.note_id.clone()),
                 false,
             )
             .await?;
@@ -957,7 +937,7 @@ async fn live_search_batch(
                 &space.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(id.clone()),
                 false,
             )
             .await?;

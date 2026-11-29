@@ -519,6 +519,16 @@ fn validate_claim(
     let auth = context.auth();
     let space = &schedule.definition.space;
     let project = schedule.definition.project.as_ref();
+    let only_target_and_optional_instance = auth.spaces().iter().all(|(id, grant)| {
+        if id == space {
+            grant.project_root.as_ref() == project.map(|project| &project.folder_id)
+        } else {
+            auth.is_instance_space(id)
+                && grant.role == notarium_core::auth::SpaceRole::Viewer
+                && grant.write_classes.is_empty()
+                && grant.project_root.is_none()
+        }
+    });
     if !matches!(auth.kind(), PrincipalKind::Keeper(current) if current == run)
         || !matches!(auth.credential(),
             Some(AuthenticatedCredential::ScheduledRun { schedule: id, run: current, .. })
@@ -526,10 +536,8 @@ fn validate_claim(
         || auth.principal() != &schedule.owner
         || &context.scope().space_id != space
         || auth.pinned_write_space() != Some(space)
-        || auth.spaces().len() != 1
-        || auth.spaces().get(space).is_none_or(|grant| {
-            grant.project_root.as_ref() != project.map(|project| &project.folder_id)
-        })
+        || !auth.spaces().contains_key(space)
+        || !only_target_and_optional_instance
         || project.is_some_and(|project| &project.space_id != space)
         || auth.taint().is_tainted()
     {

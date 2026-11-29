@@ -430,19 +430,17 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             query.get_status(rusqlite::StatementStatus::VmStep) < 100_000,
             "1,254 descendants must not trigger repeated Space scans"
         );
-        // Also verify compaction candidate and project ability subtree queries
+        // Also verify compaction candidate and rollback queries
         // use their exact indexes without scans, skip-scans (ANY(...)), or temp B-trees
         // both pre- and post-ANALYZE with realistic cardinality statistics.
         const COMPACTION_CANDIDATES_SQL: &str =
             include_str!("../../src/chats/latest_compaction_candidates.sqlite.sql");
-        const PROJECT_ABILITY_SUBTREE_SQL: &str =
-            include_str!("../../src/catalog/project_ability_subtree_version.sqlite.sql");
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
         {
             let mut nstmt = conn
                 .prepare(
-                    "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,ability_id,head_rev_id,content_blake3,byte_size,lifecycle_state,visibility_mask,settlement_successor_id,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
-                     VALUES (?1,?2,?3,?4,?4,?4,?4,'user-doc',NULL,?5,?6,10,'active',0,NULL,?7,?7,1,0,1,0,'act_1')",
+                    "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,head_rev_id,content_blake3,byte_size,lifecycle_state,visibility_mask,settlement_successor_id,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+                     VALUES (?1,?2,?3,?4,?4,?4,?4,'user-doc',?5,?6,10,'active',0,NULL,?7,?7,1,0,1,0,'act_1')",
                 )
                 .unwrap();
             let digest_bytes = [0xABu8; 32];
@@ -459,26 +457,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     ])
                     .unwrap();
             }
-            let mut apstmt = conn
-                .prepare(
-                    "INSERT INTO ability_packages(space_id,ability_id,kind,slug_fold,entrypoint_note_id,manifest_rev_id,resource_manifest_json,lifecycle_state,created_seq,updated_seq)
-                     VALUES (?1,?2,'skill',?3,?4,?5,'{}','active',?6,?6)",
-                )
-                .unwrap();
-            for i in 1..=3i64 {
-                apstmt
-                    .execute(rusqlite::params![
-                        scope.space_id.as_str(),
-                        format!("ab_pkg_{i:02}"),
-                        format!("pkg-{i:02}"),
-                        format!("nt_ab_{i:04}"),
-                        format!("rev_ab_{i:04}"),
-                        1000 + i,
-                    ])
-                    .unwrap();
-            }
-            // Seed 200 ability packages in a sibling project subtree of the SAME Space
-            // so ANALYZE sees skewed cardinality (3 in `source` vs 200 in `folder(1)`).
             for i in 1..=200i64 {
                 nstmt
                     .execute(rusqlite::params![
@@ -491,31 +469,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                         2000 + i,
                     ])
                     .unwrap();
-                apstmt
-                    .execute(rusqlite::params![
-                        scope.space_id.as_str(),
-                        format!("ab_sib_pkg_{i:04}"),
-                        format!("sib-pkg-{i:04}"),
-                        format!("nt_sib_ab_{i:04}"),
-                        format!("rev_sib_ab_{i:04}"),
-                        2000 + i,
-                    ])
-                    .unwrap();
-            }
-            for s in 1..=20i64 {
-                let other_space = format!("sp_other_{s:02}");
-                for i in 1..=10i64 {
-                    apstmt
-                        .execute(rusqlite::params![
-                            other_space,
-                            format!("ab_other_{s:02}_{i:02}"),
-                            format!("other-{s:02}-{i:02}"),
-                            format!("nt_other_{s:02}_{i:02}"),
-                            format!("rev_other_{s:02}_{i:02}"),
-                            100 + i,
-                        ])
-                        .unwrap();
-                }
             }
             let mut stmt = conn
                 .prepare(
@@ -588,35 +541,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 "{phase} compaction candidate query must avoid scans, skip-scans, and temp B-trees:\n{comp_details}"
             );
 
-            let mut ab_plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {PROJECT_ABILITY_SUBTREE_SQL}"))
-                .unwrap();
-            let ab_details = ab_plan
-                .query_map(
-                    rusqlite::params![scope.space_id.as_str(), source.as_str()],
-                    |r| r.get::<_, String>(3),
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join("\n");
-            assert!(
-                ab_details.contains("SEARCH ap USING INDEX idx_ability_packages_entrypoint (space_id=?)")
-                    && (ab_details.contains("SEARCH nh USING INDEX sqlite_autoindex_note_heads_1 (space_id=? AND note_id=?)")
-                        || ab_details.contains("SEARCH nh USING INDEX idx_note_heads_keyset (space_id=? AND note_id=?)")),
-                "{phase} project ability subtree version must drive from ability_packages (idx_ability_packages_entrypoint) into note_heads exact key lookup without scanning note_heads:\n{ab_details}"
-            );
-            assert!(
-                !ab_details.contains("SCAN note_heads")
-                    && !ab_details.contains("SCAN nh")
-                    && !ab_details.contains("SCAN folder_heads")
-                    && !ab_details.contains("SCAN fh")
-                    && !ab_details.contains("SCAN ability_packages")
-                    && !ab_details.contains("SCAN ap")
-                    && !ab_details.contains("TEMP B-TREE"),
-                "{phase} project ability subtree version must avoid table scans and temp B-trees:\n{ab_details}"
-            );
-
             let mut rb_coll_plan = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {}",
@@ -643,31 +567,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 !rb_coll_details.contains("SCAN nh")
                     && !rb_coll_details.contains("SCAN note_heads"),
                 "{phase} rollback active collision probe must not scan note_heads:\n{rb_coll_details}"
-            );
-
-            let mut slug_ab_plan = conn
-                .prepare(&format!(
-                    "EXPLAIN QUERY PLAN {}",
-                    notarium_canonical::LIST_PACKAGES_SLUG_SQLITE
-                ))
-                .unwrap();
-            let slug_ab_details = slug_ab_plan
-                .query_map(
-                    rusqlite::params![scope.space_id.as_str(), "pkg-01", "", 16i64],
-                    |r| r.get::<_, String>(3),
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join("\n");
-            assert!(
-                slug_ab_details.contains("idx_ability_packages_active_slug")
-                    && !slug_ab_details.contains("USE TEMP B-TREE"),
-                "{phase} slug-filtered ability catalog query must use idx_ability_packages_active_slug without temp sort:\n{slug_ab_details}"
-            );
-            assert!(
-                !slug_ab_details.contains("SCAN ability_packages"),
-                "{phase} slug-filtered ability catalog query must not scan ability_packages:\n{slug_ab_details}"
             );
 
             let mut mem_plan = conn
@@ -734,27 +633,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 !human_branch_details.contains("SCAN e")
                     && !human_branch_details.contains("SCAN chat_entries"),
                 "{phase} other_human_on_branch recursive step must drive from path into chat_entries PK:\n{human_branch_details}"
-            );
-
-            const ABILITY_SLOT_CHECK_SQL: &str =
-                include_str!("../../src/domain/ability_slot_check.sql");
-            let mut slot_plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {ABILITY_SLOT_CHECK_SQL}"))
-                .unwrap();
-            let slot_details = slot_plan
-                .query_map(
-                    rusqlite::params![scope.space_id.as_str(), "pkg-01", "ab_new", source.as_str()],
-                    |r| r.get::<_, String>(3),
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join("\n");
-            assert!(
-                slot_details.contains("idx_ability_packages_active_slug")
-                    && !slot_details.contains("SCAN ability_packages")
-                    && !slot_details.contains("SCAN folder_heads"),
-                "{phase} ability_slot_check must seek idx_ability_packages_active_slug without scanning folder_heads:\n{slot_details}"
             );
         }
     }

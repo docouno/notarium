@@ -71,6 +71,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
         .await
         .map_err(note_error)?;
     if !matches!(call.target, EgressTarget::ExternalMcp)
+        && !call.auth.is_instance_space(&ctx.scope().space_id)
         && call
             .auth
             .pinned_write_space()

@@ -48,8 +48,8 @@ use crate::{
         CanonicalInner, SqlDriverState, load_space_record_for_update_opt, require_command_end_tx,
     },
     schema::manifest::{
-        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, LogicalColKind, TableSpec, checksum_tables,
-        manifest_checksum,
+        CANONICAL_SCHEMA_VERSION, CANONICAL_TABLES, ColumnSpec, LogicalColKind, TableSpec,
+        checksum_tables, manifest_checksum,
     },
     sql_exec::BackendConn,
     wal::BackupWalPinGuard,
@@ -2065,121 +2065,312 @@ async fn sleep_async_interruptible(
     Ok(())
 }
 
+const V9_NOTE_HEADS_COLUMNS: &[ColumnSpec] = &[
+    ColumnSpec {
+        name: "space_id",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "note_id",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "parent_folder_id",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "slug",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "slug_fold",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "title",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "title_fold",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "doc_class",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "ability_id",
+        kind: LogicalColKind::Text,
+        nullable: true,
+    },
+    ColumnSpec {
+        name: "head_rev_id",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "content_blake3",
+        kind: LogicalColKind::Bytes,
+        nullable: true,
+    },
+    ColumnSpec {
+        name: "byte_size",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "lifecycle_state",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "visibility_mask",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "settlement_successor_id",
+        kind: LogicalColKind::Text,
+        nullable: true,
+    },
+    ColumnSpec {
+        name: "created_seq",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "updated_seq",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "created_at_sec",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "created_at_nsec",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "updated_at_sec",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "updated_at_nsec",
+        kind: LogicalColKind::Int,
+        nullable: false,
+    },
+    ColumnSpec {
+        name: "last_actor_id",
+        kind: LogicalColKind::Text,
+        nullable: false,
+    },
+];
+
+const V9_ABILITY_PACKAGES_TABLE: TableSpec = TableSpec {
+    name: "ability_packages",
+    primary_key: &["space_id", "ability_id"],
+    columns: &[
+        ColumnSpec {
+            name: "space_id",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "ability_id",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "kind",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "slug_fold",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "entrypoint_note_id",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "manifest_rev_id",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "resource_manifest_json",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "lifecycle_state",
+            kind: LogicalColKind::Text,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "created_seq",
+            kind: LogicalColKind::Int,
+            nullable: false,
+        },
+        ColumnSpec {
+            name: "updated_seq",
+            kind: LogicalColKind::Int,
+            nullable: false,
+        },
+    ],
+    indexes: &[
+        "idx_ability_packages_active_slug",
+        "idx_ability_packages_entrypoint",
+        "idx_ability_packages_keyset",
+        "idx_ability_packages_space_kind",
+    ],
+};
+
 fn spool_tables(schema_version: u32) -> impl Iterator<Item = TableSpec> + Clone {
-    CANONICAL_TABLES
-        .iter()
-        .copied()
-        .filter_map(move |mut table| {
+    let mut out = Vec::with_capacity(CANONICAL_TABLES.len() + 1);
+    for mut table in CANONICAL_TABLES.iter().copied() {
+        if schema_version < 10 {
+            match table.name {
+                "spaces" => {
+                    table.indexes = &["uq_spaces_slug_fold", "idx_spaces_personal_owner"];
+                }
+                "note_heads" => {
+                    table.columns = V9_NOTE_HEADS_COLUMNS;
+                }
+                _ => {}
+            }
+        }
+        if schema_version < 9 {
+            match table.name {
+                "spaces" => table.indexes = &["uq_spaces_slug_fold"],
+                "folder_heads" => {
+                    table.indexes = &[
+                        "uq_folder_heads_root",
+                        "uq_folder_heads_active_sibling",
+                        "uq_folder_heads_active_project",
+                        "idx_folder_heads_parent_lifecycle",
+                        "idx_folder_heads_cover",
+                    ];
+                }
+                "folder_aliases" => {
+                    table.indexes = &[
+                        "idx_folder_aliases_lookup",
+                        "idx_folder_aliases_projection_seq",
+                    ];
+                }
+                "command_receipts" => {
+                    table.indexes = &[
+                        "idx_command_receipts_expires",
+                        "idx_receipt_exception_pointer",
+                    ];
+                }
+                "note_heads" => table.indexes = &table.indexes[..3],
+                "revision_purge_fences" => table.indexes = &[],
+                "chat_threads" => {
+                    table.columns = &table.columns[..18];
+                    table.indexes = &table.indexes[..1];
+                }
+                "chat_entries" => {
+                    table.columns = &table.columns[..20];
+                    table.indexes = &[
+                        "idx_chat_entries_parent",
+                        "idx_chat_entries_compaction",
+                        "idx_chat_entries_projection",
+                        "idx_chat_entries_created_change",
+                        "idx_chat_entries_redacted_change",
+                    ];
+                }
+                "chat_pending_inputs" => table.indexes = &table.indexes[..2],
+                "pending_purges" => table.indexes = &["idx_pending_purges_phase"],
+                _ => {}
+            }
+        }
+        if schema_version == 7 && table.name == "chat_entry_note_refs" {
+            table.columns = &table.columns[..6];
+            table.indexes = &["idx_chat_entry_note_refs_target"];
+        }
+        if schema_version < 7 {
+            match table.name {
+                "projection_rank_anchors"
+                | "projection_rank_anchor_rows"
+                | "chat_entry_note_refs" => continue,
+                "folder_aliases" => table.indexes = &["idx_folder_aliases_lookup"],
+                "note_aliases" => {
+                    table.indexes = &[
+                        "idx_note_aliases_slug_lookup",
+                        "idx_note_aliases_title_lookup",
+                        "idx_note_aliases_target",
+                    ];
+                }
+                "revisions" => {
+                    table.indexes = &[
+                        "idx_revisions_entity_vis_seq",
+                        "idx_revisions_agent_run",
+                        "idx_revisions_parent_rev",
+                    ];
+                }
+                "chat_entries" => {
+                    table.indexes = &["idx_chat_entries_parent", "idx_chat_entries_compaction"];
+                }
+                _ => {}
+            }
+        }
+        if schema_version < 5 && table.name == "command_receipts" {
+            table.indexes = &["idx_command_receipts_expires"];
+        }
+        if schema_version < 5 && table.name == "payload_owners" {
+            table.primary_key = &["space_id", "payload_kind", "payload_id", "note_id"];
+            table.indexes = &[];
+        }
+        if schema_version < 4 && table.name == "blob_references" {
+            table.indexes = &["idx_blob_references_non_note_owner"];
+        }
+        if schema_version < 3 {
+            match table.name {
+                "collab_checkpoints" => continue,
+                "backup_holds" => table.columns = &table.columns[..8],
+                _ => {}
+            }
+        }
+        if schema_version == 1 {
+            match table.name {
+                "account_catalog_receipts" => continue,
+                "chat_pending_inputs" => {
+                    // Version 2 appended ext_space_tainted after consumed_entry_seq.
+                    table.columns = &table.columns[..13];
+                }
+                _ => {}
+            }
+        }
+        let insert_ability_packages = schema_version < 10 && table.name == "revision_purge_fences";
+        out.push(table);
+        if insert_ability_packages {
+            let mut ability_table = V9_ABILITY_PACKAGES_TABLE;
             if schema_version < 9 {
-                match table.name {
-                    "spaces" => table.indexes = &["uq_spaces_slug_fold"],
-                    "folder_heads" => {
-                        table.indexes = &[
-                            "uq_folder_heads_root",
-                            "uq_folder_heads_active_sibling",
-                            "uq_folder_heads_active_project",
-                            "idx_folder_heads_parent_lifecycle",
-                            "idx_folder_heads_cover",
-                        ];
-                    }
-                    "folder_aliases" => {
-                        table.indexes = &[
-                            "idx_folder_aliases_lookup",
-                            "idx_folder_aliases_projection_seq",
-                        ];
-                    }
-                    "command_receipts" => {
-                        table.indexes = &[
-                            "idx_command_receipts_expires",
-                            "idx_receipt_exception_pointer",
-                        ];
-                    }
-                    "note_heads" => table.indexes = &table.indexes[..3],
-                    "revision_purge_fences" => table.indexes = &[],
-                    "ability_packages" => {
-                        table.indexes = &[
-                            "uq_ability_packages_active_slug",
-                            "idx_ability_packages_entrypoint",
-                        ];
-                    }
-                    "chat_threads" => {
-                        table.columns = &table.columns[..18];
-                        table.indexes = &table.indexes[..1];
-                    }
-                    "chat_entries" => {
-                        table.columns = &table.columns[..20];
-                        table.indexes = &[
-                            "idx_chat_entries_parent",
-                            "idx_chat_entries_compaction",
-                            "idx_chat_entries_projection",
-                            "idx_chat_entries_created_change",
-                            "idx_chat_entries_redacted_change",
-                        ];
-                    }
-                    "chat_pending_inputs" => table.indexes = &table.indexes[..2],
-                    "pending_purges" => table.indexes = &["idx_pending_purges_phase"],
-                    _ => {}
-                }
+                ability_table.indexes = &[
+                    "uq_ability_packages_active_slug",
+                    "idx_ability_packages_entrypoint",
+                ];
             }
-            if schema_version == 7 && table.name == "chat_entry_note_refs" {
-                table.columns = &table.columns[..6];
-                table.indexes = &["idx_chat_entry_note_refs_target"];
-            }
-            if schema_version < 7 {
-                match table.name {
-                    "projection_rank_anchors"
-                    | "projection_rank_anchor_rows"
-                    | "chat_entry_note_refs" => return None,
-                    "folder_aliases" => table.indexes = &["idx_folder_aliases_lookup"],
-                    "note_aliases" => {
-                        table.indexes = &[
-                            "idx_note_aliases_slug_lookup",
-                            "idx_note_aliases_title_lookup",
-                            "idx_note_aliases_target",
-                        ];
-                    }
-                    "revisions" => {
-                        table.indexes = &[
-                            "idx_revisions_entity_vis_seq",
-                            "idx_revisions_agent_run",
-                            "idx_revisions_parent_rev",
-                        ];
-                    }
-                    "chat_entries" => {
-                        table.indexes = &["idx_chat_entries_parent", "idx_chat_entries_compaction"];
-                    }
-                    _ => {}
-                }
-            }
-            if schema_version < 5 && table.name == "command_receipts" {
-                table.indexes = &["idx_command_receipts_expires"];
-            }
-            if schema_version < 5 && table.name == "payload_owners" {
-                table.primary_key = &["space_id", "payload_kind", "payload_id", "note_id"];
-                table.indexes = &[];
-            }
-            if schema_version < 4 && table.name == "blob_references" {
-                table.indexes = &["idx_blob_references_non_note_owner"];
-            }
-            if schema_version < 3 {
-                match table.name {
-                    "collab_checkpoints" => return None,
-                    "backup_holds" => table.columns = &table.columns[..8],
-                    _ => {}
-                }
-            }
-            if schema_version == 1 {
-                match table.name {
-                    "account_catalog_receipts" => return None,
-                    "chat_pending_inputs" => {
-                        // Version 2 appended ext_space_tainted after consumed_entry_seq.
-                        table.columns = &table.columns[..13];
-                    }
-                    _ => {}
-                }
-            }
-            Some(table)
-        })
+            out.push(ability_table);
+        }
+    }
+    out.into_iter()
 }
 
 fn verified_spool_tables(

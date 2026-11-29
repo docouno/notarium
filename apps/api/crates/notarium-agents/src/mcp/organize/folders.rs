@@ -572,7 +572,7 @@ async fn authorize_settled_unchanged_replay(
                 project: None,
                 ancestor_folders: live.ancestor_folders,
                 folder_write_locked: live.write_locked,
-                ability_package: None,
+                note: None,
             };
             fenced.auth().authorize_direct_write(&facts, &facts)?;
             return Ok(());
@@ -603,7 +603,7 @@ async fn authorize_settled_unchanged_replay(
         project: trashed.project,
         ancestor_folders: trashed.ancestors,
         folder_write_locked: trashed.write_locked,
-        ability_package: None,
+        note: None,
     };
     fenced.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())

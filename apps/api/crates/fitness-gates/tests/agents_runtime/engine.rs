@@ -2,7 +2,7 @@ use notarium_agents::revocation::RevocationHub;
 use notarium_canonical::CanonicalStore;
 use notarium_core::{
     DomainError,
-    classes::{ClassEgressFence, ClassifiedAbilityResource, ContentPart},
+    classes::{ClassEgressFence, ContentPart},
     document::ChunkDescriptor,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
@@ -118,9 +118,8 @@ pub struct ProjectionFixtures {
     pub admitted_sql_effects: AtomicUsize,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
-    before_ability_trash: Mutex<Option<MutationPause>>,
+    before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
-    after_ability_publication: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
     lose_note_edit_ack: Mutex<bool>,
     lose_note_create_acks: Mutex<usize>,
@@ -189,8 +188,8 @@ pub struct ProjectionFixture {
 }
 
 impl ProjectionFixtures {
-    pub fn pause_ability_trash(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
-        MutationPause::install(&self.before_ability_trash)
+    pub fn pause_note_delete(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_delete)
     }
 
     pub fn pause_chat_lookup(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -221,12 +220,6 @@ impl ProjectionFixtures {
 
     pub fn pause_note_move(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_move)
-    }
-
-    pub fn pause_ability_publication(
-        &self,
-    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
-        MutationPause::install(&self.after_ability_publication)
     }
 
     pub fn pause_memory_append(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -344,7 +337,6 @@ macro_rules! canonical_port {
 }
 
 canonical_port!(NoteWritePort;
-    delete_note(Mutation<DeleteNote>) -> Committed<NoteRevision>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
     move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,
@@ -353,6 +345,17 @@ canonical_port!(NoteWritePort;
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     link(Mutation<Link>) -> Committed<Link>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn delete_note(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<DeleteNote>,
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
+        Box::pin(async move {
+            MutationPause::enter(&self.1.before_note_delete, ctx.budget.cancellation.clone()).await;
+            NoteWritePort::delete_note(&self.0, ctx, request).await
+        })
+    }
 
     fn link_many(
         &self,
@@ -572,20 +575,6 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             MutationPause::enter(&self.1.before_memory_append, ctx.budget.cancellation.clone()).await;
             NoteWritePort::append_memory(&self.0, ctx, request).await
-        })
-    }
-    fn publish_ability_package(&self, ctx: SpaceContext, request: Mutation<PublishAbilityPackage>) -> PortFuture<'_, Committed<AbilityPackageRevision>> {
-        Box::pin(async move {
-            let cancellation = ctx.budget.cancellation.clone();
-            let result = NoteWritePort::publish_ability_package(&self.0, ctx, request).await?;
-            MutationPause::enter(&self.1.after_ability_publication, cancellation).await;
-            Ok(result)
-        })
-    }
-    fn trash_ability_package(&self, ctx: SpaceContext, request: Mutation<TrashAbilityPackage>) -> PortFuture<'_, Committed<NoteRevision>> {
-        Box::pin(async move {
-            MutationPause::enter(&self.1.before_ability_trash, ctx.budget.cancellation.clone()).await;
-            NoteWritePort::trash_ability_package(&self.0, ctx, request).await
         })
     }
 );
@@ -842,14 +831,6 @@ impl NoteReadPort for TestEngine {
                 .unwrap(),
             ))
         })
-    }
-
-    fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, ClassifiedAbilityResource> {
-        Box::pin(self.0.read_ability_resource(ctx, request))
     }
 
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {

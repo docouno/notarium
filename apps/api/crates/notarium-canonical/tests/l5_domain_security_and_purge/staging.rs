@@ -4,8 +4,6 @@ pub(super) async fn verify_write_admission(
     store: &CanonicalStore,
     scope: &HistoryScope,
     owner: &PrincipalId,
-    entry: &NoteId,
-    ability: &AbilityId,
     gate: Option<&PausedObjectRead>,
     local: Option<&TempDataRoot>,
 ) {
@@ -31,21 +29,6 @@ pub(super) async fn verify_write_admission(
         class: DocClass::UserDoc,
         carrier: format!("# Admission {seed}\n"),
     };
-    let file = |name: &str| AbilityFile {
-        path: format!("{name}.txt"),
-        content: name.to_owned(),
-        digest: notarium_syntax::content_digest(name),
-    };
-    let package = || PublishAbilityPackage {
-        attached_skills: vec![],
-        ability: ability.clone(),
-        kind: AbilityKind::Skill,
-        entrypoint: entry.clone(),
-        files: vec![file("first-auxiliary"), file("second-auxiliary")],
-        expected_package_revision: None,
-        expected_entrypoint_revision: None,
-        requires_explicit_binding: false,
-    };
     let denied = store
         .create_note(
             restricted.clone(),
@@ -58,7 +41,7 @@ pub(super) async fn verify_write_admission(
     ));
     let denied = store
         .accept_batch(
-            restricted.clone(),
+            restricted,
             AcceptBatch {
                 items: vec![next_mutation(scope, owner, BatchItem::Create(create(0xbe)))],
             },
@@ -69,21 +52,9 @@ pub(super) async fn verify_write_admission(
         denied.items.as_slice(),
         [Err(DomainError::SpaceReadOnly)]
     ));
-    let denied = store
-        .publish_ability_package(restricted, next_mutation(scope, owner, package()))
-        .await;
-    assert!(matches!(
-        denied,
-        Err(PortError::Domain(DomainError::SpaceReadOnly))
-    ));
     assert_eq!(put_count(), before);
     if let Some(root) = local {
-        for text in [
-            create(0xbd).carrier,
-            create(0xbe).carrier,
-            file("first-auxiliary").content,
-            file("second-auxiliary").content,
-        ] {
+        for text in [create(0xbd).carrier, create(0xbe).carrier] {
             assert!(
                 !root
                     .data_root()
@@ -94,11 +65,22 @@ pub(super) async fn verify_write_admission(
     }
     if let Some(gate) = gate {
         // An accepted first upload followed by an unavailable second upload discards both private publications.
+        let first = create(0xbf);
+        let second = create(0xc0);
+        let digests = [
+            notarium_syntax::content_digest(&first.carrier),
+            notarium_syntax::content_digest(&second.carrier),
+        ];
         gate.fail_put.store(before + 2, Ordering::SeqCst);
         let result = store
-            .publish_ability_package(
+            .accept_batch(
                 owner_ctx(scope, owner.clone(), true, true),
-                next_mutation(scope, owner, package()),
+                AcceptBatch {
+                    items: vec![
+                        next_mutation(scope, owner, BatchItem::Create(first)),
+                        next_mutation(scope, owner, BatchItem::Create(second)),
+                    ],
+                },
             )
             .await;
         assert!(matches!(result, Err(PortError::Unavailable(_))));
@@ -121,9 +103,8 @@ pub(super) async fn verify_write_admission(
         })
         .await
         .unwrap();
-        let files = package().files;
-        for f in files {
-            let hex = f.digest.to_hex();
+        for digest in digests {
+            let hex = digest.to_hex();
             let sql = format!(
                 "SELECT COUNT(*) FROM blob_publications WHERE encode(content_blake3,'hex')='{hex}' AND state='retired'"
             );

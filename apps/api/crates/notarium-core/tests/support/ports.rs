@@ -26,7 +26,6 @@ impl NoteReadPort for RejectingPorts {
     fn resolve_note_target(&self, ctx: SpaceContext, parent: Option<FolderId>, slug_title_or_id: String) -> PortFuture<'_, Option<NoteRef>>;
     fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, std::collections::BTreeMap<String, FieldSchema>>;
     fn project_note_counts(&self, ctx: SpaceContext, project: FolderRef, causal: CausalBasis) -> PortFuture<'_, ProjectNoteCounts>;
-    fn read_ability_resource(&self, ctx: SpaceContext, request: ReadAbilityResource) -> PortFuture<'_, notarium_core::classes::ClassifiedAbilityResource>;
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot>;
     fn get_note_metadata(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteMetadataSnapshot>;
     fn list_notes(
@@ -68,11 +67,6 @@ impl NoteWritePort for RejectingPorts {
             &self,
             ctx: SpaceContext,
             request: Mutation<DeleteNote>,
-        ) -> PortFuture<'_, Committed<NoteRevision>>;
-    fn trash_ability_package(
-            &self,
-            ctx: SpaceContext,
-            request: Mutation<TrashAbilityPackage>,
         ) -> PortFuture<'_, Committed<NoteRevision>>;
     fn mint_and_purge(
             &self,
@@ -122,11 +116,6 @@ impl NoteWritePort for RejectingPorts {
     fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
     fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
         -> PortFuture<'_, BatchResult<Link>>;
-    fn publish_ability_package(
-            &self,
-            ctx: SpaceContext,
-            request: Mutation<PublishAbilityPackage>,
-        ) -> PortFuture<'_, Committed<AbilityPackageRevision>>;
     fn rollback_agent_run_by_id(
             &self,
             ctx: SpaceContext,
@@ -310,47 +299,20 @@ impl ControlPort for RejectingPorts {
             space: Option<SpaceId>,
             page: ControlPageRequest,
         ) -> PortFuture<'_, BootstrapContext>;
-    fn discover_abilities(
+    fn list_ability_mutes(
             &self,
             ctx: AccountContext,
-            request: AbilityQuery,
-        ) -> PortFuture<'_, ControlPage<AbilityInspection>>;
-    fn resolve_ability(
+        ) -> PortFuture<'_, std::collections::BTreeSet<AbilityIdentity>>;
+    fn set_ability_mute(
             &self,
             ctx: AccountContext,
-            request: AbilitySelection,
-        ) -> PortFuture<'_, AbilityResolution>;
-    fn get_ability(
+            request: AccountMutation<SetAbilityMute>,
+        ) -> PortFuture<'_, ControlCommit<SetAbilityMute>>;
+    fn narrow_auth_for_provider(
             &self,
             ctx: AccountContext,
-            reference: AbilityRef,
-            project: Option<FolderRef>,
-        ) -> PortFuture<'_, AbilityDescriptor>;
-    fn inspect_ability(
-            &self,
-            ctx: AccountContext,
-            identity: AbilityIdentity,
-        ) -> PortFuture<'_, AbilityInspection>;
-    fn follow_ability(
-            &self,
-            ctx: AccountContext,
-            reference: AbilityRef,
-        ) -> PortFuture<'_, AbilityRef>;
-    fn update_ability_binding(
-            &self,
-            ctx: AccountContext,
-            request: AccountMutation<AbilityBindingUpdate>,
-        ) -> PortFuture<'_, ControlCommit<AbilityBindingResult>>;
-    fn set_ability_preference(
-            &self,
-            ctx: AccountContext,
-            request: AccountMutation<AbilityPreferenceChange>,
-        ) -> PortFuture<'_, ControlCommit<AbilityPreferenceUpdate>>;
-    fn set_ability_trail(
-            &self,
-            ctx: AccountContext,
-            request: AccountMutation<AbilityTrailMutation>,
-        ) -> PortFuture<'_, ControlCommit<AbilityTrailResult>>;
+            request: NarrowProviderAuth,
+        ) -> PortFuture<'_, EngineAuthContext>;
     fn lookup_mcp_dedup(
             &self,
             ctx: AccountContext,

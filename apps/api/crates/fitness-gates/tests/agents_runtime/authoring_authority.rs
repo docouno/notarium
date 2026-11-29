@@ -103,22 +103,6 @@ impl ClusterRunAuthority for CountingClusterAuthority {
     }
 }
 
-pub(super) async fn bump_account_after_publication<T>(
-    fixture: &RuntimeFixture,
-    operation: impl Future<Output = T>,
-) -> T {
-    let (entered, release) = fixture.projections.pause_ability_publication();
-    let bump = async {
-        timeout(Duration::from_secs(10), entered)
-            .await
-            .unwrap()
-            .unwrap();
-        fixture.pat(BearerScope::Read, false).await;
-        release.send(()).unwrap();
-    };
-    tokio::join!(operation, bump).0
-}
-
 pub(super) async fn revoke_before_effect<T, R>(
     gate: (oneshot::Receiver<Cancellation>, oneshot::Sender<()>),
     mutation: impl Future<Output = Result<T, PortError>>,
@@ -995,7 +979,7 @@ async fn revoked_ability_deletion(fixture: &RuntimeFixture, space_id: &SpaceId) 
     for (key, replay) in [(181, false), (183, true)] {
         let created = call(fixture, owner, key, "create_ability", json!({
             "kind":"role", "name":format!("authoring-fixture-{key}"), "description":"Runtime role",
-            "instructions":"Use the recorded procedure.", "placement":{"home":"personal"},
+            "instructions":"Use the recorded procedure.", "scope":{"kind":"space"},
         })).await.unwrap();
         let input = json!({"ref":created.structured_content["ref"]});
         let author = fixture.pat(BearerScope::Write, true).await;
@@ -1027,14 +1011,14 @@ async fn revoked_ability_deletion(fixture: &RuntimeFixture, space_id: &SpaceId) 
             revoke_while_writer_pinned(
                 fixture,
                 space_id,
-                fixture.projections.pause_ability_trash(),
+                fixture.projections.pause_note_delete(),
                 mutation,
                 revocation,
             )
             .await
         } else {
             revoke_before_effect(
-                fixture.projections.pause_ability_trash(),
+                fixture.projections.pause_note_delete(),
                 mutation,
                 revocation,
             )

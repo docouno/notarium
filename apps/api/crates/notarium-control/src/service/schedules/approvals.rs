@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::abilities::{is_ability_muted_db, list_ability_mutes_db};
 use notarium_core::{classes::AbilityKind, model::Lifecycle};
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,9 @@ impl ScheduleScope<'_> {
         auth: &EngineAuthContext,
         hide_project_mismatch: bool,
     ) -> Result<(), PortError> {
+        if auth.is_instance_space(self.space) {
+            return Err(access_denied());
+        }
         let grant = auth
             .spaces()
             .get(self.space)
@@ -85,55 +89,66 @@ impl ScheduleScope<'_> {
         self,
         auth: &EngineAuthContext,
         run: AgentRunId,
-        ability_ids: BTreeSet<AbilityId>,
-        system_ability_ids: BTreeSet<AbilityId>,
+        readonly_abilities: BTreeSet<NoteRef>,
+        readonly_system_abilities: BTreeSet<String>,
     ) -> Result<EngineAuthContext, PortError> {
         self.check(auth)?;
         Ok(auth.for_keeper_with_abilities(
             run,
             self.space.clone(),
             self.project.map(|p| p.folder_id.clone()),
-            ability_ids,
-            system_ability_ids,
+            readonly_abilities,
+            readonly_system_abilities,
         )?)
     }
 
-    pub(super) fn includes(self, placement: &AbilityPlacement) -> bool {
-        match placement {
-            AbilityPlacement::OwnedProject(folder) => self.project == Some(folder),
-            AbilityPlacement::OwnedSpace(space) => self.space == space,
-            AbilityPlacement::OwnedPersonal(_) | AbilityPlacement::System => true,
+    pub(super) fn includes(self, scope: &AbilityScope) -> bool {
+        match scope {
+            AbilityScope::Project(folder) => self.project == Some(folder),
+            AbilityScope::Space(space) => self.space == space,
+            AbilityScope::Instance | AbilityScope::System => true,
         }
     }
 
-    fn includes_descriptor(self, descriptor: &AbilityDescriptor, kind: AbilityKind) -> bool {
-        self.includes(&descriptor.reference.placement)
-            && descriptor.kind == kind
-            && descriptor.lifecycle == Lifecycle::Active
-            && descriptor.healthy
-            && match &descriptor.reference.placement {
-                AbilityPlacement::System => descriptor.entrypoint.is_none(),
-                _ => descriptor
-                    .entrypoint
-                    .as_ref()
-                    .is_some_and(|entry| &entry.space_id == self.space),
+    fn includes_summary(
+        self,
+        summary: &AbilitySummary,
+        kind: AbilityKind,
+        instance_space: Option<&SpaceId>,
+    ) -> bool {
+        self.includes(&summary.reference.scope)
+            && summary.kind == kind
+            && summary.lifecycle == Lifecycle::Active
+            && summary.healthy
+            && match (&summary.reference.identity, &summary.reference.scope) {
+                (AbilityIdentity::System { name }, AbilityScope::System) => {
+                    AbilityIdentity::validate_system_name(name)
+                }
+                (AbilityIdentity::Note { note }, AbilityScope::Project(folder)) => {
+                    &note.space_id == self.space && &folder.space_id == self.space
+                }
+                (AbilityIdentity::Note { note }, AbilityScope::Space(space)) => {
+                    &note.space_id == self.space && space == self.space
+                }
+                (AbilityIdentity::Note { note }, AbilityScope::Instance) => {
+                    instance_space == Some(&note.space_id)
+                }
+                _ => false,
             }
     }
 }
 
-pub(super) fn package_ids(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet<AbilityId> {
+pub(super) fn note_refs(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet<NoteRef> {
     std::iter::once(role)
         .chain(skills.iter())
-        .filter(|ability| ability.placement != AbilityPlacement::System)
-        .map(|ability| ability.id.clone())
+        .filter_map(|ability| ability.note_ref().cloned())
         .collect()
 }
 
-pub(super) fn system_package_ids(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet<AbilityId> {
+pub(super) fn system_names(role: &AbilityRef, skills: &[AbilityRef]) -> BTreeSet<String> {
     std::iter::once(role)
         .chain(skills.iter())
-        .filter(|ability| ability.placement == AbilityPlacement::System)
-        .map(|ability| ability.id.clone())
+        .filter_map(|ability| ability.system_name().map(str::to_owned))
         .collect()
 }
 
@@ -152,32 +167,81 @@ fn package_refs(role: &AbilityRef, skills: &[AbilityRef]) -> Vec<AbilityRef> {
         .collect()
 }
 
+fn link_matches_summary(
+    role: &AbilitySummary,
+    link: &AbilitySkillLink,
+    skill: &AbilitySummary,
+) -> bool {
+    match link {
+        AbilitySkillLink::System(name) => {
+            matches!(&skill.reference.identity, AbilityIdentity::System { name: s } if s == name)
+        }
+        AbilitySkillLink::Note { space_id, note_id } => {
+            let expected_space = space_id
+                .as_ref()
+                .or_else(|| role.reference.note_ref().map(|n| &n.space_id));
+            matches!(
+                (&skill.reference.identity, expected_space),
+                (AbilityIdentity::Note { note }, Some(space))
+                    if &note.space_id == space && &note.note_id == note_id
+            )
+        }
+        AbilitySkillLink::Slug(slug) => skill.name == *slug,
+    }
+}
+
 struct ApprovalRefs<'a> {
     role: &'a AbilityRef,
     skills: &'a [AbilityRef],
 }
 
 impl ApprovalRefs<'_> {
-    fn matches(&self, scope: ScheduleScope<'_>, descriptors: &[AbilityDescriptor]) -> bool {
-        if !valid_skill_set(self.skills) || descriptors.len() != self.skills.len() + 1 {
+    fn matches(
+        &self,
+        scope: ScheduleScope<'_>,
+        instance_space: Option<&SpaceId>,
+        summaries: &[AbilitySummary],
+    ) -> bool {
+        if !valid_skill_set(self.skills) || summaries.len() != self.skills.len() + 1 {
             return false;
         }
-        let Some(role) = descriptors.iter().find(|item| &item.reference == self.role) else {
+        let Some(role) = summaries.iter().find(|item| &item.reference == self.role) else {
             return false;
         };
-        scope.includes_descriptor(role, AbilityKind::Role)
-            && valid_skill_set(&role.attached_skills)
-            && role.attached_skills.len() == self.skills.len()
-            && self.skills.iter().all(|skill| {
-                role.attached_skills
-                    .iter()
-                    .any(|attached| attached.identity() == skill.identity())
-                    && descriptors.iter().any(|item| {
-                        &item.reference == skill
-                            && item.attached_skills.is_empty()
-                            && scope.includes_descriptor(item, AbilityKind::Skill)
-                    })
-            })
+        if !scope.includes_summary(role, AbilityKind::Role, instance_space)
+            || role.skill_links.len() > MAX_ATTACHED_SKILLS
+        {
+            return false;
+        }
+        let mut skill_summaries = Vec::with_capacity(self.skills.len());
+        for skill_ref in self.skills {
+            if skill_ref.identity() == role.reference.identity() {
+                return false;
+            }
+            let Some(summary) = summaries.iter().find(|item| &item.reference == skill_ref) else {
+                return false;
+            };
+            if !scope.includes_summary(summary, AbilityKind::Skill, instance_space)
+                || !role.reference.scope.can_attach(&summary.reference.scope)
+            {
+                return false;
+            }
+            skill_summaries.push(summary);
+        }
+        let mut matched_skills = vec![false; skill_summaries.len()];
+        for link in &role.skill_links {
+            let mut matched_any = false;
+            for (idx, summary) in skill_summaries.iter().enumerate() {
+                if link_matches_summary(role, link, summary) {
+                    matched_skills[idx] = true;
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                return false;
+            }
+        }
+        matched_skills.into_iter().all(|matched| matched)
     }
 }
 
@@ -193,48 +257,190 @@ impl ControlService {
             project: selection.project.as_ref(),
         };
         let budget = OperationBudget::new(ctx.budget.clone());
-        let (rtx, auth) = self
+        let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        let mutes = budget
+            .run(
+                list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
+                CommitEffect::NotCommitted,
+            )
+            .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        if !scope.includes(&selection.role.placement) {
+        let mutes = mutes?;
+        scope.check(&auth)?;
+        if mutes.contains(&selection.role) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let human_ctx =
+            AccountContext::new(auth.clone(), budget.context(ctx.budget.request.clone()));
         let run = AgentRunId::from_bytes([0; 16]);
-        let (initial_owned, initial_system) =
-            if selection.role.placement == AbilityPlacement::System {
-                (BTreeSet::new(), BTreeSet::from([selection.role.id.clone()]))
-            } else {
-                (BTreeSet::from([selection.role.id.clone()]), BTreeSet::new())
-            };
-        let role_auth = scope.keeper(&auth, run.clone(), initial_owned, initial_system)?;
-        let role_ctx = AccountContext::new(role_auth, budget.context(ctx.budget.request.clone()));
         let (role, skills, mut lease) = budget
             .run(
                 async {
-                    self.schedule_history(&role_ctx, scope).await?;
-                    let role = self.raw_ability(&role_ctx, selection.role).await?;
-                    if !scope.includes_descriptor(&role, AbilityKind::Role)
-                        || !valid_skill_set(&role.attached_skills)
+                    let history = self.schedule_history(&human_ctx, scope).await?;
+                    let role = self
+                        .catalog
+                        .ability_summary(human_ctx.clone(), selection.role)
+                        .await?;
+                    if !scope.includes_summary(&role, AbilityKind::Role, auth.instance_space())
+                        || role.skill_links.len() > MAX_ATTACHED_SKILLS
                     {
                         return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let has_slug_links = role
+                        .skill_links
+                        .iter()
+                        .any(|link| matches!(link, AbilitySkillLink::Slug(_)));
+                    let mut slug_pool: Vec<AbilitySummary> = Vec::new();
+                    if has_slug_links {
+                        let space_ctx = SpaceContext::new(
+                            auth.clone(),
+                            history,
+                            budget.context(ctx.budget.request.clone()),
+                        )?;
+                        slug_pool.extend(
+                            self.catalog
+                                .list_space_abilities(
+                                    space_ctx,
+                                    scope.project.map(|p| p.folder_id.clone()),
+                                )
+                                .await?,
+                        );
+                        if let Some(inst) = auth.instance_space()
+                            && inst != scope.space
+                            && let Ok(inst_space) = self.catalog_space(&human_ctx, inst).await
+                        {
+                            let inst_ctx = SpaceContext::new(
+                                auth.clone(),
+                                inst_space.history,
+                                budget.context(ctx.budget.request.clone()),
+                            )?;
+                            slug_pool
+                                .extend(self.catalog.list_space_abilities(inst_ctx, None).await?);
+                        }
+                    }
+                    let mut skills: Vec<AbilityRef> = Vec::with_capacity(role.skill_links.len());
+                    for link in &role.skill_links {
+                        let resolved = match link {
+                            AbilitySkillLink::System(name) => {
+                                if !AbilityIdentity::validate_system_name(name) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                let identity = AbilityIdentity::System { name: name.clone() };
+                                if mutes.contains(&identity) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                self.catalog
+                                    .ability_summary(human_ctx.clone(), identity)
+                                    .await?
+                            }
+                            AbilitySkillLink::Note { space_id, note_id } => {
+                                let space = space_id
+                                    .clone()
+                                    .or_else(|| {
+                                        role.reference.note_ref().map(|n| n.space_id.clone())
+                                    })
+                                    .ok_or(DomainError::ResourceNotFound)?;
+                                let identity = AbilityIdentity::Note {
+                                    note: NoteRef {
+                                        space_id: space,
+                                        note_id: note_id.clone(),
+                                    },
+                                };
+                                if mutes.contains(&identity) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                self.catalog
+                                    .ability_summary(human_ctx.clone(), identity)
+                                    .await?
+                            }
+                            AbilitySkillLink::Slug(slug) => {
+                                let mut candidates: Vec<AbilitySummary> = slug_pool
+                                    .iter()
+                                    .filter(|cand| {
+                                        cand.name == *slug
+                                            && scope.includes_summary(
+                                                cand,
+                                                AbilityKind::Skill,
+                                                auth.instance_space(),
+                                            )
+                                            && role
+                                                .reference
+                                                .scope
+                                                .can_attach(&cand.reference.scope)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if AbilityIdentity::validate_system_name(slug) {
+                                    match self
+                                        .catalog
+                                        .ability_summary(
+                                            human_ctx.clone(),
+                                            AbilityIdentity::System { name: slug.clone() },
+                                        )
+                                        .await
+                                    {
+                                        Ok(sys)
+                                            if scope.includes_summary(
+                                                &sys,
+                                                AbilityKind::Skill,
+                                                auth.instance_space(),
+                                            ) && role
+                                                .reference
+                                                .scope
+                                                .can_attach(&sys.reference.scope) =>
+                                        {
+                                            candidates.push(sys);
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) if hidden(&error) => {}
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                let min_prec = candidates
+                                    .iter()
+                                    .map(|c| c.reference.scope.precedence())
+                                    .min()
+                                    .ok_or(DomainError::ResourceNotFound)?;
+                                let mut winners: Vec<AbilitySummary> = candidates
+                                    .into_iter()
+                                    .filter(|c| c.reference.scope.precedence() == min_prec)
+                                    .collect();
+                                if winners.len() != 1 {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                let winner = winners.pop().expect("single winner");
+                                if mutes.contains(&winner.reference.identity) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                winner
+                            }
+                        };
+                        if !scope.includes_summary(
+                            &resolved,
+                            AbilityKind::Skill,
+                            auth.instance_space(),
+                        ) || !role.reference.scope.can_attach(&resolved.reference.scope)
+                            || resolved.reference.identity == role.reference.identity
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        if !skills
+                            .iter()
+                            .any(|existing| existing.identity == resolved.reference.identity)
+                        {
+                            skills.push(resolved.reference);
+                        }
                     }
                     let reviewer = scope.keeper(
                         &auth,
                         run,
-                        package_ids(&role.reference, &role.attached_skills),
-                        system_package_ids(&role.reference, &role.attached_skills),
+                        note_refs(&role.reference, &skills),
+                        system_names(&role.reference, &skills),
                     )?;
                     let reviewer =
                         AccountContext::new(reviewer, budget.context(ctx.budget.request.clone()));
-                    let mut skills = Vec::with_capacity(role.attached_skills.len());
-                    for reference in &role.attached_skills {
-                        if !scope.includes(&reference.placement) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let live = self.raw_ability(&reviewer, reference.identity()).await?;
-                        skills.push(live.reference);
-                    }
                     let lease = self
                         .pin_schedule_approval(reviewer, scope, &role.reference, &skills)
                         .await?
@@ -288,11 +494,14 @@ impl ControlService {
         ctx: &AccountContext,
         scope: ScheduleScope<'_>,
     ) -> Result<HistoryScope, PortError> {
-        let history = self.catalog_space(ctx, scope.space).await?.history;
+        let space = self.catalog_space(ctx, scope.space).await?;
+        if space.space.kind == SpaceKind::Instance {
+            return Err(access_denied());
+        }
         if let Some(project) = scope.project {
             self.catalog_project(ctx, project).await?;
         }
-        Ok(history)
+        Ok(space.history)
     }
 
     pub(super) async fn pin_schedule_approval(
@@ -302,14 +511,15 @@ impl ControlService {
         role: &AbilityRef,
         skills: &[AbilityRef],
     ) -> Result<Option<Box<dyn ScheduleAbilityLease>>, PortError> {
-        if !scope.includes(&role.placement)
+        if !scope.includes(&role.scope)
             || !valid_skill_set(skills)
-            || skills.iter().any(|skill| {
-                !scope.includes(&skill.placement) || skill.identity() == role.identity()
-            })
+            || skills
+                .iter()
+                .any(|skill| !scope.includes(&skill.scope) || skill.identity() == role.identity())
         {
             return Ok(None);
         }
+        let instance_space = ctx.auth().instance_space().cloned();
         let mut lease = match self
             .catalog
             .pin_schedule_abilities(ctx, package_refs(role, skills))
@@ -320,7 +530,11 @@ impl ControlService {
             Err(error) => return Err(error),
         };
         if lease.history().space_id == *scope.space
-            && (ApprovalRefs { role, skills }).matches(scope, lease.abilities())
+            && (ApprovalRefs { role, skills }).matches(
+                scope,
+                instance_space.as_ref(),
+                lease.abilities(),
+            )
         {
             Ok(Some(lease))
         } else {
@@ -333,30 +547,12 @@ impl ControlService {
         &self,
         tx: &mut Transaction,
         ctx: &AccountContext,
-        scope: ScheduleScope<'_>,
-        descriptors: &[AbilityDescriptor],
+        _scope: ScheduleScope<'_>,
+        summaries: &[AbilitySummary],
     ) -> Result<bool, PortError> {
-        for descriptor in descriptors {
-            // Trail and availability may change independently of canonical
-            // package revisions. Observe both in the control transaction.
-            let inspected = async {
-                let reference = &descriptor.reference;
-                let followed = self.follow_ability_db(tx, ctx, reference.clone()).await?;
-                if &followed != reference {
-                    return Ok(false);
-                }
-                Ok::<_, PortError>(
-                    self.overlay(tx, ctx, descriptor.clone(), scope.project)
-                        .await?
-                        .enabled,
-                )
-            }
-            .await;
-            match inspected {
-                Ok(true) => (),
-                Ok(false) => return Ok(false),
-                Err(error) if hidden(&error) => return Ok(false),
-                Err(error) => return Err(error),
+        for summary in summaries {
+            if is_ability_muted_db(tx, ctx.auth().principal(), &summary.reference.identity).await? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -370,10 +566,13 @@ impl ControlService {
         scope: ScheduleScope<'_>,
         role: &AbilityRef,
         skills: &[AbilityRef],
-    ) -> Result<Vec<AbilityDescriptor>, PortError> {
-        let mut descriptors = Vec::with_capacity(skills.len() + 1);
+    ) -> Result<Vec<AbilitySummary>, PortError> {
+        let mut summaries = Vec::with_capacity(skills.len() + 1);
         for reference in package_refs(role, skills) {
-            let current = self.raw_ability(ctx, reference.identity()).await?;
+            let current = self
+                .catalog
+                .ability_summary(ctx.clone(), reference.identity.clone())
+                .await?;
             if current.reference != reference {
                 return Err(DomainError::RoleModifiedReconsent {
                     approved: reference.revision,
@@ -381,12 +580,13 @@ impl ControlService {
                 }
                 .into());
             }
-            descriptors.push(current);
+            summaries.push(current);
         }
-        if !(ApprovalRefs { role, skills }).matches(scope, &descriptors) {
+        if !(ApprovalRefs { role, skills }).matches(scope, ctx.auth().instance_space(), &summaries)
+        {
             return Err(denied());
         }
-        Ok(descriptors)
+        Ok(summaries)
     }
 
     pub(super) async fn precheck_schedule_definition(
@@ -404,8 +604,8 @@ impl ControlService {
         let keeper = scope.keeper(
             &auth,
             AgentRunId::from_bytes([0; 16]),
-            package_ids(&definition.approved_role, skills),
-            system_package_ids(&definition.approved_role, skills),
+            note_refs(&definition.approved_role, skills),
+            system_names(&definition.approved_role, skills),
         )?;
         let limited = AccountContext::new(keeper, budget.context(ctx.budget.request.clone()));
         budget

@@ -1,15 +1,15 @@
 use notarium_core::{
     classes::AbilityKind,
-    ids::*,
+    ids::{ContentDigest, RevisionId},
     model::Lifecycle,
-    ports::control::{AbilityDescriptor, AbilityPlacement, AbilityRef},
+    ports::{AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, catalog::AbilitySummary},
 };
 
 pub(super) struct Builtin {
     pub name: &'static str,
     pub kind: AbilityKind,
     pub instructions: &'static str,
-    skills: &'static [Builtin],
+    pub skills: &'static [Builtin],
 }
 
 const RESEARCH_EVIDENCE: Builtin = Builtin {
@@ -55,16 +55,15 @@ fn identifier(mut hasher: blake3::Hasher, bytes: &[u8]) -> [u8; 16] {
 }
 
 impl Builtin {
-    pub fn id(&self) -> AbilityId {
-        AbilityId::from_bytes(identifier(
-            blake3::Hasher::new_derive_key("notarium.system-ability.id.v1"),
-            self.name.as_bytes(),
-        ))
+    pub fn identity(&self) -> AbilityIdentity {
+        AbilityIdentity::System {
+            name: self.name.to_owned(),
+        }
     }
 
     pub fn revision(&self) -> RevisionId {
-        let mut hasher = blake3::Hasher::new_derive_key("notarium.system-ability.revision.v1");
-        hasher.update(self.id().as_str().as_bytes());
+        let mut hasher = blake3::Hasher::new_derive_key("notarium.system-ability.revision.v2");
+        hasher.update(self.name.as_bytes());
         hasher.update(match self.kind {
             AbilityKind::Role => b"role",
             AbilityKind::Skill => b"skill",
@@ -78,26 +77,26 @@ impl Builtin {
 
     pub fn reference(&self) -> AbilityRef {
         AbilityRef {
-            id: self.id(),
-            placement: AbilityPlacement::System,
+            identity: self.identity(),
+            scope: AbilityScope::System,
             revision: self.revision(),
         }
     }
 
-    pub fn descriptor(&self) -> AbilityDescriptor {
-        AbilityDescriptor {
+    pub fn summary(&self) -> AbilitySummary {
+        AbilitySummary {
             reference: self.reference(),
+            kind: self.kind,
             name: self.name.to_owned(),
             description: Some(self.instructions.to_owned()),
-            kind: self.kind,
-            enabled: true,
-            healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: None,
-            auxiliary_files: Vec::new(),
-            attached_skills: self.skills.iter().map(Self::reference).collect(),
-            promoted_from: None,
-            requires_explicit_binding: false,
+            healthy: true,
+            skill_links: self
+                .skills
+                .iter()
+                .map(|skill| AbilitySkillLink::System(skill.name.to_owned()))
+                .collect(),
+            metadata: None,
         }
     }
 }

@@ -9,14 +9,14 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch,
-        LineageEpoch, NoteId, PrincipalId, RevisionId, SpaceId, SpaceSeq,
+        AgentRunId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, LineageEpoch, NoteId,
+        PrincipalId, RevisionId, SpaceId, SpaceSeq,
     },
     model::{FolderRef, HistoryScope, Lifecycle},
     ports::{
-        AbilityPackageRevision, BoardMoveResult, ClosedRoomReservation, Committed, GroupKey, Link,
-        LinkTarget, MintAndPurgeResult, NoteRevision, Preconditions, RollbackReservation,
-        RollbackResult, RoomFenceState, SpaceContext,
+        BoardMoveResult, ClosedRoomReservation, Committed, GroupKey, Link, LinkTarget,
+        MintAndPurgeResult, NoteRevision, Preconditions, RollbackReservation, RollbackResult,
+        RoomFenceState, SpaceContext,
     },
     query::FieldSchema,
     receipt::{CommandIdentity, MutationReceiptToken},
@@ -1182,7 +1182,6 @@ pub(crate) struct NoteHeadRow {
     pub title: String,
     pub title_fold: String,
     pub doc_class: DocClass,
-    pub ability_id: Option<AbilityId>,
     pub head_rev_id: RevisionId,
     pub content_digest: Option<ContentDigest>,
     pub byte_size: u64,
@@ -1219,7 +1218,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
         String,
         String,
         String,
-        Option<String>,
         String,
         Option<Vec<u8>>,
         i64,
@@ -1237,7 +1235,7 @@ pub(crate) async fn load_note_head_row_opt_tx(
         BackendConn::Sqlite(conn) => {
             let row = sqlx::query(
                 "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                        ability_id, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                        head_rev_id, content_blake3, byte_size, lifecycle_state,
                         visibility_mask, settlement_successor_id, created_seq, updated_seq,
                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
                  FROM note_heads WHERE space_id = ? AND note_id = ?",
@@ -1255,7 +1253,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
                     r.get("title"),
                     r.get("title_fold"),
                     r.get("doc_class"),
-                    r.get("ability_id"),
                     r.get("head_rev_id"),
                     r.get("content_blake3"),
                     r.get("byte_size"),
@@ -1275,7 +1272,7 @@ pub(crate) async fn load_note_head_row_opt_tx(
         BackendConn::Postgres(conn) => {
             let row = sqlx::query(
                 "SELECT parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                        ability_id, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                        head_rev_id, content_blake3, byte_size, lifecycle_state,
                         visibility_mask, settlement_successor_id, created_seq, updated_seq,
                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
                  FROM note_heads WHERE space_id = $1 AND note_id = $2",
@@ -1293,7 +1290,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
                     r.get("title"),
                     r.get("title_fold"),
                     r.get("doc_class"),
-                    r.get("ability_id"),
                     r.get("head_rev_id"),
                     r.get("content_blake3"),
                     r.get("byte_size"),
@@ -1319,7 +1315,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
         title,
         title_fold,
         class_raw,
-        ability_raw,
         head_rev_raw,
         digest_raw,
         byte_size_raw,
@@ -1341,13 +1336,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
     let parent_folder_id = FolderId::parse(&parent_raw)
         .map_err(|_| internal_not_committed("corrupt_note_parent", "invalid parent_folder_id"))?;
     let doc_class = doc_class_from_db(&class_raw)?;
-    let ability_id = match ability_raw {
-        Some(s) => Some(
-            AbilityId::parse(&s)
-                .map_err(|_| internal_not_committed("corrupt_ability_id", "invalid ability_id"))?,
-        ),
-        None => None,
-    };
     let head_rev_id = RevisionId::parse(&head_rev_raw)
         .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
     let content_digest = match digest_raw {
@@ -1384,7 +1372,6 @@ pub(crate) async fn load_note_head_row_opt_tx(
         title,
         title_fold,
         doc_class,
-        ability_id,
         head_rev_id,
         content_digest,
         byte_size,
@@ -1427,7 +1414,6 @@ pub(crate) async fn load_note_heads_batch_tx(
         String,
         String,
         String,
-        Option<String>,
         String,
         Option<Vec<u8>>,
         i64,
@@ -1447,7 +1433,7 @@ pub(crate) async fn load_note_heads_batch_tx(
             BackendConn::Sqlite(conn) => {
                 let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "SELECT note_id, parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                            ability_id, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                            head_rev_id, content_blake3, byte_size, lifecycle_state,
                             visibility_mask, settlement_successor_id, created_seq, updated_seq,
                             created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
                      FROM note_heads WHERE space_id = ",
@@ -1472,7 +1458,6 @@ pub(crate) async fn load_note_heads_batch_tx(
                             r.get("title"),
                             r.get("title_fold"),
                             r.get("doc_class"),
-                            r.get("ability_id"),
                             r.get("head_rev_id"),
                             r.get("content_blake3"),
                             r.get("byte_size"),
@@ -1494,7 +1479,7 @@ pub(crate) async fn load_note_heads_batch_tx(
                 let note_strs: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
                 let fetched = sqlx::query(
                     "SELECT note_id, parent_folder_id, slug, slug_fold, title, title_fold, doc_class,
-                            ability_id, head_rev_id, content_blake3, byte_size, lifecycle_state,
+                            head_rev_id, content_blake3, byte_size, lifecycle_state,
                             visibility_mask, settlement_successor_id, created_seq, updated_seq,
                             created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
                      FROM note_heads WHERE space_id = $1 AND note_id = ANY($2)",
@@ -1517,7 +1502,6 @@ pub(crate) async fn load_note_heads_batch_tx(
                             r.get("title"),
                             r.get("title_fold"),
                             r.get("doc_class"),
-                            r.get("ability_id"),
                             r.get("head_rev_id"),
                             r.get("content_blake3"),
                             r.get("byte_size"),
@@ -1544,7 +1528,6 @@ pub(crate) async fn load_note_heads_batch_tx(
             title,
             title_fold,
             class_raw,
-            ability_raw,
             head_rev_raw,
             digest_raw,
             byte_size_raw,
@@ -1566,12 +1549,6 @@ pub(crate) async fn load_note_heads_batch_tx(
                 internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
             })?;
             let doc_class = doc_class_from_db(&class_raw)?;
-            let ability_id = match ability_raw {
-                Some(s) => Some(AbilityId::parse(&s).map_err(|_| {
-                    internal_not_committed("corrupt_ability_id", "invalid ability_id")
-                })?),
-                None => None,
-            };
             let head_rev_id = RevisionId::parse(&head_rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev", "invalid head_rev_id"))?;
             let content_digest = match digest_raw {
@@ -1609,7 +1586,6 @@ pub(crate) async fn load_note_heads_batch_tx(
                     title,
                     title_fold,
                     doc_class,
-                    ability_id,
                     head_rev_id,
                     content_digest,
                     byte_size,
@@ -1795,7 +1771,7 @@ impl HistoricalFolderCache {
         live: &FolderAncestryCache,
         parent_folder_id: &FolderId,
         class: DocClass,
-        ability_package: Option<AbilityId>,
+        note: Option<NoteId>,
         require_active_folders: bool,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         if scope.space_id != space.id {
@@ -1860,7 +1836,7 @@ impl HistoricalFolderCache {
                     project: anc.project.clone(),
                     ancestor_folders: anc.ancestors.clone(),
                     folder_write_locked: anc.write_locked,
-                    ability_package,
+                    note,
                 };
                 return Ok((facts, anc));
             }
@@ -1934,16 +1910,6 @@ impl FolderAncestryCache {
     ) {
         self.rows
             .insert((space_id, row.folder_id.clone()), row.into());
-    }
-
-    pub(crate) fn is_project_cached(
-        &self,
-        space_id: &SpaceId,
-        folder_id: &FolderId,
-    ) -> Option<bool> {
-        self.rows
-            .get(&(space_id.clone(), folder_id.clone()))
-            .map(|row| row.is_project)
     }
 
     async fn load_row(
@@ -2143,7 +2109,7 @@ impl FolderAncestryCache {
                 space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(head.note_id.clone()),
                 active_only,
             )
             .await?;
@@ -2160,7 +2126,7 @@ impl FolderAncestryCache {
         space: &Space,
         parent_folder_id: &FolderId,
         class: DocClass,
-        ability_package: Option<AbilityId>,
+        note: Option<NoteId>,
         require_active_folders: bool,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         let anc = self
@@ -2172,7 +2138,7 @@ impl FolderAncestryCache {
             project: anc.project.clone(),
             ancestor_folders: anc.ancestors.clone(),
             folder_write_locked: anc.write_locked,
-            ability_package,
+            note,
         };
         Ok((facts, anc))
     }
@@ -2288,7 +2254,7 @@ pub(crate) async fn build_resource_facts_tx(
     space: &Space,
     parent_folder_id: &FolderId,
     class: DocClass,
-    ability_package: Option<AbilityId>,
+    note: Option<NoteId>,
     require_active_folders: bool,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
@@ -2299,7 +2265,7 @@ pub(crate) async fn build_resource_facts_tx(
         project: anc.project.clone(),
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
-        ability_package,
+        note,
     };
     Ok((facts, anc))
 }
@@ -2321,7 +2287,7 @@ pub(crate) async fn authorized_collision_revision_tx(
         space,
         &head.parent_folder_id,
         head.doc_class,
-        head.ability_id,
+        Some(head.note_id.clone()),
         false,
     )
     .await?;
@@ -3103,27 +3069,6 @@ impl StoredCommittedLinkV1 {
                 target: self.target.into(),
                 relation: self.relation,
                 target_title: self.target_title,
-            },
-            receipt: self.receipt,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StoredCommittedAbilityRevV1 {
-    pub ability: AbilityId,
-    pub revision: RevisionId,
-    pub manifest: BTreeMap<String, ContentDigest>,
-    pub receipt: MutationReceiptToken,
-}
-
-impl StoredCommittedAbilityRevV1 {
-    pub fn into_committed(self) -> Committed<AbilityPackageRevision> {
-        Committed {
-            value: AbilityPackageRevision {
-                ability: self.ability,
-                revision: self.revision,
-                manifest: self.manifest,
             },
             receipt: self.receipt,
         }

@@ -68,7 +68,6 @@ impl BlobCodecTag {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum BlobOwnerKind {
     NoteRevision,
-    AbilityResource,
     ChatEntry,
     ChatPendingInput,
     CollabSnapshot,
@@ -79,7 +78,6 @@ impl BlobOwnerKind {
     pub fn as_db_str(self) -> &'static str {
         match self {
             Self::NoteRevision => "note_revision",
-            Self::AbilityResource => "ability_resource",
             Self::ChatEntry => "chat_entry",
             Self::ChatPendingInput => "chat_pending_input",
             Self::CollabSnapshot => "collab_snapshot",

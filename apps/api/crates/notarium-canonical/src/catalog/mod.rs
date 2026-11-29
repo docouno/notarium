@@ -47,11 +47,6 @@ macro_rules! db {
 }
 mod abilities;
 #[cfg(feature = "test-support")]
-pub use abilities::LIST_PACKAGES_SLUG_SQLITE;
-pub(crate) use abilities::{
-    ability_manifest_tx, authorize_change_tx as authorize_ability_change_tx, resource_digest_tx,
-};
-#[cfg(feature = "test-support")]
 pub use memory::MEMORY_UNDONE_SLOT_SQL;
 mod commands;
 pub(crate) mod egress;
@@ -158,7 +153,7 @@ async fn note_metadata_with_digest(
             &space.space,
             &row.parent_folder_id,
             row.doc_class,
-            row.ability_id,
+            Some(reference.note_id.clone()),
             true,
         )
         .await?;
@@ -615,7 +610,7 @@ impl ControlCatalogPort for CanonicalStore {
                         project: anc.project,
                         ancestor_folders: anc.ancestors,
                         folder_write_locked: anc.write_locked,
-                        ability_package: None,
+                        note: None,
                     };
                     ctx.auth().authorize_direct_write(&facts, &facts)?;
                     crate::domain::folders::authorize_folder_subtree_tx(
@@ -729,29 +724,19 @@ impl ControlCatalogPort for CanonicalStore {
             .await
         })
     }
-    fn abilities(
+    fn list_space_abilities(
+        &self,
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(abilities::list_space_abilities(self, ctx, project))
+    }
+    fn ability_summary(
         &self,
         ctx: AccountContext,
-        query: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>> {
-        Box::pin(abilities::page(self, ctx, query))
-    }
-    fn ability(&self, ctx: AccountContext, r: AbilityRef) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(abilities::lookup(self, ctx, r.identity(), Some(r.revision)))
-    }
-    fn current_ability(
-        &self,
-        ctx: AccountContext,
-        id: AbilityIdentity,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(abilities::lookup(self, ctx, id, None))
-    }
-    fn locate_ability(
-        &self,
-        ctx: AccountContext,
-        id: AbilityId,
-    ) -> PortFuture<'_, Vec<AbilityDescriptor>> {
-        Box::pin(abilities::locate(self, ctx, id))
+        identity: AbilityIdentity,
+    ) -> PortFuture<'_, AbilitySummary> {
+        Box::pin(abilities::ability_summary(self, ctx, identity))
     }
     fn pin_schedule_abilities(
         &self,

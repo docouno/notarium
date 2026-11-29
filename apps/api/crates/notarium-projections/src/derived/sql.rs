@@ -245,7 +245,6 @@ text_id!(
     FolderId,
     ViewKey,
     RevisionId,
-    AbilityId,
     ClusterId,
     ChatThreadId,
     PrincipalId

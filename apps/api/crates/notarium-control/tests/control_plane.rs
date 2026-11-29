@@ -117,7 +117,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -147,7 +147,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -174,38 +174,55 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         .await
         .unwrap();
 
-    let ability_ref = AbilityRef {
-        id: AbilityId::from_bytes([15; 16]),
-        placement: AbilityPlacement::OwnedSpace(shared.space.id.clone()),
-        revision: RevisionId::from_bytes([1; 16]),
-    };
     let ability_note = NoteRef {
         space_id: shared.space.id.clone(),
         note_id: NoteId::from_bytes([16; 16]),
     };
-    fixture
-        .catalog
-        .ability_entries
-        .lock()
-        .unwrap()
-        .push(AbilityDescriptor {
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+    let ability_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: ability_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([1; 16]),
+    };
+    let skill_note = NoteRef {
+        space_id: shared.space.id.clone(),
+        note_id: NoteId::from_bytes([19; 16]),
+    };
+    let skill_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: skill_note.clone(),
+        },
+        scope: AbilityScope::Space(shared.space.id.clone()),
+        revision: RevisionId::from_bytes([2; 16]),
+    };
+    {
+        let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
+        abilities.push(AbilitySummary {
             reference: ability_ref.clone(),
             kind: AbilityKind::Role,
             name: "shared-role".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: Some(ability_note.clone()),
-            auxiliary_files: vec![],
+            skill_links: vec![AbilitySkillLink::Slug("shared-skill".into())],
+            metadata: None,
         });
+        abilities.push(AbilitySummary {
+            reference: skill_ref,
+            kind: AbilityKind::Skill,
+            name: "shared-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    }
     fixture.catalog.note_entries.lock().unwrap().insert(
         (shared.space.id.clone(), ability_note.note_id.clone()),
         CatalogNote {
-            reference: ability_note,
+            reference: ability_note.clone(),
             lifecycle: Lifecycle::Active,
             facts: ResourceFacts {
                 space: shared.space.clone(),
@@ -213,7 +230,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: Some(ability_ref.id),
+                note: Some(ability_note.note_id),
             },
         },
     );
@@ -265,7 +282,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         )
         .await
         .unwrap();
-    assert_eq!(spaces_page.items.len(), 2);
+    assert_eq!(spaces_page.items.len(), 3);
     // Each Space contributes one catalog page in this fixture. Either Space can sort first.
     let mut projects = Vec::new();
     let mut continuation = None;
@@ -285,20 +302,13 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
     }
     assert!(continuation.is_none());
     assert_eq!(projects.as_slice(), std::slice::from_ref(&project));
-    let abilities_page = plane
-        .discover_abilities(
-            agent_ctx.clone(),
-            AbilityQuery {
-                page: ControlPageRequest::new(20, None).unwrap(),
-                project: None,
-                kind: None,
-                name: None,
-                authoring: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(abilities_page.items.len(), 1);
+    assert!(
+        plane
+            .list_ability_mutes(agent_ctx.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let boot_ctx = plane
         .bootstrap_context(
             agent_ctx,
@@ -319,7 +329,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         project: None,
         ancestor_folders: vec![],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     };
     agent_auth
         .authorize_direct_write(&personal_facts, &personal_facts)
@@ -349,18 +359,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         .await?;
                 }
                 3 => {
-                    plane
-                        .discover_abilities(
-                            ctx,
-                            AbilityQuery {
-                                page: ControlPageRequest::new(20, None).unwrap(),
-                                project: None,
-                                kind: None,
-                                name: None,
-                                authoring: false,
-                            },
-                        )
-                        .await?;
+                    plane.list_ability_mutes(ctx).await?;
                 }
                 _ => {
                     plane
@@ -499,15 +498,14 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let svc = control.clone();
         let rctx = ctx.clone();
         let proj = project.clone();
+        let role_id = ability_ref.identity.clone();
         reader_handles.push(tokio::spawn(async move {
-            svc.discover_abilities(
+            svc.schedule_ability_candidate(
                 rctx,
-                AbilityQuery {
-                    page: ControlPageRequest::new(50, None).unwrap(),
+                ScheduleAbilitySelection {
+                    space: proj.space_id.clone(),
                     project: Some(proj),
-                    kind: None,
-                    name: None,
-                    authoring: false,
+                    role: role_id,
                 },
             )
             .await
@@ -545,8 +543,8 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         .store(false, Ordering::SeqCst);
     fixture.catalog.abilities_gate.release.add_permits(20);
     for handle in reader_handles {
-        let page = handle.await.unwrap().unwrap();
-        assert_eq!(page.items.len(), 1);
+        let candidate = handle.await.unwrap().unwrap();
+        assert_eq!(candidate.approved_skills.len(), 1);
     }
 
     // 10-way concurrent identical client-ID inserts succeed idempotently on both backends.

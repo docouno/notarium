@@ -249,6 +249,18 @@ fn authority_fingerprint(ctx: &SpaceContext) -> Result<ContentDigest, PortError>
         Some(notarium_core::auth::ChatAudience::Personal) => 1,
         Some(notarium_core::auth::ChatAudience::Shared) => 2,
     };
+    let in_app_ceiling = auth.in_app_provider().map(|scope| {
+        let is_instance = auth.is_instance_space(&ctx.scope().space_id);
+        let ceiling = scope
+            .spaces
+            .get(&ctx.scope().space_id)
+            .map(|c| (&c.space_wide, &c.projects));
+        (
+            is_instance,
+            scope.primary_classes.contains(&DocClass::Skill),
+            ceiling,
+        )
+    });
     let payload = encode_msgpack(&(
         auth.principal(),
         auth.grant(),
@@ -256,11 +268,13 @@ fn authority_fingerprint(ctx: &SpaceContext) -> Result<ContentDigest, PortError>
         &grant.read_classes,
         &grant.project_root,
         auth.readonly_abilities(),
+        auth.readonly_abilities_in_project_only(),
         auth.keeper_log(),
         audience,
+        in_app_ceiling,
     ))?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium-projection-read-authority-v2");
+    hasher.update(b"notarium-projection-read-authority-v3");
     hasher.update(&payload);
     Ok(ContentDigest::from_bytes(*hasher.finalize().as_bytes()))
 }
@@ -1294,7 +1308,6 @@ impl ProjectionEngine {
                     note_id: row.note_id.clone(),
                     rev_id: row.rev_id.clone(),
                     parent_folder_id: row.parent_folder_id.clone(),
-                    ability_id: row.ability_id.clone(),
                     doc_class: row.doc_class,
                     lifecycle: row.lifecycle,
                     content_digest: row.content_digest,
@@ -1480,7 +1493,7 @@ impl ListCardPlan {
             project: self.location.project,
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
-            ability_package: self.row.ability_id.clone(),
+            note: Some(self.row.note_id.clone()),
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1552,7 +1565,7 @@ impl CardPlan {
             project: self.location.project,
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
-            ability_package: self.row.ability_id.clone(),
+            note: Some(self.row.note_id.clone()),
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1629,7 +1642,7 @@ fn recorded_visible(
             project: location.project.clone(),
             ancestor_folders: location.ids.clone(),
             folder_write_locked: location.write_locked,
-            ability_package: note.ability_id.clone(),
+            note: Some(note.note_id.clone()),
         })
         .is_ok()
 }
@@ -2029,13 +2042,6 @@ impl NoteReadPort for ProjectedNoteReadPort {
         Box::pin(self.0.project_counts(ctx, project, causal))
     }
 
-    fn read_ability_resource(
-        &self,
-        ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, notarium_core::classes::ClassifiedAbilityResource> {
-        Box::pin(self.0.canonical.read_ability_resource(ctx, request))
-    }
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
         Box::pin(self.0.canonical.get_note(ctx, request))
     }

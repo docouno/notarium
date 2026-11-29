@@ -121,11 +121,10 @@ pub(in crate::mcp) fn authorize_note_write(
     scope: &SpaceContext,
     facts: &ResourceFacts,
 ) -> Result<(), PortError> {
-    scope.auth().authorize_direct_write(facts, facts)?;
-    // Package writes need package validation and the control-side binding.
-    if facts.ability_package.is_some() {
+    if facts.class == DocClass::Skill {
         return Err(DomainError::AbilityWriteForbidden.into());
     }
+    scope.auth().authorize_direct_write(facts, facts)?;
     Ok(())
 }
 
@@ -133,10 +132,10 @@ pub(in crate::mcp) fn authorize_metadata_note_write(
     scope: &SpaceContext,
     metadata: &notarium_core::classes::ClassifiedMetadata,
 ) -> Result<(), PortError> {
-    metadata.authorize_current_write(scope.auth())?;
-    if metadata.current_has_ability_package() {
+    if metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill {
         return Err(DomainError::AbilityWriteForbidden.into());
     }
+    metadata.authorize_current_write(scope.auth())?;
     Ok(())
 }
 
@@ -664,7 +663,11 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 replayed = false;
                 let root = folder_base(call, &scope, root_id).await?;
                 if corpus::strip_folder_prefix(&folder, &root.path).is_none() {
-                    return Err(DomainError::SpaceReadOnly.into());
+                    return Err(if matches!(call.target, EgressTarget::ExternalMcp) {
+                        DomainError::SpaceReadOnly.into()
+                    } else {
+                        DomainError::ResourceNotFound.into()
+                    });
                 }
                 Ok(MovePrefixPlan {
                     stripped_segments: segment_count(&root.path)?,

@@ -169,6 +169,7 @@ pub(super) async fn retrieve(
         for (index, target) in targets.iter().enumerate() {
             let mut scope = call.space(target.scope.clone())?;
             let foreign_space = !external
+                && !scope.auth().is_instance_space(&target.scope.space_id)
                 && scope
                     .auth()
                     .pinned_write_space()

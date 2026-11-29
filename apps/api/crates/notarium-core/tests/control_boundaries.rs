@@ -344,7 +344,7 @@ fn search_indexing_authority_cannot_delegate_or_view_chats_or_cross_intersect() 
         class: DocClass::UserDoc,
         ancestor_folders: vec![],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     };
     assert_eq!(
         forged_human.authorize_direct_write(&facts, &facts),

@@ -6,8 +6,8 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, LineageEpoch, NoteId,
-        RevisionId, SpaceId,
+        ContentDigest, FolderId, HistoryIncarnation, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
+        SpaceId,
     },
     model::{HistoryScope, Lifecycle},
     ports::{CallBudget, ServiceAuthority, ServicePurpose, SpaceContext},
@@ -87,7 +87,6 @@ macro_rules! room_facts_cte {
       n.parent_folder_id,
       n.slug,
       n.doc_class,
-      n.ability_id,
       n.head_rev_id,
       n.content_blake3,
       n.lifecycle_state AS note_lifecycle,
@@ -125,7 +124,6 @@ SELECT
   b.space_lifecycle,
   b.slug,
   b.doc_class,
-  b.ability_id,
   b.head_rev_id,
   b.content_blake3,
   b.note_lifecycle,
@@ -156,7 +154,6 @@ pub(super) struct RawRoomFactsRow {
     space_lifecycle: String,
     slug: Option<String>,
     doc_class: Option<String>,
-    ability_id: Option<String>,
     head_rev_id: Option<String>,
     content_blake3: Option<Vec<u8>>,
     note_lifecycle: Option<String>,
@@ -181,6 +178,7 @@ pub(super) struct ActiveRoomExpectation<'a> {
 
 pub(super) fn decode_room_facts_rows(
     scope: &HistoryScope,
+    note: &NoteId,
     rows: Vec<RawRoomFactsRow>,
     expected_room: Option<ActiveRoomExpectation<'_>>,
 ) -> Result<ActiveRoomFacts, PortError> {
@@ -200,6 +198,7 @@ pub(super) fn decode_room_facts_rows(
     let space_kind = match first.space_kind.as_str() {
         "personal" => SpaceKind::Personal,
         "shared" => SpaceKind::Shared,
+        "instance" => SpaceKind::Instance,
         other => {
             return Err(internal_not_committed(
                 "corrupt_space_kind",
@@ -244,14 +243,6 @@ pub(super) fn decode_room_facts_rows(
         .slug
         .clone()
         .ok_or_else(|| internal_not_committed("corrupt_note_slug", "active note lacks slug"))?;
-    let ability_package = first
-        .ability_id
-        .as_deref()
-        .map(|raw| {
-            AbilityId::parse(raw)
-                .map_err(|_| internal_not_committed("corrupt_ability_id", "invalid ability_id"))
-        })
-        .transpose()?;
     let content_digest = match first.content_blake3.as_deref() {
         Some(bytes) => {
             let arr: [u8; 32] = bytes.try_into().map_err(|_| {
@@ -343,7 +334,7 @@ pub(super) fn decode_room_facts_rows(
             project,
             ancestor_folders: ancestors,
             folder_write_locked: write_locked,
-            ability_package,
+            note: Some(note.clone()),
         },
         head_rev_id,
         slug,
@@ -383,51 +374,48 @@ fn query_room_facts_rusqlite(
             doc_class: r
                 .get(4)
                 .map_err(|e| internal_not_committed("sqlite_rf_4", e.to_string()))?,
-            ability_id: r
+            head_rev_id: r
                 .get(5)
                 .map_err(|e| internal_not_committed("sqlite_rf_5", e.to_string()))?,
-            head_rev_id: r
+            content_blake3: r
                 .get(6)
                 .map_err(|e| internal_not_committed("sqlite_rf_6", e.to_string()))?,
-            content_blake3: r
+            note_lifecycle: r
                 .get(7)
                 .map_err(|e| internal_not_committed("sqlite_rf_7", e.to_string()))?,
-            note_lifecycle: r
+            purge_fenced: r
                 .get(8)
                 .map_err(|e| internal_not_committed("sqlite_rf_8", e.to_string()))?,
-            purge_fenced: r
+            lease_epoch: r
                 .get(9)
                 .map_err(|e| internal_not_committed("sqlite_rf_9", e.to_string()))?,
-            lease_epoch: r
+            lineage_epoch: r
                 .get(10)
                 .map_err(|e| internal_not_committed("sqlite_rf_10", e.to_string()))?,
-            lineage_epoch: r
+            room_state: r
                 .get(11)
                 .map_err(|e| internal_not_committed("sqlite_rf_11", e.to_string()))?,
-            room_state: r
+            room_owner: r
                 .get(12)
                 .map_err(|e| internal_not_committed("sqlite_rf_12", e.to_string()))?,
-            room_owner: r
+            depth: r
                 .get(13)
                 .map_err(|e| internal_not_committed("sqlite_rf_13", e.to_string()))?,
-            depth: r
+            folder_id: r
                 .get(14)
                 .map_err(|e| internal_not_committed("sqlite_rf_14", e.to_string()))?,
-            folder_id: r
+            is_root: r
                 .get(15)
                 .map_err(|e| internal_not_committed("sqlite_rf_15", e.to_string()))?,
-            is_root: r
+            folder_lifecycle: r
                 .get(16)
                 .map_err(|e| internal_not_committed("sqlite_rf_16", e.to_string()))?,
-            folder_lifecycle: r
+            write_lock_json: r
                 .get(17)
                 .map_err(|e| internal_not_committed("sqlite_rf_17", e.to_string()))?,
-            write_lock_json: r
+            is_project: r
                 .get(18)
                 .map_err(|e| internal_not_committed("sqlite_rf_18", e.to_string()))?,
-            is_project: r
-                .get(19)
-                .map_err(|e| internal_not_committed("sqlite_rf_19", e.to_string()))?,
         });
     }
     Ok(out)
@@ -462,9 +450,6 @@ pub(super) async fn query_room_facts_pg(
                 doc_class: r
                     .try_get("doc_class")
                     .map_err(|e| map_col("pg_rf_doc_class", e))?,
-                ability_id: r
-                    .try_get("ability_id")
-                    .map_err(|e| map_col("pg_rf_ability_id", e))?,
                 head_rev_id: r
                     .try_get("head_rev_id")
                     .map_err(|e| map_col("pg_rf_head_rev_id", e))?,
@@ -619,7 +604,7 @@ impl CanonicalStore {
                                 lineage: *lineage,
                                 owner: owner.as_str(),
                             });
-                    decode_room_facts_rows(&scope, rows, expectation)
+                    decode_room_facts_rows(&scope, &note, rows, expectation)
                 })
                 .await;
         }
@@ -639,7 +624,7 @@ impl CanonicalStore {
                 lineage: *lineage,
                 owner: owner.as_str(),
             });
-        decode_room_facts_rows(&scope, rows, expectation)
+        decode_room_facts_rows(&scope, &note, rows, expectation)
     }
 
     /// Reads `(slug, lease_epoch)` when `collab_sessions` currently holds an
@@ -858,7 +843,7 @@ pub(super) async fn load_room_note_facts_after_purge_tx(
         space,
         &head.parent_folder_id,
         head.doc_class,
-        head.ability_id.clone(),
+        Some(head.note_id.clone()),
         require_active_folders,
     )
     .await?;

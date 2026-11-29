@@ -77,13 +77,16 @@ async fn exercise(pg: bool) {
         .await
         .unwrap()
         .items
-        .pop()
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
         .unwrap();
     let space_ctx =
         SpaceContext::new(ctx.auth().clone(), personal.history.clone(), budget()).unwrap();
     let role = AbilityRef {
-        id: AbilityId::from_bytes([7; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "scheduled-guide".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([7; 16]),
     };
     fixture
@@ -91,19 +94,15 @@ async fn exercise(pg: bool) {
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+        .push(AbilitySummary {
             reference: role.clone(),
             kind: AbilityKind::Role,
             name: "scheduled-guide".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: None,
-            auxiliary_files: vec![],
+            skill_links: vec![],
+            metadata: None,
         });
     let now = fixture.clock.0.load(Ordering::SeqCst);
     let definition = ScheduleDefinition {
@@ -227,13 +226,13 @@ async fn exercise(pg: bool) {
     assert!(receipts.iter().all(|r| r.run == run && r.lease == lease));
     assert_eq!(keeper.auth().kind(), &PrincipalKind::Keeper(run.clone()));
     assert!(!keeper.auth().has_cap(Cap::AbilityWrite));
-    assert_eq!(keeper.auth().spaces().len(), 1);
+    assert_eq!(keeper.auth().spaces().len(), 2);
+    assert!(keeper.auth().instance_space().is_some());
     assert_eq!(
         keeper
             .auth()
             .spaces()
-            .values()
-            .next()
+            .get(&space_ctx.scope().space_id)
             .unwrap()
             .write_classes,
         BTreeSet::from([DocClass::AgentMemory])
@@ -981,67 +980,60 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         );
     }
 
-    let seed_role = |space: &Space,
-                     placement: AbilityPlacement,
-                     id: u8,
-                     name: &str,
-                     ancestors: Vec<FolderId>| {
-        let reference = AbilityRef {
-            id: AbilityId::from_bytes([id; 16]),
-            placement,
-            revision: RevisionId::from_bytes([id; 16]),
-        };
-        let note = NoteRef {
-            space_id: space.id.clone(),
-            note_id: NoteId::from_bytes([id; 16]),
-        };
-        fixture
-            .catalog
-            .ability_entries
-            .lock()
-            .unwrap()
-            .push(AbilityDescriptor {
-                attached_skills: vec![],
-                promoted_from: None,
-                requires_explicit_binding: false,
-                reference: reference.clone(),
-                kind: AbilityKind::Role,
-                name: name.into(),
-                description: None,
-                enabled: true,
-                healthy: true,
-                lifecycle: Lifecycle::Active,
-                entrypoint: (reference.placement != AbilityPlacement::System).then(|| note.clone()),
-                auxiliary_files: vec![],
-            });
-        fixture.catalog.note_entries.lock().unwrap().insert(
-            (space.id.clone(), note.note_id.clone()),
-            CatalogNote {
-                reference: note,
-                lifecycle: Lifecycle::Active,
-                facts: ResourceFacts {
-                    space: space.clone(),
-                    class: DocClass::Skill,
-                    project: None,
-                    ancestor_folders: ancestors,
-                    folder_write_locked: false,
-                    ability_package: Some(reference.id.clone()),
+    let seed_role =
+        |space: &Space, scope: AbilityScope, id: u8, name: &str, ancestors: Vec<FolderId>| {
+            let note = NoteRef {
+                space_id: space.id.clone(),
+                note_id: NoteId::from_bytes([id; 16]),
+            };
+            let reference = AbilityRef {
+                identity: AbilityIdentity::Note { note: note.clone() },
+                scope,
+                revision: RevisionId::from_bytes([id; 16]),
+            };
+            fixture
+                .catalog
+                .ability_entries
+                .lock()
+                .unwrap()
+                .push(AbilitySummary {
+                    reference: reference.clone(),
+                    kind: AbilityKind::Role,
+                    name: name.into(),
+                    description: None,
+                    healthy: true,
+                    lifecycle: Lifecycle::Active,
+                    skill_links: vec![],
+                    metadata: None,
+                });
+            fixture.catalog.note_entries.lock().unwrap().insert(
+                (space.id.clone(), note.note_id.clone()),
+                CatalogNote {
+                    reference: note.clone(),
+                    lifecycle: Lifecycle::Active,
+                    facts: ResourceFacts {
+                        space: space.clone(),
+                        class: DocClass::Skill,
+                        project: None,
+                        ancestor_folders: ancestors,
+                        folder_write_locked: false,
+                        note: Some(note.note_id),
+                    },
                 },
-            },
-        );
-        reference
-    };
+            );
+            reference
+        };
 
     let role_pa1 = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedProject(project_a1.clone()),
+        AbilityScope::Project(project_a1.clone()),
         50,
         "role-pa1",
         vec![project_a1.folder_id.clone()],
     );
     let role_space_a = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedSpace(shared_a.space.id.clone()),
+        AbilityScope::Space(shared_a.space.id.clone()),
         51,
         "role-space-a",
         vec![],
@@ -1301,11 +1293,12 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
     assert!(!interactive.auth().has_cap(Cap::AbilityWrite));
     let skill = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedSpace(shared_a.space.id.clone()),
+        AbilityScope::Space(shared_a.space.id.clone()),
         63,
         "schedule-skill",
         vec![],
     );
+    let skill_note = skill.note_ref().unwrap().clone();
     {
         let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
         abilities
@@ -1317,12 +1310,15 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             .iter_mut()
             .find(|entry| entry.reference == role_space_a)
             .unwrap()
-            .attached_skills = vec![skill.clone()];
+            .skill_links = vec![AbilitySkillLink::Note {
+            space_id: Some(skill_note.space_id.clone()),
+            note_id: skill_note.note_id.clone(),
+        }];
     }
     let selection = ScheduleAbilitySelection {
         space: shared_a.space.id.clone(),
         project: Some(project_a1.clone()),
-        role: role_space_a.identity(),
+        role: role_space_a.identity.clone(),
     };
     let reviewed = control
         .schedule_ability_candidate(interactive.clone(), selection.clone())
@@ -1385,7 +1381,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         panic!("approved run was not claimed");
     };
     let log_a1 = context.auth().keeper_log().unwrap().clone();
-    assert!(context.auth().readonly_abilities().contains(&skill.id));
+    assert!(context.auth().readonly_abilities().contains(&skill_note));
     control
         .record_schedule_result(
             scheduler(),
@@ -1403,7 +1399,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
         let reference = &mut abilities
             .iter_mut()
-            .find(|entry| entry.reference.id == skill.id)
+            .find(|entry| entry.reference.identity == skill.identity)
             .unwrap()
             .reference;
         reference.revision = RevisionId::from_bytes([revision; 16]);
@@ -1643,7 +1639,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
     // 2. Project-pinned owner must be able to review and approve a role inside their own project.
     let proj_a1_role = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedProject(project_a1.clone()),
+        AbilityScope::Project(project_a1.clone()),
         66,
         "proj-a1-role",
         vec![project_a1.folder_id.clone()],
@@ -1655,7 +1651,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             ScheduleAbilitySelection {
                 space: shared_a.space.id.clone(),
                 project: Some(project_a1.clone()),
-                role: proj_a1_role.identity(),
+                role: proj_a1_role.identity.clone(),
             },
         )
         .await
@@ -1705,11 +1701,13 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         "narrowed read_classes caller must not mint wider ScheduledRun, got {narrow_create:?}"
     );
 
-    // 4. Claiming a schedule with a System role must NOT insert that System AbilityId
-    // into `readonly_abilities`, preventing accidental exemption of a colliding owned package ID.
+    // 4. Claiming a schedule with a System role must NOT insert anything into
+    // `readonly_abilities`, keeping system abilities isolated from note-backed abilities.
     let sys_role = AbilityRef {
-        id: AbilityId::from_bytes([67; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "sys-role-collision-check".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([67; 16]),
     };
     fixture
@@ -1717,19 +1715,15 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
+        .push(AbilitySummary {
             reference: sys_role.clone(),
             kind: AbilityKind::Role,
             name: "sys-role-collision-check".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: None,
-            auxiliary_files: vec![],
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+            skill_links: vec![],
+            metadata: None,
         });
     let sys_acct_rev = control
         .account(interactive.clone(), interactive.auth().principal().clone())
@@ -1791,8 +1785,14 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         panic!("system-role schedule was not claimed");
     };
     assert!(
-        !sys_ctx.auth().readonly_abilities().contains(&sys_role.id),
-        "System AbilityPlacement must never be inserted into readonly_abilities"
+        sys_ctx.auth().readonly_abilities().is_empty(),
+        "System ability must never be inserted into readonly_abilities"
+    );
+    assert!(
+        sys_ctx
+            .auth()
+            .readonly_system_abilities()
+            .contains("sys-role-collision-check")
     );
 
     drop(control);
@@ -1843,13 +1843,16 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .await
         .unwrap()
         .items
-        .pop()
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
         .unwrap()
         .space
         .id;
     let role = AbilityRef {
-        id: AbilityId::from_bytes([173; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "calendar-test".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([173; 16]),
     };
     fixture
@@ -1857,19 +1860,15 @@ async fn terminal_slots_and_migrated_folds(pg: bool) {
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
+        .push(AbilitySummary {
             reference: role.clone(),
             kind: AbilityKind::Role,
             name: "calendar-test".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: None,
-            auxiliary_files: vec![],
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+            skill_links: vec![],
+            metadata: None,
         });
     let parse = |date| Timestamp::parse(date).unwrap();
     let first = parse("2026-11-01T05:30:00Z");
@@ -2269,11 +2268,14 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         .await
         .unwrap()
         .items
-        .pop()
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
         .unwrap();
     let role = AbilityRef {
-        id: AbilityId::from_bytes([0x51; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "pinned-role".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([0x52; 16]),
     };
     fixture
@@ -2281,19 +2283,15 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
-            attached_skills: vec![],
-            promoted_from: None,
-            requires_explicit_binding: false,
+        .push(AbilitySummary {
             reference: role.clone(),
             kind: AbilityKind::Role,
             name: "pinned-role".into(),
             description: None,
-            enabled: true,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: None,
-            auxiliary_files: vec![],
+            skill_links: vec![],
+            metadata: None,
         });
 
     let mut created = Vec::new();

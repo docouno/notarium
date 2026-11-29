@@ -12,8 +12,8 @@ use notarium_core::{
     classes::{ClassifiedDocument, DocClass},
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, ChatThreadId, ContentDigest, FolderId, HistoryIncarnation, JobId, NoteId,
-        RevisionId, SpaceId, SpaceSeq,
+        ChatThreadId, ContentDigest, FolderId, HistoryIncarnation, JobId, NoteId, RevisionId,
+        SpaceId, SpaceSeq,
     },
     model::{HistoryScope, Lifecycle, NoteRef},
     ports::{
@@ -1687,7 +1687,7 @@ impl CanonicalStore {
                                         &space_rec.space,
                                         &note_meta.parent_folder_id,
                                         note_meta.doc_class,
-                                        note_meta.ability_id.clone(),
+                                        Some(note_meta.note_id.clone()),
                                         false,
                                     )
                                     .await?;
@@ -2035,9 +2035,6 @@ fn parse_change_entity(entity_type: &str, entity_id: &str) -> Result<EntityId, P
         "job" => Ok(EntityId::Job(JobId::parse(entity_id).map_err(|_| {
             internal_not_committed("corrupt_change_job_id", "invalid JobId")
         })?)),
-        "ability" => Ok(EntityId::Ability(AbilityId::parse(entity_id).map_err(
-            |_| internal_not_committed("corrupt_change_ability_id", "invalid AbilityId"),
-        )?)),
         other => Err(internal_not_committed(
             "corrupt_change_entity_type",
             format!("unexpected entity_type '{other}'"),

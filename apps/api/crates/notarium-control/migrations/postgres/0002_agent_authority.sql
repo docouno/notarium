@@ -33,8 +33,6 @@ ALTER TABLE v1_control.provider_call_log
 ALTER TABLE v1_control.provider_attachments
     ADD CHECK (state <> 'approved' OR coalesce(octet_length(target_space),0) + coalesce(octet_length(id),0) <= 2048),
     ADD CHECK (state <> 'approved' OR target_kind <> 'project' OR coalesce(octet_length(target_space),0) + coalesce(octet_length(target_project),0) + coalesce(octet_length(id),0) <= 2048);
-ALTER TABLE v1_control.ability_placement_trail
-    ADD CHECK (coalesce(octet_length(destination_placement),0) + coalesce(octet_length(destination_id),0) <= 2048);
 ALTER TABLE v1_control.agent_schedule_runs
     ALTER COLUMN reserved_next_slot DROP NOT NULL,
     ADD COLUMN approved_skills TEXT COLLATE "C" NOT NULL DEFAULT '[]'
@@ -42,6 +40,25 @@ ALTER TABLE v1_control.agent_schedule_runs
     ADD COLUMN keeper_log_id TEXT COLLATE "C",
     ADD COLUMN keeper_project_folder_id TEXT COLLATE "C",
     ADD CHECK (keeper_log_id IS NOT NULL OR keeper_project_folder_id IS NULL);
+
+DROP TABLE IF EXISTS v1_control.ability_placement_trail;
+DROP TABLE IF EXISTS v1_control.ability_preferences;
+DROP TABLE IF EXISTS v1_control.ability_project_bindings;
+DROP TABLE IF EXISTS v1_control.ability_availability;
+
+CREATE TABLE v1_control.instance_space (
+    singleton BIGINT NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    space_id TEXT COLLATE "C" NOT NULL UNIQUE REFERENCES v1_control.space_admission(space_id),
+    CHECK (octet_length(space_id) <= 2048)
+);
+
+CREATE TABLE v1_control.ability_mutes (
+    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id),
+    ability_id TEXT COLLATE "C" NOT NULL,
+    muted_at BIGINT NOT NULL,
+    PRIMARY KEY (owner_id, ability_id),
+    CHECK (coalesce(octet_length(owner_id), 0) + coalesce(octet_length(ability_id), 0) <= 2048)
+);
 
 DROP INDEX v1_control.schedule_due;
 CREATE INDEX schedule_due ON v1_control.agent_schedules(next_slot_utc_ms,schedule_id)
@@ -65,8 +82,6 @@ CREATE INDEX attachment_target_approved_id ON v1_control.provider_attachments(ta
 CREATE INDEX attachment_target_project_approved_id ON v1_control.provider_attachments(target_space,target_project,id)
     WHERE state = 'approved' AND target_kind = 'project';
 CREATE INDEX call_run ON v1_control.provider_call_log(run_id,call_id);
-CREATE INDEX ability_trail_destination ON v1_control.ability_placement_trail(destination_placement,destination_id);
-CREATE INDEX ability_preference_placement ON v1_control.ability_preferences(placement,ability_id,owner_id);
 CREATE INDEX favorite_note_order ON v1_control.favorites(owner_id,rank,space_id,entity_id)
     WHERE entity_kind = 'note';
 CREATE INDEX context_order_lookup ON v1_control.context_order(target_kind,target_id,entry_kind,entry_ref,rank);

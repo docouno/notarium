@@ -184,9 +184,6 @@ fn matches_rank_version(
             );
             note_rank_version_digest(&note.revision_id, Some(&key)) == version
         }),
-        "publish_ability_package" => {
-            note.rank_version == version && note.metadata.ability_id.is_some()
-        }
         _ => note_rank_version_digest(&note.revision_id, None) == version,
     }
 }

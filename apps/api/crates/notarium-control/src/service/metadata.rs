@@ -339,7 +339,13 @@ impl ControlService {
         // Coalesce empty Spaces within one bounded call so callers scanning many
         // accessible Spaces do not repeat account revalidation on every empty Space.
         const MAX_SPACES_PER_CALL: usize = 256;
-        let spaces: Vec<SpaceId> = current.auth().spaces().keys().cloned().collect();
+        let spaces: Vec<SpaceId> = current
+            .auth()
+            .spaces()
+            .keys()
+            .filter(|space| !current.auth().is_instance_space(space))
+            .cloned()
+            .collect();
         let start_idx = match cursor.as_ref() {
             Some(cursor) => spaces
                 .iter()

@@ -87,45 +87,6 @@ pub(super) async fn admission(
     };
     row.ok_or(DomainError::ResourceNotFound.into())
 }
-pub(super) async fn admission_revisions(
-    tx: &mut Transaction,
-    spaces: &[&SpaceId],
-) -> Result<Vec<(SpaceId, i64)>, PortError> {
-    if spaces.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids: Vec<String> = spaces.iter().map(|space| space.to_string()).collect();
-    let fetched: Vec<(String, i64)> = match tx {
-        Transaction::Sqlite(tx) => {
-            let encoded =
-                serde_json::to_string(&ids).map_err(|_| invalid(ValidationReason::InvalidState))?;
-            sqlx::query_as(
-                "SELECT space_id, revision FROM space_admission WHERE space_id IN (SELECT value FROM json_each($1))",
-            )
-            .bind(encoded)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(crate::error::database_not_committed)?
-        }
-        Transaction::Postgres(tx) => sqlx::query_as(
-            "SELECT space_id, revision FROM v1_control.space_admission WHERE space_id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(crate::error::database_not_committed)?,
-    };
-    let map: std::collections::BTreeMap<String, i64> = fetched.into_iter().collect();
-    let mut out = Vec::with_capacity(spaces.len());
-    for space in spaces {
-        let rev = map
-            .get(space.as_str())
-            .copied()
-            .ok_or(DomainError::ResourceNotFound)?;
-        out.push(((*space).clone(), rev));
-    }
-    Ok(out)
-}
 pub(super) async fn require_owner_read(
     tx: &mut Transaction,
     auth: &EngineAuthContext,
@@ -545,6 +506,7 @@ impl ControlService {
             expect_space(&current,request.expected)?;
             if current.admission_epoch!=observed.admission_epoch || current.state!="active" || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
             require_owner(tx.inner_mut(),ctx.auth(),space).await?;
+            if catalog.space.kind==SpaceKind::Instance {return Err(access_denied());}
             if catalog.space.kind==SpaceKind::Personal && (target.personal_space_id.as_deref()!=Some(space.as_str()) || request.role!=Some(SpaceRole::Owner)) {return Err(access_denied());}
             let old=rows!(tx.inner_mut(),SpaceMembersRow,fetch_optional,"SELECT * FROM space_members WHERE space_id=$1 AND user_id=$2","SELECT * FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),request.member.as_str())?;
             if old.as_ref().is_some_and(|old|old.role=="owner") && request.role!=Some(SpaceRole::Owner) {

@@ -134,7 +134,7 @@ impl<'a> ChangeVisibility<'a> {
                             &self.space.space,
                             &head.parent_folder_id,
                             head.doc_class,
-                            head.ability_id,
+                            Some(head.note_id.clone()),
                             false,
                         )
                         .await?;
@@ -199,7 +199,7 @@ impl<'a> ChangeVisibility<'a> {
                     &self.space.space,
                     &meta.parent_folder_id,
                     meta.doc_class,
-                    meta.ability_id.clone(),
+                    Some(note.clone()),
                     false,
                 )
                 .await?;
@@ -395,16 +395,6 @@ impl<'a> ChangeVisibility<'a> {
                         .await?;
                     self.auth
                         .authorize_folder_read(space, folder, &old.ancestors)?;
-                }
-                EntityId::Ability(id) => {
-                    crate::catalog::authorize_ability_change_tx(
-                        tx,
-                        self.auth,
-                        record,
-                        id,
-                        &change.revision,
-                    )
-                    .await?;
                 }
                 EntityId::Thread(id) => {
                     let tainted =

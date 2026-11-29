@@ -104,8 +104,11 @@ impl ControlService {
         if catalog.space.id != ctx.scope().space_id {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        // Personal Spaces are inseparable from the account and cannot be archived.
-        if catalog.space.kind == SpaceKind::Personal && request.lifecycle != SpaceLifecycle::Active
+        // Personal and Instance Spaces cannot be archived or closed.
+        if matches!(
+            catalog.space.kind,
+            SpaceKind::Personal | SpaceKind::Instance
+        ) && request.lifecycle != SpaceLifecycle::Active
         {
             return Err(access_denied());
         }

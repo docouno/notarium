@@ -5,7 +5,7 @@ use notarium_core::{
     error::ValidationReason,
     ids::*,
     model::*,
-    ports::{AbilityPlacement, ServiceAuthority, ServicePurpose},
+    ports::{ServiceAuthority, ServicePurpose},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -209,7 +209,7 @@ fn facts(space: u8, class: DocClass) -> ResourceFacts {
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([3; 16])],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     }
 }
 fn doc(facts: ResourceFacts) -> ClassifiedDocument {
@@ -260,12 +260,13 @@ fn only_explicitly_authorized_direct_humans_mutate_abilities() {
             auth.authorize_ability_mutation(),
             Err(DomainError::AbilityWriteForbidden)
         );
-        let mut auxiliary = facts(1, DocClass::AgentMemory);
-        auxiliary.ability_package = Some(AbilityId::from_bytes([1; 16]));
-        assert_eq!(
-            auth.authorize_direct_write(&auxiliary, &auxiliary),
-            Err(DomainError::AbilityWriteForbidden)
-        );
+        let skill = facts(1, DocClass::Skill);
+        let expected = if matches!(auth.kind(), PrincipalKind::Keeper(_)) {
+            DomainError::ResourceNotFound
+        } else {
+            DomainError::AbilityWriteForbidden
+        };
+        assert_eq!(auth.authorize_direct_write(&skill, &skill), Err(expected));
     }
 }
 
@@ -383,9 +384,29 @@ fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenanc
 }
 
 #[test]
-fn project_consent_covers_its_own_ability_and_the_spaces_ability() {
-    let auth = human(SpaceRole::Owner, true);
+fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
+    let inst_id = SpaceId::from_bytes([0xEE; 16]);
     let space = SpaceId::from_bytes([1; 16]);
+    let mut all_grants = grants(SpaceRole::Owner);
+    all_grants.insert(
+        inst_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: [DocClass::Skill].into(),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([1; 16]),
+            GrantId::from_bytes([1; 16]),
+            all_grants,
+            true,
+        )
+        .with_instance_space(Some(inst_id.clone()))
+        .with_human_management(true),
+    );
     let primary = FolderRef {
         space_id: space.clone(),
         folder_id: FolderId::from_bytes([3; 16]),
@@ -394,13 +415,6 @@ fn project_consent_covers_its_own_ability_and_the_spaces_ability() {
         space_id: space.clone(),
         folder_id: FolderId::from_bytes([4; 16]),
     };
-    let reference = AbilityResourceRef {
-        space: space.clone(),
-        ability: AbilityId::from_bytes([6; 16]),
-        package_revision: RevisionId::from_bytes([7; 16]),
-        resource: AbilityResourceName::Entrypoint,
-    };
-    let digest = ContentDigest::from_bytes([8; 32]);
     let policy = ProviderPolicy {
         provider: ProviderResourceId::from_bytes([9; 16]),
         audience: ProviderAudience::Shared {
@@ -411,80 +425,63 @@ fn project_consent_covers_its_own_ability_and_the_spaces_ability() {
         },
         allowed_classes: DocClass::all(),
     };
-    let location = |placement| {
-        let mut facts = facts(1, DocClass::Skill);
-        facts.ability_package = Some(reference.ability.clone());
-        facts.ancestor_folders = match &placement {
-            AbilityPlacement::OwnedProject(folder) => vec![folder.folder_id.clone()],
-            _ => vec![],
+    let make_skill = |sp: Space, project: Option<FolderId>, ancestors: Vec<FolderId>| {
+        let note_ref = NoteRef {
+            space_id: sp.id.clone(),
+            note_id: NoteId::from_bytes([6; 16]),
         };
-        AbilityResourceLocation { placement, facts }
-    };
-    let primary_placement = AbilityPlacement::OwnedProject(primary.clone());
-    let sibling_placement = AbilityPlacement::OwnedProject(sibling);
-    let shared_placement = AbilityPlacement::OwnedSpace(space);
-    let promoted_from_sibling = notarium_core::ports::AbilityRef {
-        id: reference.ability.clone(),
-        placement: sibling_placement.clone(),
-        revision: reference.package_revision.clone(),
-    };
-    let promoted_from_primary = notarium_core::ports::AbilityRef {
-        id: reference.ability.clone(),
-        placement: primary_placement.clone(),
-        revision: reference.package_revision.clone(),
-    };
-    for (current, published, promoted_from, inside) in [
-        (
-            primary_placement.clone(),
-            primary_placement.clone(),
-            None,
-            true,
-        ),
-        (
-            shared_placement.clone(),
-            shared_placement.clone(),
-            None,
-            true,
-        ),
-        (
-            shared_placement.clone(),
-            shared_placement.clone(),
-            Some(promoted_from_primary),
-            true,
-        ),
-        (
-            shared_placement.clone(),
-            shared_placement.clone(),
-            Some(promoted_from_sibling),
-            false,
-        ),
-        (shared_placement, sibling_placement.clone(), None, false),
-        (primary_placement, sibling_placement, None, false),
-    ] {
-        let provenance = AbilityResourceProvenance {
-            current: location(current),
-            published: location(published),
-            promoted_from: promoted_from.clone(),
+        let f = ResourceFacts {
+            space: sp,
+            class: DocClass::Skill,
+            project,
+            ancestor_folders: ancestors,
+            folder_write_locked: false,
+            note: Some(note_ref.note_id.clone()),
         };
-        let resource = ClassifiedAbilityResource::from_canonical(
-            reference.clone(),
-            provenance.clone(),
+        ClassifiedDocument::from_canonical(
+            note_ref,
+            RevisionId::from_bytes([7; 16]),
+            f,
             Lifecycle::Active,
             "Example guidance".into(),
-            digest,
+            ContentDigest::from_bytes([8; 32]),
         )
-        .unwrap();
-        let part = ProviderMessage::Ability(Box::new(
-            ClassEgressFence::ability(resource, &auth, &policy).unwrap(),
-        ));
-        let current = ProviderCurrentContent::Ability {
-            reference: reference.clone(),
-            digest,
-            provenance: Box::new(provenance),
-            lifecycle: Lifecycle::Active,
-            promoted_from,
-            requires_explicit_binding: false,
-        };
+        .unwrap()
+    };
+    let shared_space = Space {
+        id: space,
+        lifecycle: SpaceLifecycle::Active,
+        kind: SpaceKind::Shared,
+    };
+    let instance_space = Space {
+        id: inst_id,
+        lifecycle: SpaceLifecycle::Active,
+        kind: SpaceKind::Instance,
+    };
+    for (doc, inside) in [
+        (
+            make_skill(
+                shared_space.clone(),
+                Some(primary.folder_id.clone()),
+                vec![primary.folder_id.clone()],
+            ),
+            true,
+        ),
+        (make_skill(shared_space.clone(), None, vec![]), true),
+        (make_skill(instance_space, None, vec![]), true),
+        (
+            make_skill(
+                shared_space,
+                Some(sibling.folder_id.clone()),
+                vec![sibling.folder_id],
+            ),
+            false,
+        ),
+    ] {
+        let part = ProviderMessage::Document(
+            ClassEgressFence::provider(doc.clone(), &auth, &policy).unwrap(),
+        );
+        let current = ProviderCurrentContent::Note(doc.metadata());
         assert_eq!(part.in_project(&primary), inside);
         assert_eq!(current.in_project(&primary), inside);
         ClassEgressFence::revalidate(&part, &auth, &policy, &current).unwrap();
@@ -505,7 +502,7 @@ fn shipped_ability_does_not_taint_and_group_message_cannot_close_peer_wrapper() 
         },
         allowed_classes: DocClass::all(),
     };
-    let ability = AbilityId::from_bytes([1; 16]);
+    let ability = "research".to_owned();
     let revision = RevisionId::from_bytes([2; 16]);
     let digest = ContentDigest::from_bytes([3; 32]);
     let public = SystemAbilityContent::new(
@@ -746,12 +743,19 @@ fn encrypted_content_has_no_secondary_egress_and_debug_redacts_content() {
 #[test]
 fn nested_keepers_can_only_retain_parent_package_exceptions() {
     let owner = human(SpaceRole::Owner, true);
-    let approved = AbilityId::from_bytes([4; 16]);
-    let outside = AbilityId::from_bytes([5; 16]);
+    let space_id = SpaceId::from_bytes([1; 16]);
+    let approved = NoteRef {
+        space_id: space_id.clone(),
+        note_id: NoteId::from_bytes([4; 16]),
+    };
+    let outside = NoteRef {
+        space_id: space_id.clone(),
+        note_id: NoteId::from_bytes([5; 16]),
+    };
     let parent = owner
         .for_keeper(
             AgentRunId::from_bytes([1; 16]),
-            SpaceId::from_bytes([1; 16]),
+            space_id.clone(),
             Some(FolderId::from_bytes([3; 16])),
             [approved.clone()].into(),
         )
@@ -759,14 +763,14 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     let child = parent
         .for_keeper(
             AgentRunId::from_bytes([2; 16]),
-            SpaceId::from_bytes([1; 16]),
+            space_id.clone(),
             Some(FolderId::from_bytes([3; 16])),
             [approved.clone(), outside.clone()].into(),
         )
         .unwrap();
     let mut resource = facts(1, DocClass::Skill);
     resource.ancestor_folders.clear();
-    resource.ability_package = Some(outside);
+    resource.note = Some(outside.note_id.clone());
     assert_eq!(
         parent.authorize_read(&resource),
         Err(DomainError::ResourceNotFound)
@@ -783,7 +787,7 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
         Err(DomainError::ResourceNotFound)
     );
     resource.ancestor_folders.clear();
-    resource.ability_package = Some(approved);
+    resource.note = Some(approved.note_id.clone());
     assert!(parent.authorize_read(&resource).is_ok());
     assert!(child.authorize_read(&resource).is_ok());
     assert_eq!(
@@ -793,7 +797,7 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     let without = parent
         .for_keeper(
             AgentRunId::from_bytes([3; 16]),
-            SpaceId::from_bytes([1; 16]),
+            space_id.clone(),
             Some(FolderId::from_bytes([3; 16])),
             BTreeSet::new(),
         )
@@ -801,10 +805,7 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     assert!(without.authorize_read(&resource).is_err());
 
     let mut scoped_grants = grants(SpaceRole::Owner);
-    scoped_grants
-        .get_mut(&SpaceId::from_bytes([1; 16]))
-        .unwrap()
-        .project_root = Some(FolderId::from_bytes([3; 16]));
+    scoped_grants.get_mut(&space_id).unwrap().project_root = Some(FolderId::from_bytes([3; 16]));
     let scoped_human = EngineAuthContext::for_human(VerifiedHuman::attest(
         PrincipalId::from_bytes([1; 16]),
         GrantId::from_bytes([2; 16]),
@@ -814,9 +815,9 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     let scoped_keeper = scoped_human
         .for_keeper(
             AgentRunId::from_bytes([4; 16]),
-            SpaceId::from_bytes([1; 16]),
+            space_id,
             Some(FolderId::from_bytes([3; 16])),
-            [resource.ability_package.clone().unwrap()].into(),
+            [approved].into(),
         )
         .unwrap();
     assert!(scoped_human.authorize_read(&resource).is_err());
@@ -1213,7 +1214,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([2; 16])],
         folder_write_locked: false,
-        ability_package: None,
+        note: None,
     };
     let doc = ClassifiedDocument::from_canonical(
         NoteRef {
@@ -1239,39 +1240,29 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         "policy-rejected provider document must not flip cross-space BranchTaint"
     );
 
-    let ability_id = AbilityId::from_bytes([5; 16]);
-    let ability_loc = AbilityResourceLocation {
-        placement: AbilityPlacement::OwnedSpace(space2.clone()),
-        facts: ResourceFacts {
+    let skill_doc = ClassifiedDocument::from_canonical(
+        NoteRef {
+            space_id: space2,
+            note_id: NoteId::from_bytes([5; 16]),
+        },
+        RevisionId::from_bytes([5; 16]),
+        ResourceFacts {
             space: s2.clone(),
             class: DocClass::Skill,
             project: None,
             ancestor_folders: vec![FolderId::from_bytes([2; 16])],
             folder_write_locked: false,
-            ability_package: Some(ability_id.clone()),
-        },
-    };
-    let ability = ClassifiedAbilityResource::from_canonical(
-        AbilityResourceRef {
-            space: space2,
-            ability: ability_id,
-            package_revision: RevisionId::from_bytes([5; 16]),
-            resource: AbilityResourceName::Entrypoint,
-        },
-        AbilityResourceProvenance {
-            current: ability_loc.clone(),
-            published: ability_loc,
-            promoted_from: None,
+            note: Some(NoteId::from_bytes([5; 16])),
         },
         Lifecycle::Active,
         "skill text".into(),
         ContentDigest::from_bytes([5; 32]),
     )
     .unwrap();
-    assert!(ClassEgressFence::ability(ability.clone(), &auth, &user_doc_only).is_err());
+    assert!(ClassEgressFence::provider(skill_doc.clone(), &auth, &user_doc_only).is_err());
     assert!(
         !auth.taint().is_tainted(),
-        "policy-rejected ability must not flip cross-space BranchTaint"
+        "policy-rejected skill note must not flip cross-space BranchTaint"
     );
 
     // Chat policy rejection must also leave cross-space BranchTaint clean,
@@ -1316,7 +1307,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         "admitted cross-space chat entry MUST flip BranchTaint"
     );
 
-    // Local positive controls for provider_note_metadata, provider, and ability:
+    // Local positive controls for provider_note_metadata, provider, and skill note:
     // admitting each cross-space resource on a fresh untainted branch MUST flip BranchTaint.
     let all_allowed = ProviderPolicy {
         provider: ProviderResourceId::from_bytes([9; 16]),
@@ -1337,7 +1328,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
     assert!(doc_auth.taint().is_tainted());
 
     assert!(!ab_auth.taint().is_tainted());
-    assert!(ClassEgressFence::ability(ability, &ab_auth, &all_allowed).is_ok());
+    assert!(ClassEgressFence::provider(skill_doc, &ab_auth, &all_allowed).is_ok());
     assert!(ab_auth.taint().is_tainted());
 }
 
@@ -1472,35 +1463,6 @@ fn staged_taint_restrict_to_spaces_and_purged_carriers_preserve_invariants() {
         bound_purged.explicit_read(&clean_agent).unwrap_err(),
         DomainError::ResourceNotFound
     );
-    let mut ab_facts = facts(2, DocClass::Skill);
-    ab_facts.ability_package = Some(AbilityId::from_bytes([5; 16]));
-    let purged_ability = ClassifiedAbilityResource::from_canonical(
-        AbilityResourceRef {
-            space: s2.clone(),
-            ability: AbilityId::from_bytes([5; 16]),
-            package_revision: RevisionId::from_bytes([5; 16]),
-            resource: AbilityResourceName::Entrypoint,
-        },
-        AbilityResourceProvenance {
-            current: AbilityResourceLocation {
-                placement: AbilityPlacement::OwnedSpace(s2.clone()),
-                facts: ab_facts.clone(),
-            },
-            published: AbilityResourceLocation {
-                placement: AbilityPlacement::OwnedSpace(s2),
-                facts: ab_facts,
-            },
-            promoted_from: None,
-        },
-        Lifecycle::Purged,
-        "purged skill".into(),
-        ContentDigest::from_bytes([5; 32]),
-    )
-    .unwrap();
-    assert_eq!(
-        purged_ability.explicit_read(&clean_agent).unwrap_err(),
-        DomainError::ResourceNotFound
-    );
     assert!(
         !clean_agent.taint().is_tainted(),
         "reading purged cross-space carriers must not flip BranchTaint"
@@ -1603,7 +1565,10 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
 
     let proj_a = FolderId::from_bytes([0x31; 16]);
     let proj_b = FolderId::from_bytes([0x32; 16]);
-    let ab = AbilityId::from_bytes([0x99; 16]);
+    let ab = NoteRef {
+        space_id: s1.clone(),
+        note_id: NoteId::from_bytes([0x99; 16]),
+    };
     let mut scoped_grants = grants(SpaceRole::Owner);
     scoped_grants.get_mut(&s1).unwrap().project_root = Some(proj_a.clone());
     let pinned_owner = EngineAuthContext::for_human(VerifiedHuman::attest(
@@ -1622,14 +1587,137 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
         .unwrap();
     let mut in_a = facts(1, DocClass::Skill);
     in_a.ancestor_folders = vec![proj_a];
-    in_a.ability_package = Some(ab.clone());
+    in_a.note = Some(ab.note_id.clone());
     assert!(approved.authorize_read(&in_a).is_ok());
 
     let mut in_b = facts(1, DocClass::Skill);
     in_b.ancestor_folders = vec![proj_b];
-    in_b.ability_package = Some(ab);
+    in_b.note = Some(ab.note_id);
     assert_eq!(
         approved.authorize_read(&in_b),
+        Err(DomainError::ResourceNotFound)
+    );
+}
+
+#[test]
+fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project_spaces() {
+    let s1 = SpaceId::from_bytes([1; 16]);
+    let s2 = SpaceId::from_bytes([2; 16]);
+    let inst = SpaceId::from_bytes([0xEE; 16]);
+    let proj_a = FolderId::from_bytes([0xA1; 16]);
+    let proj_b = FolderId::from_bytes([0xB1; 16]);
+    let proj_c = FolderId::from_bytes([0xC1; 16]);
+
+    let mut all = grants(SpaceRole::Owner);
+    all.insert(
+        inst.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: [DocClass::Skill].into(),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let owner = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([1; 16]),
+            GrantId::from_bytes([1; 16]),
+            all.clone(),
+            true,
+        )
+        .with_instance_space(Some(inst.clone()))
+        .with_human_management(true),
+    );
+    // Shared agent run preserves read-only Instance Space and does NOT taint on Instance reads.
+    let shared_run = owner
+        .for_agent_run(
+            AgentRunId::from_bytes([0x10; 16]),
+            s1.clone(),
+            ChatAudience::Shared,
+            all,
+        )
+        .unwrap();
+    assert!(shared_run.spaces().contains_key(&inst));
+    assert!(!shared_run.spaces().contains_key(&s2));
+    let inst_space = Space {
+        id: inst.clone(),
+        lifecycle: SpaceLifecycle::Active,
+        kind: SpaceKind::Instance,
+    };
+    let inst_skill = ResourceFacts {
+        space: inst_space.clone(),
+        class: DocClass::Skill,
+        project: None,
+        ancestor_folders: vec![],
+        folder_write_locked: false,
+        note: Some(NoteId::from_bytes([0x22; 16])),
+    };
+    shared_run.authorize_read(&inst_skill).unwrap();
+    shared_run
+        .authorize_folder_read(&inst_space, &FolderId::from_bytes([0x21; 16]), &[])
+        .unwrap();
+    assert!(
+        !shared_run.taint().is_tainted(),
+        "SpaceKind::Instance reads must not trigger cross-space BranchTaint"
+    );
+    assert_eq!(
+        shared_run.can_view_chat(&inst_space, None, false),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    // InAppProviderScope preserves exact multi-project (project, class) policies in secondary Space.
+    let provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([9; 16]),
+        model: ModelProfileId::from_bytes([8; 16]),
+        primary_space: s1.clone(),
+        primary_project: None,
+        primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+        spaces: BTreeMap::from([
+            (
+                s1.clone(),
+                InAppProviderCeiling {
+                    space_wide: Some([DocClass::UserDoc, DocClass::Skill].into()),
+                    projects: BTreeMap::new(),
+                },
+            ),
+            (
+                s2.clone(),
+                InAppProviderCeiling {
+                    space_wide: None,
+                    projects: BTreeMap::from([
+                        (proj_a.clone(), [DocClass::UserDoc].into()),
+                        (proj_b.clone(), [DocClass::AgentMemory].into()),
+                    ]),
+                },
+            ),
+        ]),
+    };
+    let narrowed = owner.for_in_app_provider(provider_scope).unwrap();
+    assert!(narrowed.can_view_resource(&inst_skill).is_ok());
+
+    let mut s2_a_doc = facts(2, DocClass::UserDoc);
+    s2_a_doc.project = Some(proj_a.clone());
+    s2_a_doc.ancestor_folders = vec![proj_a.clone()];
+    assert!(narrowed.can_view_resource(&s2_a_doc).is_ok());
+
+    let mut s2_a_mem = facts(2, DocClass::AgentMemory);
+    s2_a_mem.project = Some(proj_a.clone());
+    s2_a_mem.ancestor_folders = vec![proj_a];
+    assert_eq!(
+        narrowed.can_view_resource(&s2_a_mem),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    let mut s2_b_mem = facts(2, DocClass::AgentMemory);
+    s2_b_mem.project = Some(proj_b.clone());
+    s2_b_mem.ancestor_folders = vec![proj_b];
+    assert!(narrowed.can_view_resource(&s2_b_mem).is_ok());
+
+    let mut s2_c_doc = facts(2, DocClass::UserDoc);
+    s2_c_doc.project = Some(proj_c.clone());
+    s2_c_doc.ancestor_folders = vec![proj_c];
+    assert_eq!(
+        narrowed.can_view_resource(&s2_c_doc),
         Err(DomainError::ResourceNotFound)
     );
 }

@@ -283,7 +283,7 @@ impl BoardPlan<'_> {
             // Board mutation facts can reach the live collaboration interceptor.
             // Filtering inaccessible rows would change placement and expose their
             // existence through the command. Refuse the whole plan instead.
-            cut.authorize_note(ctx, note)?;
+            cut.authorize_note(ctx, id, note)?;
             let (_, group_hex) = group_key_hex(&group)?;
             let overlay = cut.ranks.get(view).and_then(|ranks| ranks.get(id));
             let expected_rank = overlay.map_or(RankExpectation::Absent, |rank| {

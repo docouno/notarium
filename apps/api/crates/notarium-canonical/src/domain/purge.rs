@@ -390,7 +390,7 @@ async fn purge_note_inner(
                     &live_space.space,
                     &old_head.parent_folder_id,
                     old_head.doc_class,
-                    old_head.ability_id.clone(),
+                    Some(old_head.note_id.clone()),
                     false,
                 )
                 .await?;
@@ -624,7 +624,7 @@ async fn authorize_mint_placement_tx(
         &space.space,
         &old_head.parent_folder_id,
         old_head.doc_class,
-        old_head.ability_id.clone(),
+        Some(old_head.note_id.clone()),
         true,
     )
     .await?;
@@ -998,11 +998,11 @@ pub(crate) async fn mint_and_purge_impl(
                         sqlx::query(
                             "INSERT INTO note_heads (
                                 space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, ability_id, head_rev_id,
+                                title, title_fold, doc_class, head_rev_id,
                                 content_blake3, byte_size, lifecycle_state, visibility_mask,
                                 settlement_successor_id, created_seq, updated_seq,
                                 created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(input.new_note.as_str())
@@ -1032,11 +1032,11 @@ pub(crate) async fn mint_and_purge_impl(
                         sqlx::query(
                             "INSERT INTO note_heads (
                                 space_id, note_id, parent_folder_id, slug, slug_fold,
-                                title, title_fold, doc_class, ability_id, head_rev_id,
+                                title, title_fold, doc_class, head_rev_id,
                                 content_blake3, byte_size, lifecycle_state, visibility_mask,
                                 settlement_successor_id, created_seq, updated_seq,
                                 created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec, last_actor_id
-                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16)",
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', 0, NULL, $12, $13, $14, $15, $14, $15, $16)",
                         )
                         .bind(scope.space_id.as_str())
                         .bind(input.new_note.as_str())
@@ -1074,7 +1074,6 @@ pub(crate) async fn mint_and_purge_impl(
                         slug_fold: succ_slug_fold,
                         title: succ_title,
                         doc_class: DocClass::EncryptedNote,
-                        ability_id: None,
                         lifecycle: Lifecycle::Active,
                         visibility_mask: 0,
                         byte_size: encrypted_byte_size,
@@ -1628,100 +1627,7 @@ async fn execute_sql_erasure_for_old_note_tx(
         }
     }
 
-    // 3. If `old_note` was an ability package entrypoint, tombstone `ability_packages` & release AbilityResource refs!
     let mut zero_ref_digests: BTreeSet<ContentDigest> = BTreeSet::new();
-    let owned_abilities: Vec<String> = match tx {
-        BackendConn::Sqlite(conn) => {
-            let rows = sqlx::query(
-                "SELECT ability_id FROM ability_packages WHERE space_id = ? AND entrypoint_note_id = ?",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_purge_find_ability", err.to_string()))?;
-            rows.into_iter().map(|r| r.get("ability_id")).collect()
-        }
-        BackendConn::Postgres(conn) => {
-            let rows = sqlx::query(
-                "SELECT ability_id FROM ability_packages WHERE space_id = $1 AND entrypoint_note_id = $2",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_find_ability", err.to_string()))?;
-            rows.into_iter().map(|r| r.get("ability_id")).collect()
-        }
-    };
-
-    for ab_id in owned_abilities {
-        let purged_slug = format!("purged-{ab_id}");
-        match tx {
-            BackendConn::Sqlite(conn) => {
-                sqlx::query(
-                    "UPDATE ability_packages
-                     SET slug_fold = ?, manifest_rev_id = ?, resource_manifest_json = '{}',
-                         lifecycle_state = 'purged', updated_seq = ?
-                     WHERE space_id = ? AND ability_id = ?",
-                )
-                .bind(&purged_slug)
-                .bind(tombstone_rev_id.as_str())
-                .bind(pseq_i64)
-                .bind(scope.space_id.as_str())
-                .bind(&ab_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_purge_tombstone_ability", err.to_string())
-                })?;
-
-                sqlx::query(
-                    "DELETE FROM revisions WHERE space_id = ? AND entity_type = 'ability' AND entity_key = ?",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(&ab_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_purge_del_ability_revs", err.to_string())
-                })?;
-            }
-            BackendConn::Postgres(conn) => {
-                sqlx::query(
-                    "UPDATE ability_packages
-                     SET slug_fold = $1, manifest_rev_id = $2, resource_manifest_json = '{}',
-                         lifecycle_state = 'purged', updated_seq = $3
-                     WHERE space_id = $4 AND ability_id = $5",
-                )
-                .bind(&purged_slug)
-                .bind(tombstone_rev_id.as_str())
-                .bind(pseq_i64)
-                .bind(scope.space_id.as_str())
-                .bind(&ab_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_purge_tombstone_ability", err.to_string())
-                })?;
-
-                sqlx::query(
-                    "DELETE FROM revisions WHERE space_id = $1 AND entity_type = 'ability' AND entity_key = $2",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(&ab_id)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_purge_del_ability_revs", err.to_string())
-                })?;
-            }
-        }
-        let ab_zero =
-            release_owner_blob_refs_tx(tx, &scope.space_id, BlobOwnerKind::AbilityResource, &ab_id)
-                .await?;
-        zero_ref_digests.extend(ab_zero);
-    }
 
     // 4. Erase owned multi-note payloads via `payload_owners`!
     let owned_payloads: Vec<(String, String)> = match tx {
@@ -1896,7 +1802,7 @@ async fn execute_sql_erasure_for_old_note_tx(
             sqlx::query(
                 "UPDATE note_heads
                  SET slug = ?, slug_fold = ?, title = '', title_fold = '',
-                     ability_id = NULL, head_rev_id = ?, content_blake3 = NULL,
+                     head_rev_id = ?, content_blake3 = NULL,
                      byte_size = 0, lifecycle_state = 'purged',
                      settlement_successor_id = ?, updated_seq = ?,
                      updated_at_sec = ?, updated_at_nsec = ?, last_actor_id = ?
@@ -1920,7 +1826,7 @@ async fn execute_sql_erasure_for_old_note_tx(
             sqlx::query(
                 "UPDATE note_heads
                  SET slug = $1, slug_fold = $1, title = '', title_fold = '',
-                     ability_id = NULL, head_rev_id = $2, content_blake3 = NULL,
+                     head_rev_id = $2, content_blake3 = NULL,
                      byte_size = 0, lifecycle_state = 'purged',
                      settlement_successor_id = $3, updated_seq = $4,
                      updated_at_sec = $5, updated_at_nsec = $6, last_actor_id = $7

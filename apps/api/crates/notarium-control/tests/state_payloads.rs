@@ -71,7 +71,7 @@ async fn payloads(pg: bool) {
                 project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -102,8 +102,10 @@ async fn payloads(pg: bool) {
         detail_capture_failed: 0,
     };
     let role = AbilityRef {
-        id: AbilityId::from_bytes([22; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "audit-role".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([22; 16]),
     };
     let schedule_id = ScheduleId::from_bytes([23; 16]);

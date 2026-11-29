@@ -24,6 +24,7 @@ use notarium_core::{
 
 pub(super) fn disclosure(value: &ProviderDisclosure, kind: SpaceKind) -> Result<(), PortError> {
     if value.classes.is_empty()
+        || kind == SpaceKind::Instance
         || value.classes.contains(&DocClass::EncryptedNote)
         || (kind == SpaceKind::Shared && value.classes.contains(&DocClass::Profile))
     {
@@ -197,6 +198,7 @@ impl ProviderService {
         if space.space.id != *id
             || space.history.space_id != *id
             || space.space.lifecycle != SpaceLifecycle::Active
+            || space.space.kind == SpaceKind::Instance
         {
             return Err(DomainError::AccessDenied.into());
         }

@@ -106,7 +106,11 @@ pub(crate) async fn authorized_slot(
     };
     let (facts, _) =
         build_resource_facts_tx(tx, &rec.space, &parent, DocClass::AgentMemory, None, true).await?;
-    auth.can_view_resource(&facts)?;
+    if auth.in_app_provider().is_some() {
+        auth.can_view_folder(&rec.space, &parent, &facts.ancestor_folders)?;
+    } else {
+        auth.can_view_resource(&facts)?;
+    }
     auth.authorize_direct_write(&facts, &facts)?;
     let note = &target.note.note_id;
     if crate::runtime::is_note_purge_fenced_tx(tx, &rec.scope.space_id, note.as_str()).await? {
@@ -115,10 +119,7 @@ pub(crate) async fn authorized_slot(
     let head =
         crate::domain::common::load_note_head_row_opt_tx(tx, &rec.scope.space_id, note).await?;
     if let Some(head) = &head {
-        if head.parent_folder_id != parent
-            || head.doc_class != DocClass::AgentMemory
-            || head.ability_id.is_some()
-        {
+        if head.parent_folder_id != parent || head.doc_class != DocClass::AgentMemory {
             return Err(DomainError::ResourceNotFound.into());
         }
         if head.lifecycle != Lifecycle::Active {

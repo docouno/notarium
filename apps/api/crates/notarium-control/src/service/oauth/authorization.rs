@@ -67,10 +67,16 @@ impl OAuthService {
             )
             .await?;
         let all_classes = notarium_core::classes::DocClass::all();
+        let skill_only = BTreeSet::from([notarium_core::classes::DocClass::Skill]);
         let check_caller_grant = |id: &SpaceId,
                                   caller_grant: &notarium_core::auth::SpaceGrant|
          -> Result<(), PortError> {
-            if caller_grant.read_classes != all_classes {
+            let expected_classes = if auth.is_instance_space(id) {
+                &skill_only
+            } else {
+                &all_classes
+            };
+            if &caller_grant.read_classes != expected_classes {
                 return Err(rejected(OAuthErrorCode::AccessDenied));
             }
             if access == BearerScope::Write {
@@ -81,7 +87,7 @@ impl OAuthService {
                     .unwrap_or(caller_grant.role != notarium_core::auth::SpaceRole::Viewer);
                 if live_writable
                     && (caller_grant.role == notarium_core::auth::SpaceRole::Viewer
-                        || caller_grant.write_classes != all_classes)
+                        || &caller_grant.write_classes != expected_classes)
                 {
                     return Err(rejected(OAuthErrorCode::AccessDenied));
                 }

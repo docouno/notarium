@@ -100,13 +100,21 @@ impl ControlService {
                             true,
                         )
                         .await?;
-                    // Minted bearers resolve against live `DocClass::all()` grants;
-                    // reject any class-narrowed caller before issuance.
+                    // Minted bearers resolve against live `DocClass::all()` grants
+                    // (or `Skill`-only on the singleton Instance Space); reject
+                    // any class-narrowed caller before issuance.
                     let all_classes = notarium_core::classes::DocClass::all();
+                    let skill_only =
+                        std::collections::BTreeSet::from([notarium_core::classes::DocClass::Skill]);
                     let check_caller_grant = |id: &SpaceId,
                                               caller_grant: &notarium_core::auth::SpaceGrant|
                      -> Result<(), PortError> {
-                        if caller_grant.read_classes != all_classes {
+                        let expected_classes = if auth.is_instance_space(id) {
+                            &skill_only
+                        } else {
+                            &all_classes
+                        };
+                        if &caller_grant.read_classes != expected_classes {
                             return Err(access_denied());
                         }
                         if request.scope == BearerScope::Write {
@@ -119,7 +127,7 @@ impl ControlService {
                                 );
                             if live_writable
                                 && (caller_grant.role == notarium_core::auth::SpaceRole::Viewer
-                                    || caller_grant.write_classes != all_classes)
+                                    || &caller_grant.write_classes != expected_classes)
                             {
                                 return Err(access_denied());
                             }

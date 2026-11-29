@@ -16,7 +16,6 @@ pub(super) struct NoteRow {
     pub parent: Option<FolderId>,
     pub class: DocClass,
     pub lifecycle: Lifecycle,
-    pub ability: Option<AbilityId>,
 }
 
 pub(super) struct FolderRow {
@@ -27,19 +26,18 @@ pub(super) struct FolderRow {
     pub is_project: bool,
 }
 
-type NoteColumns = (String, Option<String>, String, String, Option<String>);
+type NoteColumns = (String, Option<String>, String, String);
 type FolderColumns = (String, Option<String>, String, bool, bool);
 
 impl TryFrom<NoteColumns> for NoteRow {
     type Error = PortError;
 
-    fn try_from((id, parent, class, lifecycle, ability): NoteColumns) -> Result<Self, PortError> {
+    fn try_from((id, parent, class, lifecycle): NoteColumns) -> Result<Self, PortError> {
         Ok(Self {
             id: NoteId::parse(&id)?,
             parent: parent.as_deref().map(FolderId::parse).transpose()?,
             class: doc_class_from_db(&class)?,
             lifecycle: lifecycle_from_db(&lifecycle)?,
-            ability: ability.as_deref().map(AbilityId::parse).transpose()?,
         })
     }
 }
@@ -60,7 +58,7 @@ impl TryFrom<FolderColumns> for FolderRow {
     }
 }
 
-const NOTE_PAGE: &str = "SELECT note_id, parent_folder_id, doc_class, lifecycle_state, ability_id
+const NOTE_PAGE: &str = "SELECT note_id, parent_folder_id, doc_class, lifecycle_state
     FROM note_heads WHERE space_id=$1 AND note_id>$2 AND lifecycle_state<>'purged'
     ORDER BY note_id LIMIT $3";
 
@@ -178,18 +176,12 @@ pub(super) async fn seed(
     }
 }
 
-// An ability publication may attach the entrypoint without a new note
-// revision. Use the command's ability key to refresh that note as well.
-const NOTES_DELTA: &str = "WITH changed AS (
-    SELECT entity_type, entity_id FROM change_log
-    WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type IN ('note','ability')
-), notes AS (
-    SELECT entity_id AS note_id FROM changed WHERE entity_type='note'
-    UNION SELECT p.entrypoint_note_id FROM changed c JOIN ability_packages p
-        ON p.space_id=$1 AND p.ability_id=c.entity_id WHERE c.entity_type='ability'
+const NOTES_DELTA: &str = "WITH notes AS (
+    SELECT DISTINCT entity_id AS note_id FROM change_log
+    WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note'
 )
 SELECT n.note_id, h.parent_folder_id, COALESCE(h.doc_class,'user-doc'),
-       COALESCE(h.lifecycle_state,'purged'), h.ability_id
+       COALESCE(h.lifecycle_state,'purged')
 FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id";
 
 const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state, write_lock_json IS NOT NULL, is_project <> 0

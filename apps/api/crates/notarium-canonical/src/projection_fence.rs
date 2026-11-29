@@ -26,8 +26,8 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, ChatThreadId, FolderId, LeaseEpoch, NoteId, ProjectionGeneration, SpaceId,
-        SpaceSeq, ThreadEntrySeq,
+        ChatThreadId, FolderId, LeaseEpoch, NoteId, ProjectionGeneration, SpaceId, SpaceSeq,
+        ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle},
     ports::{
@@ -171,7 +171,7 @@ impl VisibilityChanges {
         for ev in events {
             match (ev.entity_type.as_str(), ev.op_kind.as_str()) {
                 ("note", "edit" | "rename") => {}
-                ("note", _) | ("ability", _) => out.notes = true,
+                ("note", _) => out.notes = true,
                 ("folder", _) => out.folders = true,
                 _ => {}
             }
@@ -217,7 +217,6 @@ struct LiveState {
     lookup: Option<Arc<dyn LiveDenseLookup>>,
     lookup_generation: Option<ProjectionGeneration>,
     dense: DenseSlots,
-    abilities: HashMap<u32, AbilityId>,
     delta: HashMap<NoteId, NoteHead>,
     folder_slots: HashMap<FolderId, u32>,
     folders: Vec<FolderNode>,
@@ -288,7 +287,6 @@ struct NoteHead {
     parent: u32,
     class: DocClass,
     lifecycle: Lifecycle,
-    ability: Option<AbilityId>,
 }
 
 struct FolderNode {
@@ -320,7 +318,6 @@ impl LiveState {
             lookup,
             lookup_generation,
             dense,
-            abilities: HashMap::new(),
             delta: HashMap::new(),
             folder_slots: HashMap::new(),
             folders: Vec::new(),
@@ -354,9 +351,6 @@ impl LiveState {
             }
             self.dense
                 .update(slot, head.parent, encode_flags(head.lifecycle, head.class));
-            if let Some(ability) = head.ability.take() {
-                self.abilities.insert(slot, ability);
-            }
             false
         });
         self.delta.shrink_to_fit();
@@ -442,10 +436,6 @@ impl LiveState {
             };
             self.dense
                 .update(dense, parent, encode_flags(row.lifecycle, row.class));
-            match row.ability.filter(|_| present) {
-                Some(ability) => self.abilities.insert(dense, ability),
-                None => self.abilities.remove(&dense),
-            };
         } else if present {
             let parent = self.folder_slot(row.parent.ok_or_else(not_ready)?)?;
             self.delta.insert(
@@ -454,7 +444,6 @@ impl LiveState {
                     parent,
                     class: row.class,
                     lifecycle: row.lifecycle,
-                    ability: row.ability,
                 },
             );
         } else {
@@ -463,27 +452,22 @@ impl LiveState {
         self.enforce_limit()
     }
 
-    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle, Option<&AbilityId>)> {
+    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle)> {
         if let Some(slot) = self.lookup.as_ref().and_then(|lookup| lookup.dense_id(id)) {
             let (parent, flags) = self.dense.get(slot)?;
             let (class, lifecycle) = decode_flags(flags)?;
-            Some((parent, class, lifecycle, self.abilities.get(&slot)))
+            Some((parent, class, lifecycle))
         } else {
             let note = self.delta.get(id)?;
-            Some((
-                note.parent,
-                note.class,
-                note.lifecycle,
-                note.ability.as_ref(),
-            ))
+            Some((note.parent, note.class, note.lifecycle))
         }
     }
 
     fn resource_facts(
         &self,
+        note: Option<&NoteId>,
         start: u32,
         class: DocClass,
-        ability: Option<&AbilityId>,
     ) -> Option<(ResourceFacts, bool)> {
         let mut ancestors = Vec::new();
         let mut project = None;
@@ -510,7 +494,7 @@ impl LiveState {
                             project,
                             ancestor_folders: ancestors,
                             folder_write_locked: write_locked,
-                            ability_package: ability.cloned(),
+                            note: note.cloned(),
                         },
                         trashed,
                     ));
@@ -525,7 +509,6 @@ impl LiveState {
         self.readable = false;
         self.lookup = None;
         self.dense = DenseSlots::default();
-        self.abilities = HashMap::new();
         self.delta = HashMap::new();
         self.folder_slots = HashMap::new();
         self.folders = Vec::new();
@@ -571,7 +554,6 @@ impl LiveState {
             + self.folders.capacity() * size_of::<FolderNode>()
             + self.folders.len() * 40
             + table(&self.folder_slots, 40)
-            + table(&self.abilities, 40)
             + table(&self.delta, 80)
             + self.note_changes.capacity() * size_of::<(SpaceSeq, NoteId)>()
             + self.note_changes.len() * 40
@@ -1099,7 +1081,7 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
     ) -> Option<ResourceFacts> {
         let slot = *state.folder_slots.get(folder)?;
-        let (facts, trashed) = state.resource_facts(slot, DocClass::UserDoc, None)?;
+        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc)?;
         if active_ancestors_only && trashed {
             return None;
         }
@@ -1117,10 +1099,10 @@ impl LiveReadPermit {
         if state.record.space.lifecycle != SpaceLifecycle::Active {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let Some((parent, class, lifecycle, ability)) = state.note(note) else {
+        let Some((parent, class, lifecycle)) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((facts, trashed)) = state.resource_facts(parent, class, ability) else {
+        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
         if active_ancestors_only && trashed {

@@ -9,7 +9,7 @@ use notarium_agents::{
 };
 use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
-    classes::{AbilityKind, ClassEgressFence, DocClass},
+    classes::{ClassEgressFence, DocClass},
     model::FolderRef,
     ports::schedules::*,
     value::Timestamp,
@@ -61,22 +61,6 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         )
         .await
         .unwrap();
-    let resolution = fixture
-        .control
-        .resolve_ability(
-            fixture.human.clone(),
-            AbilitySelection::Name {
-                name: "research".into(),
-                kind: AbilityKind::Role,
-                project: None,
-            },
-        )
-        .await
-        .unwrap();
-    let AbilityResolution::Resolved(role) = resolution else {
-        panic!("system role did not resolve")
-    };
-    assert_eq!(role.reference.placement, AbilityPlacement::System);
     let approval = fixture
         .control
         .schedule_ability_candidate(
@@ -84,11 +68,14 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
             ScheduleAbilitySelection {
                 space: personal.clone(),
                 project: None,
-                role: role.reference.identity(),
+                role: AbilityIdentity::System {
+                    name: "research".into(),
+                },
             },
         )
         .await
         .unwrap();
+    assert_eq!(approval.approved_role.scope, AbilityScope::System);
 
     let early = parse("2026-11-01T05:30:00Z");
     let first_tick = parse("2026-11-01T06:10:00Z");

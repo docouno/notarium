@@ -55,7 +55,7 @@ fn note(fixture: &Fixture, space: &Space, id: u8, project: Option<FolderId>) -> 
                 project: project.clone(),
                 ancestor_folders: project.into_iter().collect(),
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );

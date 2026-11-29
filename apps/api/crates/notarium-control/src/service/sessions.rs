@@ -67,37 +67,6 @@ pub(super) enum CredentialAuthority {
     },
 }
 
-impl CredentialAuthority {
-    pub(super) fn authorize_ability_space(
-        &self,
-        auth: &EngineAuthContext,
-        space: &SpaceId,
-    ) -> Result<(), PortError> {
-        auth.authorize_ability_mutation()?;
-        let allowed = match self {
-            Self::Human { source, .. } => source == auth.grant() && auth.human_management(),
-            Self::Bearer {
-                source,
-                scope,
-                ability_write,
-                selected_spaces,
-                ..
-            } => {
-                source == auth.grant()
-                    && *scope == BearerScope::Write
-                    && *ability_write
-                    && selected_spaces
-                        .as_ref()
-                        .is_none_or(|ids| ids.contains(space))
-            }
-        };
-        if !allowed {
-            return Err(notarium_core::DomainError::AbilityWriteForbidden.into());
-        }
-        Ok(())
-    }
-}
-
 pub(super) async fn credential_expiry(
     tx: &mut Transaction,
     credential: &AuthenticatedCredential,
@@ -325,7 +294,8 @@ impl ControlService {
                     else {
                         return Err(denied());
                     };
-                    let spaces = self.active_space_grants(tx, &user, false).await?;
+                    let (spaces, instance_space) =
+                        self.active_space_grants(tx, &user, false).await?;
                     let live = VerifiedHuman::attest(
                         PrincipalId::parse(&user.user_id)?,
                         source,
@@ -333,7 +303,8 @@ impl ControlService {
                         false,
                     )
                     .with_human_management(true)
-                    .with_credential(credential);
+                    .with_credential(credential)
+                    .with_instance_space(instance_space);
                     Ok(EngineAuthContext::for_proposal_human(prior, live, access)?)
                 },
                 CommitEffect::NotCommitted,
@@ -425,19 +396,39 @@ impl ControlService {
                 ability_write,
                 selected_spaces,
             } => {
-                let mut spaces = self.active_space_grants(tx, current_user, lock).await?;
+                let (mut spaces, instance_space) =
+                    self.active_space_grants(tx, current_user, lock).await?;
                 let narrowed = selected_spaces.is_some();
                 if let Some(selected) = selected_spaces {
                     spaces.retain(|id, _| selected.contains(id));
+                    if !spaces.is_empty()
+                        && let Some(inst) = &instance_space
+                        && !spaces.contains_key(inst)
+                    {
+                        spaces.insert(
+                            inst.clone(),
+                            SpaceGrant {
+                                role: SpaceRole::Viewer,
+                                read_classes: BTreeSet::from([
+                                    notarium_core::classes::DocClass::Skill,
+                                ]),
+                                write_classes: BTreeSet::new(),
+                                project_root: None,
+                            },
+                        );
+                    }
                 }
-                let auth = EngineAuthContext::for_bearer(VerifiedBearer::attest(
-                    PrincipalId::parse(&current_user.user_id)?,
-                    source,
-                    credential,
-                    spaces,
-                    scope,
-                    ability_write,
-                ));
+                let auth = EngineAuthContext::for_bearer(
+                    VerifiedBearer::attest(
+                        PrincipalId::parse(&current_user.user_id)?,
+                        source,
+                        credential,
+                        spaces,
+                        scope,
+                        ability_write,
+                    )
+                    .with_instance_space(instance_space),
+                );
                 Ok(if narrowed {
                     auth.mark_spaces_narrowed()
                 } else {
@@ -581,6 +572,7 @@ impl ControlService {
                             "SELECT u.* FROM v1_control.users u JOIN v1_control.space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=$1 AND m.space_id=$1 AND m.role='owner' AND m.admission='active'";
                             space.space.id.as_str()
                         )?.ok_or_else(denied)?,
+                        SpaceKind::Instance => return Err(access_denied()),
                     };
                     self.credential_context(
                         tx.inner_mut(),

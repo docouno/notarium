@@ -196,50 +196,56 @@ impl ToolName {
                 ]);
             }
             ListAbilities => vec![
-                req("view", choice(&["runtime", "authoring"])),
+                opt("view", choice(&["runtime", "authoring"])),
                 opt("kind", ability_kind()),
-                opt("source", choice(&["system", "owned"])),
+                opt("scope", choice(&["system", "instance", "space", "project"])),
+                opt("space", key()),
                 opt("project", key()),
+                opt("includeMuted", Input::Boolean),
                 opt("q", string(1, 256)),
-                opt("cursor", cursor()),
                 opt("limit", integer(1, 50)),
             ],
             UseRole | UseSkill => vec![
                 opt(if self == UseRole { "role" } else { "skill" }, key()),
                 opt("name", key()),
+                opt("ref", key()),
+                opt("space", key()),
                 opt("project", key()),
                 opt("budgetTokens", integer(100, 16000)),
             ],
-            GetAbility | DeleteAbility | DeleteNote => vec![req("ref", key())],
+            GetAbility => vec![
+                req("ref", key()),
+                opt("space", key()),
+                opt("project", key()),
+            ],
+            DeleteAbility | DeleteNote => vec![req("ref", key())],
             CreateAbility => vec![
                 req("kind", ability_kind()),
                 req("name", string(1, 128)),
-                req("description", string(1, 4096)),
+                opt("description", string(0, 512)),
                 req("instructions", string(1, 262_144)),
                 req(
-                    "placement",
+                    "scope",
                     any_of(vec![
-                        object(vec![req("home", choice(&["personal"]))]),
-                        object(vec![req("home", choice(&["space"])), req("space", key())]),
+                        object(vec![req("kind", choice(&["instance"]))]),
+                        object(vec![req("kind", choice(&["space"])), opt("space", key())]),
                         object(vec![
-                            req("home", choice(&["project"])),
+                            req("kind", choice(&["project"])),
                             req("project", key()),
                         ]),
                     ]),
                 ),
-                opt("attachments", attachments()),
-                opt("availability", availability()),
+                opt("skills", array(key(), 0, 32)),
                 opt("idempotencyKey", key()),
             ],
             EditAbility => vec![
                 req("ref", key()),
                 opt("versionToken", cursor()),
-                opt("description", string(1, 4096)),
+                opt("name", string(1, 128)),
+                opt("description", any_of(vec![string(0, 512), Input::Null])),
                 opt("instructions", string(1, 262_144)),
-                opt("attachments", attachments()),
-                opt("availability", availability()),
-                opt("enabled", Input::Boolean),
-                opt("home", object(vec![req("home", choice(&["space"]))])),
+                opt("skills", array(key(), 0, 32)),
+                opt("muted", Input::Boolean),
             ],
             ListNotes => vec![
                 opt("project", key()),
@@ -706,18 +712,6 @@ fn ability_kind() -> Input {
 }
 fn response_format() -> Input {
     choice(&["concise", "detailed"])
-}
-fn attachments() -> Input {
-    array(object(vec![req("ref", key()), opt("label", key())]), 0, 16)
-}
-fn availability() -> Input {
-    any_of(vec![
-        object(vec![req("mode", choice(&["all-projects"]))]),
-        object(vec![
-            req("mode", choice(&["selected-projects"])),
-            req("projects", array(key(), 1, 128)),
-        ]),
-    ])
 }
 fn link_fields() -> Vec<Field> {
     vec![

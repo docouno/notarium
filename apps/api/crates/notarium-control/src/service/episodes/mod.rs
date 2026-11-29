@@ -60,44 +60,56 @@ pub(super) fn episode_project_admitted(
         return shared_chat_episode.is_some()
             && auth.chat_episode() == shared_chat_episode
             && match project {
-                Some(reference) => auth.spaces().get(&reference.space_id).is_some_and(|grant| {
+                Some(reference) => {
+                    !auth.is_instance_space(&reference.space_id)
+                        && auth.spaces().get(&reference.space_id).is_some_and(|grant| {
+                            !grant.read_classes.is_empty()
+                                && grant
+                                    .project_root
+                                    .as_ref()
+                                    .is_none_or(|root| root == &reference.folder_id)
+                        })
+                }
+                None => {
+                    !auth.spaces().iter().any(|(id, grant)| {
+                        !auth.is_instance_space(id) && grant.project_root.is_some()
+                    }) && auth.spaces().iter().any(|(id, grant)| {
+                        !auth.is_instance_space(id) && !grant.read_classes.is_empty()
+                    }) && episode_name.is_none()
+                }
+            };
+    }
+    match project {
+        Some(reference) => {
+            !auth.is_instance_space(&reference.space_id)
+                && auth.spaces().get(&reference.space_id).is_some_and(|grant| {
                     !grant.read_classes.is_empty()
                         && grant
                             .project_root
                             .as_ref()
                             .is_none_or(|root| root == &reference.folder_id)
-                }),
-                None => {
-                    !auth
-                        .spaces()
-                        .values()
-                        .any(|grant| grant.project_root.is_some())
-                        && auth
-                            .spaces()
-                            .values()
-                            .any(|grant| !grant.read_classes.is_empty())
-                        && episode_name.is_none()
-                }
-            };
-    }
-    match project {
-        Some(reference) => auth.spaces().get(&reference.space_id).is_some_and(|grant| {
-            !grant.read_classes.is_empty()
-                && grant
-                    .project_root
-                    .as_ref()
-                    .is_none_or(|root| root == &reference.folder_id)
-        }),
+                })
+        }
         None => {
             if !auth
                 .spaces()
-                .values()
-                .any(|grant| !grant.read_classes.is_empty())
-                || auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.project_root.is_some())
+                .iter()
+                .any(|(id, grant)| !auth.is_instance_space(id) && !grant.read_classes.is_empty())
             {
+                return false;
+            }
+            let project_restricted = if let Some(iap) = auth.in_app_provider() {
+                iap.primary_project.is_some()
+                    || auth
+                        .spaces()
+                        .get(&iap.primary_space)
+                        .is_none_or(|g| g.read_classes.is_empty() || g.project_root.is_some())
+            } else {
+                auth.spaces()
+                    .iter()
+                    .any(|(id, grant)| !auth.is_instance_space(id) && grant.project_root.is_some())
+            };
+            if project_restricted {
                 return false;
             }
             if !auth.is_space_narrowed() {
@@ -126,16 +138,16 @@ pub(super) fn episode_visible_to_narrowed(
     if matches!(auth.kind(), PrincipalKind::Keeper(_))
         || !auth
             .spaces()
-            .values()
-            .any(|grant| !grant.read_classes.is_empty())
+            .iter()
+            .any(|(id, grant)| !auth.is_instance_space(id) && !grant.read_classes.is_empty())
     {
         return false;
     }
     if auth.is_space_narrowed()
         || auth
             .spaces()
-            .values()
-            .any(|grant| grant.project_root.is_some())
+            .iter()
+            .any(|(id, grant)| !auth.is_instance_space(id) && grant.project_root.is_some())
         || (matches!(auth.kind(), PrincipalKind::AgentRun(_))
             && auth.chat_audience() == Some(ChatAudience::Shared))
     {
@@ -205,7 +217,7 @@ async fn bump_owner(tx: &mut Transaction, owner: &UsersRow) -> Result<ControlRev
 pub(in super::super) struct LoadedEpisodeDb {
     pub(in super::super) row: AgentEpisodesRow,
     pub(in super::super) ack_rows: Vec<(SpaceId, Vec<u8>, i64)>,
-    followed_role: Option<Result<AbilityRef, PortError>>,
+    active_role: Option<AbilityRef>,
 }
 enum LoadedStartedDb {
     New(LoadedEpisodeDb),
@@ -253,31 +265,26 @@ impl ControlService {
         ) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let followed_role = if let Some(value) = &row.active_role {
-            let reference: AbilityRef =
-                serde_json::from_str(value).map_err(|_| invalid(ValidationReason::InvalidState))?;
-            Some(
-                match self.follow_ability_chain_db(tx, ctx, reference).await {
-                    Ok(chain) if !chain.revision_mismatched => Ok(chain.terminal),
-                    Ok(_) => Err(DomainError::ResourceNotFound.into()),
-                    Err(error) => Err(error),
-                },
-            )
-        } else {
-            None
-        };
+        let active_role = row
+            .active_role
+            .as_deref()
+            .map(|value| {
+                serde_json::from_str::<AbilityRef>(value)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))
+            })
+            .transpose()?;
         let ack_rows = self.acknowledgement_rows(tx, ctx, Some(id)).await?;
         Ok(LoadedEpisodeDb {
             row,
             ack_rows,
-            followed_role,
+            active_role,
         })
     }
     pub(in super::super) async fn resolve_episode_catalog(
         &self,
         ctx: &AccountContext,
         loaded: LoadedEpisodeDb,
-    ) -> Result<(AgentEpisode, Option<(AbilityRef, AbilityDescriptor)>), PortError> {
+    ) -> Result<(AgentEpisode, Option<AbilityRef>), PortError> {
         let mut space_cache = std::collections::BTreeMap::new();
         self.resolve_episode_catalog_cached(ctx, loaded, &mut space_cache)
             .await
@@ -287,11 +294,11 @@ impl ControlService {
         ctx: &AccountContext,
         loaded: LoadedEpisodeDb,
         space_cache: &mut std::collections::BTreeMap<SpaceId, Option<CatalogSpace>>,
-    ) -> Result<(AgentEpisode, Option<(AbilityRef, AbilityDescriptor)>), PortError> {
+    ) -> Result<(AgentEpisode, Option<AbilityRef>), PortError> {
         let LoadedEpisodeDb {
             row,
             ack_rows,
-            followed_role,
+            active_role,
         } = loaded;
         if row.owner_id != ctx.auth().principal().as_str() {
             return Err(DomainError::ResourceNotFound.into());
@@ -315,12 +322,12 @@ impl ControlService {
             (None, None) => None,
             _ => return Err(invalid(ValidationReason::InvalidState)),
         };
-        let role_to_overlay = if let Some(followed) = followed_role {
+        let role_to_check_mute = if let Some(reference) = active_role {
             match self
-                .check_active_role_catalog(ctx, followed, project_hint.as_ref())
+                .check_active_role_catalog(ctx, &reference, project_hint.as_ref())
                 .await?
             {
-                Some(raw) => Some((raw.reference.clone(), raw)),
+                Some(summary) => Some(summary.reference),
                 None => {
                     diagnostics.push(EpisodeDiagnostic::RoleUnavailable);
                     None
@@ -346,7 +353,7 @@ impl ControlService {
                 acknowledgements,
                 diagnostics,
             },
-            role_to_overlay,
+            role_to_check_mute,
         ))
     }
     async fn finish_episode_projection(
@@ -356,25 +363,23 @@ impl ControlService {
         ctx: &AccountContext,
         loaded: LoadedEpisodeDb,
     ) -> Result<AgentEpisode, PortError> {
-        let (mut episode, role_to_overlay) = budget
+        let (mut episode, role_to_check_mute) = budget
             .run(self.resolve_episode_catalog(ctx, loaded), effect)
             .await?;
-        if let Some((reference, raw)) = role_to_overlay {
+        if let Some(reference) = role_to_check_mute {
             let mut rtx = self.store.read(budget.clone()).await?;
-            let enabled = budget
+            let muted = budget
                 .run(
-                    async {
-                        Ok::<_, PortError>(
-                            self.overlay(rtx.inner_mut(), ctx, raw, episode.project_hint.as_ref())
-                                .await?
-                                .enabled,
-                        )
-                    },
+                    super::abilities::is_ability_muted_db(
+                        rtx.inner_mut(),
+                        ctx.auth().principal(),
+                        &reference.identity,
+                    ),
                     effect,
                 )
                 .await;
             budget.run(rtx.finish(), effect).await?;
-            if enabled? {
+            if !muted? {
                 episode.active_role = Some(reference);
             } else {
                 episode.diagnostics.push(EpisodeDiagnostic::RoleUnavailable);
@@ -893,12 +898,20 @@ impl ControlService {
             {
                 match budget
                     .run(
-                        self.raw_ability(&current, role.identity()),
+                        self.catalog
+                            .ability_summary(current.clone(), role.identity.clone()),
                         CommitEffect::NotCommitted,
                     )
                     .await
                 {
-                    Ok(raw) if raw.reference == *role => Ok(Some(raw)),
+                    Ok(summary)
+                        if summary.reference == *role
+                            && summary.kind == notarium_core::classes::AbilityKind::Role
+                            && summary.lifecycle == notarium_core::model::Lifecycle::Active
+                            && summary.healthy =>
+                    {
+                        Ok(Some(summary))
+                    }
                     Ok(_) => Err(DomainError::ResourceNotFound.into()),
                     Err(error) if hidden(&error) => Err(DomainError::ResourceNotFound.into()),
                     Err(error) => Err(error),
@@ -999,15 +1012,16 @@ impl ControlService {
             ) {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            if let Some(raw) = prechecked_role
-                && !self
-                    .current_role_db_only(
-                        tx.inner_mut(),
-                        &current,
-                        raw,
-                        effective_project.as_ref(),
-                    )
-                    .await?
+            if let Some(summary) = prechecked_role
+                && (!super::abilities::role_scope_matches_project(
+                    &summary.reference.scope,
+                    effective_project.as_ref(),
+                ) || super::abilities::is_ability_muted_db(
+                    tx.inner_mut(),
+                    current.auth().principal(),
+                    &summary.reference.identity,
+                )
+                .await?)
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
