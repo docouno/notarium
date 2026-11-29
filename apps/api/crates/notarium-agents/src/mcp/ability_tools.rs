@@ -546,42 +546,46 @@ async fn list_with_project(
         filtered
     };
 
-    let mut rendered = Vec::with_capacity(items.len());
-    for (item, muted) in items {
-        if let Some(meta) = &item.metadata {
-            let scope = session::space(call, &meta.reference().space_id).await?;
-            corpus::note_metadata(call, &scope, meta).await?;
-            if is_foreign_non_instance(call, &meta.reference().space_id) {
-                foreign_observed = true;
+    let outcome: Result<Value, PortError> = async {
+        let mut rendered = Vec::with_capacity(items.len());
+        for (item, muted) in items {
+            if let Some(meta) = &item.metadata {
+                let scope = session::space(call, &meta.reference().space_id).await?;
+                corpus::note_metadata(call, &scope, meta).await?;
+                if is_foreign_non_instance(call, &meta.reference().space_id) {
+                    foreign_observed = true;
+                }
+            } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
+                && !record_omitted_skill_metadata(call, &item).await?
+            {
+                continue;
             }
-        } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
-            && !record_omitted_skill_metadata(call, &item).await?
-        {
-            continue;
+            let mut row = json!({
+                "ref": item.reference.identity.mute_key(),
+                "versionToken": item.reference.revision,
+                "kind": kind_name(item.kind),
+                "name": item.name,
+                "description": item.description,
+                "scope": scope_json(&item.reference.scope),
+                "muted": muted,
+                "healthy": item.healthy,
+                "editable": is_editable(call, &item),
+                "skills": item.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
+            });
+            if let AbilityIdentity::Note { note } = &item.reference.identity {
+                row["noteId"] = json!(note.note_id);
+                row["spaceId"] = json!(note.space_id);
+            }
+            rendered.push(row);
         }
-        let mut row = json!({
-            "ref": item.reference.identity.mute_key(),
-            "versionToken": item.reference.revision,
-            "kind": kind_name(item.kind),
-            "name": item.name,
-            "description": item.description,
-            "scope": scope_json(&item.reference.scope),
-            "muted": muted,
-            "healthy": item.healthy,
-            "editable": is_editable(call, &item),
-            "skills": item.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
-        });
-        if let AbilityIdentity::Note { note } = &item.reference.identity {
-            row["noteId"] = json!(note.note_id);
-            row["spaceId"] = json!(note.space_id);
-        }
-        rendered.push(row);
+        Ok(json!({ "items": rendered }))
     }
+    .await;
     if foreign_observed {
         call.commit_external_read();
     }
 
-    Ok(json!({ "items": rendered }))
+    outcome
 }
 
 pub(super) async fn parse_explicit_identity(
@@ -621,7 +625,7 @@ async fn resolve_ability(
     project_ref: Option<&FolderRef>,
     episode: Option<&EpisodeId>,
     allow_muted: bool,
-) -> Result<(AbilitySummary, bool, Option<FolderRef>), PortError> {
+) -> Result<(AbilitySummary, bool, Option<FolderRef>, bool), PortError> {
     let trimmed = selector.trim();
     if (trimmed.starts_with("note:") || trimmed.starts_with("system:"))
         && AbilityIdentity::parse_mute_key(trimmed).is_err()
@@ -646,7 +650,7 @@ async fn resolve_ability(
                 &identity,
                 AbilityIdentity::Note { note } if is_foreign_non_instance(call, &note.space_id)
             );
-        let outcome: Result<(AbilitySummary, bool, Option<FolderRef>), PortError> = async {
+        let outcome: Result<(AbilitySummary, bool, Option<FolderRef>, bool), PortError> = async {
             if matches!(identity, AbilityIdentity::System { .. })
                 && !in_app_allows_system_abilities(call)
             {
@@ -682,7 +686,7 @@ async fn resolve_ability(
                     _ => {}
                 }
             }
-            Ok((summary, muted, project))
+            Ok((summary, muted, project, explicit_foreign))
         }
         .await;
         return outcome.inspect_err(|_| {
@@ -761,7 +765,7 @@ async fn resolve_ability(
         .next()
         .ok_or(DomainError::ResourceNotFound)?;
     let muted = mutes.contains(&best.reference.identity);
-    Ok((best, muted, project))
+    Ok((best, muted, project, target_foreign))
 }
 
 async fn read_ability_body(
@@ -884,7 +888,7 @@ async fn record_omitted_skill_metadata(
 
 async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, PortError> {
     let allow_muted = matches!(call.target, EgressTarget::ExternalMcp);
-    let (summary, muted, project) = resolve_ability(
+    let (summary, muted, project, target_foreign) = resolve_ability(
         call,
         &args.reference,
         None,
@@ -895,41 +899,43 @@ async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, Por
         allow_muted,
     )
     .await?;
-    let (instructions, mut foreign) = read_ability_body(call, &summary).await?;
-    foreign |= project
-        .as_ref()
-        .is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
+    let mut foreign = target_foreign
+        || project
+            .as_ref()
+            .is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
+    let outcome: Result<Value, PortError> = async {
+        let (instructions, body_foreign) = read_ability_body(call, &summary).await?;
+        foreign |= body_foreign;
+        let mut payload = json!({
+            "ref": summary.reference.identity.mute_key(),
+            "versionToken": summary.reference.revision,
+            "kind": kind_name(summary.kind),
+            "name": summary.name,
+            "description": summary.description,
+            "scope": scope_json(&summary.reference.scope),
+            "muted": muted,
+            "healthy": summary.healthy,
+            "editable": is_editable(call, &summary),
+            "skills": summary.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
+            "instructions": instructions,
+        });
+        if let AbilityIdentity::Note { note } = &summary.reference.identity {
+            payload["noteId"] = json!(note.note_id);
+            payload["spaceId"] = json!(note.space_id);
+        }
+        Ok(payload)
+    }
+    .await;
     if foreign {
         call.commit_external_read();
     }
-    let mut payload = json!({
-        "ref": summary.reference.identity.mute_key(),
-        "versionToken": summary.reference.revision,
-        "kind": kind_name(summary.kind),
-        "name": summary.name,
-        "description": summary.description,
-        "scope": scope_json(&summary.reference.scope),
-        "muted": muted,
-        "healthy": summary.healthy,
-        "editable": is_editable(call, &summary),
-        "skills": summary.skill_links.iter().map(format_skill_link_json).collect::<Vec<_>>(),
-        "instructions": instructions,
-    });
-    if let AbilityIdentity::Note { note } = &summary.reference.identity {
-        payload["noteId"] = json!(note.note_id);
-        payload["spaceId"] = json!(note.space_id);
-    }
-    Ok(payload)
+    outcome
 }
 
 async fn resolve_attached_skills(
     call: &ToolCallContext<'_>,
     role: &AbilitySummary,
     mutes: &BTreeSet<AbilityIdentity>,
-    explicit_space: Option<&str>,
-    explicit_project: Option<&str>,
-    project_ref: Option<&FolderRef>,
-    episode: Option<&EpisodeId>,
 ) -> Result<Vec<AbilitySummary>, PortError> {
     if role.skill_links.is_empty() {
         return Ok(Vec::new());
@@ -1002,16 +1008,53 @@ async fn resolve_attached_skills(
                 let pool = match &slug_pool {
                     Some(pool) => pool,
                     None => {
-                        let (items, _, _) = collect_candidates(
-                            call,
-                            explicit_space,
-                            explicit_project,
-                            project_ref,
-                            episode,
-                            false,
-                            false,
-                        )
-                        .await?;
+                        // Resolve slug candidates strictly from the role's own attachable scope
+                        // rather than arbitrary caller-supplied space/project filters.
+                        let mut items = Vec::new();
+                        if in_app_allows_system_abilities(call) {
+                            items.extend(list_system_abilities(&call.account()));
+                        }
+                        if !matches!(&role.reference.scope, AbilityScope::System)
+                            && let Some(instance_id) = call.auth.instance_space().cloned()
+                        {
+                            match session::space(call, &instance_id).await {
+                                Ok(ctx) => match call
+                                    .registry
+                                    .catalog
+                                    .list_space_abilities(ctx.with_preflight_taint(), None)
+                                    .await
+                                {
+                                    Ok(found) => items.extend(found),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                },
+                                Err(err) if corpus::hidden(&err) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        let role_target = match &role.reference.scope {
+                            AbilityScope::Space(space_id) => Some((space_id.clone(), None)),
+                            AbilityScope::Project(proj) => {
+                                Some((proj.space_id.clone(), Some(proj.folder_id.clone())))
+                            }
+                            AbilityScope::System | AbilityScope::Instance => None,
+                        };
+                        if let Some((space_id, proj_folder)) = role_target {
+                            match session::space(call, &space_id).await {
+                                Ok(ctx) => match call
+                                    .registry
+                                    .catalog
+                                    .list_space_abilities(ctx.with_preflight_taint(), proj_folder)
+                                    .await
+                                {
+                                    Ok(found) => items.extend(found),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                },
+                                Err(err) if corpus::hidden(&err) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
                         slug_pool.insert(items)
                     }
                 };
@@ -1073,7 +1116,7 @@ async fn use_ability(
         return Err(invalid(ValidationReason::InvalidLimit));
     }
 
-    let (summary, _, project) = resolve_ability(
+    let (summary, _, project, target_foreign) = resolve_ability(
         call,
         &selector,
         Some(kind),
@@ -1085,11 +1128,13 @@ async fn use_ability(
     )
     .await?;
 
-    let (instructions, mut foreign_observed) = read_ability_body(call, &summary).await?;
-    foreign_observed |= project
-        .as_ref()
-        .is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
+    let mut foreign_observed = target_foreign
+        || project
+            .as_ref()
+            .is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
     let outcome: Result<Value, PortError> = async {
+        let (instructions, body_foreign) = read_ability_body(call, &summary).await?;
+        foreign_observed |= body_foreign;
         let mut used_tokens = estimate_conservative_tokens(&summary.name)
             .saturating_add(
                 summary
@@ -1121,16 +1166,7 @@ async fn use_ability(
             .control
             .list_ability_mutes(call.account())
             .await?;
-        let attached = resolve_attached_skills(
-            call,
-            &summary,
-            &mutes,
-            args.space.as_deref(),
-            args.project.as_deref(),
-            project.as_ref(),
-            args.session.as_ref(),
-        )
-        .await?;
+        let attached = resolve_attached_skills(call, &summary, &mutes).await?;
 
         let mut loaded_skills = Vec::new();
         let mut omitted_skills = Vec::new();
@@ -1293,8 +1329,8 @@ pub(super) async fn activate_session_role(
     requested: Option<&str>,
 ) -> Result<Option<Value>, PortError> {
     let project_ref = episode.project_hint.as_ref();
-    let summary = if let Some(selector) = requested {
-        let (summary, _, _) = resolve_ability(
+    let (summary, target_foreign) = if let Some(selector) = requested {
+        let (summary, _, _, target_foreign) = resolve_ability(
             call,
             selector,
             Some(AbilityKind::Role),
@@ -1307,8 +1343,8 @@ pub(super) async fn activate_session_role(
         .await?;
         if episode.active_role.as_ref() != Some(&summary.reference)
             && call.auth.bearer_scope() != Some(BearerScope::Read)
-        {
-            call.registry
+            && let Err(err) = call
+                .registry
                 .control
                 .update_episode(
                     call.account(),
@@ -1325,9 +1361,14 @@ pub(super) async fn activate_session_role(
                         }),
                     },
                 )
-                .await?;
+                .await
+        {
+            if target_foreign {
+                call.commit_external_read();
+            }
+            return Err(err);
         }
-        summary
+        (summary, target_foreign)
     } else if let Some(active) = &episode.active_role {
         let mutes = call
             .registry
@@ -1355,7 +1396,7 @@ pub(super) async fn activate_session_role(
                             if project_ref.is_some_and(|p| &p.space_id != owner_space)
                     ) =>
             {
-                summary
+                (summary, false)
             }
             Ok(_) => return Ok(None),
             Err(err) if corpus::hidden(&err) => return Ok(None),
@@ -1365,9 +1406,11 @@ pub(super) async fn activate_session_role(
         return Ok(None);
     };
 
-    let (instructions, mut foreign_observed) = read_ability_body(call, &summary).await?;
-    foreign_observed |= project_ref.is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
+    let mut foreign_observed =
+        target_foreign || project_ref.is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
     let outcome: Result<Option<Value>, PortError> = async {
+        let (instructions, body_foreign) = read_ability_body(call, &summary).await?;
+        foreign_observed |= body_foreign;
         let mut used_tokens = estimate_conservative_tokens(&summary.name)
             .saturating_add(
                 summary
@@ -1387,8 +1430,7 @@ pub(super) async fn activate_session_role(
             .control
             .list_ability_mutes(call.account())
             .await?;
-        let attached =
-            resolve_attached_skills(call, &summary, &mutes, None, None, project_ref, None).await?;
+        let attached = resolve_attached_skills(call, &summary, &mutes).await?;
         let mut loaded_skills = Vec::new();
         let mut omitted_skills = Vec::new();
         for skill in attached {

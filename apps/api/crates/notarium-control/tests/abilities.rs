@@ -403,7 +403,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
     assert!(matches!(
         service
             .set_ability_mute(
-                AccountContext::new(pat_personal_auth, budget()),
+                AccountContext::new(pat_personal_auth.clone(), budget()),
                 AccountMutation {
                     identity: command(&owner_id, &owner_id, 29, pat_personal_aw.revision),
                     input: SetAbilityMute {
@@ -414,6 +414,44 @@ async fn instance_space_and_ability_mutes(pg: bool) {
             )
             .await,
         Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    // Space-narrowed PAT and project-pinned caller must NOT mutate account-wide Instance mutes.
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                AccountContext::new(pat_personal_auth, budget()),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, 31, pat_personal_aw.revision),
+                    input: SetAbilityMute {
+                        ability: inst_note_id.clone(),
+                        muted: false,
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let proj_pinned_auth = owner_ctx
+        .auth()
+        .restrict_to_project(&FolderRef {
+            space_id: personal_space.clone(),
+            folder_id: FolderId::from_bytes([0x66; 16]),
+        })
+        .unwrap();
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                AccountContext::new(proj_pinned_auth, budget()),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, 32, pat_personal_aw.revision),
+                    input: SetAbilityMute {
+                        ability: inst_note_id.clone(),
+                        muted: false,
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
     ));
 
     // Unmute works cleanly.

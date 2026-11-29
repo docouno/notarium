@@ -202,6 +202,12 @@ impl ControlService {
                             })?;
                             if !grant.read_classes.contains(&DocClass::Skill)
                                 || grant.project_root.is_some()
+                                || (auth.is_instance_space(&note.space_id)
+                                    && (auth.is_space_narrowed()
+                                        || auth
+                                            .spaces()
+                                            .values()
+                                            .any(|other| other.project_root.is_some())))
                             {
                                 return Err(DomainError::AbilityWriteForbidden.into());
                             }

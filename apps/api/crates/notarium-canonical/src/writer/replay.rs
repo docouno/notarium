@@ -328,7 +328,9 @@ impl CommandIdentitySpec {
                             &ReplayResource::Read(note.note_id.clone()),
                         )
                         .await?;
-                        auth.taint().mark_external_read();
+                        if target_space.space.kind != notarium_core::auth::SpaceKind::Instance {
+                            auth.taint().mark_external_read();
+                        }
                     }
                 }
             }
