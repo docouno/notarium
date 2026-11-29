@@ -4167,46 +4167,20 @@ async fn chat_receipts_preserve_body_and_reference_boundaries() {
             scope.space_id.as_str(),
             note.as_str()
         ));
-        for previous in [false, true] {
-            if previous {
-                let mut payload = blake3::Hasher::new();
-                payload.update(thread.as_str().as_bytes());
-                payload.update(&[0]);
-                payload.update(&0u64.to_be_bytes());
-                payload.update(b"\0human\0\x01Report: ");
-                payload.update(scope.space_id.as_str().as_bytes());
-                payload.update(note.as_str().as_bytes());
-                payload.update(&[0]);
-                let mut command = blake3::Hasher::new();
-                command.update(b"notarium-cmd-v1:append_chat\0");
-                command.update(request.identity.hash.as_bytes());
-                command.update(&[0]);
-                command.update(payload.finalize().as_bytes());
-                let hex = command.finalize().to_hex();
-                let literal = if postgres {
-                    format!("decode('{hex}', 'hex')")
-                } else {
-                    format!("X'{hex}'")
-                };
-                assert_eq!(store.execute_diagnostic_write_sql_for_test(&format!(
-                    "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND idempotency_key='{}'",
-                    scope.space_id.as_str(), request.identity.key.as_str())).await.unwrap(),1);
-            }
-            assert!(matches!(
-                store.append_chat(ctx.clone(), inline.clone()).await,
-                Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-            ));
-            let exact = store
-                .append_chat(ctx.clone(), request.clone())
-                .await
-                .unwrap();
-            assert_eq!(exact.receipt, appended.receipt);
-            assert_eq!(exact.value.referenced_notes, request.input.referenced_notes);
-            assert_eq!(
-                store.read_space(&scope.space_id).await.unwrap().last_seq,
-                appended.receipt.seq()
-            );
-        }
+        assert!(matches!(
+            store.append_chat(ctx.clone(), inline.clone()).await,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ));
+        let exact = store
+            .append_chat(ctx.clone(), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(exact.receipt, appended.receipt);
+        assert_eq!(exact.value.referenced_notes, request.input.referenced_notes);
+        assert_eq!(
+            store.read_space(&scope.space_id).await.unwrap().last_seq,
+            appended.receipt.seq()
+        );
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

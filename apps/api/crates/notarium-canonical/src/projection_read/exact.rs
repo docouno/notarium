@@ -16,11 +16,7 @@ use crate::{
     runtime::load_space_record,
 };
 
-use super::{
-    ProjectionNote, ProjectionRank, note_at,
-    ranks::{rank_anchor, target_ranks},
-    validate_cut,
-};
+use super::{ProjectionNote, ProjectionRank, note_at, ranks::target_ranks, validate_cut};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionOverlaySelection {
@@ -88,7 +84,6 @@ impl CanonicalStore {
                     if !structural_overlay_supported(tx, &scope, base_seq, max_cutoff).await? {
                         return Ok(None);
                     }
-                    let anchor = rank_anchor(tx, &scope).await?;
                     let mut commands = BTreeMap::new();
                     let mut seen_notes = BTreeSet::new();
                     let mut out = Vec::with_capacity(selections.len());
@@ -96,8 +91,7 @@ impl CanonicalStore {
                     for selection in selections {
                         scope.check(selection.receipt.scope())?;
                         let cutoff = selection.receipt.seq();
-                        if cutoff < anchor || !seen_notes.insert(selection.version.note_id.clone())
-                        {
+                        if !seen_notes.insert(selection.version.note_id.clone()) {
                             return Ok(None);
                         }
                         if let std::collections::btree_map::Entry::Vacant(command) =
@@ -124,8 +118,7 @@ impl CanonicalStore {
                             return Ok(None);
                         }
                         let Some(ranks) =
-                            target_ranks(tx, &scope, anchor, cutoff, &note.metadata.note_id)
-                                .await?
+                            target_ranks(tx, &scope, cutoff, &note.metadata.note_id).await?
                         else {
                             return Ok(None);
                         };

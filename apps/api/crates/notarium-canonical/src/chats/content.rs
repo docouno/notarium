@@ -52,8 +52,7 @@ pub(super) struct ModelTurn {
 struct ProposalTurn {
     text: String,
     envelope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effect_kind: Option<ConfirmedEffectKind>,
+    effect_kind: ConfirmedEffectKind,
 }
 
 pub(super) fn prepare(input: &mut AppendChat) -> Result<BodyFormat, PortError> {
@@ -100,7 +99,7 @@ pub(super) fn prepare(input: &mut AppendChat) -> Result<BodyFormat, PortError> {
         let turn = ProposalTurn {
             text: text.clone(),
             envelope,
-            effect_kind: Some(effect_kind),
+            effect_kind,
         };
         return encode_bounded(
             input,
@@ -988,9 +987,6 @@ pub(super) async fn read_chat_proposal(
         envelope,
         effect_kind,
     } = decode_proposal(&raw_tool)?;
-    let effect_kind = effect_kind
-        .or_else(|| legacy_effect_kind(&tool_name))
-        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
     let content = transcript(ctx.auth(), &space.space, &thread, &tool, text)?;
     let witness = ChatProposalWitness::attest_canonical(
         space.scope.clone(),
@@ -1005,19 +1001,6 @@ pub(super) async fn read_chat_proposal(
     Ok(CanonicalChatProposal::from_canonical(
         content, envelope, witness,
     ))
-}
-
-fn legacy_effect_kind(tool_name: &str) -> Option<ConfirmedEffectKind> {
-    match tool_name {
-        "create_note" | "create_notes" => Some(ConfirmedEffectKind::CreateNote),
-        "move_note" => Some(ConfirmedEffectKind::MoveNote),
-        "edit_note" => Some(ConfirmedEffectKind::EditNote),
-        "rename_note" => Some(ConfirmedEffectKind::RenameNote),
-        "delete_note" => Some(ConfirmedEffectKind::TrashNote),
-        "link" | "link_many" => Some(ConfirmedEffectKind::Link),
-        "remember_about_user" | "remember_about_project" => Some(ConfirmedEffectKind::AppendMemory),
-        _ => None,
-    }
 }
 
 fn proposal_entry(row: &PayloadRow) -> Result<ChatProposalEntryWitness, PortError> {

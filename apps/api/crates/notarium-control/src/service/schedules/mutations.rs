@@ -3,10 +3,12 @@ use super::*;
 /// Maximum serialized request size hashed by `Command::new_with_limit` for
 /// schedule mutations. Valid `<= 32 KiB` UTF-8 `init_prompt` strings can
 /// expand up to 6x under JSON escaping (~196 KiB) plus up to 32 approved
-/// skills (~6 KiB); using a 256 KiB hashing cap preserves bit-for-bit
-/// `0001` BLAKE3 fingerprints while accepting every contract-valid prompt.
+/// skills (~6 KiB), so a 256 KiB cap accepts every contract-valid prompt.
 const SCHEDULE_COMMAND_HASH_LIMIT: usize = 256 * 1024;
 
+/// Content-free schedule command receipt persisted in `control_commands.safe_result`
+/// (omitting private `title` and `init_prompt` so deletion erasure holds and
+/// `safe_result` stays well within the 64 KiB cap).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedScheduleReceipt {
@@ -17,17 +19,6 @@ struct SavedScheduleReceipt {
     revision: ControlRevision,
     config_revision: ControlRevision,
     next_slot: Option<Timestamp>,
-}
-
-/// Content-free schedule command receipt persisted in `control_commands.safe_result`
-/// (omitting private `title` and `init_prompt` so deletion erasure holds and
-/// `safe_result` stays well within the 64 KiB cap), with backwards-compatible
-/// decoding of pre-upgrade `0001` bare `ScheduleId` receipts.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum StoredScheduleResult {
-    Receipt(Option<SavedScheduleReceipt>),
-    Legacy(ScheduleId),
 }
 
 enum Change {
@@ -162,67 +153,31 @@ impl ControlService {
                     Some(row)
                 }
             };
-            if let Some((revision, saved)) = command.replay::<StoredScheduleResult>(tx.inner_mut()).await? {
+            if let Some((revision, saved)) =
+                command.replay::<Option<SavedScheduleReceipt>>(tx.inner_mut()).await?
+            {
                 let replayed = match (saved.value, change) {
-                    (StoredScheduleResult::Receipt(Some(receipt)), Change::Create(input)) => {
-                        Some(AgentSchedule {
-                            id: receipt.id,
-                            owner: receipt.owner,
-                            definition: input.definition,
-                            approved_skills: receipt.approved_skills,
-                            paused_reason: receipt.paused_reason,
-                            revision: receipt.revision,
-                            config_revision: receipt.config_revision,
-                            next_slot: receipt.next_slot,
-                        })
-                    }
-                    (StoredScheduleResult::Receipt(Some(receipt)), Change::Update(input)) => {
-                        Some(AgentSchedule {
-                            id: receipt.id,
-                            owner: receipt.owner,
-                            definition: input.definition,
-                            approved_skills: receipt.approved_skills,
-                            paused_reason: receipt.paused_reason,
-                            revision: receipt.revision,
-                            config_revision: receipt.config_revision,
-                            next_slot: receipt.next_slot,
-                        })
-                    }
-                    (StoredScheduleResult::Receipt(None), Change::Delete(_))
-                    | (StoredScheduleResult::Legacy(_), Change::Delete(_)) => None,
-                    (StoredScheduleResult::Legacy(id), Change::Create(_)) => {
-                        let row = schedule(tx.inner_mut(), &id, false).await?;
-                        if row.owner_id != owner.user_id || row.deleted_at.is_some() {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let row_space = SpaceId::parse(&row.space_id)?;
-                        let row_project = row
-                            .project_folder_id
-                            .as_deref()
-                            .map(|folder| {
-                                Ok::<_, PortError>(FolderRef {
-                                    space_id: row_space.clone(),
-                                    folder_id: FolderId::parse(folder)?,
-                                })
-                            })
-                            .transpose()?;
-                        ScheduleScope {
-                            space: &row_space,
-                            project: row_project.as_ref(),
-                        }
-                        .check_existing(current.auth())?;
-                        Some(schedule_info(&row)?)
-                    }
-                    (StoredScheduleResult::Legacy(id), Change::Update(_)) => {
-                        let row = match locked_row {
-                            Some(row) if row.schedule_id == id.as_str() => row,
-                            _ => schedule(tx.inner_mut(), &id, false).await?,
-                        };
-                        if row.owner_id != owner.user_id || row.deleted_at.is_some() {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        Some(schedule_info(&row)?)
-                    }
+                    (Some(receipt), Change::Create(input)) => Some(AgentSchedule {
+                        id: receipt.id,
+                        owner: receipt.owner,
+                        definition: input.definition,
+                        approved_skills: receipt.approved_skills,
+                        paused_reason: receipt.paused_reason,
+                        revision: receipt.revision,
+                        config_revision: receipt.config_revision,
+                        next_slot: receipt.next_slot,
+                    }),
+                    (Some(receipt), Change::Update(input)) => Some(AgentSchedule {
+                        id: receipt.id,
+                        owner: receipt.owner,
+                        definition: input.definition,
+                        approved_skills: receipt.approved_skills,
+                        paused_reason: receipt.paused_reason,
+                        revision: receipt.revision,
+                        config_revision: receipt.config_revision,
+                        next_slot: receipt.next_slot,
+                    }),
+                    (None, Change::Delete(_)) => None,
                     _ => return Err(invalid(ValidationReason::InvalidState)),
                 };
                 return Ok((revision, replayed, saved.events, Vec::new()));
@@ -369,7 +324,7 @@ impl ControlService {
                 next_slot: info.next_slot,
             });
             let saved = SavedResult {
-                value: StoredScheduleResult::Receipt(saved_receipt),
+                value: saved_receipt,
                 events: events.clone(),
             };
             command.save(tx.inner_mut(),revision,&saved,now).await?;

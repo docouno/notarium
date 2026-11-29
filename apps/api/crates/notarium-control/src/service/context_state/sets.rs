@@ -488,16 +488,10 @@ impl ControlService {
             owner: PrincipalId,
             revision: ControlRevision,
         }
-        #[derive(Serialize, Deserialize)]
-        #[serde(untagged)]
-        enum StoredContextSetResult {
-            Meta(SavedContextSetMeta),
-            Legacy(ContextSetId),
-        }
         let mut tx = self.store.write(budget.clone()).await?;
         let (revision, current_ctx, saved_meta, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
-            if let Some((revision, saved)) = command.replay::<StoredContextSetResult>(tx.inner_mut()).await? {
+            if let Some((revision, saved)) = command.replay::<SavedContextSetMeta>(tx.inner_mut()).await? {
                 let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
                 if auth
                     .spaces()
@@ -506,32 +500,10 @@ impl ControlService {
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let meta = match saved.value {
-                    StoredContextSetResult::Meta(meta) => meta,
-                    StoredContextSetResult::Legacy(id) => {
-                        let existing = bundle(tx.inner_mut(), &id, false).await?;
-                        if let Some(row) = existing {
-                            if row.home_space != request.input.home.as_str() {
-                                return Err(DomainError::ResourceNotFound.into());
-                            }
-                            SavedContextSetMeta {
-                                owner: PrincipalId::parse(&row.owner_id)?,
-                                revision: ControlRevision::new(row.revision as u64)?,
-                            }
-                        } else {
-                            SavedContextSetMeta {
-                                owner: PrincipalId::parse(&owner.user_id)?,
-                                revision: ControlRevision::new(next(
-                                    request.input.expected.map_or(0, |rev| rev.get() as i64),
-                                )? as u64)?,
-                            }
-                        }
-                    }
-                };
                 return Ok((
                     revision,
                     AccountContext::new(auth, budget.context(ctx.budget.request.clone())),
-                    meta,
+                    saved.value,
                     true,
                 ));
             }
@@ -566,7 +538,7 @@ impl ControlService {
                 owner: PrincipalId::parse(&row.owner_id)?,
                 revision: ControlRevision::new(row.revision as u64)?,
             };
-            command.save(tx.inner_mut(), revision, &SavedResult { value: StoredContextSetResult::Meta(meta.clone()), events: vec![] }, self.clock.now_ms()?).await?;
+            command.save(tx.inner_mut(), revision, &SavedResult { value: meta.clone(), events: vec![] }, self.clock.now_ms()?).await?;
             Ok((revision, ctx.clone(), meta, false))
         }, CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;

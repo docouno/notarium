@@ -49,7 +49,7 @@ pub struct CommandIdentitySpec {
     pub actor: PrincipalId,
     pub command_key: CommandKey,
     pub command_hash: ContentDigest,
-    fingerprint_proof: Option<Arc<fingerprint::CommandProof>>,
+    fingerprint_proof: Option<Arc<fingerprint::ConfirmedCommandProof>>,
     pub(crate) require_receipt_detail: bool,
     pub(crate) authority: Option<Arc<replay::ReplayAuthority>>,
 }
@@ -69,10 +69,7 @@ impl CommandIdentitySpec {
     }
 
     pub(crate) fn confirmed_chat_step(&self) -> Option<&Arc<ConfirmedChatStep>> {
-        match self.fingerprint_proof.as_deref() {
-            Some(fingerprint::CommandProof::Confirmed { step, .. }) => Some(step),
-            _ => None,
-        }
+        self.fingerprint_proof.as_deref().map(|proof| &proof.step)
     }
 
     pub(crate) fn requires_standard_writer(&self) -> bool {
@@ -2753,7 +2750,7 @@ async fn lookup_active_command_receipt_tx(
         }
     };
 
-    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, canonical_seq)) = raw else {
+    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
         return Ok(None);
     };
     idemp.authorize_replay(tx, scope).await?;
@@ -2761,14 +2758,7 @@ async fn lookup_active_command_receipt_tx(
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
 
-    let hash = if idemp
-        .matches_receipt_hash(tx, scope, canonical_seq, &arr)
-        .await?
-    {
-        idemp.command_hash
-    } else {
-        ContentDigest::from_bytes(arr)
-    };
+    let hash = ContentDigest::from_bytes(arr);
     let require_detail = idemp.require_receipt_detail && idemp.command_hash == hash;
     let effective_blob = if let Some(pid) = resp_payload_id {
         let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
@@ -2813,19 +2803,14 @@ async fn lookup_active_command_receipt_tx(
         sanitized_blob
     };
 
-    let resolved_hash = if idemp.matches_legacy_detail(&arr, &effective_blob) {
-        hash
-    } else {
-        ContentDigest::from_bytes(arr)
-    };
-    if resolved_hash == idemp.command_hash {
+    if hash == idemp.command_hash {
         idemp
             .authorize_replayed_placement(tx, scope, &status, &effective_blob)
             .await?;
     }
 
     let receipt = StoredReceiptRow {
-        command_hash: resolved_hash,
+        command_hash: hash,
         status,
         response_blob: effective_blob,
     };

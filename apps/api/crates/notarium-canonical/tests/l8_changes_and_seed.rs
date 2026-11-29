@@ -1302,34 +1302,7 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
 }
 
 // Exercise real command entrypoints in both directions, including a retry after the base head moved.
-async fn install_v1_note_hash(
-    store: &CanonicalStore,
-    postgres: bool,
-    identity: &notarium_core::receipt::CommandIdentity,
-    kind: &str,
-    payload: blake3::Hasher,
-) {
-    let mut outer = blake3::Hasher::new();
-    outer.update(b"notarium-cmd-v1:");
-    outer.update(kind.as_bytes());
-    outer.update(&[0]);
-    outer.update(identity.hash.as_bytes());
-    outer.update(&[0]);
-    outer.update(payload.finalize().as_bytes());
-    let hash = outer.finalize().to_hex();
-    let literal = if postgres {
-        format!("decode('{hash}','hex')")
-    } else {
-        format!("X'{hash}'")
-    };
-    let changed = store.execute_diagnostic_write_sql_for_test(&format!(
-        "UPDATE command_receipts SET command_hash={literal} WHERE space_id='{}' AND actor_id='{}' AND idempotency_key='{}'",
-        identity.scope.space_id.as_str(), identity.actor.as_str(), identity.key.as_str()
-    )).await.unwrap();
-    assert_eq!(changed, 1);
-}
-
-async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -> [SpaceSeq; 2] {
+async fn check_note_effects_and_replay(store: &CanonicalStore, _postgres: bool) -> [SpaceSeq; 2] {
     use notarium_core::{
         auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
         ids::{CommandKey, ContentDigest, GrantId},
@@ -1517,88 +1490,11 @@ async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -
         })
         .await
         .unwrap();
-    let head_before_legacy_retries = store
+    let head_before_forged_retries = store
         .get_space(&space.scope.space_id)
         .await
         .unwrap()
         .last_seq;
-    // Persist the exact v1 encodings. Historical edits must replay after a newer edit.
-    let mut old_create = blake3::Hasher::new();
-    old_create.update(original.note.as_str().as_bytes());
-    old_create.update(&[0]);
-    old_create.update(original.slug.as_bytes());
-    old_create.update(&[0]);
-    old_create.update(notarium_syntax::content_digest(&original.carrier).as_bytes());
-    install_v1_note_hash(store, postgres, &identity(1), "create_note", old_create).await;
-    let old_creation = store
-        .create_note(
-            ctx.clone(),
-            Mutation {
-                identity: identity(1),
-                preconditions: Preconditions::default(),
-                input: original.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(old_creation.value, created.value);
-    assert_eq!(old_creation.receipt, created.receipt);
-    let mut prefix = blake3::Hasher::new();
-    prefix.update(original.note.as_str().as_bytes());
-    prefix.update(&[0]);
-    prefix.update(edit_command.input.plan.base_content_hash.as_bytes());
-    let mut old_batch = prefix.clone();
-    old_batch.update(&[0]);
-    old_batch.update(notarium_syntax::content_digest(&after_first_edit).as_bytes());
-    let mut old_single = prefix;
-    for splice in &edit_command.input.plan.edits {
-        old_single.update(&[0]);
-        old_single.update(&splice.bytes.0.start().to_be_bytes());
-        old_single.update(&splice.bytes.0.end().to_be_bytes());
-        old_single.update(splice.replacement.as_bytes());
-    }
-    for legacy in [old_single, old_batch] {
-        install_v1_note_hash(store, postgres, &identity(2), "edit_note", legacy).await;
-        let replay = store
-            .edit_note(ctx.clone(), edit_command.clone())
-            .await
-            .unwrap();
-        assert_eq!(replay.receipt, edited.receipt);
-        assert_eq!(replay.value, edited.value);
-        let replay = store
-            .accept_batch(ctx.clone(), batch.clone())
-            .await
-            .unwrap();
-        assert_eq!(replay.items[0].as_ref().unwrap().value, created.value);
-        assert_eq!(replay.items[0].as_ref().unwrap().receipt, created.receipt);
-        assert_eq!(replay.items[1].as_ref().unwrap().receipt, edited.receipt);
-        assert_eq!(replay.items[1].as_ref().unwrap().value, edited.value);
-        let mut conditioned = edit_command.clone();
-        conditioned.preconditions.revision = Some(created.value.revision.clone());
-        assert_eq!(
-            store
-                .edit_note(ctx.clone(), conditioned.clone())
-                .await
-                .unwrap()
-                .value,
-            edited.value
-        );
-        conditioned.preconditions.lease = Some(space.active_epoch);
-        assert!(matches!(
-            store.edit_note(ctx.clone(), conditioned).await,
-            Err(notarium_core::error::PortError::Domain(
-                notarium_core::DomainError::IdempotencyKeyReused
-            ))
-        ));
-        let mut altered = edit_command.clone();
-        altered.input.plan.edits[0].replacement_utf16_len += 1;
-        assert!(matches!(
-            store.edit_note(ctx.clone(), altered).await,
-            Err(notarium_core::error::PortError::Domain(
-                notarium_core::DomainError::IdempotencyKeyReused
-            ))
-        ));
-    }
     for forged in [
         CreateNote {
             folder_page: false,
@@ -1635,7 +1531,7 @@ async fn check_note_effects_and_replay(store: &CanonicalStore, postgres: bool) -
             .await
             .unwrap()
             .last_seq,
-        head_before_legacy_retries
+        head_before_forged_retries
     );
     [edited.receipt.seq(), next.receipt.seq()]
 }

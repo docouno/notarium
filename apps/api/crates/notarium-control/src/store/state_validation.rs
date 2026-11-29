@@ -342,12 +342,12 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             skill_pins(approved_skills)?;
             let limits: RunLimits = parse(budgets)?;
             let title_invalid = if deleted_at.is_some() {
-                title.len() > 512 || title.chars().count() > 128
+                !title.is_empty()
             } else {
                 title.is_empty() || title.len() > 512 || title.chars().count() > 128
             };
             let prompt_invalid = if deleted_at.is_some() {
-                init_prompt.len() > 32768
+                !init_prompt.is_empty()
             } else {
                 init_prompt.is_empty() || init_prompt.len() > 32768
             };

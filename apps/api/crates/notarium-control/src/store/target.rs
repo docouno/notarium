@@ -12,13 +12,6 @@ use sqlx::FromRow;
 
 pub const TARGET_SCHEMA_VERSION: u32 = 1;
 
-fn default_model_kind() -> String {
-    "completion".into()
-}
-fn empty_ability_pins() -> String {
-    "[]".into()
-}
-
 fn text_bytes(value: &str) -> Result<usize, PortError> {
     if value.len() > 1048576 {
         return Err(invalid(ValidationReason::InvalidLimit));
@@ -589,7 +582,6 @@ target_tables! {
             last_used_at: Option<i64> => num,
             revoked_at: Option<i64> => num,
             created_at: i64 => num,
-            #[serde(default)]
             ability_write: i64 => num,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
@@ -632,7 +624,6 @@ target_tables! {
             revoked_at: Option<i64> => num,
             revision: i64 => num,
             created_at: i64 => num,
-            #[serde(default)]
             ability_write: i64 => num,
         ]
         pk(sqlite_order: "grant_id", pg_order: "grant_id COLLATE \"C\"", sqlite_gt: "grant_id > $1", pg_gt: "grant_id COLLATE \"C\" > $1", limit_param: "$2"): [
@@ -718,7 +709,6 @@ target_tables! {
             expires_at: i64 => num,
             revoked_at: Option<i64> => num,
             last_used_at: Option<i64> => num,
-            #[serde(default)]
             ability_write: i64 => num,
         ]
         pk(sqlite_order: "token_id", pg_order: "token_id COLLATE \"C\"", sqlite_gt: "token_id > $1", pg_gt: "token_id COLLATE \"C\" > $1", limit_param: "$2"): [
@@ -883,7 +873,6 @@ target_tables! {
             owner_id: String => id(PrincipalId),
             scope_kind: String => text,
             scope_id: String => text,
-            #[serde(default = "default_model_kind")]
             model_kind: String => text,
             resource_id: String => id(ProviderResourceId),
             model_id: String => id(ModelProfileId),
@@ -899,7 +888,6 @@ target_tables! {
             owner_id: String,
             scope_kind: String,
             scope_id: String,
-            #[serde(default = "default_model_kind")]
             model_kind: String,
         ]
         indexes(|r| {
@@ -958,9 +946,7 @@ target_tables! {
             validate_index(r.principal.len() + r.scope_id.len() + r.intent_key.len())?;
             validate_index(r.owner_id.len() + 8 + r.call_id.len())?;
             validate_index(r.delivery_state.len() + 8 + r.call_id.len())?;
-            if r.run_id.as_ref().map_or(0, String::len) + r.call_id.len() > 2088 {
-                return Err(invalid(ValidationReason::InvalidLimit));
-            }
+            validate_index(r.run_id.as_ref().map_or(0, String::len) + r.call_id.len())?;
         })
     },
     AbilityMutes (AbilityMutesRow, "ability_mutes") {
@@ -1228,7 +1214,6 @@ target_tables! {
             cron_expr: String => text,
             timezone: String => text,
             approved_role: String => text,
-            #[serde(default = "empty_ability_pins")]
             approved_skills: String => text,
             paused_reason: Option<String> => opt_text,
             write_class_mask: i64 => num,
@@ -1266,7 +1251,6 @@ target_tables! {
             expires_at: i64 => num,
             claimed_schedule_revision: i64 => num,
             reserved_next_slot: Option<i64> => num,
-            #[serde(default = "empty_ability_pins")]
             approved_skills: String => text,
             keeper_log_id: Option<String> => opt_id(ChatThreadId),
             keeper_project_folder_id: Option<String> => opt_id(FolderId),

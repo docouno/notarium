@@ -2,8 +2,6 @@
 
 #[path = "l4_backup_and_crash/restore.rs"]
 mod restore;
-#[path = "fixtures/schema-history.rs"]
-mod schema_history;
 mod support;
 
 use std::{
@@ -31,16 +29,16 @@ use notarium_core::{
     epoch::DataRoot,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{
-        ArtifactId, BackupId, ChatThreadId, CommandKey, ContentDigest, GrantId, InstallationId,
-        LeaseEpoch, NoteId, PrincipalId, RequestId, SpaceSeq, ThreadEntrySeq,
+        ArtifactId, BackupId, CommandKey, ContentDigest, GrantId, InstallationId, LeaseEpoch,
+        NoteId, PrincipalId, RequestId, SpaceSeq,
     },
     model::HistoryScope,
     ports::{
         BackupBudget, BackupHold, BackupParticipantPort, BackupSnapshot, BackupSpool,
-        BackupWitness, CallBudget, Cancellation, ChangeBroadcast, ChangeNotice, ChatBody,
-        ChatEntryKind, ChatPort, ChatRead, CreateNote, DeleteDisposition, DeleteNote, GetNote,
-        MaintenanceContext, Mutation, NoteWritePort, PageLimit, PausedBackup, PortFuture,
-        Preconditions, PreparedBackup, RenameNote, ServicePurpose, SpaceContext,
+        BackupWitness, CallBudget, Cancellation, ChangeBroadcast, ChangeNotice, CreateNote,
+        DeleteDisposition, DeleteNote, GetNote, MaintenanceContext, Mutation, NoteWritePort,
+        PausedBackup, PortFuture, Preconditions, PreparedBackup, RenameNote, ServicePurpose,
+        SpaceContext,
     },
     receipt::{CausalBasis, ChangeCursor, CommandIdentity, ReceiptSet},
 };
@@ -490,57 +488,6 @@ impl BackendCase {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            if decoded.schema_version < CANONICAL_SCHEMA_VERSION {
-                for ddl in schema_history::remove_later_features(
-                    decoded.schema_version,
-                    &decoded.manifest_checksum.to_hex(),
-                ) {
-                    sqlx::raw_sql(*ddl).execute(&mut *tx).await.unwrap();
-                }
-            }
-            if decoded.schema_version <= 5 {
-                sqlx::raw_sql(
-                    "DROP INDEX idx_blob_retirements_status;
-                     CREATE INDEX idx_blob_retirements_status ON blob_retirements(space_id, status)",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version < 5 {
-                sqlx::raw_sql(
-                    "DROP INDEX idx_receipt_exception_pointer; DROP INDEX idx_payload_owners_job;
-                     ALTER TABLE payload_owners DROP CONSTRAINT payload_owners_pkey,
-                         ADD PRIMARY KEY (space_id, payload_kind, payload_id, note_id)",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version < 4 {
-                sqlx::raw_sql(include_str!("fixtures/schema-v3-reference-index.sql"))
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            if decoded.schema_version < 3 {
-                sqlx::raw_sql(
-                    "DROP TABLE collab_checkpoints;
-                     ALTER TABLE backup_holds DROP COLUMN owner_generation",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version == 1 {
-                sqlx::raw_sql(
-                    "DROP TABLE account_catalog_receipts;
-                     ALTER TABLE chat_pending_inputs DROP COLUMN ext_space_tainted",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
             let witness = decoded.import_rows(&mut tx).await.unwrap();
             tx.commit().await.unwrap();
             let mut config = self.config.clone();
@@ -1084,296 +1031,78 @@ async fn failed_temp_unlink_retains_its_recovery_marker() {
 }
 
 #[tokio::test]
-async fn restores_historical_postgres_spools_and_rejects_invalid_headers() {
-    // The common archives and projection v7 are snapshots from the original participants.
-    // The three suffixed archives contain rows exported from their historical PostgreSQL DDL.
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+async fn postgres_spool_roundtrip_and_invalid_header_rejection() {
     let case = BackendCase::open_pg_s3().await;
-    for (version, suffix, install, space_id, slug, table_count, queue_columns) in [
-        (1, "", 1, 11, "review-space", 34, 13),
-        (2, "", 0x62, 0xB2, "backup-178", 35, 14),
-        (3, "", 0x62, 0xB2, "backup-178", 36, 14),
-        (4, "", 0x62, 0xB2, "backup-178", 36, 14),
-        (5, "", 0x62, 0xB2, "backup-178", 36, 14),
-        (6, "", 0x62, 0xB2, "backup-178", 36, 14),
-        (7, "", 0x62, 0xB2, "backup-178", 39, 14),
-        (8, "-projection", 0x62, 0xB2, "backup-178", 39, 14),
-    ] {
-        let fixture = directory.join(format!("schema-v{version}{suffix}.pgspool"));
-        let decoded = decode_postgres_spool_v1(&fixture).unwrap();
-        assert_eq!(decoded.schema_version, version);
-        assert_eq!(
-            decoded.witness.installation,
-            sample_installation_id(install)
-        );
-        assert_eq!(decoded.tables.len(), table_count);
-        let queue = decoded
-            .tables
-            .iter()
-            .find(|t| t.name == "chat_pending_inputs")
-            .unwrap();
-        assert_eq!(queue.columns.len(), queue_columns);
-        let cut = decoded.witness.histories.first().unwrap();
-        assert_eq!(cut.scope.space_id, sample_space_id(space_id));
-        let config = case
-            .restored_config(&fixture, &case.temp_root.data_root())
-            .await;
-        // Recreate the old writer's stale rows in the materialized v3 database.
-        // Runtime bootstrap is the same entry point used for in-place upgrades.
-        let mut migrated_db = if version == 3 {
-            use notarium_canonical::blobs::s3::{ReqwestS3Transport, S3RawRequest, S3Transport};
-            let SqlBackendConfig::Postgres { schema, .. } = &config.sql else {
-                unreachable!()
-            };
-            let BlobBackendConfig::S3(s3_cfg) = &config.blobs else {
-                unreachable!("PostgreSQL archive tests use CloudPostgresS3")
-            };
-            let transport = ReqwestS3Transport::new(s3_cfg).unwrap();
-            let mut conn = case.pg_cleanup.as_ref().unwrap().0.open_raw_pg().await;
-            sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            let raw = vec![0x64; 600];
-            let digest = ContentDigest::from_bytes(*blake3::hash(&raw).as_bytes());
-            let frame = notarium_canonical::blobs::encode_zstd_level3(&raw).unwrap();
-            sqlx::query(
-                "CREATE TEMP TABLE fixture_blob (body_digest BYTEA, compressed_size BIGINT)",
-            )
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO fixture_blob VALUES ($1,$2)")
-                .bind(digest.as_bytes().as_slice())
-                .bind(frame.len() as i64)
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/legacy-stale-compactions.sql"))
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            sqlx::query(
-                "UPDATE blob_publications SET codec = 's3_chunked_v1'
-                 WHERE space_id IN (SELECT space_id FROM spaces WHERE slug IN ('stale-alone','stale-shared'))",
-            )
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            let mut scopes = Vec::new();
-            for slug in ["stale-alone", "stale-shared"] {
-                let (id, inc): (String, Vec<u8>) =
-                    sqlx::query_as("SELECT space_id,history_incarnation FROM spaces WHERE slug=$1")
-                        .bind(slug)
-                        .fetch_one(&mut conn)
-                        .await
-                        .unwrap();
-                let scope = HistoryScope {
-                    space_id: notarium_core::ids::SpaceId::parse(&id).unwrap(),
-                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
-                        inc.try_into().unwrap(),
-                    ),
-                };
-                let prefix = if s3_cfg.application_prefix.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}/", s3_cfg.application_prefix.trim_matches('/'))
-                };
-                let key = format!(
-                    "{prefix}spaces/{}/cas-v1/pub1/part-0.zst",
-                    scope.space_id.as_str()
-                );
-                let put = transport
-                    .send(S3RawRequest {
-                        method: http::Method::PUT,
-                        key: Some(key.clone()),
-                        query: Vec::new(),
-                        headers: Vec::new(),
-                        body: bytes::Bytes::from(frame.clone()),
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(put.status, 200, "seed S3 object for legacy v3 upgrade");
-                let version_id = put
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-version-id"))
-                    .map(|(_, v)| v.clone());
-                sqlx::query(
-                    "INSERT INTO blob_parts (
-                        space_id, publication_id, part_index, raw_size, compressed_size,
-                        part_blake3, physical_key, observed_version_id, upload_confirmed
-                    ) VALUES ($1, 'pub1', 0, $2, $3, $4, $5, $6, 1)",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(raw.len() as i64)
-                .bind(frame.len() as i64)
-                .bind(digest.as_bytes().as_slice())
-                .bind(&key)
-                .bind(version_id.as_deref())
-                .execute(&mut conn)
-                .await
-                .unwrap();
-                scopes.push(scope);
-            }
-            Some((conn, scopes, digest, raw))
-        } else {
-            None
-        };
-        let (restored, runtime) =
-            CanonicalRuntime::open(config.clone())
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("open materialized PostgreSQL v{version}{suffix} archive: {error:?}")
-                });
-        if let SqlBackendConfig::Postgres { schema, .. } = &config.sql {
-            let mut db = case.pg_cleanup.as_ref().unwrap().0.open_raw_pg().await;
-            let key: (String, String) = sqlx::query_as(
-                "SELECT pg_get_indexdef(to_regclass($1), 1, true),
-                        pg_get_indexdef(to_regclass($1), 2, true)",
-            )
-            .bind(format!("{schema}.idx_blob_retirements_status"))
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-            assert_eq!(key, ("status".to_owned(), "space_id".to_owned()));
-            if version == 6 || !suffix.is_empty() {
-                sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-                    .execute(&mut db)
-                    .await
-                    .unwrap();
-                let schema_version: i32 =
-                    sqlx::query_scalar("SELECT schema_version FROM schema_meta")
-                        .fetch_one(&mut db)
-                        .await
-                        .unwrap();
-                assert_eq!(
-                    u32::try_from(schema_version).unwrap(),
-                    CANONICAL_SCHEMA_VERSION
-                );
-                let entries: Vec<(i64, Option<i32>, i32, Option<String>)> = sqlx::query_as(
-                    "SELECT entry_seq, human_origin, body_format, provenance_json
-                     FROM chat_entries ORDER BY entry_seq",
-                )
-                .fetch_all(&mut db)
-                .await
-                .unwrap();
-                assert_eq!(
-                    entries,
-                    [
-                        (1, Some(1), 0, None),
-                        (2, (suffix == "-agent").then_some(1), 0, None),
-                        (3, Some(0), 0, None)
-                    ]
-                );
-                if !suffix.is_empty() {
-                    let references: Vec<(i64, String, i64)> = sqlx::query_as(
-                        "SELECT entry_seq, target_note_id, created_space_seq FROM chat_entry_note_refs",
-                    )
-                    .fetch_all(&mut db)
-                    .await
-                    .unwrap();
-                    assert_eq!(references, [(1, sample_note_id(0x45).to_string(), 2)]);
-                }
-                let branch = restored
-                    .read_chat(
-                        owner_ctx(&cut.scope, sample_principal_id(space_id)),
-                        ChatRead {
-                            thread: ChatThreadId::from_bytes([0xC6; 16]),
-                            leaf: ThreadEntrySeq::new(3).unwrap(),
-                            before: None,
-                            max_entries: PageLimit::new(3).unwrap(),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(branch.thread.title, "Historical chat");
-                let bodies: Vec<_> = branch
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.kind, entry.body))
-                    .collect();
-                assert_eq!(
-                    bodies,
-                    [
-                        (ChatEntryKind::Human, ChatBody::Inline("Question".into())),
-                        (ChatEntryKind::Redacted, ChatBody::Redacted),
-                        (ChatEntryKind::Model, ChatBody::Inline("Answer".into())),
-                    ]
-                );
-            }
-        }
-        if let Some((db, scopes, digest, raw)) = migrated_db.as_mut() {
-            let result: i32 =
-                sqlx::query_scalar(include_str!("fixtures/check-stale-compactions.sql"))
-                    .fetch_one(&mut *db)
-                    .await
-                    .unwrap();
-            assert_eq!(result, 1);
-            assert!(matches!(
-                restored.read_verified_blob(&scopes[0], *digest).await,
-                Err(PortError::Domain(
-                    notarium_core::DomainError::ResourceNotFound
-                ))
-            ));
-            let rotated = HistoryScope {
-                space_id: scopes[0].space_id.clone(),
-                incarnation: sample_incarnation(0xD1),
-            };
-            restored
-                .restore_cursors(
-                    maintenance_ctx(ServicePurpose::Restore),
-                    vec![ChangeCursor {
-                        scope: rotated.clone(),
-                        after: SpaceSeq::new(6).unwrap(),
-                    }],
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                restored.get_space(&rotated.space_id).await.unwrap().scope,
-                rotated
-            );
-            let status_sql = "SELECT status FROM blob_retirements WHERE space_id=$1";
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let status: String = sqlx::query_scalar(status_sql)
-                        .bind(rotated.space_id.as_str())
-                        .fetch_one(&mut *db)
-                        .await
-                        .unwrap();
-                    if status == "completed" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(
-                restored
-                    .read_verified_blob(&scopes[1], *digest)
-                    .await
-                    .unwrap(),
-                *raw
-            );
-        }
-        drop(migrated_db);
-        let space = restored.get_space(&cut.scope.space_id).await.unwrap();
-        assert_eq!(space.scope, cut.scope);
-        assert_eq!(space.last_seq, cut.after);
-        assert_eq!(space.slug, slug);
-        runtime.shutdown().await.unwrap();
-        if let SqlBackendConfig::Postgres { schema, .. } = config.sql {
-            case.pg_cleanup
-                .as_ref()
-                .unwrap()
-                .0
-                .drop_pg_schema(&schema)
-                .await;
-        }
-    }
-    let original = fs::read(directory.join("schema-v1.pgspool")).unwrap();
+    let owner = sample_principal_id(0x61);
+    let space_id = sample_space_id(0x61);
+    let inc = sample_incarnation(0x61);
+    let space = case
+        .store
+        .create_space(CreateSpaceSpec {
+            space_id,
+            incarnation: inc,
+            root_folder_id: sample_folder_id(0x61),
+            slug: "spool-check-space".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope;
+    let ctx = owner_ctx(&scope, owner.clone());
+    case.store
+        .create_note(
+            ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(0x61),
+                    parent: None,
+                    slug: "spool-check".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Spool\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let budget = case.store.default_backup_budget();
+    let mut prep = case
+        .store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([0x61; 16]),
+            budget,
+        )
+        .await
+        .unwrap();
+    let hold = prep.acquire_hold().await.unwrap();
+    let mut paused = prep.pause_writes().await.unwrap();
+    let mut snap = paused.open_cut().await.unwrap();
+    paused.resume().await.unwrap();
+    let spooled = snap.spool(budget, Cancellation::default()).await.unwrap();
+    snap.close().await.unwrap();
+    hold.release().await.unwrap();
+
+    let reg = case
+        .store
+        .get_backup_artifact(&spooled.artifact)
+        .await
+        .unwrap();
+    let decoded = decode_postgres_spool_v1(&reg.artifact_path).unwrap();
+    assert_eq!(decoded.schema_version, CANONICAL_SCHEMA_VERSION);
+    assert_eq!(
+        decoded.tables.len(),
+        notarium_canonical::CANONICAL_TABLES.len()
+    );
+
+    let original = fs::read(&reg.artifact_path).unwrap();
     let invalid = case.temp_root.path().join("invalid.pgspool");
     let version_offset = notarium_canonical::backup::POSTGRES_SPOOL_V1_MAGIC.len();
     let checksum_offset = version_offset + 4;
@@ -1386,6 +1115,16 @@ async fn restores_historical_postgres_spools_and_rejects_invalid_headers() {
     );
     let first_name_len = witness_start + witness_len as usize + 4;
     for (offset, replacement, reason) in [
+        (
+            version_offset,
+            0u32.to_be_bytes().to_vec(),
+            ValidationReason::InvalidState,
+        ),
+        (
+            version_offset,
+            (CANONICAL_SCHEMA_VERSION + 1).to_be_bytes().to_vec(),
+            ValidationReason::InvalidState,
+        ),
         (
             version_offset,
             u32::MAX.to_be_bytes().to_vec(),

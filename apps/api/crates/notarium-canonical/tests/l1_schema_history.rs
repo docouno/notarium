@@ -202,32 +202,10 @@ async fn l1_sqlite_bootstrap_witness_owner_lock_and_fail_closed_guards() {
 
     runtime.shutdown().await.expect("clean SQLite shutdown");
 
-    {
-        let mut raw = temp.open_raw_sqlite().await;
-        sqlx::raw_sql(concat!(
-            include_str!("fixtures/schema-v6-remove-projection.sql"),
-            include_str!("fixtures/schema-v8-remove-agents.sql")
-        ))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        sqlx::raw_sql("DROP TABLE collab_checkpoints;
-            ALTER TABLE backup_holds DROP COLUMN owner_generation;
-            UPDATE schema_meta SET schema_version=2,
-                manifest_checksum=X'4375964FA9CF7DE29749E52C6387A9F72D1A4538FB9F97240A9FE356061BDBDF'")
-            .execute(&mut raw).await.unwrap();
-        raw.close().await.unwrap();
-    }
     assert_eq!(
         observe_sqlite_canonical_witness(&temp.data_root()).await,
         observed
     );
-
-    // Opening the older DataRoot through the normal runtime upgrades it in place.
-    let (_store2, runtime2) = CanonicalRuntime::open(cfg.clone())
-        .await
-        .expect("upgrade SQLite predecessor");
-    runtime2.shutdown().await.expect("shutdown after upgrade");
     let (_, reopened) = CanonicalRuntime::open(cfg.clone())
         .await
         .expect("reopen current SQLite schema");
@@ -329,47 +307,6 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     assert_eq!(runtime.witness().state, DatabaseState::Ready);
     runtime.shutdown().await.expect("clean PG shutdown");
 
-    const CONSTRAINTS: &str = "SELECT t.relname::text, c.conname::text, pg_get_constraintdef(c.oid)
-        FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
-        WHERE t.relnamespace=current_schema()::regnamespace ORDER BY t.relname, c.conname";
-    // Reopen the recognized previous manifest through the startup migration.
-    let fresh_constraints: Vec<(String, String, String)>;
-    {
-        let mut raw = fixtures.open_raw_pg().await;
-        let path = format!("SET search_path TO \"{schema}\"");
-        sqlx::query(sqlx::AssertSqlSafe(path))
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        fresh_constraints = sqlx::query_as(CONSTRAINTS)
-            .fetch_all(&mut raw)
-            .await
-            .unwrap();
-        sqlx::raw_sql(concat!(
-            include_str!("fixtures/schema-v6-remove-projection.sql"),
-            include_str!("fixtures/schema-v8-remove-agents.sql")
-        ))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        sqlx::raw_sql(
-            "DROP TABLE collab_checkpoints; ALTER TABLE backup_holds DROP COLUMN owner_generation",
-        )
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        sqlx::query("DROP TABLE account_catalog_receipts")
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE chat_pending_inputs DROP COLUMN ext_space_tainted")
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE schema_meta SET schema_version=1, manifest_checksum=decode('3992ad6e8c888cc7ed98c9dd45e9463bf3334c5617b9c7c416334bc312398c69','hex') WHERE singleton_id=1").execute(&mut raw).await.unwrap();
-        raw.close().await.unwrap();
-    }
-
     // Reopen same schema idempotently.
     let cfg2 = fixtures.open_pg_s3_config(install.clone(), &schema).await;
     let (_store2, runtime2) = CanonicalRuntime::open(cfg2.clone())
@@ -377,7 +314,7 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
         .expect("idempotent PG reopen");
     runtime2.shutdown().await.expect("second PG shutdown");
 
-    // Exercise the v2 predecessor with its early misplaced size constraint.
+    // Verify full blob_references indexes and payload size constraints on clean v1 PG DDL.
     let mut raw = fixtures.open_raw_pg().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET search_path TO \"{schema}\""
@@ -385,28 +322,6 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     .execute(&mut raw)
     .await
     .unwrap();
-    sqlx::raw_sql(concat!(
-        include_str!("fixtures/schema-v6-remove-projection.sql"),
-        include_str!("fixtures/schema-v8-remove-agents.sql")
-    ))
-    .execute(&mut raw)
-    .await
-    .unwrap();
-    sqlx::raw_sql("DROP TABLE collab_checkpoints;
-        ALTER TABLE backup_holds DROP COLUMN owner_generation;
-        ALTER TABLE account_catalog_receipts DROP CONSTRAINT account_catalog_receipts_result_msgpack_check;
-        ALTER TABLE content_jobs ADD CHECK (length(result_msgpack) BETWEEN 1 AND 4096);
-        UPDATE schema_meta SET schema_version=2,
-            manifest_checksum=decode('4375964fa9cf7de29749e52c6387a9f72d1a4538fb9f97240a9fe356061bdbdf','hex')")
-        .execute(&mut raw).await.unwrap();
-    sqlx::raw_sql(include_str!("fixtures/legacy-collab.sql"))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-    // Bootstrap directly so ordinary runtime recovery does not reconcile the old hold.
-    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-        .await
-        .unwrap();
     let reference_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema()
          AND tablename='blob_references' ORDER BY indexname",
@@ -423,35 +338,15 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             "missing full index on {key}"
         );
     }
-    let upgraded_constraints: Vec<(String, String, String)> = sqlx::query_as(CONSTRAINTS)
-        .fetch_all(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(upgraded_constraints, fresh_constraints);
-    let checkpoints: Vec<(String,i64,i64,i64)> = sqlx::query_as(
-        "SELECT note_id,snapshot_lease_epoch,snapshot_update_seq,carrier_dirty FROM collab_checkpoints ORDER BY note_id"
-    ).fetch_all(&mut raw).await.unwrap();
-    assert_eq!(
-        checkpoints,
-        vec![
-            ("checkpoint".into(), 7, i64::MAX, 1),
-            ("delta-only".into(), 0, 0, 1)
-        ]
-    );
-    let delta_count: i64 = sqlx::query_scalar("SELECT count(*) FROM collab_update_log")
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(delta_count, 2);
-    let generation: String = sqlx::query_scalar("SELECT owner_generation FROM backup_holds")
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-    assert!(generation.is_empty());
-    sqlx::raw_sql("INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
-        VALUES ('legacy-collab','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
-        INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))")
-        .execute(&mut raw).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,'{}',0,0);
+         INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
+         VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
+         INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
+    )
+    .execute(&mut raw)
+    .await
+    .unwrap();
     let oversized = sqlx::query(
         "UPDATE account_catalog_receipts SET result_msgpack=decode(repeat('aa',4097),'hex')",
     )
@@ -1270,260 +1165,143 @@ async fn canonical_open_rejects_hybrid_storage_profiles() {
 }
 
 #[tokio::test]
-async fn pg_v8_and_v9_512b_upgrade_lifts_inline_limit_and_retires_staged_chat() {
+async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dialects() {
     use sqlx::Connection;
 
-    let fixtures = StorageTestFixtures::load_required();
-    let v8_hash = "085e724d4cf969a85265d36b616fe04bc78a51c3beadf86dee7f1664bee2dcd7";
-    let v9_hash = "a906f0cf2dc6d4948cd01b180491c1cbe796160ef88e18a706a96e7f36c8fd84";
+    let body_32k = "b".repeat(32 * 1024);
+    let body_32k_plus_1 = "c".repeat(32 * 1024 + 1);
 
-    for (version, hash) in [(8i32, v8_hash), (9i32, v9_hash)] {
-        let schema = fixtures.fresh_pg_schema();
-        let install = sample_installation_id(80 + version as u8);
-        let mut raw = fixtures.open_raw_pg().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE SCHEMA \"{schema}\"; SET search_path TO \"{schema}\""
-        )))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-
-        let downgraded_ddl = include_str!("../src/schema/postgres_ddl.sql")
-            .replace("CONSTRAINT chat_entries_body_check CHECK", "CHECK")
-            .replace("CONSTRAINT chat_pending_inputs_body_check CHECK", "CHECK")
-            .replace("<= 32768", "<= 512");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(downgraded_ddl))
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        if version == 8 {
-            sqlx::raw_sql(include_str!("fixtures/schema-v8-remove-agents.sql"))
-                .execute(&mut raw)
-                .await
-                .unwrap();
-        }
-        sqlx::query("INSERT INTO schema_meta VALUES(1,$1,1,$2,'ready',$3,0,0,0,0)")
-            .bind(version)
-            .bind(install.as_str())
-            .bind(hex::decode(hash).unwrap())
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        let space_id = sample_space_id(80 + version as u8);
-        let sid = space_id.as_str();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO spaces VALUES('{sid}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
-             INSERT INTO chat_threads(
-                 space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
-                 title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
-                 ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
-                 created_at_nsec, updated_at_sec, updated_at_nsec
-             ) VALUES ('{sid}',decode('00000000000000000000000000000000','hex'),'thread','personal','owner',NULL,'Chat',1,'r1',2,NULL,0,1,2,0,0,0,0);
-             INSERT INTO chat_entries(
-                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                 branch_depth, created_space_seq, redacted_at_seq
-             ) VALUES ('{sid}','thread',1,NULL,'r1','human','owner','hello','[]',0,1,0,1,NULL);
-             INSERT INTO chat_entry_note_refs(
-                 space_id, thread_id, entry_seq, ref_ordinal, target_space_id,
-                 target_note_id, created_space_seq
-             ) VALUES ('{sid}','thread',1,0,'{sid}','note1',1);
-             INSERT INTO chat_pending_inputs(
-                 space_id, thread_id, input_id, ordinal, author_id, inline_text,
-                 queued_base_leaf_seq, in_flight_run_id, mentions_agent, status,
-                 enqueued_seq, ext_space_tainted
-             ) VALUES ('{sid}','thread','in1',1,'owner','pending',1,'run1',0,'pending',2,0);
-             INSERT INTO blob_catalog VALUES('{sid}',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),600,120,1,'pub_staged','open','active',1);
-             INSERT INTO blob_publications VALUES('{sid}','pub_staged',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),1,'s3_chunked_v1','active',1,1,600,120,1,1);
-             INSERT INTO blob_references VALUES('{sid}','staged_chat','lease1','r0','body',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),'pub_staged',1);"
-        )))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-
-        // Pre-upgrade 513B insert must fail against the old anonymous <= 512 CHECK.
-        let body_513 = "a".repeat(513);
-        assert!(
-            sqlx::query(
-                "INSERT INTO chat_entries(
-                    space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                    inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                    branch_depth, created_space_seq
-                 ) VALUES ($1,'thread',2,1,'r2','model','owner',$2,'[]',0,1,1,3)",
-            )
-            .bind(sid)
-            .bind(&body_513)
-            .execute(&mut raw)
-            .await
-            .is_err(),
-            "PG v{version} must reject 513B inline before upgrade"
-        );
-
-        notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-            .await
-            .expect("upgrade PG v8/v9 to v10");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SET search_path TO \"{schema}\""
-        )))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-
-        let body_32k = "b".repeat(32 * 1024);
-        let body_32k_plus_1 = "c".repeat(32 * 1024 + 1);
+    // SQLite v1 checks.
+    let temp = TempDataRoot::new("v1-baseline-checks");
+    let sqlite_install = sample_installation_id(81);
+    let (_, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sqlite_install,
+        temp.data_root(),
+    ))
+    .await
+    .unwrap();
+    runtime.shutdown().await.unwrap();
+    let mut sq = temp.open_raw_sqlite().await;
+    let sid_sq = sample_space_id(81);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+         INSERT INTO chat_threads(
+             space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
+             title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
+             ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
+             created_at_nsec, updated_at_sec, updated_at_nsec
+         ) VALUES ('{}',zeroblob(16),'thread','personal','owner',NULL,'Chat',1,'r1',2,NULL,0,1,2,0,0,0,0);",
+        sid_sq.as_str(),
+        sid_sq.as_str(),
+    )))
+    .execute(&mut sq)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES (?,'thread',1,NULL,'r1','model','owner',?,'[]',0,1,0,1,0,0)",
+    )
+    .bind(sid_sq.as_str())
+    .bind(&body_32k)
+    .execute(&mut sq)
+    .await
+    .expect("SQLite v1 must accept 32 KiB inline chat_entries");
+    assert!(
         sqlx::query(
             "INSERT INTO chat_entries(
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format
-             ) VALUES ($1,'thread',2,1,'r2','model','owner',$2,'[]',0,1,1,3,0,0)",
+             ) VALUES (?,'thread',2,1,'r2','model','owner',?,'[]',0,1,1,2,0,0)",
         )
-        .bind(sid)
-        .bind(&body_32k)
-        .execute(&mut raw)
+        .bind(sid_sq.as_str())
+        .bind(&body_32k_plus_1)
+        .execute(&mut sq)
         .await
-        .expect("upgraded PG chat_entries must accept 32 KiB inline");
-        assert!(
-            sqlx::query(
-                "INSERT INTO chat_entries(
-                    space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                    inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                    branch_depth, created_space_seq, human_origin, body_format
-                 ) VALUES ($1,'thread',3,2,'r3','model','owner',$2,'[]',0,1,2,4,0,0)",
-            )
-            .bind(sid)
-            .bind(&body_32k_plus_1)
-            .execute(&mut raw)
-            .await
-            .is_err()
-        );
-        sqlx::query(
-            "INSERT INTO chat_pending_inputs(
-                space_id, thread_id, input_id, ordinal, author_id, inline_text,
-                queued_base_leaf_seq, in_flight_run_id, mentions_agent, status,
-                enqueued_seq, ext_space_tainted
-             ) VALUES ($1,'thread','in2',2,'owner',$2,2,'run1',0,'pending',4,0)",
-        )
-        .bind(sid)
-        .bind(&body_32k)
-        .execute(&mut raw)
-        .await
-        .expect("upgraded PG chat_pending_inputs must accept 32 KiB inline");
-        assert!(
-            sqlx::query(
-                "INSERT INTO chat_pending_inputs(
-                    space_id, thread_id, input_id, ordinal, author_id, inline_text,
-                    queued_base_leaf_seq, in_flight_run_id, mentions_agent, status,
-                    enqueued_seq, ext_space_tainted
-                 ) VALUES ($1,'thread','in3',3,'owner',$2,2,'run1',0,'pending',5,0)",
-            )
-            .bind(sid)
-            .bind(&body_32k_plus_1)
-            .execute(&mut raw)
-            .await
-            .is_err()
-        );
-
-        let remaining_staged: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM blob_references WHERE owner_kind='staged_chat'",
-        )
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-        let catalog_refs: i64 =
-            sqlx::query_scalar("SELECT ref_count FROM blob_catalog WHERE space_id=$1")
-                .bind(sid)
-                .fetch_one(&mut raw)
-                .await
-                .unwrap();
-        let pending_rets: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM blob_retirements WHERE space_id=$1 AND reason='gc' AND status='pending'",
-        )
-        .bind(sid)
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-        assert_eq!((remaining_staged, catalog_refs, pending_rets), (0, 0, 1));
-
-        let _ = raw.close().await;
-        fixtures.drop_pg_schema(&schema).await;
-    }
-
-    // PostgreSQL parity: reachable >64 MiB note_revision blob must fail closed and roll back
-    // v9->v10 cleanly; converting it to obsolete staged_chat retires it and allows upgrade.
-    let schema = fixtures.fresh_pg_schema();
-    let install = sample_installation_id(99);
-    let space_id = sample_space_id(99);
-    let sid = space_id.as_str();
-    let mut raw = fixtures.open_raw_pg().await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE SCHEMA \"{schema}\"; SET search_path TO \"{schema}\""
-    )))
-    .execute(&mut raw)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!("../src/schema/postgres_ddl.sql"))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO schema_meta VALUES(1,9,1,$1,'ready',$2,0,0,0,0)")
-        .bind(install.as_str())
-        .bind(hex::decode(v9_hash).unwrap())
-        .execute(&mut raw)
-        .await
-        .unwrap();
-    let over_64m = notarium_canonical::blobs::MAX_BLOB_DECODE_BYTES as i64 + 1;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{sid}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
-         INSERT INTO blob_catalog VALUES('{sid}',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),{over_64m},120,1,'pub_big','open','active',1);
-         INSERT INTO blob_publications VALUES('{sid}','pub_big',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),1,'s3_chunked_v1','active',1,1,{over_64m},120,1,1);
-         INSERT INTO blob_references VALUES('{sid}','note_revision','note1','r1','body',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),'pub_big',1);"
-    )))
-    .execute(&mut raw)
-    .await
-    .unwrap();
+        .is_err()
+    );
     assert!(
-        notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-            .await
-            .is_err(),
-        "PG v10 upgrade must fail closed when a reachable blob exceeds 64 MiB"
+        sqlx::query(
+            "INSERT INTO blob_references VALUES(?,'staged_chat','lease1','r0','body',zeroblob(32),'pub1',1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await
+        .is_err(),
+        "SQLite v1 must reject obsolete staged_chat owner_kind"
     );
+    let _ = sq.close().await;
+
+    // PostgreSQL v1 checks.
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let pg_install = sample_installation_id(82);
+    let (_, runtime) =
+        CanonicalRuntime::open(fixtures.open_pg_s3_config(pg_install, &schema).await)
+            .await
+            .unwrap();
+    runtime.shutdown().await.unwrap();
+    let mut raw = fixtures.open_raw_pg().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET search_path TO \"{schema}\""
     )))
     .execute(&mut raw)
     .await
     .unwrap();
-    let ver_after_abort: i32 =
-        sqlx::query_scalar("SELECT schema_version FROM schema_meta WHERE singleton_id=1")
-            .fetch_one(&mut raw)
-            .await
-            .unwrap();
-    assert_eq!(ver_after_abort, 9);
-
-    sqlx::query("UPDATE blob_references SET owner_kind='staged_chat'")
+    let sid_pg = sample_space_id(82);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+         INSERT INTO chat_threads(
+             space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
+             title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
+             ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
+             created_at_nsec, updated_at_sec, updated_at_nsec
+         ) VALUES ('{}',decode('00000000000000000000000000000000','hex'),'thread','personal','owner',NULL,'Chat',1,'r1',2,NULL,0,1,2,0,0,0,0);",
+        sid_pg.as_str(),
+        sid_pg.as_str(),
+    )))
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES ($1,'thread',1,NULL,'r1','model','owner',$2,'[]',0,1,0,1,0,0)",
+    )
+    .bind(sid_pg.as_str())
+    .bind(&body_32k)
+    .execute(&mut raw)
+    .await
+    .expect("PG v1 must accept 32 KiB inline chat_entries");
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES ($1,'thread',2,1,'r2','model','owner',$2,'[]',0,1,1,2,0,0)",
+        )
+        .bind(sid_pg.as_str())
+        .bind(&body_32k_plus_1)
         .execute(&mut raw)
         .await
-        .unwrap();
-    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-        .await
-        .expect("PG staged_chat-only >64 MiB blob must retire before reachability check");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\""
-    )))
-    .execute(&mut raw)
-    .await
-    .unwrap();
-    let ver_after_ok: i32 =
-        sqlx::query_scalar("SELECT schema_version FROM schema_meta WHERE singleton_id=1")
-            .fetch_one(&mut raw)
-            .await
-            .unwrap();
-    assert_eq!(
-        ver_after_ok,
-        notarium_canonical::CANONICAL_SCHEMA_VERSION as i32
+        .is_err()
     );
-
+    assert!(
+        sqlx::query(
+            "INSERT INTO blob_references VALUES($1,'staged_chat','lease1','r0','body',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),'pub1',1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject obsolete staged_chat owner_kind"
+    );
     let _ = raw.close().await;
     fixtures.drop_pg_schema(&schema).await;
 }

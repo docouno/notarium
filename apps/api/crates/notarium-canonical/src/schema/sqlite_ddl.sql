@@ -303,36 +303,6 @@ CREATE INDEX IF NOT EXISTS idx_view_rank_overlays_order
 CREATE INDEX IF NOT EXISTS idx_view_rank_overlays_target
     ON view_rank_overlays (space_id, target_note_id);
 
--- A row marks the complete starting state even when the snapshot has no ranks.
-CREATE TABLE IF NOT EXISTS projection_rank_anchors (
-    space_id TEXT NOT NULL PRIMARY KEY,
-    history_incarnation BLOB NOT NULL CHECK (typeof(history_incarnation) = 'blob' AND length(history_incarnation) = 16),
-    anchor_seq INTEGER NOT NULL CHECK (anchor_seq >= 0),
-    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS projection_rank_anchor_rows (
-    space_id TEXT NOT NULL,
-    view_note_id TEXT NOT NULL,
-    view_key TEXT NOT NULL,
-    target_note_id TEXT NOT NULL,
-    group_key_msgpack BLOB NOT NULL,
-    group_key_hex TEXT NOT NULL,
-    sort_rank_lexo TEXT NOT NULL CHECK (length(CAST(sort_rank_lexo AS BLOB)) BETWEEN 1 AND 16),
-    rank_rev_id TEXT NOT NULL,
-    placement_revision TEXT NOT NULL,
-    placement_actor_id TEXT NOT NULL,
-    placement_run_id TEXT,
-    updated_seq INTEGER NOT NULL CHECK (updated_seq >= 1),
-    PRIMARY KEY (space_id, view_note_id, view_key, target_note_id),
-    FOREIGN KEY (space_id) REFERENCES projection_rank_anchors (space_id),
-    FOREIGN KEY (space_id, view_note_id) REFERENCES note_heads (space_id, note_id),
-    FOREIGN KEY (space_id, target_note_id) REFERENCES note_heads (space_id, note_id)
-) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS idx_projection_rank_anchor_target
-    ON projection_rank_anchor_rows (space_id, target_note_id, view_note_id, view_key);
-
 CREATE TABLE IF NOT EXISTS blob_catalog (
     space_id TEXT NOT NULL,
     content_blake3 BLOB NOT NULL CHECK (typeof(content_blake3) = 'blob' AND length(content_blake3) = 32),
@@ -393,7 +363,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_blob_parts_physical_key
 
 CREATE TABLE IF NOT EXISTS blob_references (
     space_id TEXT NOT NULL,
-    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat')),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot')),
     owner_id TEXT NOT NULL,
     owner_rev_id TEXT NOT NULL,
     resource_key TEXT NOT NULL,
@@ -550,7 +520,7 @@ CREATE TABLE IF NOT EXISTS change_payloads (
 
 CREATE TABLE IF NOT EXISTS payload_owners (
     space_id TEXT NOT NULL,
-    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation', 'board_move_history')),
+    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation')),
     payload_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
     PRIMARY KEY (space_id, note_id, payload_kind, payload_id)
@@ -569,41 +539,6 @@ CREATE TABLE IF NOT EXISTS agent_run_heads (
     updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
     PRIMARY KEY (space_id, run_id)
 );
-
-CREATE TABLE IF NOT EXISTS board_move_history (
-    space_id TEXT NOT NULL,
-    history_incarnation BLOB NOT NULL CHECK (typeof(history_incarnation) = 'blob' AND length(history_incarnation) = 16),
-    command_end_seq INTEGER NOT NULL CHECK (command_end_seq >= 1),
-    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-    facts_cutoff_seq INTEGER NOT NULL CHECK (facts_cutoff_seq >= 0),
-    actor_id TEXT NOT NULL,
-    agent_run_id TEXT,
-    view_note_id TEXT NOT NULL,
-    view_key TEXT NOT NULL,
-    view_rev_id TEXT NOT NULL,
-    schema_rev_id TEXT,
-    descriptor_fingerprint BLOB NOT NULL CHECK (typeof(descriptor_fingerprint) = 'blob' AND length(descriptor_fingerprint) = 32),
-    target_note_id TEXT NOT NULL,
-    before_placement_revision TEXT,
-    after_placement_revision TEXT NOT NULL,
-    after_rank_rev_id TEXT NOT NULL,
-    physical_precondition_json TEXT NOT NULL,
-    before_placement_msgpack BLOB NOT NULL,
-    after_placement_msgpack BLOB NOT NULL,
-    base_order_binding BLOB NOT NULL CHECK (typeof(base_order_binding) = 'blob' AND length(base_order_binding) = 32),
-    PRIMARY KEY (space_id, command_end_seq, ordinal),
-    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_run
-    ON board_move_history (space_id, agent_run_id, command_end_seq DESC, ordinal DESC)
-    WHERE agent_run_id IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_target
-    ON board_move_history (space_id, target_note_id, command_end_seq DESC);
-
-CREATE INDEX IF NOT EXISTS idx_board_move_history_view
-    ON board_move_history (space_id, view_note_id, view_key, command_end_seq DESC);
 
 CREATE TABLE IF NOT EXISTS chat_threads (
     space_id TEXT NOT NULL,

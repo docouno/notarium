@@ -71,7 +71,6 @@ pub enum BlobOwnerKind {
     ChatEntry,
     ChatPendingInput,
     CollabSnapshot,
-    StagedChat,
 }
 
 impl BlobOwnerKind {
@@ -81,7 +80,6 @@ impl BlobOwnerKind {
             Self::ChatEntry => "chat_entry",
             Self::ChatPendingInput => "chat_pending_input",
             Self::CollabSnapshot => "collab_snapshot",
-            Self::StagedChat => "staged_chat",
         }
     }
 }

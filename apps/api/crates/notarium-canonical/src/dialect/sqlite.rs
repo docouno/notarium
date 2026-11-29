@@ -18,9 +18,6 @@ use crate::{
     },
 };
 
-#[cfg(test)]
-mod bootstrap_tests;
-
 pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -438,11 +435,9 @@ pub async fn observe_sqlite_canonical_witness(
     let state_raw: String = row.get("migration_state");
     let checksum_bytes: Vec<u8> = row.get("manifest_checksum");
 
-    let current = schema_raw == i64::from(CANONICAL_SCHEMA_VERSION)
-        && checksum_bytes.as_slice() == manifest_checksum().as_bytes();
-    let recognized_predecessor =
-        crate::schema::migrate::predecessor(schema_raw, &checksum_bytes).is_some();
-    if !current && !recognized_predecessor {
+    if schema_raw != i64::from(CANONICAL_SCHEMA_VERSION)
+        || checksum_bytes.as_slice() != manifest_checksum().as_bytes()
+    {
         return MarkerObservation::Invalid;
     }
 

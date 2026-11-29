@@ -352,7 +352,7 @@ async fn purge_note_inner(
 
     let fp = format!("purge_note={}", request.input.note.as_str());
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "purge_note", fp.as_bytes())
-        .with_preconditions(&request.preconditions, "note", request.input.note.as_str())
+        .with_preconditions(&request.preconditions)
         .for_note(ctx.auth(), &request.input.note);
 
     let step1_capture: Arc<StdMutex<Option<PendingPurgeExecution>>> = Arc::new(StdMutex::new(None));
@@ -703,12 +703,7 @@ pub(crate) async fn mint_and_purge_impl(
         "mint_and_purge",
         fp_hasher.finalize().as_bytes(),
     )
-    .with_preconditions(
-        &request.preconditions,
-        "note",
-        request.input.old_note.as_str(),
-    )
-    .with_known_base(&request.input.expected_revision)
+    .with_preconditions(&request.preconditions)
     .with_policy(
         ctx.auth(),
         crate::writer::replay::ReplayPolicy::Documents(vec![
@@ -1469,10 +1464,6 @@ async fn execute_sql_erasure_for_old_note_tx(
     // 2. Clear overlays, rank revisions, note aliases, observations, collab sessions/logs, and note revisions!
     let rank_prefix = format!("{old_id_str}:");
     let rank_suffix = format!(":{old_id_str}");
-    const DELETE_ANCHORED_RANKS: [&str; 2] = [
-        "DELETE FROM projection_rank_anchor_rows WHERE space_id = $1 AND target_note_id = $2",
-        "DELETE FROM projection_rank_anchor_rows WHERE space_id = $1 AND view_note_id = $2",
-    ];
     match tx {
         BackendConn::Sqlite(conn) => {
             sqlx::query(
@@ -1484,17 +1475,6 @@ async fn execute_sql_erasure_for_old_note_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_purge_del_overlays", err.to_string()))?;
-
-            for sql in DELETE_ANCHORED_RANKS {
-                sqlx::query(sql)
-                    .bind(scope.space_id.as_str())
-                    .bind(old_id_str)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_purge_rank_anchor", err.to_string())
-                    })?;
-            }
 
             sqlx::query(
                 "DELETE FROM revisions WHERE space_id = ? AND entity_type = 'rank' AND (substr(entity_key, 1, length(?2)) = ?2
@@ -1559,17 +1539,6 @@ async fn execute_sql_erasure_for_old_note_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_purge_del_overlays", err.to_string()))?;
-
-            for sql in DELETE_ANCHORED_RANKS {
-                sqlx::query(sql)
-                    .bind(scope.space_id.as_str())
-                    .bind(old_id_str)
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("pg_purge_rank_anchor", err.to_string())
-                    })?;
-            }
 
             sqlx::query(
                 "DELETE FROM revisions WHERE space_id = $1 AND entity_type = 'rank' AND (left(entity_key, length($2)) = $2
@@ -1756,19 +1725,9 @@ async fn execute_sql_erasure_for_old_note_tx(
     scrub_legacy_mint_and_purge_receipts_tx(tx, scope, &old_head.note_id, &erased_detail_ids)
         .await?;
 
-    // Erase all board_move_history rows and payload_owners referencing `old_note`!
+    // Erase all payload_owners referencing `old_note`!
     match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "DELETE FROM board_move_history WHERE space_id = ? AND (target_note_id = ? OR view_note_id = ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_purge_del_bmh", err.to_string()))?;
-
             sqlx::query("DELETE FROM payload_owners WHERE space_id = ? AND note_id = ?")
                 .bind(scope.space_id.as_str())
                 .bind(old_id_str)
@@ -1777,15 +1736,6 @@ async fn execute_sql_erasure_for_old_note_tx(
                 .map_err(|err| internal_not_committed("sqlite_purge_del_po", err.to_string()))?;
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "DELETE FROM board_move_history WHERE space_id = $1 AND (target_note_id = $2 OR view_note_id = $2)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_del_bmh", err.to_string()))?;
-
             sqlx::query("DELETE FROM payload_owners WHERE space_id = $1 AND note_id = $2")
                 .bind(scope.space_id.as_str())
                 .bind(old_id_str)
@@ -2105,7 +2055,7 @@ async fn load_pending_purge_for_idempotency(
                     return Ok(None);
                 };
                 idemp_cl.authorize_replay(tx, &scope_cl).await?;
-                if !idemp_cl.matches_receipt_hash(tx, &scope_cl, seq, &hash_bytes).await? {
+                if idemp_cl.command_hash.as_bytes() != hash_bytes.as_slice() {
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
                 let old_note_id = NoteId::parse(&old_note_raw).map_err(|_| {

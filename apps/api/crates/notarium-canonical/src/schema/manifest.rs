@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 
 use notarium_core::ids::ContentDigest;
 
-pub const CANONICAL_SCHEMA_VERSION: u32 = 10;
+pub const CANONICAL_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogicalColKind {
@@ -283,35 +283,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
-        name: "projection_rank_anchors",
-        primary_key: &["space_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("anchor_seq", Int, false),
-        ],
-        indexes: &[],
-    },
-    TableSpec {
-        name: "projection_rank_anchor_rows",
-        primary_key: &["space_id", "view_note_id", "view_key", "target_note_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("target_note_id", Text, false),
-            col("group_key_msgpack", Bytes, false),
-            col("group_key_hex", Text, false),
-            col("sort_rank_lexo", Text, false),
-            col("rank_rev_id", Text, false),
-            col("placement_revision", Text, false),
-            col("placement_actor_id", Text, false),
-            col("placement_run_id", Text, true),
-            col("updated_seq", Int, false),
-        ],
-        indexes: &["idx_projection_rank_anchor_target"],
-    },
-    TableSpec {
         name: "blob_catalog",
         primary_key: &["space_id", "content_blake3"],
         columns: &[
@@ -554,37 +525,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("updated_at_nsec", Int, false),
         ],
         indexes: &[],
-    },
-    TableSpec {
-        name: "board_move_history",
-        primary_key: &["space_id", "command_end_seq", "ordinal"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("command_end_seq", Int, false),
-            col("ordinal", Int, false),
-            col("facts_cutoff_seq", Int, false),
-            col("actor_id", Text, false),
-            col("agent_run_id", Text, true),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("view_rev_id", Text, false),
-            col("schema_rev_id", Text, true),
-            col("descriptor_fingerprint", Bytes, false),
-            col("target_note_id", Text, false),
-            col("before_placement_revision", Text, true),
-            col("after_placement_revision", Text, false),
-            col("after_rank_rev_id", Text, false),
-            col("physical_precondition_json", Text, false),
-            col("before_placement_msgpack", Bytes, false),
-            col("after_placement_msgpack", Bytes, false),
-            col("base_order_binding", Bytes, false),
-        ],
-        indexes: &[
-            "idx_board_move_history_run",
-            "idx_board_move_history_target",
-            "idx_board_move_history_view",
-        ],
     },
     TableSpec {
         name: "chat_threads",

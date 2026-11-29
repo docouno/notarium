@@ -1777,20 +1777,7 @@ fn build_move_board_card_identity_spec(
     request: &Mutation<MoveBoardCard>,
 ) -> Result<crate::writer::replay::UnboundCommand, PortError> {
     let (group, _) = group_key_hex(&request.input.group)?;
-    let current = move_identity_for_group(ctx, request, &group)?;
-    if matches!(
-        request.input.group,
-        GroupKey::Value(notarium_core::value::ScalarValue::Number(_))
-    ) {
-        // v6 persisted the caller's original MessagePack number representation.
-        let original = crate::codec::encode_msgpack(&request.input.group)?;
-        if original != group {
-            return Ok(
-                current.with_previous_encoding(move_identity_for_group(ctx, request, &original)?)
-            );
-        }
-    }
-    Ok(current)
+    move_identity_for_group(ctx, request, &group)
 }
 
 fn move_identity_for_group(
@@ -1833,8 +1820,7 @@ fn move_identity_for_group(
         "move_board_card",
         fp.finalize().as_bytes(),
     )
-    .with_preconditions(&request.preconditions, "note", request.input.note.as_str())
-    .with_known_base(&request.input.expected_note))
+    .with_preconditions(&request.preconditions))
 }
 
 #[cfg(test)]

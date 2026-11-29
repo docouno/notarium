@@ -476,252 +476,12 @@ async fn exercise(store: &CanonicalStore) -> (HistoryScope, ProjectionChatEntryK
 const COVERED_COLUMNS: &str =
     "thread_id,entry_seq,revision_id,created_space_seq,redacted_at_seq,kind,
                               CAST(checkpoint_stale AS BIGINT)";
-const V6_SCHEMA_DOWNGRADE: &str = concat!(
-    include_str!("../fixtures/schema-v6-remove-projection.sql"),
-    include_str!("../fixtures/schema-v8-remove-agents.sql")
-);
-
-struct V6Chat {
-    scope: HistoryScope,
-    entry: ProjectionChatEntryKey,
-    repeated: NoteRef,
-    tail: NoteRef,
-    count: usize,
-}
-
-impl V6Chat {
-    fn json(&self) -> String {
-        let repeated = serde_json::to_string(&self.repeated).unwrap();
-        let tail = serde_json::to_string(&self.tail).unwrap();
-        let mut json = String::with_capacity((repeated.len() + 1) * self.count + 1);
-        json.push('[');
-        for _ in 1..self.count {
-            json.push_str(&repeated);
-            json.push(',');
-        }
-        json.push_str(&tail);
-        json.push(']');
-        json
-    }
-}
-
-async fn plant_v6_chat_entries(store: &CanonicalStore) -> Vec<V6Chat> {
-    let owner = sample_principal_id(0x95);
-    let scope = create_space(store, &owner, 0x95).await;
-    let repeated = create_note_in(store, &scope, &owner, 0x95).await;
-    let tail = create_note_in(store, &scope, &owner, 0x96).await;
-    let ctx = owner_ctx(&scope, owner);
-    let mut fixtures = Vec::new();
-    for (seed, count) in [(0x95, 10_000), (0x96, 50_000)] {
-        let entry =
-            append_in_new_thread(store, &ctx, sample_thread_id(seed), vec![repeated.clone()]).await;
-        fixtures.push(V6Chat {
-            scope: scope.clone(),
-            entry,
-            repeated: repeated.clone(),
-            tail: tail.clone(),
-            count,
-        });
-    }
-    fixtures
-}
-
-// The fixture is created by real ChatPort commands, then reverts to the old
-// schema and uses its original inline JSON representation regardless of size.
-macro_rules! write_v6_chats {
-    ($db:expr, $fixtures:expr) => {
-        for fixture in &$fixtures {
-            sqlx::query(
-                "UPDATE chat_entries SET referenced_notes_json=$1
-                WHERE space_id=$2 AND thread_id=$3 AND entry_seq=$4",
-            )
-            .bind(fixture.json())
-            .bind(fixture.scope.space_id.as_str())
-            .bind(fixture.entry.thread.as_str())
-            .bind(fixture.entry.seq.get() as i64)
-            .execute(&mut $db)
-            .await
-            .unwrap();
-        }
-    };
-}
-
-async fn covers_v6_references(store: &CanonicalStore, fixture: &V6Chat) -> usize {
-    let V6Chat {
-        scope,
-        entry,
-        repeated,
-        tail,
-        count,
-    } = fixture;
-    let cutoff = store.read_space(&scope.space_id).await.unwrap().last_seq;
-    let limits = ProjectionChatRefLimits::new(PageLimit::new(1).unwrap()).unwrap();
-    let mut position = None;
-    let mut collected = Vec::new();
-    let mut pages = 0;
-    loop {
-        let page = store
-            .read_projection_chat_entry_refs_page(
-                &projection(),
-                scope,
-                cutoff,
-                entry,
-                position,
-                limits,
-            )
-            .await
-            .unwrap();
-        assert!(page.refs.len() <= 1);
-        pages += 1;
-        collected.extend(page.refs);
-        if let Some(next) = page.next {
-            position = Some(next);
-        } else {
-            break;
-        }
-    }
-    // Duplicate targets in legacy JSON deduplicate to first-occurrence ordinals.
-    assert_eq!(collected.len(), 2);
-    assert_eq!(collected[0].target, *repeated);
-    assert_eq!(collected[0].locator.ref_ordinal, 0);
-    assert_eq!(collected[1].target, *tail);
-    assert_eq!(collected[1].locator.ref_ordinal as usize, *count - 1);
-    assert!(
-        store
-            .verify_projection_chat_ref(&projection(), &collected[1])
-            .await
-            .unwrap()
-    );
-    pages
-}
-
-// Remove one v7 occurrence to verify that upgrading preserves the normalized
-// rows even when the original entry still has a legacy inline reference.
-macro_rules! downgrade_chat_refs_v7 {
-    ($db:expr, $legacy:expr) => {{
-        sqlx::raw_sql(concat!(
-            include_str!("../fixtures/schema-v7-chat-refs.sql"),
-            include_str!("../fixtures/schema-v8-remove-agents.sql")
-        ))
-        .execute(&mut $db)
-        .await
-        .unwrap();
-        let removed = sqlx::query(
-            "DELETE FROM chat_entry_note_refs WHERE space_id=$1 AND thread_id=$2 AND ref_ordinal=0",
-        )
-        .bind($legacy[0].scope.space_id.as_str())
-        .bind($legacy[0].entry.thread.as_str())
-        .execute(&mut $db)
-        .await
-        .unwrap();
-        assert_eq!(removed.rows_affected(), 1);
-        sqlx::query("UPDATE schema_meta SET schema_version=7,manifest_checksum=$1")
-            .bind(
-                hex::decode("1a3cfcfe1c2d78948310fb1dafb04dba99e243ea821626e2de4d7009c3aa22b9")
-                    .unwrap(),
-            )
-            .execute(&mut $db)
-            .await
-            .unwrap();
-    }};
-}
-
-async fn covers_v7_references(store: &CanonicalStore, legacy: &[V6Chat]) {
-    let scope = &legacy[0].scope;
-    let cutoff = store.read_space(&scope.space_id).await.unwrap().last_seq;
-    let refs = collect(store, scope, cutoff, 3).await;
-    assert_eq!(refs[0].locator.entry, legacy[0].entry);
-    assert_eq!(refs[0].locator.ref_ordinal as usize, legacy[0].count - 1);
-    assert_eq!(refs[0].target, legacy[0].tail);
-    assert_eq!(covers_v6_references(store, &legacy[1]).await, 2);
-}
 
 #[tokio::test]
 async fn l7_projection_refs_sqlite_covering_pages_and_erasure() {
     let temp = TempDataRoot::new("projection-chat-sqlite");
     let config = CanonicalConfig::local_default(sample_installation_id(0x93), temp.data_root());
-    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
-    let legacy = plant_v6_chat_entries(&store).await;
-    runtime.shutdown().await.unwrap();
-    let mut old = temp.open_raw_sqlite().await;
-    sqlx::raw_sql(V6_SCHEMA_DOWNGRADE)
-        .execute(&mut old)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE schema_meta SET schema_version=6,manifest_checksum=$1")
-        .bind(hex::decode(support::CANONICAL_V6_HASH).unwrap())
-        .execute(&mut old)
-        .await
-        .unwrap();
-    write_v6_chats!(old, legacy);
-    // Observe the connection that upgrades the file through CanonicalRuntime::open.
-    sqlx::raw_sql(
-        "CREATE TRIGGER check_v6_sort_mode BEFORE UPDATE OF schema_version ON schema_meta
-         WHEN OLD.schema_version=6 AND (SELECT temp_store FROM pragma_temp_store) <> 1
-         BEGIN SELECT RAISE(ABORT,'expected file-backed bootstrap sorts'); END",
-    )
-    .execute(&mut old)
-    .await
-    .unwrap();
-    drop(old);
-
-    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
-    assert_eq!(covers_v6_references(&store, &legacy[0]).await, 2);
-    assert_eq!(covers_v6_references(&store, &legacy[1]).await, 2);
-    let owner = sample_principal_id(0xa1);
-    let extra = create_space(&store, &owner, 0xa1).await;
-    let parent = append_in_new_thread(
-        &store,
-        &owner_ctx(&extra, owner),
-        sample_thread_id(0xa1),
-        Vec::new(),
-    )
-    .await;
-    runtime.shutdown().await.unwrap();
-    let mut old = temp.open_raw_sqlite().await;
-    downgrade_chat_refs_v7!(old, legacy);
-    // The old occurrence catalog exceeds the temporary database's 32 KiB
-    // allowance. Bootstrap must stream directly into the destination indexes.
-    sqlx::query(
-        "WITH RECURSIVE ord(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ord WHERE i<4095)
-         INSERT INTO chat_entry_note_refs
-           (space_id,thread_id,entry_seq,ref_ordinal,target_space_id,target_note_id)
-         SELECT $1,$2,$3,i,$1,printf('nt_%032x',i) FROM ord",
-    )
-    .bind(extra.space_id.as_str())
-    .bind(parent.thread.as_str())
-    .bind(parent.seq.get() as i64)
-    .execute(&mut old)
-    .await
-    .unwrap();
-    sqlx::raw_sql("PRAGMA temp_store=MEMORY; PRAGMA temp.max_page_count=8;
-                   CREATE TEMP TABLE caller_state(value INTEGER); INSERT INTO caller_state VALUES(7)")
-        .execute(&mut old)
-        .await
-        .unwrap();
-    notarium_canonical::schema::bootstrap_sqlite_schema(&mut old, &sample_installation_id(0x93))
-        .await
-        .unwrap();
-    let caller_state: (i64, i64) = sqlx::query_as(
-        "SELECT value,(SELECT temp_store FROM pragma_temp_store) FROM temp.caller_state",
-    )
-    .fetch_one(&mut old)
-    .await
-    .unwrap();
-    assert_eq!(caller_state, (7, 2));
-    let copies: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chat_entry_note_refs r JOIN chat_entries e
-            USING (space_id,thread_id,entry_seq,created_space_seq)
-         WHERE r.space_id=$1",
-    )
-    .bind(extra.space_id.as_str())
-    .fetch_one(&mut old)
-    .await
-    .unwrap();
-    assert_eq!(copies, 4096);
-    drop(old);
     let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-    covers_v7_references(&store, &legacy).await;
     fixed_cut_terminates_during_appends(&store).await;
     let (scope, entry) = exercise(&store).await;
     let mut db = temp.open_raw_sqlite().await;
@@ -746,9 +506,22 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
     let config = fixtures
         .open_pg_s3_config(sample_installation_id(0x94), &schema)
         .await;
-    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
-    let legacy = plant_v6_chat_entries(&store).await;
-    runtime.shutdown().await.unwrap();
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(0x95);
+    let probe_scope = create_space(&store, &owner, 0x95).await;
+    let repeated = create_note_in(&store, &probe_scope, &owner, 0x95).await;
+    let tail = create_note_in(&store, &probe_scope, &owner, 0x96).await;
+    let probe_ctx = owner_ctx(&probe_scope, owner);
+    let probe_entry = append_in_new_thread(
+        &store,
+        &probe_ctx,
+        sample_thread_id(0x96),
+        vec![repeated, tail.clone()],
+    )
+    .await;
+    fixed_cut_terminates_during_appends(&store).await;
+    let (scope, entry) = exercise(&store).await;
+
     let mut db = fixtures.open_raw_pg().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET search_path TO \"{schema}\""
@@ -756,40 +529,6 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
     .execute(&mut db)
     .await
     .unwrap();
-    sqlx::raw_sql(V6_SCHEMA_DOWNGRADE)
-        .execute(&mut db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE schema_meta SET schema_version=6,manifest_checksum=$1")
-        .bind(hex::decode(support::CANONICAL_V6_HASH).unwrap())
-        .execute(&mut db)
-        .await
-        .unwrap();
-    write_v6_chats!(db, legacy);
-    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
-    let legacy_space = legacy[0].scope.space_id.clone();
-    assert_eq!(covers_v6_references(&store, &legacy[0]).await, 2);
-    assert_eq!(covers_v6_references(&store, &legacy[1]).await, 2);
-    runtime.shutdown().await.unwrap();
-    downgrade_chat_refs_v7!(db, legacy);
-    // The existing validated parent key must survive the backfill. Rebuilding
-    // every occurrence under a new FK queues a PG trigger event for each row.
-    const PARENT_KEY: &str = "SELECT oid::bigint FROM pg_constraint
-        WHERE conrelid='chat_entry_note_refs'::regclass AND contype='f'
-          AND confrelid='chat_entries'::regclass AND convalidated";
-    let parent_key: i64 = sqlx::query_scalar(PARENT_KEY)
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
-    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
-    let migrated_key: i64 = sqlx::query_scalar(PARENT_KEY)
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(migrated_key, parent_key);
-    covers_v7_references(&store, &legacy).await;
-    fixed_cut_terminates_during_appends(&store).await;
-    let (scope, entry) = exercise(&store).await;
     let ref_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat_entry_note_refs WHERE space_id=$1 AND thread_id=$2 AND entry_seq=$3",
     )
@@ -803,7 +542,11 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
 
     let indexdef: String = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname=$1 AND indexname='idx_chat_entries_projection'",
-    ).bind(&schema).fetch_one(&mut db).await.unwrap();
+    )
+    .bind(&schema)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
     assert!(indexdef.contains(
         "INCLUDE (revision_id, created_space_seq, redacted_at_seq, kind, checkpoint_stale)"
     ));
@@ -816,7 +559,7 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
          WHERE space_id=$1 AND (thread_id,entry_seq)>($2,$3) ORDER BY thread_id,entry_seq LIMIT $4"
     );
     let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
-        .bind(legacy_space.as_str())
+        .bind(probe_scope.space_id.as_str())
         .bind("")
         .bind(0_i64)
         .bind(5_i64)
@@ -831,27 +574,26 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
         plan.iter()
             .any(|line| line.contains("Index") && line.contains("chat_entries"))
     );
-    let fixture = &legacy[1];
     let created: i64 = sqlx::query_scalar(
         "SELECT created_space_seq FROM chat_entries WHERE space_id=$1 AND thread_id=$2 AND entry_seq=$3",
     )
-    .bind(legacy_space.as_str())
-    .bind(fixture.entry.thread.as_str())
-    .bind(fixture.entry.seq.get() as i64)
+    .bind(probe_scope.space_id.as_str())
+    .bind(probe_entry.thread.as_str())
+    .bind(probe_entry.seq.get() as i64)
     .fetch_one(&mut db)
     .await
     .unwrap();
     let mut probe = sqlx::Connection::begin(&mut db).await.unwrap();
     // Give the planner a representative choice: most occurrences of this
-    // source entry address another Space and have ordinals below its tail.
+    // source entry address another Space and have ordinals above the tail.
     sqlx::query(
         "INSERT INTO chat_entry_note_refs
          (space_id, thread_id, entry_seq, ref_ordinal, target_space_id, target_note_id, created_space_seq)
-         SELECT $1,$2,$3,i,$4,'nt_' || md5(i::text),$5 FROM generate_series(1,8192) i",
+         SELECT $1,$2,$3,i+10,$4,'nt_' || md5(i::text),$5 FROM generate_series(1,8192) i",
     )
-    .bind(legacy_space.as_str())
-    .bind(fixture.entry.thread.as_str())
-    .bind(fixture.entry.seq.get() as i64)
+    .bind(probe_scope.space_id.as_str())
+    .bind(probe_entry.thread.as_str())
+    .bind(probe_entry.seq.get() as i64)
     .bind(scope.space_id.as_str())
     .bind(created)
     .execute(&mut *probe)
@@ -865,12 +607,12 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
         "EXPLAIN (ANALYZE, BUFFERS, VERBOSE) ",
         include_str!("../../src/projection_chat/verify_ref.sql")
     ))
-    .bind(legacy_space.as_str())
-    .bind(fixture.entry.thread.as_str())
-    .bind(fixture.entry.seq.get() as i64)
-    .bind((fixture.count - 1) as i64)
-    .bind(fixture.tail.space_id.as_str())
-    .bind(fixture.tail.note_id.as_str())
+    .bind(probe_scope.space_id.as_str())
+    .bind(probe_entry.thread.as_str())
+    .bind(probe_entry.seq.get() as i64)
+    .bind(1_i64)
+    .bind(tail.space_id.as_str())
+    .bind(tail.note_id.as_str())
     .bind(created)
     .fetch_all(&mut *probe)
     .await
@@ -885,12 +627,12 @@ async fn l7_projection_refs_postgres_bounded_pages_and_erasure() {
          FROM chat_entry_note_refs r WHERE r.space_id=$1 AND ",
         include_str!("../../src/projection_chat/target_ref_range.sql")
     ))
-    .bind(legacy_space.as_str())
-    .bind(fixture.tail.space_id.as_str())
+    .bind(probe_scope.space_id.as_str())
+    .bind(tail.space_id.as_str())
     .bind(created)
     .bind(created)
-    .bind(fixture.entry.thread.as_str())
-    .bind(fixture.entry.seq.get() as i64)
+    .bind(probe_entry.thread.as_str())
+    .bind(probe_entry.seq.get() as i64)
     .bind(0_i64)
     .bind(10_i64)
     .fetch_all(&mut *probe)

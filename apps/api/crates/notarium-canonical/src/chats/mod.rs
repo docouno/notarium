@@ -280,16 +280,6 @@ struct StoredCommittedChatEntryV1 {
     receipt: MutationReceiptToken,
 }
 
-pub(crate) fn recorded_reference_digest(detail: &[u8]) -> Option<ContentDigest> {
-    let recorded: StoredCommittedChatEntryV1 = rmp_serde::from_slice(detail).ok()?;
-    if matches!(recorded.value.body, StoredChatBodyV1::Redacted) {
-        return None;
-    }
-    Some(crate::writer::fingerprint::chat_reference_digest(
-        &recorded.value.referenced_notes,
-    ))
-}
-
 impl StoredCommittedChatEntryV1 {
     fn into_committed(self) -> Committed<ChatEntry> {
         Committed {
@@ -3058,11 +3048,7 @@ async fn fork_chat_impl(
         request.input.parent.get()
     );
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "fork_chat", fp.as_bytes())
-        .with_preconditions(
-            &request.preconditions,
-            "thread",
-            request.input.thread.as_str(),
-        )
+        .with_preconditions(&request.preconditions)
         .for_chat_leaf(ctx.auth(), &request.input.thread, request.input.parent);
 
     let scope = space_rec.scope.clone();
@@ -3338,11 +3324,7 @@ async fn append_chat_impl(
         "append_chat",
         fp.finalize().as_bytes(),
     )
-    .with_preconditions(
-        &request.preconditions,
-        "thread",
-        request.input.thread.as_str(),
-    )
+    .with_preconditions(&request.preconditions)
     .with_chat_body(&request.input.body, &request.input.referenced_notes)
     .with_policy(
         ctx.auth(),
@@ -4481,11 +4463,7 @@ async fn consume_chat_input_impl(
     }
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "consume_chat_input", fp.as_bytes())
-            .with_preconditions(
-                &request.preconditions,
-                "thread",
-                request.input.thread.as_str(),
-            )
+            .with_preconditions(&request.preconditions)
             .for_chat_leaf(
                 ctx.auth(),
                 &request.input.thread,
@@ -5097,12 +5075,7 @@ async fn redact_chat_entry_impl(
     );
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "redact_chat_entry", fp.as_bytes())
-            .with_preconditions(
-                &request.preconditions,
-                "thread",
-                request.input.thread.as_str(),
-            )
-            .with_known_base(&request.input.expected_thread_revision)
+            .with_preconditions(&request.preconditions)
             .for_chat(ctx.auth(), &request.input.thread, Vec::new());
 
     if idemp.canonical_effect().is_none()

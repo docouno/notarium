@@ -1,5 +1,3 @@
-mod v1_receipts;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -651,63 +649,7 @@ pub(crate) async fn create_note_impl(
     if request.input.class == DocClass::Skill {
         ctx.auth().authorize_ability_mutation()?;
     }
-    let slug_fold = match super::folder_cover::validate_create(&request.input) {
-        Ok(slug_fold) => slug_fold,
-        Err(validate_err) => {
-            // Historical v1 spaces allowed ordinary notes with slug `index`.
-            // Preserve idempotent replay for those legacy receipts before
-            // rejecting new `index` writes without `folder_page: true`.
-            if !request.input.folder_page
-                && crate::codec::normalize_slug_key(&request.input.slug)
-                    .ok()
-                    .as_deref()
-                    == Some(super::folder_cover::SLUG)
-                && let Ok(info) = analyze_and_prepare_carrier(
-                    &request.input.carrier,
-                    request.input.class,
-                    &request.input.note,
-                    &request.input.slug,
-                    store.blob_codec(),
-                )
-            {
-                ctx.budget.remaining = deadline.remaining(&budget)?;
-                if let Ok(Ok(space_rec)) = deadline
-                    .wait(&budget, || {
-                        store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&budget))
-                    })
-                    .await
-                    && space_rec.scope.check(ctx.scope()).is_ok()
-                {
-                    let created = v1_receipts::CreatedNote::from_input(
-                        &request.input,
-                        &space_rec.root_folder_id,
-                        info.prepared_blob.digest,
-                    );
-                    let idemp = create_note_identity(
-                        &ctx,
-                        &request.identity,
-                        &request.input,
-                        &space_rec.root_folder_id,
-                        info.prepared_blob.digest,
-                    );
-                    if !idemp.has_confirmed_chat_step() {
-                        ctx.budget.remaining = deadline.remaining(&budget)?;
-                        let legacy = v1_receipts::LegacyNoteCommand::Create(created);
-                        if let Some(committed) = deadline
-                            .wait(&budget, || {
-                                legacy.replay_if_present(store, &ctx, &request.identity, &idemp)
-                            })
-                            .await??
-                        {
-                            deadline.remaining(&budget)?;
-                            return Ok(committed);
-                        }
-                    }
-                }
-            }
-            return Err(validate_err);
-        }
-    };
+    let slug_fold = super::folder_cover::validate_create(&request.input)?;
 
     let info = analyze_and_prepare_carrier(
         &request.input.carrier,
@@ -725,11 +667,6 @@ pub(crate) async fn create_note_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let created = v1_receipts::CreatedNote::from_input(
-        &request.input,
-        &space_rec.root_folder_id,
-        info.prepared_blob.digest,
-    );
     let idemp = create_note_identity(
         &ctx,
         &request.identity,
@@ -738,7 +675,7 @@ pub(crate) async fn create_note_impl(
         info.prepared_blob.digest,
     );
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    match deadline
+    if let Some(replayed) = deadline
         .prepare(&budget, || {
             try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
                 store,
@@ -747,27 +684,10 @@ pub(crate) async fn create_note_impl(
                 Some(&budget),
             )
         })
-        .await
+        .await?
     {
-        Ok(Some(replayed)) => {
-            deadline.remaining(&budget)?;
-            return Ok(replayed.into_committed());
-        }
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-            if !idemp.has_confirmed_chat_step() =>
-        {
-            ctx.budget.remaining = deadline.remaining(&budget)?;
-            let legacy = v1_receipts::LegacyNoteCommand::Create(created);
-            let result = deadline
-                .wait(&budget, || {
-                    legacy.replay(store, &ctx, &request.identity, &idemp)
-                })
-                .await?;
-            deadline.remaining(&budget)?;
-            return result;
-        }
-        Err(err) => return Err(err),
-        Ok(None) => {}
+        deadline.remaining(&budget)?;
+        return Ok(replayed.into_committed());
     }
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
@@ -822,7 +742,7 @@ pub(crate) async fn create_note_impl(
         )
     };
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    match store
+    store
         .submit_write_command_until::<StoredCommittedNoteRevV1>(
             &ctx.budget,
             deadline.at,
@@ -831,22 +751,7 @@ pub(crate) async fn create_note_impl(
             Some(active_op_guard),
         )
         .await
-    {
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-            if !idemp.has_confirmed_chat_step() =>
-        {
-            ctx.budget.remaining = deadline.remaining(&budget)?;
-            let legacy = v1_receipts::LegacyNoteCommand::Create(created);
-            let result = deadline
-                .wait(&budget, || {
-                    legacy.replay(store, &ctx, &request.identity, &idemp)
-                })
-                .await?;
-            deadline.remaining(&budget)?;
-            result
-        }
-        other => other.map(StoredCommittedNoteRevV1::into_committed),
-    }
+        .map(StoredCommittedNoteRevV1::into_committed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1553,22 +1458,7 @@ pub(crate) async fn edit_note_impl(
     };
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    let phase1 = match phase1 {
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-            if !idemp.has_confirmed_chat_step() =>
-        {
-            let legacy =
-                v1_receipts::LegacyNoteCommand::Edit(&request.input, &request.preconditions);
-            let result = deadline
-                .wait(&budget, || {
-                    legacy.replay(store, &ctx, &request.identity, &idemp)
-                })
-                .await?;
-            deadline.remaining(&budget)?;
-            return result;
-        }
-        other => other?,
-    };
+    let phase1 = phase1?;
 
     let (space_rec, base_head, base_anc, base_digest, base_read, phase1_receipt_checked_gen) =
         match phase1 {
@@ -2290,7 +2180,7 @@ async fn delete_impl(
     let note = &request.input.note;
     let fp = format!("{disp_tag}={note}");
     let idemp = derive_command_identity_spec(&ctx, &request.identity, disp_tag, fp.as_bytes())
-        .with_preconditions(&request.preconditions, "note", note.as_str())
+        .with_preconditions(&request.preconditions)
         .with_confirmed_chat_step(&ctx, disp_tag)
         .for_note(ctx.auth(), note);
 
@@ -2704,7 +2594,7 @@ fn move_note_identity(
         input.slug
     );
     derive_command_identity_spec(ctx, identity, "move_note", fp.as_bytes())
-        .with_preconditions(preconditions, "note", input.note.as_str())
+        .with_preconditions(preconditions)
         .with_confirmed_chat_step(ctx, "move_note")
         .for_move(ctx.auth(), &input.note, input.parent.as_ref())
 }
@@ -2737,7 +2627,7 @@ fn move_note_to_identity(
     }
     let unbound =
         derive_command_identity_spec(ctx, identity, "move_note", hash.finalize().as_bytes())
-            .with_preconditions(preconditions, "note", input.note.as_str())
+            .with_preconditions(preconditions)
             .with_confirmed_chat_step(ctx, "move_note");
     match resolved {
         super::folder_paths::ResolvedNoteDestination::Existing(_) => {
@@ -3572,7 +3462,7 @@ pub(crate) async fn rename_note_impl(
         request.input.title.as_deref().unwrap_or("<none>")
     );
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "rename_note", fp.as_bytes())
-        .with_preconditions(&request.preconditions, "note", request.input.note.as_str())
+        .with_preconditions(&request.preconditions)
         .with_rename_title(request.input.title.as_deref())
         .with_confirmed_chat_step(&ctx, "rename_note")
         .for_note(ctx.auth(), &request.input.note);
@@ -4181,48 +4071,13 @@ async fn prepare_batch_intents(
             )),
             _ => None,
         };
-        if let (Some(spec), Some(stored_hash)) =
-            (&idemp, receipts.get(item_mut.identity.key.as_str()))
-        {
-            // The writer checks the current move fingerprint. Only carrier
-            // commands need historical evidence to recognize old hashes.
-            let checked = if matches!(item_mut.input, BatchItem::Move(_))
-                || spec.has_confirmed_chat_step()
-                || spec.command_hash.as_bytes().as_slice() == stored_hash
-            {
-                Ok(spec.clone())
-            } else {
-                let command = match &item_mut.input {
-                    BatchItem::Create(cr) => v1_receipts::LegacyNoteCommand::Create(
-                        v1_receipts::CreatedNote::from_input(
-                            cr,
-                            &space_rec.root_folder_id,
-                            notarium_syntax::content_digest(&cr.carrier),
-                        ),
-                    ),
-                    BatchItem::Edit(ed) => {
-                        v1_receipts::LegacyNoteCommand::Edit(ed, &item_mut.preconditions)
-                    }
-                    _ => unreachable!("only carrier items have a receipt candidate"),
-                };
-                command
-                    .verified_identity(store, ctx, &item_mut.identity, spec)
-                    .await
-            };
-            let replay = match checked {
-                Ok(authenticated) => {
-                    let mut replay = build_failing_item_intent(
-                        &space_rec.scope,
-                        space_rec.active_epoch,
-                        DomainError::ResourceNotFound.into(),
-                    );
-                    replay.idempotency = Some(authenticated);
-                    replay
-                }
-                Err(err) => {
-                    build_failing_item_intent(&space_rec.scope, space_rec.active_epoch, err)
-                }
-            };
+        if let (Some(spec), Some(_)) = (&idemp, receipts.get(item_mut.identity.key.as_str())) {
+            let mut replay = build_failing_item_intent(
+                &space_rec.scope,
+                space_rec.active_epoch,
+                DomainError::ResourceNotFound.into(),
+            );
+            replay.idempotency = Some(spec.clone());
             slots.push(DeferredBatchSlot::Ready(replay));
             continue;
         }
@@ -4362,7 +4217,7 @@ async fn prepare_batch_intents(
                 let fp = format!("{disp_tag}={}", del.note.as_str());
                 let idemp =
                     derive_command_identity_spec(ctx, &item_mut.identity, disp_tag, fp.as_bytes())
-                        .with_preconditions(&item_mut.preconditions, "note", del.note.as_str())
+                        .with_preconditions(&item_mut.preconditions)
                         .with_confirmed_chat_step(ctx, disp_tag)
                         .for_note(ctx.auth(), &del.note);
                 slots.push(DeferredBatchSlot::Ready(build_trash_or_restore_intent(
@@ -4890,7 +4745,7 @@ pub(crate) async fn link_impl(
     let link_line = validate_and_format_link_line(&request.input)?;
 
     let idemp = link_identity(&ctx, &request, &link_line);
-    let replay = deadline
+    if let Some(replayed) = deadline
         .prepare(&ctx.budget, || {
             try_replay_completed_receipt::<StoredCommittedLinkV1>(
                 store,
@@ -4899,32 +4754,8 @@ pub(crate) async fn link_impl(
                 Some(&ctx.budget),
             )
         })
-        .await;
-    let replay = match replay {
-        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
-            if !idemp.has_confirmed_chat_step() =>
-        {
-            let original = deadline
-                .prepare(&ctx.budget, || {
-                    v1_receipts::link_identity(store, &ctx, &request, &link_line, idemp.clone())
-                })
-                .await?;
-            let previous = deadline
-                .prepare(&ctx.budget, || {
-                    try_replay_completed_receipt::<StoredCommittedLinkV1>(
-                        store,
-                        ctx.scope(),
-                        &original,
-                        Some(&ctx.budget),
-                    )
-                })
-                .await?
-                .ok_or(DomainError::IdempotencyKeyReused)?;
-            return Ok(previous.into_committed());
-        }
-        other => other?,
-    };
-    if let Some(replayed) = replay {
+        .await?
+    {
         return Ok(replayed.into_committed());
     }
 
@@ -5328,13 +5159,7 @@ async fn prepare_link_batch_item_unstaged(
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
     let line = validate_and_format_link_line(&item.input)?;
     let spec = link_identity(ctx, &item, &line);
-    if let Some(hash) = receipts.get(item.identity.key.as_str()) {
-        let spec =
-            if hash == spec.command_hash.as_bytes().as_slice() || spec.has_confirmed_chat_step() {
-                spec
-            } else {
-                v1_receipts::link_identity(store, ctx, &item, &line, spec).await?
-            };
+    if receipts.contains_key(item.identity.key.as_str()) {
         let mut replay = build_failing_item_intent(
             &space.scope,
             space.active_epoch,
@@ -5840,8 +5665,7 @@ fn external_observation_identity(
         "accept_external_observation",
         fp.finalize().as_bytes(),
     )
-    .with_preconditions(&request.preconditions, "note", request.input.note.as_str())
-    .with_known_base(&request.input.base_revision)
+    .with_preconditions(&request.preconditions)
     .for_note(ctx.auth(), &request.input.note)
 }
 
@@ -6760,11 +6584,7 @@ pub(crate) async fn update_space_schema_impl(
         "update_space_schema",
         fp_hasher.finalize().as_bytes(),
     )
-    .with_preconditions(
-        &request.preconditions,
-        "note",
-        request.input.schema_note.as_str(),
-    )
+    .with_preconditions(&request.preconditions)
     .with_schema_placement(
         request
             .input

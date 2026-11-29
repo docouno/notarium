@@ -985,10 +985,6 @@ impl CanonicalStore {
                         .to_owned(),
                 )
             }
-            // Staging only has a principal, not a committed change-stream entity.
-            BlobOwnerKind::StagedChat => {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            }
         };
         let mut random_req = [0u8; 16];
         getrandom::fill(&mut random_req)

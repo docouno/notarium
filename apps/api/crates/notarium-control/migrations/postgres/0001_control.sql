@@ -76,6 +76,7 @@ CREATE TABLE v1_control.pats (
     user_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), name TEXT COLLATE "C" NOT NULL,
     scope TEXT COLLATE "C" NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT COLLATE "C",
     expires_at BIGINT, last_used_at BIGINT, revoked_at BIGINT, created_at BIGINT NOT NULL,
+    ability_write BIGINT NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (coalesce(octet_length(token_id),0) <= 2048),
     CHECK (coalesce(octet_length(user_id),0) + coalesce(octet_length(token_id),0) <= 2048)
 );
@@ -95,6 +96,7 @@ CREATE TABLE v1_control.oauth_grants (
     client_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.oauth_clients(client_id), resource_uri TEXT COLLATE "C" NOT NULL,
     scope TEXT COLLATE "C" NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT COLLATE "C",
     revoked_at BIGINT, revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0), created_at BIGINT NOT NULL,
+    ability_write BIGINT NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (coalesce(octet_length(grant_id),0) <= 2048),
     CHECK (coalesce(octet_length(user_id),0) + coalesce(octet_length(client_id),0) <= 2048),
     CHECK (coalesce(octet_length(client_id),0) <= 2048)
@@ -148,6 +150,7 @@ CREATE TABLE v1_control.oauth_access_tokens (
     refresh_id TEXT COLLATE "C" REFERENCES v1_control.oauth_refresh_tokens(token_id) ON DELETE SET NULL, resource_uri TEXT COLLATE "C" NOT NULL,
     scope TEXT COLLATE "C" NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT COLLATE "C",
     issued_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, revoked_at BIGINT, last_used_at BIGINT,
+    ability_write BIGINT NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (coalesce(octet_length(token_id),0) <= 2048),
     CHECK (coalesce(octet_length(grant_id),0) <= 2048),
     CHECK (coalesce(octet_length(family_id),0) <= 2048),
@@ -227,13 +230,19 @@ CREATE TABLE v1_control.provider_attachments (
     CHECK (coalesce(octet_length(resource_id),0) + coalesce(octet_length(target_owner),0) + coalesce(octet_length(target_space),0) <= 2048),
     CHECK (coalesce(octet_length(resource_id),0) + coalesce(octet_length(target_space),0) <= 2048),
     CHECK (coalesce(octet_length(resource_id),0) + coalesce(octet_length(target_space),0) + coalesce(octet_length(target_project),0) <= 2048),
-    CHECK (coalesce(octet_length(target_space),0) + coalesce(octet_length(state),0) + coalesce(octet_length(resource_id),0) <= 2048)
+    CHECK (coalesce(octet_length(target_space),0) + coalesce(octet_length(state),0) + coalesce(octet_length(resource_id),0) <= 2048),
+    CHECK (state <> 'approved' OR coalesce(octet_length(target_space),0) + coalesce(octet_length(id),0) <= 2048),
+    CHECK (state <> 'approved' OR target_kind <> 'project' OR coalesce(octet_length(target_space),0) + coalesce(octet_length(target_project),0) + coalesce(octet_length(id),0) <= 2048)
 );
 CREATE UNIQUE INDEX attachment_personal ON v1_control.provider_attachments(resource_id,target_owner,target_space) WHERE target_kind='personal';
 CREATE UNIQUE INDEX attachment_space ON v1_control.provider_attachments(resource_id,target_space) WHERE target_kind='space';
 CREATE UNIQUE INDEX attachment_project ON v1_control.provider_attachments(resource_id,target_space,target_project) WHERE target_kind='project';
 CREATE INDEX attachment_target ON v1_control.provider_attachments(target_space,state,resource_id);
 CREATE INDEX attachment_resource ON v1_control.provider_attachments(resource_id,id);
+CREATE INDEX attachment_target_approved_id ON v1_control.provider_attachments(target_space,id)
+    WHERE state = 'approved';
+CREATE INDEX attachment_target_project_approved_id ON v1_control.provider_attachments(target_space,target_project,id)
+    WHERE state = 'approved' AND target_kind = 'project';
 CREATE TABLE v1_control.provider_preferences (
     owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), scope_kind TEXT COLLATE "C" NOT NULL CHECK (scope_kind IN ('personal','space','project')),
     scope_id TEXT COLLATE "C" NOT NULL, model_kind TEXT COLLATE "C" NOT NULL DEFAULT 'completion' CHECK (model_kind IN ('completion','embedding')),
@@ -268,38 +277,24 @@ CREATE TABLE v1_control.provider_call_log (
     CHECK (coalesce(octet_length(call_id),0) <= 2048),
     CHECK (coalesce(octet_length(principal),0) + coalesce(octet_length(scope_id),0) + coalesce(octet_length(intent_key),0) <= 2048),
     CHECK (coalesce(octet_length(owner_id),0) + 8 + coalesce(octet_length(call_id),0) <= 2048),
-    CHECK (coalesce(octet_length(delivery_state),0) + 8 + coalesce(octet_length(call_id),0) <= 2048)
+    CHECK (coalesce(octet_length(delivery_state),0) + 8 + coalesce(octet_length(call_id),0) <= 2048),
+    CHECK (coalesce(octet_length(run_id),0) + coalesce(octet_length(call_id),0) <= 2048)
 );
 CREATE INDEX call_owner ON v1_control.provider_call_log(owner_id,created_at,call_id);
 CREATE INDEX call_pending ON v1_control.provider_call_log(delivery_state,created_at,call_id);
 CREATE INDEX call_settled ON v1_control.provider_call_log(delivery_state,settled_at,call_id);
-CREATE TABLE v1_control.ability_availability (
-    placement TEXT COLLATE "C" NOT NULL, ability_id TEXT COLLATE "C" NOT NULL,
-    mode TEXT COLLATE "C" NOT NULL CHECK (mode IN ('all-projects','selected-projects')),
-    enabled BIGINT NOT NULL CHECK (enabled IN (0,1)), revision BIGINT NOT NULL CHECK (revision>=0),
-    PRIMARY KEY(placement,ability_id),
-    CHECK (coalesce(octet_length(placement),0) + coalesce(octet_length(ability_id),0) <= 2048)
+CREATE INDEX call_run ON v1_control.provider_call_log(run_id,call_id);
+CREATE TABLE v1_control.instance_space (
+    singleton BIGINT NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    space_id TEXT COLLATE "C" NOT NULL UNIQUE REFERENCES v1_control.space_admission(space_id),
+    CHECK (octet_length(space_id) <= 2048)
 );
-CREATE TABLE v1_control.ability_project_bindings (
-    placement TEXT COLLATE "C" NOT NULL, ability_id TEXT COLLATE "C" NOT NULL, target_space TEXT COLLATE "C" NOT NULL, project_id TEXT COLLATE "C" NOT NULL,
-    PRIMARY KEY(placement,ability_id,target_space,project_id),
-    FOREIGN KEY(placement,ability_id) REFERENCES v1_control.ability_availability(placement,ability_id) ON DELETE CASCADE,
-    CHECK (coalesce(octet_length(placement),0) + coalesce(octet_length(ability_id),0) + coalesce(octet_length(target_space),0) + coalesce(octet_length(project_id),0) <= 2048),
-    CHECK (coalesce(octet_length(target_space),0) + coalesce(octet_length(project_id),0) <= 2048)
-);
-CREATE INDEX ability_project ON v1_control.ability_project_bindings(target_space,project_id);
-CREATE TABLE v1_control.ability_preferences (
-    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), ability_id TEXT COLLATE "C" NOT NULL, placement TEXT COLLATE "C" NOT NULL,
-    enabled BIGINT NOT NULL CHECK (enabled IN (0,1)), revision BIGINT NOT NULL CHECK (revision>=0),
-    PRIMARY KEY(owner_id,ability_id,placement),
-    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(ability_id),0) + coalesce(octet_length(placement),0) <= 2048)
-);
-CREATE TABLE v1_control.ability_placement_trail (
-    source_placement TEXT COLLATE "C" NOT NULL, ability_id TEXT COLLATE "C" NOT NULL, destination_placement TEXT COLLATE "C" NOT NULL,
-    destination_id TEXT COLLATE "C" NOT NULL, manifest_ref TEXT COLLATE "C" NOT NULL, created_at BIGINT NOT NULL,
-    PRIMARY KEY(source_placement,ability_id),
-    CHECK (source_placement<>destination_placement OR ability_id<>destination_id),
-    CHECK (coalesce(octet_length(source_placement),0) + coalesce(octet_length(ability_id),0) <= 2048)
+CREATE TABLE v1_control.ability_mutes (
+    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id),
+    ability_id TEXT COLLATE "C" NOT NULL,
+    muted_at BIGINT NOT NULL,
+    PRIMARY KEY (owner_id, ability_id),
+    CHECK (coalesce(octet_length(owner_id), 0) + coalesce(octet_length(ability_id), 0) <= 2048)
 );
 CREATE TABLE v1_control.favorites (
     owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), space_id TEXT COLLATE "C" NOT NULL,
@@ -309,6 +304,8 @@ CREATE TABLE v1_control.favorites (
     CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(space_id),0) + 8 + coalesce(octet_length(entity_id),0) <= 2048)
 );
 CREATE INDEX favorite_order ON v1_control.favorites(owner_id,rank,space_id,entity_kind,entity_id);
+CREATE INDEX favorite_note_order ON v1_control.favorites(owner_id,rank,space_id,entity_id)
+    WHERE entity_kind = 'note';
 CREATE TABLE v1_control.context_sets (
     set_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), home_space TEXT COLLATE "C" NOT NULL,
     name TEXT COLLATE "C" NOT NULL, note_refs TEXT COLLATE "C" NOT NULL CHECK (length(note_refs)<=65536),
@@ -350,35 +347,18 @@ CREATE TABLE v1_control.context_order (
 );
 CREATE INDEX context_order_target ON v1_control.context_order(target_kind,target_id,rank,entry_kind,entry_ref);
 CREATE UNIQUE INDEX context_shared_order ON v1_control.context_order(target_kind,target_id,entry_kind,entry_ref) WHERE target_kind<>'personal';
-CREATE TABLE v1_control.agent_episodes (
-    episode_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), name TEXT COLLATE "C",
-    parent_id TEXT COLLATE "C" REFERENCES v1_control.agent_episodes(episode_id) DEFERRABLE INITIALLY DEFERRED, active_role TEXT COLLATE "C", project_space TEXT COLLATE "C", project_folder TEXT COLLATE "C",
-    lifecycle TEXT COLLATE "C" NOT NULL CHECK (lifecycle IN ('active','sleeping','closed')),
-    revision BIGINT NOT NULL CHECK (revision>=0), created_at BIGINT NOT NULL, last_seen_at BIGINT NOT NULL,
-    closed_at BIGINT, calls BIGINT NOT NULL DEFAULT 0 CHECK (calls>=0),
-    CHECK ((project_space IS NULL)=(project_folder IS NULL)),
-    CHECK (coalesce(octet_length(episode_id),0) <= 2048),
-    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(name),0) + coalesce(octet_length(lifecycle),0) + 8 + coalesce(octet_length(episode_id),0) <= 2048)
+CREATE INDEX context_order_lookup ON v1_control.context_order(target_kind,target_id,entry_kind,entry_ref,rank);
+CREATE TABLE v1_control.agent_sessions (
+    session_id TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id),
+    name TEXT COLLATE "C",
+    project_id TEXT COLLATE "C",
+    active_role_id TEXT COLLATE "C",
+    updated_at BIGINT NOT NULL,
+    CHECK (coalesce(octet_length(session_id), 0) <= 2048),
+    CHECK (coalesce(octet_length(owner_id), 0) + coalesce(octet_length(name), 0) <= 2048)
 );
-CREATE INDEX episode_owner_name ON v1_control.agent_episodes(owner_id,name,lifecycle,last_seen_at,episode_id);
-CREATE TABLE v1_control.mcp_delta_owner_cursors (
-    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), space_id TEXT COLLATE "C" NOT NULL,
-    history_incarnation BYTEA NOT NULL CHECK (length(history_incarnation)=16),
-    acked_space_seq BIGINT NOT NULL CHECK (acked_space_seq>=0), updated_at BIGINT NOT NULL,
-    PRIMARY KEY(owner_id,space_id),
-    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(space_id),0) <= 2048),
-    CHECK (coalesce(octet_length(space_id),0) <= 2048)
-);
-CREATE INDEX owner_cursor_space ON v1_control.mcp_delta_owner_cursors(space_id);
-CREATE TABLE v1_control.mcp_delta_session_cursors (
-    episode_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.agent_episodes(episode_id) ON DELETE CASCADE, space_id TEXT COLLATE "C" NOT NULL,
-    history_incarnation BYTEA NOT NULL CHECK (length(history_incarnation)=16),
-    acked_space_seq BIGINT NOT NULL CHECK (acked_space_seq>=0), updated_at BIGINT NOT NULL,
-    PRIMARY KEY(episode_id,space_id),
-    CHECK (coalesce(octet_length(episode_id),0) + coalesce(octet_length(space_id),0) <= 2048),
-    CHECK (coalesce(octet_length(space_id),0) <= 2048)
-);
-CREATE INDEX episode_cursor_space ON v1_control.mcp_delta_session_cursors(space_id);
+CREATE UNIQUE INDEX session_owner_name ON v1_control.agent_sessions(owner_id, name) WHERE name IS NOT NULL;
 CREATE TABLE v1_control.agent_telemetry_config (
     singleton BIGINT NOT NULL PRIMARY KEY CHECK (singleton=1), detailed_enabled BIGINT NOT NULL DEFAULT 0 CHECK (detailed_enabled IN (0,1)),
     compact_retention_days BIGINT NOT NULL DEFAULT 90 CHECK (compact_retention_days>0),
@@ -387,7 +367,7 @@ CREATE TABLE v1_control.agent_telemetry_config (
 );
 CREATE TABLE v1_control.agent_calls (
     call_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), principal TEXT COLLATE "C" NOT NULL, agent TEXT COLLATE "C",
-    transport TEXT COLLATE "C" NOT NULL, request_id TEXT COLLATE "C" NOT NULL, episode_id TEXT COLLATE "C" REFERENCES v1_control.agent_episodes(episode_id),
+    transport TEXT COLLATE "C" NOT NULL, request_id TEXT COLLATE "C" NOT NULL, episode_id TEXT COLLATE "C" REFERENCES v1_control.agent_sessions(session_id),
     tool TEXT COLLATE "C" NOT NULL, effect TEXT COLLATE "C" NOT NULL, domain TEXT COLLATE "C" NOT NULL, started_at BIGINT NOT NULL,
     finished_at BIGINT, duration_ms BIGINT CHECK (duration_ms>=0), outcome TEXT COLLATE "C", reason TEXT COLLATE "C",
     input_bytes BIGINT NOT NULL CHECK (input_bytes>=0), output_bytes BIGINT CHECK (output_bytes>=0),
@@ -432,36 +412,51 @@ CREATE INDEX dedup_expiry ON v1_control.mcp_dedup(expires_at);
 CREATE TABLE v1_control.agent_schedules (
     schedule_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), space_id TEXT COLLATE "C" NOT NULL,
     project_folder_id TEXT COLLATE "C", title TEXT COLLATE "C" NOT NULL, init_prompt TEXT COLLATE "C" NOT NULL, cron_expr TEXT COLLATE "C" NOT NULL, timezone TEXT COLLATE "C" NOT NULL, approved_role TEXT COLLATE "C" NOT NULL,
+    approved_skills TEXT COLLATE "C" NOT NULL DEFAULT '[]' CHECK (octet_length(approved_skills)<=65536),
     paused_reason TEXT COLLATE "C" CHECK (paused_reason IN ('owner_revoked','role_changed','space_unavailable','budget_exceeded','manual')),
     write_class_mask BIGINT NOT NULL CHECK (write_class_mask=1), budgets TEXT COLLATE "C" NOT NULL,
-    misfire_policy TEXT COLLATE "C" NOT NULL CHECK (misfire_policy='coalesce_latest'), next_slot_utc_ms BIGINT NOT NULL,
+    misfire_policy TEXT COLLATE "C" NOT NULL CHECK (misfire_policy='coalesce_latest'), next_slot_utc_ms BIGINT,
     deleted_at BIGINT, config_revision BIGINT NOT NULL CHECK (config_revision>=0), revision BIGINT NOT NULL CHECK (revision>=0), created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
-    CHECK (octet_length(title) BETWEEN 1 AND 512),
-    CHECK ((deleted_at IS NULL AND octet_length(init_prompt) BETWEEN 1 AND 32768) OR (deleted_at IS NOT NULL AND octet_length(init_prompt) <= 32768)),
+    CHECK ((deleted_at IS NULL AND octet_length(title) BETWEEN 1 AND 512) OR (deleted_at IS NOT NULL AND title = '')),
+    CHECK ((deleted_at IS NULL AND octet_length(init_prompt) BETWEEN 1 AND 32768) OR (deleted_at IS NOT NULL AND init_prompt = '')),
     CHECK (coalesce(octet_length(schedule_id),0) <= 2048),
     CHECK (8 + coalesce(octet_length(paused_reason),0) + 8 + coalesce(octet_length(schedule_id),0) <= 2048),
-    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(space_id),0) + coalesce(octet_length(schedule_id),0) <= 2048)
+    CHECK (coalesce(octet_length(owner_id),0) + coalesce(octet_length(space_id),0) + coalesce(octet_length(schedule_id),0) <= 2048),
+    CHECK (deleted_at IS NOT NULL OR coalesce(octet_length(owner_id),0) + coalesce(octet_length(space_id),0) + coalesce(octet_length(project_folder_id),0) + coalesce(octet_length(schedule_id),0) <= 2048)
 );
-CREATE INDEX schedule_due ON v1_control.agent_schedules(deleted_at,paused_reason,next_slot_utc_ms,schedule_id);
-CREATE INDEX schedule_deleted ON v1_control.agent_schedules(deleted_at,updated_at,schedule_id);
+CREATE INDEX schedule_due ON v1_control.agent_schedules(next_slot_utc_ms,schedule_id)
+    WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms IS NOT NULL;
+CREATE INDEX schedule_deleted ON v1_control.agent_schedules(deleted_at,schedule_id)
+    WHERE deleted_at IS NOT NULL;
 CREATE INDEX schedule_owner ON v1_control.agent_schedules(owner_id,space_id,schedule_id);
+CREATE INDEX schedule_owner_live ON v1_control.agent_schedules(owner_id,space_id,schedule_id)
+    WHERE deleted_at IS NULL;
+CREATE INDEX schedule_owner_project_live ON v1_control.agent_schedules(owner_id,space_id,project_folder_id,schedule_id)
+    WHERE deleted_at IS NULL;
 CREATE TABLE v1_control.agent_schedule_runs (
     run_id TEXT COLLATE "C" NOT NULL PRIMARY KEY, schedule_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.agent_schedules(schedule_id) ON DELETE RESTRICT,
     slot_utc_ms BIGINT NOT NULL, lease_epoch BIGINT NOT NULL CHECK (lease_epoch>0),
     claim_request_hash BYTEA NOT NULL CHECK (length(claim_request_hash)=32),
-    claimed_schedule_revision BIGINT NOT NULL CHECK (claimed_schedule_revision>=0), reserved_next_slot BIGINT NOT NULL,
+    claimed_schedule_revision BIGINT NOT NULL CHECK (claimed_schedule_revision>=0), reserved_next_slot BIGINT,
+    approved_skills TEXT COLLATE "C" NOT NULL DEFAULT '[]' CHECK (octet_length(approved_skills)<=65536),
+    keeper_log_id TEXT COLLATE "C",
+    keeper_project_folder_id TEXT COLLATE "C",
     status TEXT COLLATE "C" NOT NULL CHECK (status IN ('claimed','running','succeeded','failed','unknown')),
     started_at BIGINT NOT NULL, finished_at BIGINT, safe_result TEXT COLLATE "C" CHECK (length(safe_result)<=4096),
     owner_auth_version BIGINT NOT NULL CHECK (owner_auth_version>=0), config_revision BIGINT NOT NULL CHECK (config_revision>=0),
     admission_epoch BIGINT NOT NULL CHECK (admission_epoch>=0), history_scope TEXT COLLATE "C" NOT NULL, expires_at BIGINT NOT NULL CHECK (expires_at>started_at),
-    UNIQUE(schedule_id,slot_utc_ms), CHECK (reserved_next_slot>slot_utc_ms),
+    UNIQUE(schedule_id,slot_utc_ms), CHECK (reserved_next_slot IS NULL OR reserved_next_slot>slot_utc_ms),
+    CHECK (keeper_log_id IS NOT NULL OR keeper_project_folder_id IS NULL),
     CHECK (octet_length(history_scope)<=2048),
     CHECK (coalesce(octet_length(run_id),0) <= 2048),
     CHECK (coalesce(octet_length(schedule_id),0) + 8 <= 2048),
     CHECK (coalesce(octet_length(schedule_id),0) + coalesce(octet_length(status),0) + 8 + coalesce(octet_length(run_id),0) <= 2048)
 );
 CREATE INDEX schedule_run_status ON v1_control.agent_schedule_runs(schedule_id,status,slot_utc_ms,run_id);
-CREATE INDEX schedule_run_retention ON v1_control.agent_schedule_runs(status,finished_at,run_id);
+CREATE INDEX schedule_run_retention ON v1_control.agent_schedule_runs(finished_at,run_id)
+    WHERE status IN ('succeeded','failed','unknown') AND finished_at IS NOT NULL;
+CREATE INDEX schedule_expired_run ON v1_control.agent_schedule_runs(expires_at,run_id)
+    WHERE status IN ('claimed','running');
 CREATE TABLE v1_control.control_commands (
     owner TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), actor TEXT COLLATE "C" NOT NULL, command_key TEXT COLLATE "C" NOT NULL,
     request_hash BYTEA NOT NULL CHECK (length(request_hash)=32), target TEXT COLLATE "C" NOT NULL,

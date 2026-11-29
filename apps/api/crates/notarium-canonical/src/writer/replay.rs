@@ -193,7 +193,7 @@ impl CommandIdentitySpec {
         scope: &HistoryScope,
         committing: bool,
     ) -> Result<(), PortError> {
-        let Some(super::fingerprint::CommandProof::Confirmed { step, kind }) =
+        let Some(super::fingerprint::ConfirmedCommandProof { step, kind }) =
             self.fingerprint_proof.as_deref()
         else {
             return Ok(());

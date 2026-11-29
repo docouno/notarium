@@ -1,5 +1,4 @@
 pub mod manifest;
-pub(crate) mod migrate;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,99 +76,29 @@ pub async fn bootstrap_sqlite_schema(
 ) -> Result<DatabaseWitness, PortError> {
     let expected_checksum = manifest_checksum();
 
-    let needs_fk_rebuild = sqlx::query_scalar::<_, i64>(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'",
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|err| internal_not_committed("sqlite_bootstrap_probe_meta", err.to_string()))?
-    .is_some()
-        && sqlx::query_scalar::<_, i64>(
-            "SELECT CAST(schema_version AS INTEGER) FROM schema_meta WHERE singleton_id = 1",
-        )
-        .fetch_optional(&mut *conn)
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
         .await
-        .map_err(|err| internal_not_committed("sqlite_bootstrap_probe_version", err.to_string()))?
-        .is_some_and(|version| version < i64::from(CANONICAL_SCHEMA_VERSION));
+        .map_err(|err| internal_not_committed("sqlite_bootstrap_begin", err.to_string()))?;
 
-    if needs_fk_rebuild {
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_bootstrap_fk_off", err.to_string()))?;
-    }
+    let outcome = bootstrap_sqlite_inner(conn, expected_installation, expected_checksum).await;
 
-    let result = async {
-        if needs_fk_rebuild {
-            sqlx::query("PRAGMA legacy_alter_table = ON")
-                .execute(&mut *conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_bootstrap_legacy_alter_on", err.to_string())
-                })?;
-        }
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_bootstrap_begin", err.to_string()))?;
-
-        let outcome = async {
-            let witness =
-                bootstrap_sqlite_inner(conn, expected_installation, expected_checksum).await?;
-            if needs_fk_rebuild {
-                let fk_violation = sqlx::query("PRAGMA foreign_key_check")
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_bootstrap_fk_check", err.to_string())
-                    })?;
-                if fk_violation.is_some() {
-                    return Err(internal_not_committed(
-                        "sqlite_bootstrap_fk_violation",
-                        "foreign key check failed after schema upgrade",
-                    ));
-                }
+    match outcome {
+        Ok(witness) => {
+            if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(internal_not_committed(
+                    "sqlite_bootstrap_commit",
+                    err.to_string(),
+                ));
             }
             Ok(witness)
         }
-        .await;
-
-        match outcome {
-            Ok(witness) => {
-                if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                    return Err(internal_not_committed(
-                        "sqlite_bootstrap_commit",
-                        err.to_string(),
-                    ));
-                }
-                Ok(witness)
-            }
-            Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(err)
-            }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
         }
     }
-    .await;
-
-    if needs_fk_rebuild {
-        let legacy_restore = sqlx::query("PRAGMA legacy_alter_table = OFF")
-            .execute(&mut *conn)
-            .await;
-        let fk_restore = sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await;
-        if result.is_ok() {
-            legacy_restore.map_err(|err| {
-                internal_not_committed("sqlite_bootstrap_legacy_alter_off", err.to_string())
-            })?;
-            fk_restore
-                .map_err(|err| internal_not_committed("sqlite_bootstrap_fk_on", err.to_string()))?;
-        }
-    }
-
-    result
 }
 
 async fn bootstrap_sqlite_inner(
@@ -193,7 +122,6 @@ async fn bootstrap_sqlite_inner(
     }
 
     if has_schema_meta {
-        migrate::sqlite(conn, expected_installation, expected_checksum).await?;
         let witness =
             inspect_sqlite_schema_meta(conn, expected_installation, expected_checksum).await?;
         verify_sqlite_catalog(conn).await?;
@@ -308,8 +236,7 @@ async fn bootstrap_postgres_inner(
     expected_installation: &InstallationId,
     expected_checksum: ContentDigest,
 ) -> Result<DatabaseWitness, PortError> {
-    // Snapshot live ranks and change the chat writer's representation only after
-    // in-flight writers release the schema-wide writer fence.
+    // Serialize concurrent schema bootstrap/validation against the schema-wide writer fence.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7311229))")
         .bind(schema_name)
         .execute(&mut *conn)
@@ -351,7 +278,6 @@ async fn bootstrap_postgres_inner(
     }
 
     if has_schema_meta {
-        migrate::postgres(conn, expected_installation, expected_checksum).await?;
         let witness =
             inspect_postgres_schema_meta(conn, expected_installation, expected_checksum).await?;
         crate::projection_fence::ensure_postgres_owner_table(conn).await?;
