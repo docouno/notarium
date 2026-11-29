@@ -224,6 +224,7 @@ async fn project_placement(
         ancestor_folders,
         folder_write_locked: write_locked,
         note: None,
+        in_space_abilities: false,
     };
     write_scope.auth().authorize_direct_write(&facts, &facts)?;
     let path = if let Some(saved_path) = project.project_path.clone() {

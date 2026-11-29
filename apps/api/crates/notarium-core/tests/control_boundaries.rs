@@ -345,6 +345,7 @@ fn search_indexing_authority_cannot_delegate_or_view_chats_or_cross_intersect() 
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     };
     assert_eq!(
         forged_human.authorize_direct_write(&facts, &facts),

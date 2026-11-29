@@ -668,8 +668,9 @@ impl ProviderService {
                     let Ok(key) = json(&part.origin()) else {
                         return false;
                     };
-                    match (&approved.identity, metadata.get(&key).copied()) {
+                    match (part, &approved.identity, metadata.get(&key).copied()) {
                         (
+                            ProviderMessage::Document(_),
                             AbilityIdentity::Note { note },
                             Some(ProviderCurrentContent::Note(meta)),
                         ) => {
@@ -678,6 +679,7 @@ impl ProviderService {
                                 && meta.class() == DocClass::Skill
                         }
                         (
+                            ProviderMessage::SystemAbility(_),
                             AbilityIdentity::System { name },
                             Some(ProviderCurrentContent::SystemAbility {
                                 ability, revision, ..

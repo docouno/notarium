@@ -207,19 +207,20 @@ fn role_scope_matches_interactive(
 }
 
 fn links_match_approved(role: &AbilitySummary, skills: &[AbilitySummary]) -> bool {
-    if role.skill_links.len() != skills.len() {
-        return false;
+    if role.skill_links.is_empty() {
+        return skills.is_empty();
     }
-    let mut used = vec![false; skills.len()];
+    let mut matched = vec![false; skills.len()];
     for link in &role.skill_links {
-        let Some(pos) = skills.iter().enumerate().position(|(idx, skill)| {
-            !used[idx] && link_matches_summary(link, &role.reference.scope, skill)
-        }) else {
+        let Some(pos) = skills
+            .iter()
+            .position(|skill| link_matches_summary(link, &role.reference.scope, skill))
+        else {
             return false;
         };
-        used[pos] = true;
+        matched[pos] = true;
     }
-    used.into_iter().all(|v| v)
+    matched.into_iter().all(|v| v)
 }
 
 fn link_matches_summary(
@@ -395,10 +396,12 @@ impl<'a> Reader<'a> {
                             slug_pool.insert(loaded)
                         }
                     };
-                    pool.iter()
+                    let matching: Vec<AbilitySummary> = pool
+                        .iter()
                         .filter(|cand| cand.name == *slug)
-                        .min_by_key(|cand| cand.reference.scope.precedence())
                         .cloned()
+                        .collect();
+                    super::ability_tools::unique_best_precedence(matching)?
                 }
             };
             let Some(skill) = resolved else {

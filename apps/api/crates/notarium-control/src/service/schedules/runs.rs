@@ -176,25 +176,34 @@ impl ControlService {
             .run(
                 async {
                     let owner = user_read(rtx.inner_mut(), &observed.owner_id).await?;
-                    self.schedule_source(
-                        rtx.inner_mut(),
-                        &owner,
-                        scope.space,
-                        AuthenticatedCredential::ScheduledRun {
-                            schedule: info.id.clone(),
-                            run: probe_run.clone(),
-                            lease: LeaseEpoch::new(1)?,
-                        },
-                        grant("scheduled-run-probe", info.id.as_str()),
-                        false,
-                    )
-                    .await
+                    let resolved = self
+                        .schedule_source(
+                            rtx.inner_mut(),
+                            &owner,
+                            scope.space,
+                            AuthenticatedCredential::ScheduledRun {
+                                schedule: info.id.clone(),
+                                run: probe_run.clone(),
+                                lease: LeaseEpoch::new(1)?,
+                            },
+                            grant("scheduled-run-probe", info.id.as_str()),
+                            false,
+                        )
+                        .await?;
+                    match resolved {
+                        Some((auth, user_row)) => {
+                            let mutes =
+                                list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await?;
+                            Ok(Some((auth, user_row, mutes)))
+                        }
+                        None => Ok(None),
+                    }
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let Some((auth, _)) = source? else {
+        let Some((auth, _, mutes)) = source? else {
             return Ok(None);
         };
         let keeper = scope.keeper(
@@ -220,6 +229,7 @@ impl ControlService {
                             scope,
                             &info.definition.approved_role,
                             &info.approved_skills,
+                            mutes,
                         )
                         .await?
                     {

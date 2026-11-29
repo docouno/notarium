@@ -295,6 +295,7 @@ struct FolderNode {
     lifecycle: Lifecycle,
     write_locked: bool,
     is_project: bool,
+    is_abilities_dir: bool,
 }
 
 impl LiveState {
@@ -399,6 +400,7 @@ impl LiveState {
             lifecycle: Lifecycle::Purged,
             write_locked: false,
             is_project: false,
+            is_abilities_dir: false,
         });
         Ok(slot)
     }
@@ -415,6 +417,7 @@ impl LiveState {
             lifecycle: row.lifecycle,
             write_locked: row.write_locked,
             is_project: row.is_project,
+            is_abilities_dir: row.is_abilities_dir,
         };
         self.enforce_limit()
     }
@@ -474,10 +477,14 @@ impl LiveState {
         let mut slot = start;
         let mut write_locked = false;
         let mut trashed = false;
+        let mut first_is_abilities_dir = false;
         // A cycle cannot reach the permanent root. The depth bound also caps
         // accumulation if an invalid folder topology reaches storage.
         for _ in 0..=MAX_FOLDER_DEPTH {
             let node = self.folders.get(slot as usize)?;
+            if ancestors.is_empty() {
+                first_is_abilities_dir = node.is_abilities_dir;
+            }
             trashed |= node.lifecycle != Lifecycle::Active;
             write_locked |= node.write_locked;
             if node.is_project && project.is_none() {
@@ -487,6 +494,10 @@ impl LiveState {
             match node.parent {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
+                    let in_space_abilities = class == DocClass::Skill
+                        && project.is_none()
+                        && first_is_abilities_dir
+                        && ancestors.len() == 2;
                     return Some((
                         ResourceFacts {
                             space: self.record.space.clone(),
@@ -495,6 +506,7 @@ impl LiveState {
                             ancestor_folders: ancestors,
                             folder_write_locked: write_locked,
                             note: note.cloned(),
+                            in_space_abilities,
                         },
                         trashed,
                     ));
@@ -1020,6 +1032,18 @@ impl LiveReadPermit {
 
     pub fn root_folder_id(&self) -> &FolderId {
         &self.state().record.root_folder_id
+    }
+
+    pub fn space_abilities_folder_id(&self) -> Option<&FolderId> {
+        let state = self.state();
+        let root_slot = *state.folder_slots.get(&state.record.root_folder_id)?;
+        state.folders.iter().find_map(|node| {
+            (node.lifecycle == Lifecycle::Active
+                && node.is_abilities_dir
+                && !node.is_project
+                && node.parent == Some(root_slot))
+            .then_some(&node.id)
+        })
     }
 
     pub fn head(&self) -> SpaceSeq {

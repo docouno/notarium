@@ -770,7 +770,12 @@ impl ProjectionEngine {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
             authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
-            let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
+            let universe = query::structural_universe(
+                &index,
+                permit.space(),
+                ctx.auth(),
+                permit.space_abilities_folder_id(),
+            )?;
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
             let (candidates, permit) = current_bitmap(
@@ -979,6 +984,7 @@ impl ProjectionEngine {
                             permit.space(),
                             ctx.auth(),
                             LifecycleMask::Active,
+                            permit.space_abilities_folder_id(),
                         )?);
                     }
                     let mut counts = BTreeMap::new();
@@ -1102,8 +1108,13 @@ impl ProjectionEngine {
         let (mut candidates, head, entry) = {
             let permit = cut.live.try_read()?;
             let entry = authorize_notes(&permit, ctx, &cut.root_folder_id, query)?;
-            let universe =
-                query::note_universe(&index, permit.space(), ctx.auth(), query.lifecycle)?;
+            let universe = query::note_universe(
+                &index,
+                permit.space(),
+                ctx.auth(),
+                query.lifecycle,
+                permit.space_abilities_folder_id(),
+            )?;
             let candidates = query::note_source_candidates(&index, query, &entry, universe)?;
             let (candidates, permit) =
                 current_bitmap(&index, cut, ctx, permit, candidates, query.lifecycle, false)
@@ -1487,6 +1498,9 @@ impl ListCardPlan {
         let Some(digest) = self.row.content_digest else {
             return Ok(None);
         };
+        let in_space_abilities = self.row.doc_class == DocClass::Skill
+            && self.location.project.is_none()
+            && self.location.display_path == ".abilities";
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1494,6 +1508,7 @@ impl ListCardPlan {
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
             note: Some(self.row.note_id.clone()),
+            in_space_abilities,
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1559,6 +1574,9 @@ impl CardPlan {
         let Some(digest) = self.row.content_digest else {
             return Ok(None);
         };
+        let in_space_abilities = self.row.doc_class == DocClass::Skill
+            && self.location.project.is_none()
+            && self.location.display_path == ".abilities";
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1566,6 +1584,7 @@ impl CardPlan {
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
             note: Some(self.row.note_id.clone()),
+            in_space_abilities,
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1643,6 +1662,9 @@ fn recorded_visible(
             ancestor_folders: location.ids.clone(),
             folder_write_locked: location.write_locked,
             note: Some(note.note_id.clone()),
+            in_space_abilities: note.doc_class == DocClass::Skill
+                && location.project.is_none()
+                && location.display_path == ".abilities",
         })
         .is_ok()
 }
@@ -2762,7 +2784,12 @@ impl ProjectionEngine {
                 } else {
                     can_view_query_entry(&permit, &ctx, &cut.root_folder_id, None, true)?;
                 }
-                let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
+                let universe = query::structural_universe(
+                    &index,
+                    permit.space(),
+                    ctx.auth(),
+                    permit.space_abilities_folder_id(),
+                )?;
                 let (visible, permit) = current_bitmap(
                     &index,
                     &cut,

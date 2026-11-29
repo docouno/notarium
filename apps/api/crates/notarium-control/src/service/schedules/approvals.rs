@@ -336,30 +336,51 @@ impl ControlService {
                                     .await?
                             }
                             AbilitySkillLink::Note { space_id, note_id } => {
-                                let space = space_id
-                                    .clone()
-                                    .or_else(|| {
-                                        role.reference.note_ref().map(|n| n.space_id.clone())
-                                    })
-                                    .ok_or(DomainError::ResourceNotFound)?;
-                                let identity = AbilityIdentity::Note {
-                                    note: NoteRef {
-                                        space_id: space,
-                                        note_id: note_id.clone(),
-                                    },
-                                };
-                                if mutes.contains(&identity) {
-                                    return Err(DomainError::ResourceNotFound.into());
+                                let mut candidate_spaces = Vec::new();
+                                if let Some(explicit) = space_id {
+                                    candidate_spaces.push(explicit.clone());
+                                } else {
+                                    if let Some(role_note) = role.reference.note_ref() {
+                                        candidate_spaces.push(role_note.space_id.clone());
+                                    }
+                                    if let Some(inst) = auth.instance_space()
+                                        && !candidate_spaces.contains(inst)
+                                    {
+                                        candidate_spaces.push(inst.clone());
+                                    }
                                 }
-                                self.catalog
-                                    .ability_summary(human_ctx.clone(), identity)
-                                    .await?
+                                let mut found = None;
+                                for space in candidate_spaces {
+                                    let identity = AbilityIdentity::Note {
+                                        note: NoteRef {
+                                            space_id: space,
+                                            note_id: note_id.clone(),
+                                        },
+                                    };
+                                    if mutes.contains(&identity) {
+                                        return Err(DomainError::ResourceNotFound.into());
+                                    }
+                                    match self
+                                        .catalog
+                                        .ability_summary(human_ctx.clone(), identity)
+                                        .await
+                                    {
+                                        Ok(summary) => {
+                                            found = Some(summary);
+                                            break;
+                                        }
+                                        Err(error) if hidden(&error) => continue,
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                found.ok_or(DomainError::ResourceNotFound)?
                             }
                             AbilitySkillLink::Slug(slug) => {
                                 let mut candidates: Vec<AbilitySummary> = slug_pool
                                     .iter()
                                     .filter(|cand| {
                                         cand.name == *slug
+                                            && !mutes.contains(&cand.reference.identity)
                                             && scope.includes_summary(
                                                 cand,
                                                 AbilityKind::Skill,
@@ -373,29 +394,29 @@ impl ControlService {
                                     .cloned()
                                     .collect();
                                 if AbilityIdentity::validate_system_name(slug) {
-                                    match self
-                                        .catalog
-                                        .ability_summary(
-                                            human_ctx.clone(),
-                                            AbilityIdentity::System { name: slug.clone() },
-                                        )
-                                        .await
-                                    {
-                                        Ok(sys)
-                                            if scope.includes_summary(
-                                                &sys,
-                                                AbilityKind::Skill,
-                                                auth.instance_space(),
-                                            ) && role
-                                                .reference
-                                                .scope
-                                                .can_attach(&sys.reference.scope) =>
+                                    let sys_id = AbilityIdentity::System { name: slug.clone() };
+                                    if !mutes.contains(&sys_id) {
+                                        match self
+                                            .catalog
+                                            .ability_summary(human_ctx.clone(), sys_id)
+                                            .await
                                         {
-                                            candidates.push(sys);
+                                            Ok(sys)
+                                                if scope.includes_summary(
+                                                    &sys,
+                                                    AbilityKind::Skill,
+                                                    auth.instance_space(),
+                                                ) && role
+                                                    .reference
+                                                    .scope
+                                                    .can_attach(&sys.reference.scope) =>
+                                            {
+                                                candidates.push(sys);
+                                            }
+                                            Ok(_) => {}
+                                            Err(error) if hidden(&error) => {}
+                                            Err(error) => return Err(error),
                                         }
-                                        Ok(_) => {}
-                                        Err(error) if hidden(&error) => {}
-                                        Err(error) => return Err(error),
                                     }
                                 }
                                 let min_prec = candidates
@@ -410,11 +431,7 @@ impl ControlService {
                                 if winners.len() != 1 {
                                     return Err(DomainError::ResourceNotFound.into());
                                 }
-                                let winner = winners.pop().expect("single winner");
-                                if mutes.contains(&winner.reference.identity) {
-                                    return Err(DomainError::ResourceNotFound.into());
-                                }
-                                winner
+                                winners.pop().expect("single winner")
                             }
                         };
                         if !scope.includes_summary(
@@ -442,7 +459,7 @@ impl ControlService {
                     let reviewer =
                         AccountContext::new(reviewer, budget.context(ctx.budget.request.clone()));
                     let lease = self
-                        .pin_schedule_approval(reviewer, scope, &role.reference, &skills)
+                        .pin_schedule_approval(reviewer, scope, &role.reference, &skills, mutes)
                         .await?
                         .ok_or(DomainError::ResourceNotFound)?;
                     Ok((role.reference, skills, lease))
@@ -510,6 +527,7 @@ impl ControlService {
         scope: ScheduleScope<'_>,
         role: &AbilityRef,
         skills: &[AbilityRef],
+        muted: BTreeSet<AbilityIdentity>,
     ) -> Result<Option<Box<dyn ScheduleAbilityLease>>, PortError> {
         if !scope.includes(&role.scope)
             || !valid_skill_set(skills)
@@ -522,7 +540,7 @@ impl ControlService {
         let instance_space = ctx.auth().instance_space().cloned();
         let mut lease = match self
             .catalog
-            .pin_schedule_abilities(ctx, package_refs(role, skills))
+            .pin_schedule_abilities(ctx, package_refs(role, skills), muted)
             .await
         {
             Ok(lease) => lease,
@@ -596,10 +614,17 @@ impl ControlService {
         definition: &ScheduleDefinition,
         skills: &[AbilityRef],
     ) -> Result<Box<dyn ScheduleAbilityLease>, PortError> {
-        let (rtx, auth) = self
+        let (mut rtx, auth) = self
             .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;
+        let mutes = budget
+            .run(
+                list_ability_mutes_db(rtx.inner_mut(), auth.principal()),
+                CommitEffect::NotCommitted,
+            )
+            .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+        let mutes = mutes?;
         let scope = ScheduleScope::from(definition);
         let keeper = scope.keeper(
             &auth,
@@ -611,9 +636,15 @@ impl ControlService {
         budget
             .run(
                 async {
-                    self.pin_schedule_approval(limited, scope, &definition.approved_role, skills)
-                        .await?
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))
+                    self.pin_schedule_approval(
+                        limited,
+                        scope,
+                        &definition.approved_role,
+                        skills,
+                        mutes,
+                    )
+                    .await?
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))
                 },
                 CommitEffect::NotCommitted,
             )

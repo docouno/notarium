@@ -35,7 +35,7 @@ or OAuth context from live credential and membership evidence. A bearer can carr
 `Cap::AbilityWrite` when its write scope, durable opt-in and live write grant
 agree. Account management requires interactive human authority. Agent and Keeper
 contexts carry zero ability-authoring and human-management authority. Both old and new resource facts
-are checked on direct writes, including auxiliary ability files. A run pins its
+are checked on direct writes. A run pins its
 write Space; non-tainting metadata visibility checks (`can_view_resource`,
 `can_view_folder`) filter listings and references without tainting the branch,
 whereas content-bearing `authorize_read` / `authorize_folder_read` taint
@@ -43,7 +43,7 @@ already-existing clones before external content returns. Shared chat limits read
 to its Space (and to matching project-scoped threads when a Keeper is pinned to a
 `project_root`) and excludes the sender's profile.
 A scheduled credential also binds its own Keeper log. Nested Keeper runs can
-retain or drop approved package read exceptions within their parent's project
+retain or drop approved ability read exceptions within their parent's project
 authority.
 
 Explicit proposal confirmation uses two independently revalidated interactive
@@ -117,12 +117,12 @@ The current Space owner checks lifecycle and authority before delivery. A caller
 cannot use a retained handle to read through a revoked owner or a replaced
 history. Unconfirmed owner admission returns a typed `not_ready` reason.
 
-Protected package reads select an exact AbilityId, package revision and entrypoint
-or auxiliary manifest key through `NoteReadPort::read_ability_resource`. Auxiliary
-files need no synthetic NoteId. The canonical owner checks current visibility and
-history before returning a `ClassifiedAbilityResource`; absent revisions never
-fall back to latest. Explicit reads require authority, and provider use additionally
-requires an active package and consent through `ClassEgressFence::ability`.
+Ability roles and skills are ordinary `DocClass::Skill` markdown notes stored
+under `.abilities/` in a Space, project, or the singleton Instance Space, plus
+embedded system abilities. Note-backed abilities flow through the same canonical
+note read, lifecycle, authorization and provider-egress fences as other
+documents, while embedded system abilities pass through
+`ClassEgressFence::system_ability`.
 
 `ContentPart` binds an extracted chunk to the original shared canonical document,
 source digest, body ranges and source heading context. It verifies that the exact

@@ -64,6 +64,7 @@ async fn shared(pg: bool, wire: ProviderWireKind) {
             ancestor_folders: vec![],
             folder_write_locked: false,
             note: None,
+            in_space_abilities: false,
         },
         Lifecycle::Active,
         "private source".into(),

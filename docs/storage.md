@@ -70,7 +70,7 @@ to enable the `test-support` Cargo feature for raw diagnostics and fault injecti
 The store implements
 `NoteWritePort`, `ChatPort`, `ContentJobPort`,
 `ChangeBroadcast` and `BackupParticipantPort`, alongside canonical point reads
-(`get_note`, `get_note_metadata`, `hydrate_cards`, `read_ability_resource`, `read_changes`,
+(`get_note`, `get_note_metadata`, `hydrate_cards`, `read_changes`,
 `recent_activity`, `resolve_note_target`, `resolve_folder_path`,
 `list_child_folders`, `space_schema`), `move_board_card`,
 `rollback_agent_run_by_id`,
@@ -262,7 +262,7 @@ rule under their writer savepoints.
   `SpaceSeq` is checked against signed 64-bit bounds without wrapping.
 - **Immutable revisions and command-end cuts:** `revisions` stores complete
   immutable MessagePack metadata snapshots (`RevisionMetadataEnvelope`) for
-  notes, folders, schemas, ability packages, view rank overlays and chat
+  notes, folders, schemas, view rank overlays and chat
   threads. Every row written by an atomic command shares `visibility_seq` equal
   to that command's `CommandSeqRange::end()`. Historical reads select
   `visibility_seq <= cutoff` via `(space_id, entity_type, entity_key, visibility_seq DESC)`
@@ -518,7 +518,7 @@ same example against an isolated prefix.
   notes and their pre-run destinations, skips notes with later manual edits or
   active rooms, locks closed-room fences, applies `Trash`-first slug
   deconfliction atomically, removes rank overlays for retired notes/views,
-  synchronizes folder covers and ability entrypoints, and restores pre-run
+  synchronizes folder covers, and restores pre-run
   content and timestamps. Restoring a note to a different folder requires write
   access to both its current and restored placement and document class.
 - **Collaboration room ownership.** A PostgreSQL writer takeover fences active
@@ -604,8 +604,10 @@ same example against an isolated prefix.
   API verifies the trailer and recognizes the exact linear manifests for schemas 1 through 10.
   Schema version 10 drops the legacy `ability_packages` table and
   `note_heads.ability_id` column (abilities now live as `.abilities/*.md`
-  `DocClass::Skill` notes), enforces singleton `SpaceKind::Instance` uniqueness,
-  and raises the inline chat entry limit to 1 MiB. Schema version 9 adds
+  `DocClass::Skill` notes), retires legacy `ability` revision/changelog rows
+  and `ability_resource` blob references, enforces singleton
+  `SpaceKind::Instance` uniqueness, and aligns the inline chat entry limit to
+  32 KiB. Schema version 9 adds
   `chat_threads.{active_run_epoch, active_run_generation, redaction_epoch}`
   for run fencing and O(1) folded-proof invalidation,
   `chat_entries.{human_origin, body_format, provenance_json}` (with typed `effect_kind`
@@ -631,10 +633,10 @@ same example against an isolated prefix.
 
   | Historical layout (manifest checksum prefix) | Apply to the empty version 10 target in order |
   | --- | --- |
-  | Schema v9 (`a906f0cf`) | Restore legacy `ability_packages` and `note_heads.ability_id` before importing a v9 spool (upgraded automatically on open) |
-  | Schema v8 (`085e724d`) | `schema-v8-remove-agents.sql` |
-  | Schema v7 (`1a3cfcfe`) | `schema-v8-remove-agents.sql`, then `schema-v7-chat-refs.sql` |
-  | Common v1–v6 | `schema-v8-remove-agents.sql`, then `schema-v6-remove-projection.sql`, followed by the version-specific steps below |
+  | Schema v9 (`a906f0cf`) | `schema-v9-restore-abilities.sql` |
+  | Schema v8 (`085e724d`) | `schema-v9-restore-abilities.sql`, then `schema-v8-remove-agents.sql` |
+  | Schema v7 (`1a3cfcfe`) | `schema-v9-restore-abilities.sql`, `schema-v8-remove-agents.sql`, then `schema-v7-chat-refs.sql` |
+  | Common v1–v6 | `schema-v9-restore-abilities.sql`, `schema-v8-remove-agents.sql`, then `schema-v6-remove-projection.sql`, followed by the version-specific steps below |
 
   For versions 1 through 5, drop `idx_blob_retirements_status` and recreate it
   on `(space_id, status)`.

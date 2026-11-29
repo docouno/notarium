@@ -96,6 +96,13 @@ pub(super) fn episode_project_admitted(
                             .as_ref()
                             .is_none_or(|root| root == &reference.folder_id)
                 })
+                && auth.in_app_provider().is_none_or(|iap| {
+                    iap.spaces.get(&reference.space_id).is_some_and(|ceiling| {
+                        !ceiling
+                            .classes_for_project(Some(&reference.folder_id))
+                            .is_empty()
+                    })
+                })
         }
         None => {
             if !auth
@@ -869,6 +876,9 @@ impl ControlService {
                     }
                     prechecked_project?;
                     let prechecked_role = prechecked_role?;
+                    if full_name.is_some() {
+                        expect_revision(&owner, command.identity.expected)?;
+                    }
                     let old =
                         episode(tx.inner_mut(), current.auth().principal(), &episode_id).await?;
                     let old_project = stored_project_ref(&old)?;

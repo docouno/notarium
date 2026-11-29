@@ -118,6 +118,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             },
         },
     );
@@ -148,6 +149,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             },
         },
     );
@@ -231,6 +233,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
+                in_space_abilities: false,
             },
         },
     );
@@ -329,6 +332,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     };
     agent_auth
         .authorize_direct_write(&personal_facts, &personal_facts)

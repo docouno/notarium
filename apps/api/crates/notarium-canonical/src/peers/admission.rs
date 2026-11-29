@@ -335,6 +335,7 @@ pub(super) fn decode_room_facts_rows(
             ancestor_folders: ancestors,
             folder_write_locked: write_locked,
             note: Some(note.clone()),
+            in_space_abilities: false,
         },
         head_rev_id,
         slug,

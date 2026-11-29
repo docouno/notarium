@@ -4357,7 +4357,9 @@ fn authorize_replay_targets_rusqlite(
             | ReplayResource::Read(note)
             | ReplayResource::View(note)
             | ReplayResource::Create(note, ..)
-            | ReplayResource::Move(note, ..) => note,
+            | ReplayResource::CreateAt(note, _)
+            | ReplayResource::Move(note, ..)
+            | ReplayResource::MoveAt(note) => note,
         };
         if matches!(
             target,
@@ -4392,6 +4394,19 @@ fn authorize_replay_targets_rusqlite(
             )?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
+            }
+            if let ReplayResource::CreateAt(_, orig_class) = target
+                && *orig_class != head.doc_class
+            {
+                let (orig_facts, _) = build_resource_facts_rusqlite(
+                    conn,
+                    &srec.space,
+                    &head.parent_folder_id,
+                    *orig_class,
+                    Some(head.note_id.clone()),
+                    false,
+                )?;
+                auth.authorize_direct_write(&orig_facts, &orig_facts)?;
             }
             authorize_head(
                 auth,
@@ -4827,6 +4842,8 @@ pub(crate) fn build_resource_facts_rusqlite(
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_rusqlite(conn, &space.id, parent_folder_id, require_active_folders)?;
+    let in_space_abilities =
+        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
     let facts = ResourceFacts {
         space: space.clone(),
         class,
@@ -4834,6 +4851,7 @@ pub(crate) fn build_resource_facts_rusqlite(
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
         note,
+        in_space_abilities,
     };
     Ok((facts, anc))
 }
@@ -4864,6 +4882,8 @@ pub(crate) fn build_resource_facts_cached(
         cache.folder_ancestry.insert(key, loaded.clone());
         loaded
     };
+    let in_space_abilities =
+        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
     let facts = ResourceFacts {
         space: space.clone(),
         class,
@@ -4871,6 +4891,7 @@ pub(crate) fn build_resource_facts_cached(
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
         note,
+        in_space_abilities,
     };
     Ok((facts, anc))
 }

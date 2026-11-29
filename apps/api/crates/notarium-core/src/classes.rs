@@ -113,7 +113,10 @@ impl DocumentFacts {
                 if facts.space.kind == SpaceKind::Instance {
                     return true;
                 }
-                if facts.space.id == project.space_id && facts.project.is_none() {
+                if facts.space.id == project.space_id
+                    && facts.project.is_none()
+                    && facts.in_space_abilities
+                {
                     return true;
                 }
             }
@@ -1565,6 +1568,7 @@ fn content_part_releases_full_document_arc_immediately() {
                 ancestor_folders: vec![FolderId::from_bytes([4; 16])],
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             },
             Lifecycle::Active,
             text,
@@ -1612,6 +1616,7 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         ancestor_folders: vec![FolderId::from_bytes([4; 16])],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     };
     let doc = ClassifiedDocument::from_canonical(
         reference.clone(),

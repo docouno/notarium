@@ -290,6 +290,7 @@ impl InAppProviderCeiling {
         }
         if resource.class == DocClass::Skill
             && resource.project.is_none()
+            && resource.in_space_abilities
             && self
                 .projects
                 .values()
@@ -446,6 +447,7 @@ pub struct EngineAuthContext {
     taint: BranchTaint,
     keeper: Option<Box<KeeperAuthScope>>,
     in_app_provider: Option<Box<InAppProviderScope>>,
+    provider_derived_project_spaces: BTreeSet<SpaceId>,
     credential: Option<AuthenticatedCredential>,
     bearer_scope: Option<BearerScope>,
 }
@@ -467,6 +469,9 @@ pub struct ResourceFacts {
     pub ancestor_folders: Vec<FolderId>,
     pub folder_write_locked: bool,
     pub note: Option<NoteId>,
+    /// True only when this resource sits directly inside the Space root's
+    /// `.abilities` folder (outside any project).
+    pub in_space_abilities: bool,
 }
 
 impl EngineAuthContext {
@@ -487,6 +492,7 @@ impl EngineAuthContext {
             taint: BranchTaint::default(),
             keeper: None,
             in_app_provider: None,
+            provider_derived_project_spaces: BTreeSet::new(),
             credential: verified.credential,
             bearer_scope: None,
         }
@@ -534,6 +540,7 @@ impl EngineAuthContext {
             taint: BranchTaint::default(),
             keeper: None,
             in_app_provider: None,
+            provider_derived_project_spaces: BTreeSet::new(),
             credential: Some(credential),
             bearer_scope: Some(verified.scope),
         }
@@ -593,6 +600,7 @@ impl EngineAuthContext {
             taint: BranchTaint::default(),
             keeper: None,
             in_app_provider: None,
+            provider_derived_project_spaces: BTreeSet::new(),
             bearer_scope: None,
             credential: Some(AuthenticatedCredential::SearchIndexing { space, provider }),
         }
@@ -738,6 +746,7 @@ impl EngineAuthContext {
             self.for_agent_run_inner(run.clone(), space, ChatAudience::Personal, requested)?;
         derived.kind = PrincipalKind::Keeper(run);
         derived.spaces_narrowed = true;
+        derived.provider_derived_project_spaces.clear();
         let (owned, in_project_only) = if may_pin_outside_project {
             (readonly_abilities, false)
         } else if may_pin_in_project {
@@ -859,6 +868,7 @@ impl EngineAuthContext {
             spaces,
             spaces_narrowed,
             ability_write,
+            provider_derived_project_spaces: BTreeSet::new(),
             ..self.clone()
         })
     }
@@ -877,6 +887,9 @@ impl EngineAuthContext {
             ));
         }
         let mut spaces = BTreeMap::new();
+        let mut provider_derived_project_spaces = self.provider_derived_project_spaces.clone();
+        let can_derive_space_skills = !matches!(self.kind, PrincipalKind::Keeper(_))
+            && !self.readonly_abilities_in_project_only();
         for (space_id, grant) in &self.spaces {
             if self.is_instance_space(space_id) {
                 if effective.primary_classes.contains(&DocClass::Skill)
@@ -908,6 +921,9 @@ impl EngineAuthContext {
                 }
                 narrowed.project_root = Some(only_project.clone());
                 narrowed.read_classes.retain(|c| allowed.contains(c));
+                if can_derive_space_skills {
+                    provider_derived_project_spaces.insert(space_id.clone());
+                }
             } else {
                 let allowed = ceiling.union_classes();
                 if allowed.is_empty() {
@@ -921,6 +937,7 @@ impl EngineAuthContext {
             }
             spaces.insert(space_id.clone(), narrowed);
         }
+        provider_derived_project_spaces.retain(|space_id| spaces.contains_key(space_id));
         if !spaces.contains_key(&effective.primary_space) {
             return Err(DomainError::validation(
                 ValidationReason::ProviderConsentRequired,
@@ -933,6 +950,7 @@ impl EngineAuthContext {
             spaces_narrowed,
             ability_write,
             in_app_provider: Some(Box::new(effective)),
+            provider_derived_project_spaces,
             ..self.clone()
         })
     }
@@ -1025,10 +1043,14 @@ impl EngineAuthContext {
             return Err(DomainError::AccessDenied);
         }
         let mut spaces = BTreeMap::new();
+        let mut provider_derived_project_spaces = self.provider_derived_project_spaces.clone();
         for (id, wanted) in requested {
             let parent = self.spaces.get(&id).ok_or(DomainError::ResourceNotFound)?;
             if parent.project_root.is_some() && wanted.project_root != parent.project_root {
                 return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+            if parent.project_root.is_none() && wanted.project_root.is_some() {
+                provider_derived_project_spaces.remove(&id);
             }
             let role = match (parent.role, wanted.role) {
                 (SpaceRole::Viewer, _) | (_, SpaceRole::Viewer) => SpaceRole::Viewer,
@@ -1053,6 +1075,7 @@ impl EngineAuthContext {
                 },
             );
         }
+        provider_derived_project_spaces.retain(|id| spaces.contains_key(id));
         let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
         Ok(Self {
             spaces,
@@ -1060,11 +1083,15 @@ impl EngineAuthContext {
             human_management: false,
             ability_write: false,
             bearer_scope: self.bearer_scope,
+            provider_derived_project_spaces,
             ..self.clone()
         })
     }
     pub fn principal(&self) -> &PrincipalId {
         &self.principal
+    }
+    pub fn is_provider_derived_project_space(&self, space: &SpaceId) -> bool {
+        self.in_app_provider.is_some() && self.provider_derived_project_spaces.contains(space)
     }
     /// Retain the credential and its existing ceilings in one admitted Space.
     pub fn restrict_to_space(&self, space: &SpaceId) -> DomainResult<Self> {
@@ -1080,6 +1107,9 @@ impl EngineAuthContext {
             spaces.insert(inst_id, inst_grant);
         }
         scoped.spaces = spaces;
+        scoped
+            .provider_derived_project_spaces
+            .retain(|id| scoped.spaces.contains_key(id));
         scoped.spaces_narrowed = true;
         scoped.ability_write &= Self::has_writable_space(&scoped.spaces);
         Ok(scoped)
@@ -1124,6 +1154,13 @@ impl EngineAuthContext {
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
         };
+        result.provider_derived_project_spaces.retain(|space_id| {
+            result.spaces.contains_key(space_id)
+                && !current.spaces.get(space_id).is_some_and(|fresh| {
+                    fresh.project_root.is_some()
+                        && !current.provider_derived_project_spaces.contains(space_id)
+                })
+        });
         if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
             result.keeper = Some(Box::new(KeeperAuthScope {
                 readonly_abilities: self
@@ -1469,9 +1506,12 @@ impl EngineAuthContext {
             .as_ref()
             .is_some_and(|root| !resource.ancestor_folders.contains(root))
             && !(is_pinned_ability && !self.readonly_abilities_in_project_only())
-            && !(self.in_app_provider.is_some()
+            && !(self.is_provider_derived_project_space(&resource.space.id)
+                && !matches!(self.kind, PrincipalKind::Keeper(_))
+                && !self.readonly_abilities_in_project_only()
                 && resource.class == DocClass::Skill
-                && resource.project.is_none())
+                && resource.project.is_none()
+                && resource.in_space_abilities)
         {
             return Err(DomainError::ResourceNotFound);
         }

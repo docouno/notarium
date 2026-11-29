@@ -154,6 +154,7 @@ async fn admit_proposal_targets(
                 ancestor_folders: folder.ancestor_folders,
                 folder_write_locked: folder.write_locked,
                 note: None,
+                in_space_abilities: false,
             };
             owner_write_scope
                 .auth()
@@ -249,6 +250,7 @@ async fn admit_proposal_targets(
                 ancestor_folders: info.ancestor_folders,
                 folder_write_locked: info.write_locked,
                 note: None,
+                in_space_abilities: false,
             };
             owner_scope.auth().authorize_direct_write(&facts, &facts)?;
             Ok(true)

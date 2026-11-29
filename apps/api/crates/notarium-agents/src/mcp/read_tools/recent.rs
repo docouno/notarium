@@ -25,7 +25,7 @@ const MAX_CANDIDATES: usize = 200;
 const MAX_IN_APP_CANDIDATES: usize = 4096;
 const MAX_METADATA_PROBES: usize = 512;
 const CURSOR_PREFIX: &str = "ra1:";
-const MAX_CURSOR_BYTES: usize = 16_384;
+const MAX_CURSOR_BYTES: usize = 32_768;
 const MAX_CURSOR_SPACES: usize = 256;
 
 struct PreparedTarget {
@@ -124,6 +124,9 @@ fn parse_since(raw: Option<&str>) -> Result<Since, PortError> {
 }
 
 fn encode_cursor(entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)]) -> Result<String, PortError> {
+    if entries.len() > MAX_CURSOR_SPACES {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
     let raw = RawSinceCursor {
         v: 1,
         s: entries
@@ -132,7 +135,11 @@ fn encode_cursor(entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)]) -> Result<
             .collect(),
     };
     let json = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    Ok(format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+    let encoded = format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(json));
+    if encoded.len() > MAX_CURSOR_BYTES {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    Ok(encoded)
 }
 
 fn is_resync_error(error: &PortError) -> bool {
@@ -158,11 +165,26 @@ pub(super) async fn recent(
     let limit = usize::from(PageLimit::new(args.limit.unwrap_or(20))?.get());
     let since = parse_since(args.since.as_deref())?;
     let cursor_mode = matches!(since, Since::Cursor(_));
+    let drain_mode = matches!(since, Since::Cursor(_) | Since::Timestamp(_));
     let has_since = !matches!(since, Since::None);
+    let external = matches!(call.target, EgressTarget::ExternalMcp);
+    if !external
+        && cursor_mode
+        && (args.project.is_some()
+            || call
+                .auth
+                .spaces()
+                .values()
+                .any(|grant| grant.project_root.is_some()))
+    {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), true).await?;
     let targets = resolved.targets;
     let targeted_project = resolved.targeted_project;
-    let external = matches!(call.target, EgressTarget::ExternalMcp);
+    if !external && cursor_mode && targets.iter().any(|target| target.project.is_some()) {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
     let mut candidates = Vec::new();
     let mut prepared_targets: Vec<Option<PreparedTarget>> =
         (0..targets.len()).map(|_| None).collect();
@@ -272,7 +294,21 @@ pub(super) async fn recent(
                         start
                     }
                 }
-                Since::None | Since::Timestamp(_) => {
+                Since::Timestamp(_) => {
+                    space_progress
+                        .entry(target.scope.space_id.clone())
+                        .or_insert(SpaceProgress {
+                            incarnation: target.scope.incarnation,
+                            start_after: default_window_after,
+                            emitted_through: default_window_after,
+                            page_end: None,
+                            last_seq: target.last_seq,
+                            stopped_early: false,
+                            foreign: foreign_space,
+                        });
+                    default_window_after
+                }
+                Since::None => {
                     space_progress
                         .entry(target.scope.space_id.clone())
                         .or_insert(SpaceProgress {
@@ -295,7 +331,14 @@ pub(super) async fn recent(
                 observed_foreign |= foreign_space;
                 continue;
             }
-            if cursor_mode && external && candidates.len() >= MAX_CANDIDATES {
+            if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
+                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.stopped_early = true;
+                }
+                truncated = true;
+                continue;
+            }
+            if drain_mode && !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.stopped_early = true;
                 }
@@ -358,14 +401,14 @@ pub(super) async fn recent(
             if page.cutoff != target.last_seq || page.changes.len() > usize::from(SPACE_WINDOW) {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            if cursor_mode {
+            if drain_mode {
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.page_end = Some(match prog.page_end {
                         Some(prev) => prev.min(page.next.after),
                         None => page.next.after,
                     });
                 }
-                truncated |= !page.complete;
+                truncated |= !page.complete || (!cursor_mode && effective_after > SpaceSeq::ZERO);
             } else {
                 truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
             }
@@ -397,18 +440,25 @@ pub(super) async fn recent(
                 {
                     continue;
                 }
-                candidates.push(Candidate { index, change });
-                if !external && candidates.len() > MAX_IN_APP_CANDIDATES {
+                if !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
+                    if drain_mode {
+                        if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                            prog.stopped_early = true;
+                        }
+                        truncated = true;
+                        break;
+                    }
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
+                candidates.push(Candidate { index, change });
             }
-            if !cursor_mode && external && candidates.len() > MAX_CANDIDATES {
+            if !drain_mode && external && candidates.len() > MAX_CANDIDATES {
                 candidates.sort_by(rank);
                 candidates.truncate(MAX_CANDIDATES);
                 truncated = true;
             }
         }
-        if cursor_mode {
+        if drain_mode {
             candidates.sort_by(rank_cursor);
         } else {
             candidates.sort_by(rank);
@@ -431,7 +481,7 @@ pub(super) async fn recent(
             };
             let target = &targets[index];
             let advance_cursor = |progress: &mut BTreeMap<SpaceId, SpaceProgress>| {
-                if cursor_mode && let Some(prog) = progress.get_mut(&target.scope.space_id) {
+                if drain_mode && let Some(prog) = progress.get_mut(&target.scope.space_id) {
                     prog.emitted_through = prog.emitted_through.max(change.cursor.after);
                 }
             };
@@ -476,6 +526,11 @@ pub(super) async fn recent(
             if !external {
                 metadata_probes += 1;
                 if metadata_probes > MAX_METADATA_PROBES {
+                    if drain_mode {
+                        truncated = true;
+                        stopped_at = Some(pos);
+                        break;
+                    }
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
             }
@@ -586,7 +641,7 @@ pub(super) async fn recent(
                 "modifiedAt": facts.modified_at,
             }));
         }
-        if cursor_mode {
+        if drain_mode {
             if let Some(pos) = stopped_at {
                 for remaining in &candidates[pos..] {
                     if let Some(prog) =
@@ -608,24 +663,37 @@ pub(super) async fn recent(
             }
         }
         let mut result = json!({ "items": items });
+        let any_project_confined = !external
+            && (targets.iter().any(|target| target.project.is_some())
+                || prepared_targets
+                    .iter()
+                    .flatten()
+                    .any(|prepared| prepared.project_only.is_some())
+                || call
+                    .auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.project_root.is_some()));
         if external || has_since {
-            let cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> = space_progress
-                .iter()
-                .map(|(space_id, prog)| {
-                    let seq = if cursor_mode {
-                        prog.emitted_through
-                    } else {
-                        prog.last_seq
-                    };
-                    (space_id.clone(), prog.incarnation, seq)
-                })
-                .collect();
             if !external && space_progress.values().any(|prog| prog.foreign) {
                 call.commit_external_read();
             }
             result["truncated"] = json!(truncated);
-            result["cursor"] = json!(encode_cursor(&cursor_entries)?);
-            result["resyncRequired"] = json!(resync_required);
+            if external || !any_project_confined {
+                let cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> = space_progress
+                    .iter()
+                    .map(|(space_id, prog)| {
+                        let seq = if drain_mode {
+                            prog.emitted_through
+                        } else {
+                            prog.last_seq
+                        };
+                        (space_id.clone(), prog.incarnation, seq)
+                    })
+                    .collect();
+                result["cursor"] = json!(encode_cursor(&cursor_entries)?);
+                result["resyncRequired"] = json!(resync_required);
+            }
         }
         Ok(result)
     }
@@ -745,6 +813,41 @@ mod tests {
             parse_since(Some("not-a-timestamp")),
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidQuery
+        ));
+    }
+
+    #[test]
+    fn since_cursor_accepts_256_spaces_and_rejects_257() {
+        let entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> = (0u16..256)
+            .map(|idx| {
+                let mut bytes = [0u8; 16];
+                bytes[0] = (idx >> 8) as u8;
+                bytes[1] = (idx & 0xff) as u8;
+                bytes[15] = 0x5A;
+                (
+                    SpaceId::from_bytes(bytes),
+                    HistoryIncarnation::from_bytes(bytes),
+                    SpaceSeq::new(u64::from(idx) + 1).unwrap(),
+                )
+            })
+            .collect();
+        let encoded = encode_cursor(&entries).expect("256-space cursor must fit within 32 KiB");
+        assert!(encoded.len() <= MAX_CURSOR_BYTES);
+        let Since::Cursor(parsed) = parse_since(Some(&encoded)).unwrap() else {
+            panic!("expected cursor");
+        };
+        assert_eq!(parsed.len(), 256);
+
+        let mut too_many = entries;
+        too_many.push((
+            SpaceId::from_bytes([0xFF; 16]),
+            HistoryIncarnation::from_bytes([0xEE; 16]),
+            SpaceSeq::ZERO,
+        ));
+        assert!(matches!(
+            encode_cursor(&too_many),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
         ));
     }
 }

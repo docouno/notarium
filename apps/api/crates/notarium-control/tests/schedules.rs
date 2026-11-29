@@ -1018,6 +1018,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         ancestor_folders: ancestors,
                         folder_write_locked: false,
                         note: Some(note.note_id),
+                        in_space_abilities: false,
                     },
                 },
             );

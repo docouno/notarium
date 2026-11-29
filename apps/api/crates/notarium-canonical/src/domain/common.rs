@@ -1830,6 +1830,9 @@ impl HistoricalFolderCache {
                     cover_note,
                     folder_lifecycle,
                 };
+                let in_space_abilities = class == DocClass::Skill
+                    && anc.project.is_none()
+                    && anc.folder_path == ".abilities";
                 let facts = ResourceFacts {
                     space: space.clone(),
                     class,
@@ -1837,6 +1840,7 @@ impl HistoricalFolderCache {
                     ancestor_folders: anc.ancestors.clone(),
                     folder_write_locked: anc.write_locked,
                     note,
+                    in_space_abilities,
                 };
                 return Ok((facts, anc));
             }
@@ -2132,6 +2136,8 @@ impl FolderAncestryCache {
         let anc = self
             .load_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders)
             .await?;
+        let in_space_abilities =
+            class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
         let facts = ResourceFacts {
             space: space.clone(),
             class,
@@ -2139,6 +2145,7 @@ impl FolderAncestryCache {
             ancestor_folders: anc.ancestors.clone(),
             folder_write_locked: anc.write_locked,
             note,
+            in_space_abilities,
         };
         Ok((facts, anc))
     }
@@ -2259,6 +2266,8 @@ pub(crate) async fn build_resource_facts_tx(
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders).await?;
+    let in_space_abilities =
+        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
     let facts = ResourceFacts {
         space: space.clone(),
         class,
@@ -2266,6 +2275,7 @@ pub(crate) async fn build_resource_facts_tx(
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
         note,
+        in_space_abilities,
     };
     Ok((facts, anc))
 }

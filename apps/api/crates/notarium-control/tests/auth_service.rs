@@ -1640,6 +1640,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
+                in_space_abilities: false,
             },
         },
     );

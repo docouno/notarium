@@ -184,7 +184,12 @@ impl ProjectionEngine {
                 return Err(DomainError::AccessDenied.into());
             }
             query.filter.validate_declared(&cut.fields)?;
-            let universe = structural_universe(&index, permit.space(), ctx.auth())?;
+            let universe = structural_universe(
+                &index,
+                permit.space(),
+                ctx.auth(),
+                permit.space_abilities_folder_id(),
+            )?;
             let (authorized, permit) = current_bitmap(
                 &index,
                 &cut,
@@ -321,7 +326,12 @@ impl ProjectionEngine {
             let permit = cut.live.try_read()?;
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
-            let recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
+            let recorded_visible = structural_universe(
+                &index,
+                permit.space(),
+                ctx.auth(),
+                permit.space_abilities_folder_id(),
+            )?;
             if !recorded_visible.contains(dense) {
                 return Err(DomainError::ResourceNotFound.into());
             }

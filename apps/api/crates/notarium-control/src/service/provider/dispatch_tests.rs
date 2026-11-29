@@ -434,6 +434,7 @@ impl Setup {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             },
             Lifecycle::Active,
             "private source".into(),
@@ -1292,6 +1293,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     };
     let inside = ClassifiedDocument::from_canonical(
         setup.document.reference().clone(),

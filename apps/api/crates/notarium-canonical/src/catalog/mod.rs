@@ -611,6 +611,7 @@ impl ControlCatalogPort for CanonicalStore {
                         ancestor_folders: anc.ancestors,
                         folder_write_locked: anc.write_locked,
                         note: None,
+                        in_space_abilities: false,
                     };
                     ctx.auth().authorize_direct_write(&facts, &facts)?;
                     crate::domain::folders::authorize_folder_subtree_tx(
@@ -742,8 +743,9 @@ impl ControlCatalogPort for CanonicalStore {
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
-        Box::pin(abilities::pin_schedule(self, ctx, refs))
+        Box::pin(abilities::pin_schedule(self, ctx, refs, muted))
     }
     fn ensure_space(
         &self,

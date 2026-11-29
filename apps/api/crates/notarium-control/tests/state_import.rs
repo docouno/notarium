@@ -81,6 +81,7 @@ async fn state_import(pg: bool) {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: Some(note.note_id.clone()),
+                in_space_abilities: false,
             },
         },
     );

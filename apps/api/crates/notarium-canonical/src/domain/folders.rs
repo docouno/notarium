@@ -119,6 +119,7 @@ pub(crate) async fn move_folder_impl(
                     ancestor_folders: before_anc.ancestors,
                     folder_write_locked: before_anc.write_locked,
                     note: None,
+                    in_space_abilities: false,
                 };
                 let after_facts = notarium_core::auth::ResourceFacts {
                     space: live_space.space.clone(),
@@ -131,6 +132,7 @@ pub(crate) async fn move_folder_impl(
                     ancestor_folders: dest_anc.ancestors,
                     folder_write_locked: folder_row.write_locked || dest_anc.write_locked,
                     note: None,
+                    in_space_abilities: false,
                 };
                 auth.authorize_direct_write(&before_facts, &after_facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -430,6 +432,7 @@ pub(crate) async fn rename_folder_impl(
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
                     note: None,
+                    in_space_abilities: false,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -734,6 +737,7 @@ pub(crate) async fn rename_project_impl(
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: anc.write_locked,
                     note: None,
+                    in_space_abilities: false,
                 };
                 auth.authorize_direct_write(&facts, &facts)?;
                 authorize_folder_subtree_tx(tx, &scope.space_id, &input.folder, &auth, true)
@@ -1434,6 +1438,7 @@ pub(crate) async fn set_folder_write_lock_impl(
                     ancestor_folders: anc.ancestors,
                     folder_write_locked: strict_ancestor_locked,
                     note: None,
+                    in_space_abilities: false,
                 };
                 auth.authorize_direct_write(&check_facts, &check_facts)?;
                 if matches!(

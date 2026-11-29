@@ -802,6 +802,7 @@ impl BoardCut {
                 ancestor_folders: ancestry.ids,
                 folder_write_locked: ancestry.locked,
                 note,
+                in_space_abilities: false,
             })
             .map_err(|_| DomainError::ResourceNotFound.into())
     }

@@ -28,6 +28,10 @@ ALTER TABLE v1_control.agent_schedules
 UPDATE v1_control.agent_schedules
     SET title = '', init_prompt = ''
     WHERE deleted_at IS NOT NULL AND (title <> '' OR init_prompt <> '');
+UPDATE v1_control.agent_schedules
+    SET approved_role = '{"identity":{"kind":"system","name":"legacy-migration"},"scope":"System","revision":"rev_00000000000000000000000000000000"}',
+        paused_reason = coalesce(paused_reason, 'role_changed')
+    WHERE approved_role NOT LIKE '%"identity"%';
 ALTER TABLE v1_control.provider_call_log
     ADD CHECK (coalesce(octet_length(run_id),0) + coalesce(octet_length(call_id),0) <= 2088);
 ALTER TABLE v1_control.provider_attachments
@@ -104,7 +108,10 @@ SELECT
             THEN '{"space_id":"' || project_space || '","folder_id":"' || project_folder || '"}'
         ELSE NULL
     END,
-    active_role,
+    CASE
+        WHEN active_role LIKE '%"identity"%' THEN active_role
+        ELSE NULL
+    END,
     last_seen_at
 FROM v1_control.agent_episodes;
 

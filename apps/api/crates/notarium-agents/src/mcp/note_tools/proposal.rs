@@ -771,6 +771,7 @@ pub(super) async fn authorize_folder(
         ancestor_folders: live.ancestor_folders,
         folder_write_locked: live.write_locked,
         note: None,
+        in_space_abilities: false,
     };
     scope.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())

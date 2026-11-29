@@ -6,6 +6,7 @@ pub(crate) mod queries;
 mod runs;
 use super::{
     ControlService,
+    abilities::list_ability_mutes_db,
     authority::*,
     commands::{Command, SavedResult},
     metadata::{digest, hidden},

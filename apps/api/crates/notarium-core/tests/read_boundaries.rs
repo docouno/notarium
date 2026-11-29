@@ -97,6 +97,7 @@ fn metadata_only_cards_preserve_class_lifecycle_and_authority_fences() {
                         ancestor_folders: vec![],
                         folder_write_locked: false,
                         note: None,
+                        in_space_abilities: false,
                     },
                     lifecycle,
                     ContentDigest::from_bytes([5; 32]),

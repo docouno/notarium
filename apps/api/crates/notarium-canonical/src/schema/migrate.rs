@@ -254,6 +254,35 @@ const PG_UPGRADE_CHAT_INLINE_LIMIT_V10: &str = "DO $migration$
             WHERE space_kind = 'instance' AND lifecycle_state = 'active';
         DROP TABLE IF EXISTS ability_packages;
         ALTER TABLE note_heads DROP COLUMN IF EXISTS ability_id;
+        DELETE FROM change_log WHERE entity_type = 'ability';
+        DELETE FROM revisions WHERE entity_type = 'ability';
+        FOR cname IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'revisions'::regclass AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%entity_type%'
+        LOOP
+            EXECUTE format('ALTER TABLE revisions DROP CONSTRAINT %I', cname);
+        END LOOP;
+        ALTER TABLE revisions ADD CONSTRAINT revisions_entity_type_check
+            CHECK (entity_type IN ('note', 'folder', 'thread', 'rank', 'agent_run'));
+        FOR cname IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'change_log'::regclass AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%entity_type%'
+        LOOP
+            EXECUTE format('ALTER TABLE change_log DROP CONSTRAINT %I', cname);
+        END LOOP;
+        ALTER TABLE change_log ADD CONSTRAINT change_log_entity_type_check
+            CHECK (entity_type IN ('note', 'folder', 'thread', 'job'));
+        FOR cname IN
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'blob_references'::regclass AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%owner_kind%'
+        LOOP
+            EXECUTE format('ALTER TABLE blob_references DROP CONSTRAINT %I', cname);
+        END LOOP;
+        ALTER TABLE blob_references ADD CONSTRAINT blob_references_owner_kind_check
+            CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat'));
     END $migration$";
 
 async fn retire_legacy_staged_chat_refs(
@@ -279,10 +308,10 @@ async fn retire_legacy_staged_chat_refs(
         "CREATE TEMP TABLE migrating_staged_digests AS
          SELECT DISTINCT space_id, content_blake3
          FROM blob_references
-         WHERE owner_kind = 'staged_chat'",
+         WHERE owner_kind IN ('staged_chat', 'ability_resource')",
         "CREATE UNIQUE INDEX migrating_staged_digest_key
          ON migrating_staged_digests (space_id, content_blake3)",
-        "DELETE FROM blob_references WHERE owner_kind = 'staged_chat'",
+        "DELETE FROM blob_references WHERE owner_kind IN ('staged_chat', 'ability_resource')",
         "UPDATE blob_catalog
          SET ref_count = (
              SELECT COUNT(*) FROM blob_references b
@@ -362,6 +391,7 @@ async fn upgrade_chat_inline_limit_v10(
     conn: &mut crate::sql_exec::BackendConn<'_>,
 ) -> Result<(), PortError> {
     use crate::sql_exec::BackendConn;
+    retire_legacy_staged_chat_refs(conn).await?;
     let fail =
         |e: sqlx::Error| internal_not_committed("migration_v10_chat_inline_limit", e.to_string());
     match conn {
@@ -371,6 +401,8 @@ async fn upgrade_chat_inline_limit_v10(
             let create_pending = create_new_table(SQLITE_BASELINE_DDL, "chat_pending_inputs")?;
             for statement in [
                 "DROP TABLE IF EXISTS ability_packages",
+                "DELETE FROM change_log WHERE entity_type = 'ability'",
+                "DELETE FROM revisions WHERE entity_type = 'ability'",
                 "ALTER TABLE spaces RENAME TO spaces_v9",
                 &create_spaces,
                 "INSERT INTO spaces(
@@ -457,7 +489,6 @@ async fn upgrade_chat_inline_limit_v10(
                 .map_err(fail)?;
         }
     }
-    retire_legacy_staged_chat_refs(conn).await?;
 
     // Fail closed before stamping schema version 10 if any reachable blob exceeds
     // the 64 MiB decode ceiling so operators can export or purge oversized carriers
@@ -747,6 +778,74 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v9_to_v10_retires_legacy_ability_rows_and_blob_refs() {
+        let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+        let installation = InstallationId::from_bytes([9; 16]);
+        // Build a v9-compatible schema where legacy 'ability' / 'ability_resource' rows exist.
+        let v9_ddl = SQLITE_BASELINE_DDL
+            .replace(
+                "entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'rank', 'agent_run'))",
+                "entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'rank', 'agent_run', 'ability'))",
+            )
+            .replace(
+                "entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job'))",
+                "entity_type TEXT NOT NULL CHECK (entity_type IN ('note', 'folder', 'thread', 'job', 'ability'))",
+            )
+            .replace(
+                "owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat'))",
+                "owner_kind TEXT NOT NULL CHECK (owner_kind IN ('note_revision', 'chat_entry', 'chat_pending_input', 'collab_snapshot', 'staged_chat', 'ability_resource'))",
+            );
+        for sql in split_sql_statements(&v9_ddl) {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(include_str!(
+            "../../tests/fixtures/schema-v9-restore-abilities.sql"
+        ))
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO schema_meta VALUES(1,9,1,$1,'ready',$2,0,0,0,0)")
+            .bind(installation.as_str())
+            .bind(hex::decode(V9_HASH).unwrap())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO spaces VALUES('sp1',zeroblob(16),'root','s','s','personal','owner','active',1,1,'{}',0,0);
+             INSERT INTO blob_catalog VALUES('sp1',zeroblob(32),16,16,1,'pub1','open','active',0);
+             INSERT INTO blob_references VALUES('sp1','ability_resource','ab1','rev1','aux',zeroblob(32),'pub1',1);
+             INSERT INTO revisions VALUES('sp1',zeroblob(16),'rev1','ability','ab1',1,1,NULL,X'80',0,0,'owner',NULL,0,0);
+             INSERT INTO change_log VALUES('sp1',zeroblob(16),1,1,1,'ability','ab1','create',0,0,NULL);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+        bootstrap_sqlite_schema(&mut db, &installation)
+            .await
+            .unwrap();
+
+        let (rev_ab, log_ab, ref_ab, ret_cnt): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM revisions WHERE entity_type='ability'),
+                (SELECT COUNT(*) FROM change_log WHERE entity_type='ability'),
+                (SELECT COUNT(*) FROM blob_references WHERE owner_kind='ability_resource'),
+                (SELECT COUNT(*) FROM blob_retirements WHERE space_id='sp1')",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!((rev_ab, log_ab, ref_ab), (0, 0, 0));
+        assert!(
+            ret_cnt >= 1,
+            "legacy ability_resource blob must be scheduled for retirement"
+        );
     }
 
     #[tokio::test]

@@ -9,12 +9,12 @@ use notarium_core::{
     classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
-    model::{HistoryScope, Lifecycle},
+    model::{HistoryScope, Lifecycle, NoteRef},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
-        AbilityIdentity, AbilityScope, AccountMutation, CanonicalEffect, CreateNoteAt,
-        DeleteDisposition, DeleteNote, EditNote, GetNote, MAX_ATTACHED_SKILLS, Mutation,
-        NoteDestination, Preconditions, SetAbilityMute, SpaceContext,
+        AbilityIdentity, AbilityScope, AbilitySummary, AccountMutation, CanonicalEffect,
+        CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote, MAX_ATTACHED_SKILLS,
+        Mutation, NoteDestination, Preconditions, SetAbilityMute, SpaceContext,
     },
     receipt::CausalBasis,
     value::YamlValue,
@@ -32,7 +32,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Kind, ToolCallContext, invalid, parse_explicit_identity, scope_json, session, validate_summary,
+    Kind, ToolCallContext, corpus, invalid, parse_explicit_identity, scope_json, session,
+    validate_summary,
 };
 use crate::abilities::is_reserved_ability_name;
 
@@ -219,35 +220,46 @@ async fn resolve_role_skill_refs(
         } else {
             let wanted = normalize_ability_name(trimmed)?;
             let mut candidates = crate::abilities::list_system_abilities(&call.account());
-            if let Some(instance_id) = call.auth.instance_space()
-                && let Ok(ctx) = session::space(call, instance_id).await
-                && let Ok(items) = call.registry.catalog.list_space_abilities(ctx, None).await
-            {
-                candidates.extend(items);
+            if let Some(instance_id) = call.auth.instance_space().cloned() {
+                match session::space(call, &instance_id).await {
+                    Ok(ctx) => match call.registry.catalog.list_space_abilities(ctx, None).await {
+                        Ok(items) => candidates.extend(items),
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    },
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
             match role_scope {
-                AbilityScope::Space(space) => {
-                    if let Ok(ctx) = session::space(call, space).await
-                        && let Ok(items) =
-                            call.registry.catalog.list_space_abilities(ctx, None).await
-                    {
-                        candidates.extend(items);
-                    }
-                }
+                AbilityScope::Space(space) => match session::space(call, space).await {
+                    Ok(ctx) => match call.registry.catalog.list_space_abilities(ctx, None).await {
+                        Ok(items) => candidates.extend(items),
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    },
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                },
                 AbilityScope::Project(project) => {
-                    if let Ok(ctx) = session::space(call, &project.space_id).await
-                        && let Ok(items) = call
+                    match session::space(call, &project.space_id).await {
+                        Ok(ctx) => match call
                             .registry
                             .catalog
                             .list_space_abilities(ctx, Some(project.folder_id.clone()))
                             .await
-                    {
-                        candidates.extend(items);
+                        {
+                            Ok(items) => candidates.extend(items),
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        },
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
                     }
                 }
                 AbilityScope::Instance | AbilityScope::System => {}
             }
-            candidates
+            let matching: Vec<AbilitySummary> = candidates
                 .into_iter()
                 .filter(|item| {
                     item.kind == AbilityKind::Skill
@@ -256,8 +268,8 @@ async fn resolve_role_skill_refs(
                         && item.lifecycle == Lifecycle::Active
                         && role_scope.can_attach(&item.reference.scope)
                 })
-                .min_by_key(|item| item.reference.scope.precedence())
-                .ok_or(DomainError::ResourceNotFound)?
+                .collect();
+            super::unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?
         };
         validate_summary(&summary, AbilityKind::Skill)?;
         if !role_scope.can_attach(&summary.reference.scope) {
@@ -751,13 +763,27 @@ pub(super) async fn edit(
                     },
                 },
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                if has_content_edit {
+                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                } else {
+                    err
+                }
+            })?;
         res.value.muted
     } else {
         call.registry
             .control
             .list_ability_mutes(call.account())
-            .await?
+            .await
+            .map_err(|err| {
+                if has_content_edit {
+                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                } else {
+                    err
+                }
+            })?
             .contains(&identity)
     };
 
@@ -791,19 +817,22 @@ pub(super) async fn delete(
     args: DeleteArgs,
 ) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    let identity = parse_explicit_identity(call, &args.reference)
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    let AbilityIdentity::Note { note } = &identity else {
-        return Err(DomainError::AbilityWriteForbidden.into());
-    };
-    require_skill_write(&call.auth, &note.space_id)?;
     let plan = match call
         .lookup_journal::<DeleteAbilityPlan>("delete-ability-plan")
         .await?
     {
-        Some(saved) => saved,
+        Some(saved) => {
+            require_skill_write(&call.auth, &saved.space_id)?;
+            saved
+        }
         None => {
+            let identity = parse_explicit_identity(call, &args.reference)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?;
+            let AbilityIdentity::Note { note } = &identity else {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            };
+            require_skill_write(&call.auth, &note.space_id)?;
             let summary = call
                 .registry
                 .catalog
@@ -820,6 +849,12 @@ pub(super) async fn delete(
     };
     let space_ctx = session::space(call, &plan.space_id).await?;
     let write_ctx = writer(call, space_ctx.scope()).await?;
+    let identity = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: plan.space_id.clone(),
+            note_id: plan.note_id.clone(),
+        },
+    };
     let committed = call
         .registry
         .engine

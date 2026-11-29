@@ -163,6 +163,7 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(async move {
             let mut owned = Vec::new();
@@ -170,7 +171,9 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
             for reference in refs {
                 match &reference.identity {
                     AbilityIdentity::System { name } => {
-                        if reference.scope != AbilityScope::System {
+                        if reference.scope != AbilityScope::System
+                            || muted.contains(&reference.identity)
+                        {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let summary = system_ability_summary(&ctx, name)?;
@@ -182,7 +185,7 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
                     AbilityIdentity::Note { .. } => owned.push(reference),
                 }
             }
-            let inner = self.owned.pin_schedule_abilities(ctx, owned).await?;
+            let inner = self.owned.pin_schedule_abilities(ctx, owned, muted).await?;
             abilities.extend_from_slice(inner.abilities());
             Ok(Box::new(SystemScheduleLease { inner, abilities }) as Box<dyn ScheduleAbilityLease>)
         })

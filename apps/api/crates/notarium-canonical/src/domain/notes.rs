@@ -511,9 +511,17 @@ fn create_note_at_identity(
     if input.folder_page {
         hash.update(b"folder-page");
     }
-    derive_command_identity_spec(ctx, identity, "create_note", hash.finalize().as_bytes())
-        .with_confirmed_chat_step(ctx, "create_note")
-        .for_create(ctx.auth(), &input.note, base_opt.as_ref(), input.class)
+    let unbound =
+        derive_command_identity_spec(ctx, identity, "create_note", hash.finalize().as_bytes())
+            .with_confirmed_chat_step(ctx, "create_note");
+    match resolved {
+        super::folder_paths::ResolvedNoteDestination::Existing(_) => {
+            unbound.for_create(ctx.auth(), &input.note, base_opt.as_ref(), input.class)
+        }
+        super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
+            unbound.for_create_at(ctx.auth(), &input.note, input.class)
+        }
+    }
 }
 
 fn edit_note_identity(
@@ -2727,10 +2735,18 @@ fn move_note_to_identity(
         hash.update(part.as_bytes());
         hash.update(&[0]);
     }
-    derive_command_identity_spec(ctx, identity, "move_note", hash.finalize().as_bytes())
-        .with_preconditions(preconditions, "note", input.note.as_str())
-        .with_confirmed_chat_step(ctx, "move_note")
-        .for_move(ctx.auth(), &input.note, base_opt.as_ref())
+    let unbound =
+        derive_command_identity_spec(ctx, identity, "move_note", hash.finalize().as_bytes())
+            .with_preconditions(preconditions, "note", input.note.as_str())
+            .with_confirmed_chat_step(ctx, "move_note");
+    match resolved {
+        super::folder_paths::ResolvedNoteDestination::Existing(_) => {
+            unbound.for_move(ctx.auth(), &input.note, base_opt.as_ref())
+        }
+        super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
+            unbound.for_move_at(ctx.auth(), &input.note)
+        }
+    }
 }
 
 async fn check_move_pin(
@@ -4969,6 +4985,7 @@ async fn authorize_link_target_tx(
                 ancestor_folders: fanc.ancestors,
                 folder_write_locked: fanc.write_locked,
                 note: None,
+                in_space_abilities: false,
             };
             auth.authorize_read(&tfacts)?;
         }

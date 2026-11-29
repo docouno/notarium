@@ -114,6 +114,7 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     }
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
@@ -1168,6 +1169,7 @@ impl StructuralReadPort for StructuralFixture {
                         ancestor_folders: vec![],
                         folder_write_locked: false,
                         note: None,
+                        in_space_abilities: false,
                     },
                     Lifecycle::Active,
                     ContentDigest::from_bytes([1; 32]),

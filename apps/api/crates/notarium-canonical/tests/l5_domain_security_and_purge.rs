@@ -1668,6 +1668,7 @@ async fn check_ability_notes_and_instance_space(
         .pin_schedule_abilities(
             notarium_core::ports::AccountContext::new(keeper_auth, make_budget()),
             vec![expected_ref.clone()],
+            BTreeSet::new(),
         )
         .await
         .expect("pin_schedule_abilities");

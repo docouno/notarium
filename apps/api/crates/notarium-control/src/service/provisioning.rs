@@ -283,11 +283,74 @@ impl ControlService {
                 "SELECT * FROM v1_control.control_operations WHERE state!='committed' AND kind='create-space' ORDER BY updated_at,operation_id LIMIT 1";)
             },CommitEffect::NotCommitted).await?;
             let Some(pending) = pending else {
-                return Ok(());
+                break;
             };
             self.finish_space_operation(budget, &RequestId::parse(&pending.operation_id)?)
                 .await?;
         }
+        // Idempotently provision the singleton Instance Space on upgraded
+        // installations that already have an admin account but predate `instance_space`.
+        let has_instance: Option<(String,)> = budget
+            .run(
+                async {
+                    read_rows!(
+                        &self.store.backend,
+                        (String,),
+                        fetch_optional,
+                        "SELECT space_id FROM instance_space WHERE singleton=1",
+                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
+                    )
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        if has_instance.is_some() {
+            return Ok(());
+        }
+        let mut tx = self.store.write(budget.clone()).await?;
+        let staged = budget
+            .run(
+                async {
+                    if let Transaction::Postgres(inner) = tx.inner_mut() {
+                        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                            .bind(0x4e54_424f_4f54_i64)
+                            .execute(&mut **inner)
+                            .await
+                            .map_err(database)?;
+                    }
+                    let existing: Option<(String,)> = rows!(
+                        tx.inner_mut(),
+                        (String,),
+                        fetch_optional,
+                        "SELECT space_id FROM instance_space WHERE singleton=1",
+                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
+                    )?;
+                    if existing.is_some() {
+                        return Ok(None);
+                    }
+                    let admin: Option<UsersRow> = rows!(
+                        tx.inner_mut(),
+                        UsersRow,
+                        fetch_optional,
+                        "SELECT * FROM users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1",
+                        "SELECT * FROM v1_control.users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1";
+                    )?;
+                    let Some(admin) = admin else {
+                        return Ok(None);
+                    };
+                    let space_id = SpaceId::from_bytes(token::random()?);
+                    let now = self.clock.now_ms()?;
+                    let op = stage_instance(tx.inner_mut(), &admin, space_id, now).await?;
+                    Ok(Some(op))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget.commit_tx(tx).await?;
+        if let Some(op) = staged {
+            self.finish_space_operation(budget, &op).await?;
+        }
+        Ok(())
     }
     pub(super) async fn finish_space_operation(
         &self,

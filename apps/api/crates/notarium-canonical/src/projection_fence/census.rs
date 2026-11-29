@@ -26,6 +26,7 @@ impl FenceCensusFixture {
             lifecycle: Lifecycle::Active,
             write_locked: false,
             is_project: false,
+            is_abilities_dir: false,
         })
     }
 

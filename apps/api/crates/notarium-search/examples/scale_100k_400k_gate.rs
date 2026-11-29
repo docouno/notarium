@@ -220,6 +220,7 @@ fn build(
                 ancestor_folders: vec![folder_id.clone(), fixture.root_folder.clone()],
                 folder_write_locked: false,
                 note: Some(note.clone()),
+                in_space_abilities: false,
             },
             Lifecycle::Active,
             carrier,

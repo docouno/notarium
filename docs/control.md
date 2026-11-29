@@ -737,7 +737,7 @@ the next slot changes the ordinary schedule revision. Interactive edits also cha
 Thus a later slot does not revoke an earlier active run. Configuration edits,
 pause/delete and terminal results use the durable SQL-to-registry revocation fence
 and wait for shutdown acknowledgement. Deletion retains audit rows and the ID.
-Current approved package revisions are checked on claims and credential
+Current approved ability note revisions are checked on claims and credential
 revalidation. Provider dispatch also verifies the exact role and skill content
 under its canonical egress lease.
 

@@ -266,6 +266,7 @@ impl ControlCatalogPort for Catalog {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             })?;
             self.project_entries
                 .lock()
@@ -364,6 +365,7 @@ impl ControlCatalogPort for Catalog {
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
+        _muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(async move {
             let (space, grant) = ctx
@@ -533,6 +535,7 @@ impl ControlCatalogPort for Catalog {
                 ancestor_folders: ancestors,
                 folder_write_locked: false,
                 note: None,
+                in_space_abilities: false,
             };
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             let digest = blake3::hash(format!("{target:?}:{category}").as_bytes());

@@ -209,6 +209,7 @@ pub trait ControlCatalogPort: Send + Sync {
         &self,
         ctx: AccountContext,
         refs: Vec<AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>>;
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote>;
     /// Locate a single note across the caller's authorized Spaces in one read.
@@ -268,6 +269,7 @@ pub trait ControlCatalogPort: Send + Sync {
                 ancestor_folders: facts.ancestor_folders,
                 folder_write_locked: facts.write_locked,
                 note: None,
+                in_space_abilities: false,
             };
             ctx.auth().authorize_direct_write(&resource, &resource)?;
             Ok(())

@@ -16,7 +16,7 @@ use crate::{
 };
 use notarium_core::{
     DomainError,
-    auth::Cap,
+    auth::{Cap, PrincipalKind},
     classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
@@ -126,7 +126,24 @@ impl ControlService {
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        result
+        let mut mutes = result?;
+        let any_skill_read = auth
+            .spaces()
+            .values()
+            .any(|g| g.read_classes.contains(&DocClass::Skill));
+        let is_keeper = matches!(auth.kind(), PrincipalKind::Keeper(_));
+        mutes.retain(|id| match id {
+            AbilityIdentity::Note { note } => {
+                auth.spaces()
+                    .get(&note.space_id)
+                    .is_some_and(|g| g.read_classes.contains(&DocClass::Skill))
+                    && (!is_keeper || auth.readonly_abilities().contains(note))
+            }
+            AbilityIdentity::System { name } => {
+                any_skill_read && (!is_keeper || auth.readonly_system_abilities().contains(name))
+            }
+        });
+        Ok(mutes)
     }
 
     pub async fn set_ability_mute(
@@ -200,6 +217,28 @@ impl ControlService {
                     let now = self.clock.now_ms()?;
                     let key = input.ability.mute_key();
                     if input.muted {
+                        let exists: Option<(i64,)> = rows!(
+                            tx.inner_mut(),
+                            (i64,),
+                            fetch_optional,
+                            "SELECT 1 FROM ability_mutes WHERE owner_id=$1 AND ability_id=$2",
+                            "SELECT 1::BIGINT FROM v1_control.ability_mutes WHERE owner_id=$1 AND ability_id=$2";
+                            &owner.user_id,
+                            &key
+                        )?;
+                        if exists.is_none() {
+                            let count: (i64,) = rows!(
+                                tx.inner_mut(),
+                                (i64,),
+                                fetch_one,
+                                "SELECT count(*) FROM (SELECT 1 FROM ability_mutes WHERE owner_id=$1 LIMIT 4096)",
+                                "SELECT count(*)::BIGINT FROM (SELECT 1 FROM v1_control.ability_mutes WHERE owner_id=$1 LIMIT 4096) existing";
+                                &owner.user_id
+                            )?;
+                            if count.0 >= 4096 {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
+                            }
+                        }
                         let record = TargetRecord::from(AbilityMutesRow {
                             owner_id: owner.user_id.clone(),
                             ability_id: key.clone(),

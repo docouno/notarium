@@ -179,8 +179,15 @@ pub fn structural_universe(
     index: &IndexView,
     space: &Space,
     auth: &EngineAuthContext,
+    space_abilities_folder: Option<&FolderId>,
 ) -> Result<Bitmap, PortError> {
-    let mut visible = note_universe(index, space, auth, LifecycleMask::Active)?;
+    let mut visible = note_universe(
+        index,
+        space,
+        auth,
+        LifecycleMask::Active,
+        space_abilities_folder,
+    )?;
     index
         .andnot_posting_inplace(&mut visible, &PostingKey::Encrypted)
         .map_err(index_failure)?;
@@ -192,6 +199,7 @@ pub fn note_universe(
     space: &Space,
     auth: &EngineAuthContext,
     lifecycle: LifecycleMask,
+    space_abilities_folder: Option<&FolderId>,
 ) -> Result<Bitmap, PortError> {
     if space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
@@ -229,6 +237,15 @@ pub fn note_universe(
                         visible.add(dense);
                     }
                 }
+                if auth.is_provider_derived_project_space(&space.id)
+                    && !matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
+                    && let Some(abilities_dir) = space_abilities_folder
+                {
+                    let mut space_skills = folder_notes(index, abilities_dir, false)?;
+                    space_skills
+                        .and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+                    visible.or_inplace(&space_skills);
+                }
             }
             visible.and_inplace(&classes);
             visible
@@ -263,8 +280,11 @@ pub fn note_universe(
                     .space_wide
                     .as_ref()
                     .is_none_or(|space_wide| !space_wide.contains(&DocClass::Skill))
+                && let Some(abilities_dir) = space_abilities_folder
             {
-                allowed.or_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+                let mut space_skills = folder_notes(index, abilities_dir, false)?;
+                space_skills.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
+                allowed.or_inplace(&space_skills);
             }
             index
                 .andnot_posting_inplace(&mut allowed, &PostingKey::Encrypted)

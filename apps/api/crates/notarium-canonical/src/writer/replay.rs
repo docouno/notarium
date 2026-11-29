@@ -26,7 +26,9 @@ pub(crate) enum ReplayResource {
     Read(NoteId),
     View(NoteId),
     Create(NoteId, Option<FolderId>, DocClass),
+    CreateAt(NoteId, DocClass),
     Move(NoteId, Option<FolderId>),
+    MoveAt(NoteId),
     WriteFolder(Option<FolderId>),
     WriteFolderSubtree(FolderId),
     ReadLinkFolder(FolderId, NoteId),
@@ -100,6 +102,18 @@ impl UnboundCommand {
         )
     }
 
+    pub(crate) fn for_create_at(
+        self,
+        auth: &EngineAuthContext,
+        note: &NoteId,
+        class: DocClass,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
+            ReplayPolicy::Documents(vec![ReplayResource::CreateAt(note.clone(), class)]),
+        )
+    }
+
     pub(crate) fn for_move(
         self,
         auth: &EngineAuthContext,
@@ -109,6 +123,17 @@ impl UnboundCommand {
         self.with_policy(
             auth,
             ReplayPolicy::Documents(vec![ReplayResource::Move(note.clone(), parent.cloned())]),
+        )
+    }
+
+    pub(crate) fn for_move_at(
+        self,
+        auth: &EngineAuthContext,
+        note: &NoteId,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
+            ReplayPolicy::Documents(vec![ReplayResource::MoveAt(note.clone())]),
         )
     }
 
@@ -404,7 +429,9 @@ async fn authorize_resource(
         | ReplayResource::Write(note)
         | ReplayResource::WriteUnpurged(note)
         | ReplayResource::Create(note, ..)
-        | ReplayResource::Move(note, ..) => note,
+        | ReplayResource::CreateAt(note, _)
+        | ReplayResource::Move(note, ..)
+        | ReplayResource::MoveAt(note) => note,
     };
     if matches!(
         target,
@@ -441,6 +468,20 @@ async fn authorize_resource(
         .await?;
         if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
+        }
+        if let ReplayResource::CreateAt(_, orig_class) = target
+            && *orig_class != head.doc_class
+        {
+            let (orig_facts, _) = build_resource_facts_tx(
+                tx,
+                &srec.space,
+                &head.parent_folder_id,
+                *orig_class,
+                Some(head.note_id.clone()),
+                false,
+            )
+            .await?;
+            auth.authorize_direct_write(&orig_facts, &orig_facts)?;
         }
         authorize_head(
             auth,

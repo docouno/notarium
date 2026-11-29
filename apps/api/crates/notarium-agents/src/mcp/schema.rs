@@ -83,7 +83,7 @@ macro_rules! tools {
 }
 
 tools! {
-    StartSession("start_session", "Start or resume an episode and read its workspace delta.", Context, false),
+    StartSession("start_session", "Start or resume a session and load workspace context.", Context, false),
     ListAbilities("list_abilities", "List visible roles and skills.", Ability, false),
     UseRole("use_role", "Activate a role and load its instructions and skills.", Ability, false),
     UseSkill("use_skill", "Load instructions from an effective skill.", Ability, false),
@@ -94,7 +94,7 @@ tools! {
     Search("search", "Search visible notes.", Search, false),
     GetNote("get_note", "Read a note and its current revision.", Read, false),
     Recall("recall", "Collect related note context within a token budget.", Search, false),
-    GetAbility("get_ability", "Read a visible role or skill package.", Ability, false),
+    GetAbility("get_ability", "Read a visible role or skill ability.", Ability, false),
     CreateAbility("create_ability", "Publish a new role or skill.", Ability, true),
     EditAbility("edit_ability", "Update an owned role or skill.", Ability, true),
     DeleteAbility("delete_ability", "Trash an owned role or skill.", Ability, true),
@@ -259,7 +259,7 @@ impl ToolName {
             RecentActivity => vec![
                 opt("project", key()),
                 opt("limit", integer(1, 100)),
-                opt("since", string(1, 16_384)),
+                opt("since", string(1, 32_768)),
             ],
             Search => vec![
                 req("query", byte_string(1, 4096)),

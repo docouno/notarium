@@ -33,6 +33,7 @@ async fn admissions(pg: bool) {
             ancestor_folders: vec![],
             folder_write_locked: false,
             note: None,
+            in_space_abilities: false,
         },
         Lifecycle::Active,
         metadata.digest(),

@@ -621,7 +621,7 @@ async fn measure_board(fixture: &Fixture, root: &DataRoot, index: &IndexView) ->
     for run in 0..MINIMUM_SAMPLES + 5 {
         let started = Instant::now();
         let plan = plan_view(descriptor, &request, &revision, None, &schema).unwrap();
-        let universe = structural_universe(index, &fixture.space, &auth).unwrap();
+        let universe = structural_universe(index, &fixture.space, &auth, None).unwrap();
         let candidates = view_source_candidates(
             index,
             &descriptor.source,

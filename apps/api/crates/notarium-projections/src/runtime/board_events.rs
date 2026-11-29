@@ -102,6 +102,7 @@ impl BoardNoteFacts {
                 ancestor_folders: self.ancestors.clone(),
                 folder_write_locked: self.write_locked,
                 note: Some(self.note.clone()),
+                in_space_abilities: false,
             })
             .is_ok()
     }

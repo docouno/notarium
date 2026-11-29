@@ -950,6 +950,69 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     assert_eq!(keeper_loaded.parts.len(), 2);
     assert!(!keeper_ctx.auth().taint().is_tainted());
 
+    // Creating a higher-precedence Space skill with the same slug shadows the approved
+    // Instance skill and forces RoleChanged on pin_schedule_abilities; muting that shadowing
+    // Space skill restores the pinned Instance skill cleanly.
+    let space_shadow = call(
+        &fixture,
+        &admin_refreshed,
+        55,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "global-policy",
+            "instructions": "SPACE_OVERRIDE_TEXT",
+            "scope": { "kind": "space", "spaceId": shared.history.space_id.as_str() }
+        }),
+    )
+    .await
+    .unwrap();
+    let space_shadow_ref = space_shadow.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let space_shadow_id = AbilityIdentity::parse_mute_key(&space_shadow_ref).unwrap();
+    let pinned_refs = vec![
+        approval.approved_role.clone(),
+        approval.approved_skills[0].clone(),
+    ];
+    let shadow_pin = fixture
+        .canonical
+        .pin_schedule_abilities(
+            AccountContext::new(keeper_ctx.auth().clone(), budget()),
+            pinned_refs.clone(),
+            std::collections::BTreeSet::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            shadow_pin,
+            Err(PortError::Domain(DomainError::RoleModifiedReconsent { .. }))
+        ),
+        "unpinned Space skill shadowing approved Instance skill must force RoleModifiedReconsent"
+    );
+    let muted_pin = fixture
+        .canonical
+        .pin_schedule_abilities(
+            AccountContext::new(keeper_ctx.auth().clone(), budget()),
+            pinned_refs,
+            std::collections::BTreeSet::from([space_shadow_id]),
+        )
+        .await;
+    assert!(
+        muted_pin.is_ok(),
+        "muting the shadowing Space skill must let the approved Instance skill pin cleanly"
+    );
+    call(
+        &fixture,
+        &admin_refreshed,
+        56,
+        "delete_ability",
+        json!({ "ref": space_shadow_ref }),
+    )
+    .await
+    .unwrap();
+
     // Edit the Instance role note -> Keeper runtime loader fails RoleModifiedReconsent
     // and next claim pauses the schedule with RoleChanged.
     call(

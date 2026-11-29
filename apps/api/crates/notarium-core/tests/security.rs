@@ -210,6 +210,7 @@ fn facts(space: u8, class: DocClass) -> ResourceFacts {
         ancestor_folders: vec![FolderId::from_bytes([3; 16])],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     }
 }
 fn doc(facts: ResourceFacts) -> ClassifiedDocument {
@@ -425,29 +426,31 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
         },
         allowed_classes: DocClass::all(),
     };
-    let make_skill = |sp: Space, project: Option<FolderId>, ancestors: Vec<FolderId>| {
-        let note_ref = NoteRef {
-            space_id: sp.id.clone(),
-            note_id: NoteId::from_bytes([6; 16]),
+    let make_skill =
+        |sp: Space, project: Option<FolderId>, ancestors: Vec<FolderId>, in_abilities: bool| {
+            let note_ref = NoteRef {
+                space_id: sp.id.clone(),
+                note_id: NoteId::from_bytes([6; 16]),
+            };
+            let f = ResourceFacts {
+                space: sp,
+                class: DocClass::Skill,
+                project,
+                ancestor_folders: ancestors,
+                folder_write_locked: false,
+                note: Some(note_ref.note_id.clone()),
+                in_space_abilities: in_abilities,
+            };
+            ClassifiedDocument::from_canonical(
+                note_ref,
+                RevisionId::from_bytes([7; 16]),
+                f,
+                Lifecycle::Active,
+                "Example guidance".into(),
+                ContentDigest::from_bytes([8; 32]),
+            )
+            .unwrap()
         };
-        let f = ResourceFacts {
-            space: sp,
-            class: DocClass::Skill,
-            project,
-            ancestor_folders: ancestors,
-            folder_write_locked: false,
-            note: Some(note_ref.note_id.clone()),
-        };
-        ClassifiedDocument::from_canonical(
-            note_ref,
-            RevisionId::from_bytes([7; 16]),
-            f,
-            Lifecycle::Active,
-            "Example guidance".into(),
-            ContentDigest::from_bytes([8; 32]),
-        )
-        .unwrap()
-    };
     let shared_space = Space {
         id: space,
         lifecycle: SpaceLifecycle::Active,
@@ -464,16 +467,19 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
                 shared_space.clone(),
                 Some(primary.folder_id.clone()),
                 vec![primary.folder_id.clone()],
+                false,
             ),
             true,
         ),
-        (make_skill(shared_space.clone(), None, vec![]), true),
-        (make_skill(instance_space, None, vec![]), true),
+        (make_skill(shared_space.clone(), None, vec![], true), true),
+        (make_skill(shared_space.clone(), None, vec![], false), false),
+        (make_skill(instance_space, None, vec![], true), true),
         (
             make_skill(
                 shared_space,
                 Some(sibling.folder_id.clone()),
                 vec![sibling.folder_id],
+                false,
             ),
             false,
         ),
@@ -1215,6 +1221,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         ancestor_folders: vec![FolderId::from_bytes([2; 16])],
         folder_write_locked: false,
         note: None,
+        in_space_abilities: false,
     };
     let doc = ClassifiedDocument::from_canonical(
         NoteRef {
@@ -1253,6 +1260,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
             ancestor_folders: vec![FolderId::from_bytes([2; 16])],
             folder_write_locked: false,
             note: Some(NoteId::from_bytes([5; 16])),
+            in_space_abilities: false,
         },
         Lifecycle::Active,
         "skill text".into(),
@@ -1651,6 +1659,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x22; 16])),
+        in_space_abilities: false,
     };
     shared_run.authorize_read(&inst_skill).unwrap();
     shared_run
@@ -1718,6 +1727,87 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
     s2_c_doc.ancestor_folders = vec![proj_c];
     assert_eq!(
         narrowed.can_view_resource(&s2_c_doc),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    // Pre-existing restrict_to_project and Keeper readonly_abilities_in_project_only
+    // must NEVER be widened to Space-root Skills by for_in_app_provider; and a Skill
+    // note outside `.abilities` (in_space_abilities = false) must never bypass project scope.
+    let proj_a_ref = FolderRef {
+        space_id: s1.clone(),
+        folder_id: FolderId::from_bytes([0xA1; 16]),
+    };
+    let mut space_ab_skill = facts(1, DocClass::Skill);
+    space_ab_skill.in_space_abilities = true;
+    let moved_out_skill = facts(1, DocClass::Skill); // in_space_abilities = false
+    let single_proj_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([9; 16]),
+        model: ModelProfileId::from_bytes([8; 16]),
+        primary_space: s1.clone(),
+        primary_project: Some(proj_a_ref.clone()),
+        primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+        spaces: BTreeMap::from([(
+            s1.clone(),
+            InAppProviderCeiling {
+                space_wide: None,
+                projects: BTreeMap::from([(
+                    proj_a_ref.folder_id.clone(),
+                    [DocClass::UserDoc, DocClass::Skill].into(),
+                )]),
+            },
+        )]),
+    };
+    // Unpinned owner narrowed by provider consent CAN read Space `.abilities/` skill,
+    // CANNOT read a Skill moved out of `.abilities/`.
+    let owner_via_provider = owner
+        .for_in_app_provider(single_proj_scope.clone())
+        .unwrap();
+    assert!(
+        owner_via_provider
+            .can_view_resource(&space_ab_skill)
+            .is_ok()
+    );
+    assert_eq!(
+        owner_via_provider.can_view_resource(&moved_out_skill),
+        Err(DomainError::ResourceNotFound)
+    );
+    // Pre-existing restrict_to_project(P) must stay confined even after for_in_app_provider!
+    let pinned_owner = owner.restrict_to_project(&proj_a_ref).unwrap();
+    assert_eq!(
+        pinned_owner.can_view_resource(&space_ab_skill),
+        Err(DomainError::ResourceNotFound)
+    );
+    let pinned_via_provider = pinned_owner
+        .for_in_app_provider(single_proj_scope.clone())
+        .unwrap();
+    assert_eq!(
+        pinned_via_provider.can_view_resource(&space_ab_skill),
+        Err(DomainError::ResourceNotFound)
+    );
+    // Keeper derived from project-pinned caller (readonly_abilities_in_project_only = true)
+    // must likewise remain confined after for_in_app_provider.
+    let space_ab_ref = NoteRef {
+        space_id: s1.clone(),
+        note_id: space_ab_skill.note.clone().unwrap(),
+    };
+    let pinned_keeper = pinned_owner
+        .for_keeper(
+            AgentRunId::from_bytes([0x66; 16]),
+            s1,
+            Some(proj_a_ref.folder_id),
+            BTreeSet::from([space_ab_ref]),
+        )
+        .unwrap();
+    assert!(pinned_keeper.readonly_abilities_in_project_only());
+    assert_eq!(
+        pinned_keeper.can_view_resource(&space_ab_skill),
+        Err(DomainError::ResourceNotFound)
+    );
+    let keeper_via_provider = pinned_keeper
+        .for_in_app_provider(single_proj_scope)
+        .unwrap();
+    assert_eq!(
+        keeper_via_provider.can_view_resource(&space_ab_skill),
         Err(DomainError::ResourceNotFound)
     );
 }

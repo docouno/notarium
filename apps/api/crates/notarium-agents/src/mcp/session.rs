@@ -820,12 +820,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             "profile": { "alwaysLoad": selection, "favorites": favorites, "truncated": context.continuation.is_some() },
             "abilities": abilities["items"],
         });
-        if let Some(next_action) = abilities.get("nextAction").filter(|value| !value.is_null()) {
-            output["nextAction"] = next_action.clone();
-        }
-        if !abilities["nextCursor"].is_null() {
-            output["abilitiesTruncated"] = json!(true);
-        }
         if let Some(role) = role {
             output["activeRole"] = role;
         }

@@ -930,6 +930,54 @@ async fn recent_activity_since_drains_multi_space_losslessly(
             .len(),
         5
     );
+    assert_eq!(past_ts.structured_content["truncated"], true);
+    // Draining from a timestamp seed via returned cursors must visit all expected notes without skips.
+    let mut ts_seen = BTreeSet::new();
+    for note in past_ts.structured_content["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["noteId"].as_str())
+    {
+        ts_seen.insert(note.to_owned());
+    }
+    let mut ts_cursor = past_ts.structured_content["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ts_key = 82u8;
+    loop {
+        let next_page = call(
+            fixture,
+            reader,
+            ts_key,
+            "recent_activity",
+            json!({"since": ts_cursor, "limit": 7}),
+        )
+        .await
+        .unwrap();
+        ts_key += 1;
+        assert!(ts_key <= 110, "timestamp-seeded drain must terminate");
+        for note in next_page.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["noteId"].as_str())
+        {
+            ts_seen.insert(note.to_owned());
+        }
+        ts_cursor = next_page.structured_content["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if next_page.structured_content["truncated"] == json!(false) {
+            break;
+        }
+    }
+    assert!(
+        expected.is_subset(&ts_seen) && ts_seen.contains(&late),
+        "timestamp-seeded pagination must not skip items between page 1 and cursor continuation"
+    );
     assert!(
         call(
             fixture,

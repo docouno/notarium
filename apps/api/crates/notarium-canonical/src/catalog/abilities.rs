@@ -134,6 +134,49 @@ async fn classify_ability_scope_tx(
     })))
 }
 
+/// Check whether a candidate Skill note in `.abilities/` is structurally visible
+/// for Keeper slug-shadowing detection without applying the `PrincipalKind::Keeper`
+/// unpinned-skill mask. Never returns candidate notes; used only to detect whether
+/// a higher-precedence or ambiguous unpinned skill shadows a pinned slug link.
+fn can_view_for_slug_shadowing(
+    auth: &EngineAuthContext,
+    facts: &notarium_core::auth::ResourceFacts,
+) -> bool {
+    if facts.space.lifecycle != SpaceLifecycle::Active || facts.class != DocClass::Skill {
+        return false;
+    }
+    let Some(grant) = auth.spaces().get(&facts.space.id) else {
+        return false;
+    };
+    if !grant.read_classes.contains(&DocClass::Skill) {
+        return false;
+    }
+    if grant
+        .project_root
+        .as_ref()
+        .is_some_and(|root| !facts.ancestor_folders.contains(root))
+        && (auth.readonly_abilities_in_project_only()
+            || !(facts.project.is_none() && facts.in_space_abilities))
+    {
+        return false;
+    }
+    if let Some(scope) = auth.in_app_provider() {
+        if facts.space.kind == SpaceKind::Instance {
+            if !scope.primary_classes.contains(&DocClass::Skill) {
+                return false;
+            }
+        } else {
+            let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
+                return false;
+            };
+            if !ceiling.allows_resource(facts) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn summary_from_note_tx(
     tx: &mut BackendConn<'_>,
@@ -149,6 +192,7 @@ async fn summary_from_note_tx(
     updated_seq: SpaceSeq,
     known_scope: Option<AbilityScope>,
     ancestry_cache: &mut FolderAncestryCache,
+    ignore_keeper_pin_mask: bool,
 ) -> Result<Option<AbilitySummary>, PortError> {
     if doc_class != DocClass::Skill || lifecycle != Lifecycle::Active {
         return Ok(None);
@@ -162,7 +206,12 @@ async fn summary_from_note_tx(
         Err(err) => return Err(err),
     };
     facts.note = Some(note_id.clone());
-    if auth.can_view_resource(&facts).is_err() {
+    let visible = if ignore_keeper_pin_mask {
+        can_view_for_slug_shadowing(auth, &facts)
+    } else {
+        auth.can_view_resource(&facts).is_ok()
+    };
+    if !visible {
         return Ok(None);
     }
 
@@ -247,6 +296,7 @@ async fn summary_from_note_tx(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_abilities_folder_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -255,6 +305,7 @@ async fn scan_abilities_folder_tx(
     scope: AbilityScope,
     ancestry_cache: &mut FolderAncestryCache,
     out: &mut Vec<AbilitySummary>,
+    ignore_keeper_pin_mask: bool,
 ) -> Result<(), PortError> {
     let sql =
         "SELECT note_id, slug, doc_class, head_rev_id, content_blake3, lifecycle_state, updated_seq
@@ -270,12 +321,13 @@ async fn scan_abilities_folder_tx(
                     AND doc_class = 'skill' AND lifecycle_state = 'active'
                   ORDER BY note_id COLLATE \"C\"
                   LIMIT $3";
+    let fetch_limit = MAX_ABILITIES_PER_FOLDER + 1;
     #[allow(clippy::type_complexity)]
     let rows: Vec<(String, String, String, String, Option<Vec<u8>>, String, i64)> = match tx {
         BackendConn::Sqlite(c) => sqlx::query(sql)
             .bind(space.scope.space_id.as_str())
             .bind(folder_id.as_str())
-            .bind(MAX_ABILITIES_PER_FOLDER)
+            .bind(fetch_limit)
             .fetch_all(&mut **c)
             .await
             .map_err(|e| internal_not_committed("sqlite_list_space_abilities", e.to_string()))?
@@ -295,7 +347,7 @@ async fn scan_abilities_folder_tx(
         BackendConn::Postgres(c) => sqlx::query(sql_pg)
             .bind(space.scope.space_id.as_str())
             .bind(folder_id.as_str())
-            .bind(MAX_ABILITIES_PER_FOLDER)
+            .bind(fetch_limit)
             .fetch_all(&mut **c)
             .await
             .map_err(|e| pg_read_error("pg_list_space_abilities", e))?
@@ -313,6 +365,9 @@ async fn scan_abilities_folder_tx(
             })
             .collect(),
     };
+    if rows.len() > MAX_ABILITIES_PER_FOLDER as usize {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
     for (note_raw, slug, class_raw, rev_raw, digest_raw, lc_raw, seq_raw) in rows {
         let note_id = NoteId::parse(&note_raw)?;
         let rev_id = RevisionId::parse(&rev_raw)?;
@@ -341,6 +396,7 @@ async fn scan_abilities_folder_tx(
             updated_seq,
             Some(scope.clone()),
             ancestry_cache,
+            ignore_keeper_pin_mask,
         )
         .await?
         {
@@ -360,6 +416,13 @@ pub(super) async fn list_space_abilities(
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
+                if auth
+                    .spaces()
+                    .get(&scope.space_id)
+                    .is_none_or(|g| g.read_classes.is_empty())
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 if space.space.lifecycle != SpaceLifecycle::Active {
@@ -380,13 +443,17 @@ pub(super) async fn list_space_abilities(
                         AbilityScope::Space(space.scope.space_id.clone())
                     };
                     scan_abilities_folder_tx(
-                        tx, &auth, &space, &root_ab, ab_scope, &mut cache, &mut out,
+                        tx, &auth, &space, &root_ab, ab_scope, &mut cache, &mut out, false,
                     )
                     .await?;
                 }
                 if let Some(project_id) = project
                     && space.space.kind != SpaceKind::Instance
                 {
+                    let anc = cache
+                        .load_ancestry_tx(tx, &space.scope.space_id, &project_id, false)
+                        .await?;
+                    auth.can_view_folder(&space.space, &project_id, &anc.ancestors)?;
                     let proj_row =
                         load_folder_head_row(tx, &space.scope.space_id, &project_id).await?;
                     if proj_row.lifecycle == Lifecycle::Active
@@ -401,7 +468,7 @@ pub(super) async fn list_space_abilities(
                             folder_id: project_id,
                         });
                         scan_abilities_folder_tx(
-                            tx, &auth, &space, &proj_ab, ab_scope, &mut cache, &mut out,
+                            tx, &auth, &space, &proj_ab, ab_scope, &mut cache, &mut out, false,
                         )
                         .await?;
                     }
@@ -432,6 +499,13 @@ pub(super) async fn ability_summary(
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
+                if auth
+                    .spaces()
+                    .get(&note.space_id)
+                    .is_none_or(|g| g.read_classes.is_empty())
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let space = load_space_record(tx, &note.space_id).await?;
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -452,6 +526,7 @@ pub(super) async fn ability_summary(
                     head.updated_seq,
                     None,
                     &mut cache,
+                    false,
                 )
                 .await?;
                 summary.ok_or_else(|| DomainError::ResourceNotFound.into())
@@ -489,9 +564,16 @@ pub(super) async fn pin_schedule(
     store: &CanonicalStore,
     ctx: AccountContext,
     refs: Vec<AbilityRef>,
+    muted: BTreeSet<AbilityIdentity>,
 ) -> Result<Box<dyn ScheduleAbilityLease>, PortError> {
     if refs.len() > MAX_ATTACHED_SKILLS + 1 {
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+    }
+    if refs
+        .iter()
+        .any(|reference| muted.contains(&reference.identity))
+    {
+        return Err(DomainError::ResourceNotFound.into());
     }
     let target_space = schedule_target_space(ctx.auth())?;
     let grant = ctx
@@ -579,6 +661,7 @@ pub(super) async fn pin_schedule(
                         head.updated_seq,
                         None,
                         &mut live_ancestry,
+                        false,
                     )
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;
@@ -588,7 +671,7 @@ pub(super) async fn pin_schedule(
                     abilities.push(current);
                 }
                 // Guard slug-based skill links on any pinned Role against higher-precedence
-                // shadowing in Project / Space / Instance `.abilities/` folders.
+                // shadowing or equal-precedence ambiguity in Project / Space / Instance `.abilities/`.
                 let needs_slug_check = abilities.iter().any(|item| {
                     item.kind == AbilityKind::Role
                         && item
@@ -619,6 +702,7 @@ pub(super) async fn pin_schedule(
                                 ab_scope,
                                 &mut live_ancestry,
                                 &mut live_catalog,
+                                true,
                             )
                             .await?;
                         }
@@ -643,6 +727,7 @@ pub(super) async fn pin_schedule(
                                 ab_scope,
                                 &mut live_ancestry,
                                 &mut live_catalog,
+                                true,
                             )
                             .await?;
                         }
@@ -650,22 +735,33 @@ pub(super) async fn pin_schedule(
                     for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
                         for link in &role.skill_links {
                             if let AbilitySkillLink::Slug(slug) = link {
-                                let winner = live_catalog
+                                let matching: Vec<&AbilitySummary> = live_catalog
                                     .iter()
                                     .filter(|cand| {
                                         cand.healthy
                                             && cand.kind == AbilityKind::Skill
                                             && cand.name == *slug
+                                            && !muted.contains(&cand.reference.identity)
                                             && role
                                                 .reference
                                                 .scope
                                                 .can_attach(&cand.reference.scope)
                                     })
-                                    .min_by_key(|cand| cand.reference.scope.precedence());
-                                if let Some(winner) = winner
-                                    && !refs.contains(&winner.reference)
+                                    .collect();
+                                if let Some(min_prec) = matching
+                                    .iter()
+                                    .map(|cand| cand.reference.scope.precedence())
+                                    .min()
                                 {
-                                    return Err(DomainError::ResourceNotFound.into());
+                                    let winners: Vec<&AbilitySummary> = matching
+                                        .into_iter()
+                                        .filter(|cand| {
+                                            cand.reference.scope.precedence() == min_prec
+                                        })
+                                        .collect();
+                                    if winners.len() != 1 || !refs.contains(&winners[0].reference) {
+                                        return Err(DomainError::ResourceNotFound.into());
+                                    }
                                 }
                             }
                         }

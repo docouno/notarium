@@ -603,7 +603,7 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         sqlx::query(
             "INSERT INTO agent_episodes(episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls) \
              VALUES($1,$2,'sprint',NULL,NULL,NULL,NULL,'closed',1,100,150,150,1), \
-                   ($3,$2,'sprint',$1,NULL,$4,$5,'active',2,200,250,NULL,2)",
+                   ($3,$2,'sprint',$1,'{\"id\":\"ab_legacy\",\"placement\":\"space\"}',$4,$5,'active',2,200,250,NULL,2)",
         )
         .bind(&ep_old)
         .bind(&user_id)
@@ -701,8 +701,14 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .await
         .unwrap();
         assert_eq!((pat_aw, grant_aw, tok_aw), (0, 0, 0));
-        let (title, skills, next_slot): (String, String, Option<i64>) = sqlx::query_as(
-            "SELECT title, approved_skills, next_slot_utc_ms FROM agent_schedules WHERE schedule_id=$1",
+        let (title, skills, next_slot, role_json, paused_reason): (
+            String,
+            String,
+            Option<i64>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT title, approved_skills, next_slot_utc_ms, approved_role, paused_reason FROM agent_schedules WHERE schedule_id=$1",
         )
         .bind(&schedule_id)
         .fetch_one(&mut conn)
@@ -711,6 +717,15 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         assert_eq!(title, "Legacy Keeper");
         assert_eq!(skills, "[]");
         assert_eq!(next_slot, Some(2000));
+        let parsed_role: AbilityRef = serde_json::from_str(&role_json)
+            .expect("0002 must rewrite legacy approved_role into valid AbilityRef JSON");
+        assert_eq!(
+            parsed_role.identity,
+            AbilityIdentity::System {
+                name: "legacy-migration".into(),
+            }
+        );
+        assert_eq!(paused_reason.as_deref(), Some("role_changed"));
         let (run_skills, keeper_log, keeper_proj): (String, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT approved_skills, keeper_log_id, keeper_project_folder_id FROM agent_schedule_runs WHERE run_id=$1",
         )
@@ -753,16 +768,31 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .await
         .unwrap();
         assert_eq!((old_name, old_proj, old_ts), (None, None, 150));
-        let (new_name, new_proj, new_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
-            "SELECT name, project_id, updated_at FROM agent_sessions WHERE session_id=$1",
+        let (new_name, new_proj, new_ts, new_role): (
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT name, project_id, updated_at, active_role_id FROM agent_sessions WHERE session_id=$1",
         )
         .bind(&ep_new)
         .fetch_one(&mut conn)
         .await
         .unwrap();
         assert_eq!(
-            (new_name.as_deref(), new_proj.as_deref(), new_ts),
-            (Some("sprint"), Some(expected_project_json.as_str()), 250)
+            (
+                new_name.as_deref(),
+                new_proj.as_deref(),
+                new_ts,
+                new_role.as_deref(),
+            ),
+            (
+                Some("sprint"),
+                Some(expected_project_json.as_str()),
+                250,
+                None,
+            )
         );
         let calls_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_calls")
             .fetch_one(&mut conn)
@@ -908,7 +938,7 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         sqlx::query(
             "INSERT INTO v1_control.agent_episodes(episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls) \
              VALUES($1,$2,'sprint',NULL,NULL,NULL,NULL,'closed',1,100,150,150,1), \
-                   ($3,$2,'sprint',$1,NULL,$4,$5,'active',2,200,250,NULL,2)",
+                   ($3,$2,'sprint',$1,'{\"id\":\"ab_legacy\",\"placement\":\"space\"}',$4,$5,'active',2,200,250,NULL,2)",
         )
         .bind(&ep_old)
         .bind(&user_id)
@@ -1004,8 +1034,14 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .await
         .unwrap();
         assert_eq!((pat_aw, grant_aw, tok_aw), (0, 0, 0));
-        let (title, skills, next_slot): (String, String, Option<i64>) = sqlx::query_as(
-            "SELECT title, approved_skills, next_slot_utc_ms FROM v1_control.agent_schedules WHERE schedule_id=$1",
+        let (title, skills, next_slot, role_json, paused_reason): (
+            String,
+            String,
+            Option<i64>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT title, approved_skills, next_slot_utc_ms, approved_role, paused_reason FROM v1_control.agent_schedules WHERE schedule_id=$1",
         )
         .bind(&schedule_id)
         .fetch_one(&mut conn)
@@ -1014,6 +1050,15 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         assert_eq!(title, "Legacy Keeper");
         assert_eq!(skills, "[]");
         assert_eq!(next_slot, Some(2000));
+        let parsed_role: AbilityRef = serde_json::from_str(&role_json)
+            .expect("PG 0002 must rewrite legacy approved_role into valid AbilityRef JSON");
+        assert_eq!(
+            parsed_role.identity,
+            AbilityIdentity::System {
+                name: "legacy-migration".into(),
+            }
+        );
+        assert_eq!(paused_reason.as_deref(), Some("role_changed"));
         let (run_skills, keeper_log, keeper_proj): (String, Option<String>, Option<String>) =
             sqlx::query_as(
                 "SELECT approved_skills, keeper_log_id, keeper_project_folder_id FROM v1_control.agent_schedule_runs WHERE run_id=$1",
@@ -1065,16 +1110,31 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .await
         .unwrap();
         assert_eq!((old_name, old_proj, old_ts), (None, None, 150));
-        let (new_name, new_proj, new_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
-            "SELECT name, project_id, updated_at FROM v1_control.agent_sessions WHERE session_id=$1",
+        let (new_name, new_proj, new_ts, new_role): (
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT name, project_id, updated_at, active_role_id FROM v1_control.agent_sessions WHERE session_id=$1",
         )
         .bind(&ep_new)
         .fetch_one(&mut conn)
         .await
         .unwrap();
         assert_eq!(
-            (new_name.as_deref(), new_proj.as_deref(), new_ts),
-            (Some("sprint"), Some(expected_project_json.as_str()), 250)
+            (
+                new_name.as_deref(),
+                new_proj.as_deref(),
+                new_ts,
+                new_role.as_deref(),
+            ),
+            (
+                Some("sprint"),
+                Some(expected_project_json.as_str()),
+                250,
+                None,
+            )
         );
         let calls_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v1_control.agent_calls")
             .fetch_one(&mut conn)
