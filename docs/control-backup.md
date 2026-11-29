@@ -110,12 +110,12 @@ references in its transaction; stream parsing alone does not publish a ready epo
 
 ## Restore cursors
 
-`restore_cursors` rejects duplicate Space IDs, then changes owner and episode
-acknowledgements in one admitted control transaction. For each supplied Space,
-the new acknowledgement is `MIN(old, restored ceiling)` and the history incarnation
-is replaced. It does not create missing cursors or modify unmentioned Spaces.
-Repeating the same restore input is idempotent. The caller must supply authoritative
-canonical ceilings and perform the surrounding offline cutover.
+`restore_cursors` validates `ServicePurpose::Restore` authority and rejects
+duplicate Space IDs. Because control storage no longer persists per-owner or
+per-session delta cursors, no cursor rows are mutated during restore; repeating
+the same restore input is idempotent. External clients using stateless
+`recent_activity(since)` detect history incarnation shifts or sequence rewinds
+automatically via `resyncRequired: true`.
 
 ## Verification
 

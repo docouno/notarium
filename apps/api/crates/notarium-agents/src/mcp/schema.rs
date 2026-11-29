@@ -189,9 +189,6 @@ impl ToolName {
                             object(vec![req("name", string(1, 128))]),
                         ]),
                     ),
-                    opt("continuation", cursor()),
-                    opt("deliveryReceipt", cursor()),
-                    opt("acknowledge", Input::Boolean),
                     opt("responseFormat", response_format()),
                 ]);
             }
@@ -259,7 +256,11 @@ impl ToolName {
                 opt("limit", integer(1, 100)),
             ],
             GetNote => vec![req("ref", key()), opt("responseFormat", response_format())],
-            RecentActivity => vec![opt("project", key()), opt("limit", integer(1, 100))],
+            RecentActivity => vec![
+                opt("project", key()),
+                opt("limit", integer(1, 100)),
+                opt("since", string(1, 16_384)),
+            ],
             Search => vec![
                 req("query", byte_string(1, 4096)),
                 opt("project", key()),
@@ -812,6 +813,19 @@ mod tests {
             .unwrap();
         ToolName::StartSession
             .validate(&mut json!({"session":{"name":"alpha"}}))
+            .unwrap();
+        assert!(
+            ToolName::StartSession
+                .validate(&mut json!({"deliveryReceipt":"tok"}))
+                .is_err()
+        );
+        assert!(
+            ToolName::StartSession
+                .validate(&mut json!({"continuation":"tok"}))
+                .is_err()
+        );
+        ToolName::RecentActivity
+            .validate(&mut json!({"since":"2026-11-28T00:00:00Z","limit":10}))
             .unwrap();
 
         // search/recall byte_string enforces exact 4096 UTF-8 byte ceiling at runtime

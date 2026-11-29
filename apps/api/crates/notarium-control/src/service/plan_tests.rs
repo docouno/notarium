@@ -7,7 +7,7 @@ use super::{
         },
         sets::LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL,
     },
-    episodes::OPEN_EPISODES_BY_NAME_SQLITE_SQL,
+    episodes::SESSION_BY_OWNER_NAME_SQLITE_SQL,
     provider::{
         admission::CALL_RUN_EPOCHS_SQLITE_SQL,
         offers::{LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL, LIST_OFFERS_SPACE_SQLITE_SQL},
@@ -176,14 +176,14 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             let ep_id =
                 EpisodeId::from_bytes([0x60 + u, e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
                     .to_string();
-            let lifecycle = if e < 14 { "closed" } else { "active" };
+            let name = format!("daily-{e}");
             sqlx::query(
-                "INSERT INTO agent_episodes(episode_id,owner_id,name,lifecycle,revision,created_at,last_seen_at)
-                 VALUES (?1,?2,'daily',?3,1,1,?4)",
+                "INSERT INTO agent_sessions(session_id,owner_id,name,updated_at)
+                 VALUES (?1,?2,?3,?4)",
             )
             .bind(&ep_id)
             .bind(&uid)
-            .bind(lifecycle)
+            .bind(&name)
             .bind(100 + i64::from(e))
             .execute(&mut conn)
             .await
@@ -405,19 +405,17 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         );
 
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {OPEN_EPISODES_BY_NAME_SQLITE_SQL}"
+            "EXPLAIN QUERY PLAN {SESSION_BY_OWNER_NAME_SQLITE_SQL}"
         )))
         .bind(&first_uid)
-        .bind("daily")
-        .bind("")
-        .bind(64i64)
+        .bind("daily-0")
         .fetch_all(&mut conn)
         .await
         .unwrap();
         check_plan(
             phase,
-            "episode_owner_name_open",
-            "USING INDEX episode_owner_name_open",
+            "session_owner_name",
+            "USING INDEX session_owner_name",
             &rows,
         );
 

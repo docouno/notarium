@@ -9,7 +9,7 @@ use notarium_core::{
     ids::*,
     model::*,
     ports::{control::*, *},
-    receipt::{AccountCommandIdentity, ChangeCursor},
+    receipt::AccountCommandIdentity,
 };
 use std::{collections::BTreeSet, sync::atomic::Ordering};
 use support::*;
@@ -33,10 +33,7 @@ async fn identity(
 }
 fn result(value: EpisodeStartResult) -> AgentEpisode {
     match value {
-        EpisodeStartResult::New(value)
-        | EpisodeStartResult::Resumed(value)
-        | EpisodeStartResult::Forked(value) => value,
-        other => panic!("expected episode, got {other:?}"),
+        EpisodeStartResult::New(value) | EpisodeStartResult::Resumed(value) => value,
     }
 }
 fn not_found<T: std::fmt::Debug>(result: Result<T, PortError>) {
@@ -53,7 +50,6 @@ async fn update(
     ctx: &AccountContext,
     episode: &AgentEpisode,
     key: u8,
-    state: EpisodeLifecycle,
 ) -> AgentEpisode {
     service
         .update_episode(
@@ -62,11 +58,9 @@ async fn update(
                 identity: identity(service, ctx, key).await,
                 input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: episode.id.clone(),
-                    expected: episode.revision,
                     name: episode.name.clone(),
                     active_role: episode.active_role.clone(),
                     project_hint: episode.project_hint.clone(),
-                    lifecycle: state,
                 }),
             },
         )
@@ -98,12 +92,6 @@ async fn exercise(pg: bool) {
         .unwrap();
     let ctx = AccountContext::new(auth.clone(), budget());
     let personal = bootstrap.account.personal_space.unwrap();
-    let history = {
-        let mut entries = fixture.catalog.entries.lock().unwrap();
-        let value = &mut entries.get_mut(&personal).unwrap().2;
-        value.last_seq = SpaceSeq::new(20).unwrap();
-        value.history.clone()
-    };
     let project = FolderRef {
         space_id: personal.clone(),
         folder_id: FolderId::from_bytes([3; 16]),
@@ -124,7 +112,6 @@ async fn exercise(pg: bool) {
                 name: Some("working".into()),
             },
             project_hint: Some(project.clone()),
-            guard: EpisodeRevisionGuard::Account,
         },
     };
     let (one, replay) = tokio::join!(
@@ -141,7 +128,7 @@ async fn exercise(pg: bool) {
     assert_eq!(
         fixture
             .observer
-            .count("SELECT count(*) FROM agent_episodes")
+            .count("SELECT count(*) FROM agent_sessions")
             .await,
         1
     );
@@ -152,101 +139,28 @@ async fn exercise(pg: bool) {
         Err(PortError::Domain(DomainError::IdempotencyKeyReused))
     ));
 
-    // MAX acknowledgements commute even when both callers observed one owner revision.
-    let first = identity(&service, &ctx, 10).await;
-    let mut second = first.clone();
-    second.key = CommandKey::from_bytes([11; 16]);
-    let ack = |identity, seq| AccountMutation {
-        identity,
-        input: AcknowledgeDelta {
-            owner: AckOwner::Episode(original.id.clone()),
-            delivered: ChangeCursor {
-                scope: history.clone(),
-                after: SpaceSeq::new(seq).unwrap(),
-            },
-        },
-    };
-    let (a, b) = tokio::join!(
-        service.acknowledge_delta(ctx.clone(), ack(first, 13)),
-        service.acknowledge_delta(ctx.clone(), ack(second, 19))
-    );
-    a.unwrap();
-    b.unwrap();
-    assert_eq!(
-        service
-            .get_episode(ctx.clone(), original.id.clone())
-            .await
-            .unwrap()
-            .acknowledgements[&personal]
-            .seq
-            .get(),
-        19
-    );
-    let future = ack(identity(&service, &ctx, 12).await, 21);
-    assert!(
-        matches!(service.acknowledge_delta(ctx.clone(), future).await, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidQuery)
-    );
-    let mut wrong_history = ack(identity(&service, &ctx, 13).await, 10);
-    wrong_history.input.delivered.scope.incarnation = HistoryIncarnation::from_bytes([99; 16]);
-    assert!(
-        matches!(service.acknowledge_delta(ctx.clone(), wrong_history).await, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch)
-    );
-
-    let fork_request = AccountMutation {
-        identity: identity(&service, &ctx, 20).await,
-        input: StartEpisode {
-            selector: EpisodeSelector::Id(original.id.clone()),
-            project_hint: None,
-            guard: EpisodeRevisionGuard::Account,
-        },
-    };
-    let forked = service
-        .start_or_resume_episode(ctx.clone(), fork_request.clone())
-        .await
-        .unwrap();
-    assert!(matches!(forked.value, EpisodeStartResult::Forked(_)));
-    let mut fork = result(forked.value);
-    assert_ne!(fork.id, original.id);
-    assert_eq!(fork.parent, Some(original.id.clone()));
-    assert_eq!(fork.acknowledgements[&personal].seq.get(), 19);
-    service
-        .acknowledge_delta(ctx.clone(), ack(identity(&service, &ctx, 21).await, 20))
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .get_episode(ctx.clone(), fork.id.clone())
-            .await
-            .unwrap()
-            .acknowledgements[&personal]
-            .seq
-            .get(),
-        19
-    );
-    let same_fork = service
-        .start_or_resume_episode(ctx.clone(), fork_request)
-        .await
-        .unwrap();
-    assert_eq!(result(same_fork.value).id, fork.id);
-    fork = update(&service, &ctx, &fork, 22, EpisodeLifecycle::Sleeping).await;
-    let resumed = service
+    // Starting by existing ID or Name always resumes in place without forking, advancing updated_at_ms.
+    fixture.clock.0.fetch_add(1500, Ordering::SeqCst);
+    let resumed_id = service
         .start_or_resume_episode(
             ctx.clone(),
             AccountMutation {
-                identity: identity(&service, &ctx, 23).await,
+                identity: identity(&service, &ctx, 20).await,
                 input: StartEpisode {
-                    selector: EpisodeSelector::Id(fork.id.clone()),
+                    selector: EpisodeSelector::Id(original.id.clone()),
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
         .await
         .unwrap();
-    assert!(matches!(resumed.value, EpisodeStartResult::Resumed(_)));
-    fork = result(resumed.value);
-    assert!(fork.revision.get() > 1);
-    let ambiguous = service
+    assert!(matches!(resumed_id.value, EpisodeStartResult::Resumed(_)));
+    let resumed_ep = result(resumed_id.value);
+    assert_eq!(resumed_ep.id, original.id);
+    assert!(resumed_ep.updated_at_ms > original.updated_at_ms);
+
+    fixture.clock.0.fetch_add(1500, Ordering::SeqCst);
+    let resumed_name = service
         .start_or_resume_episode(
             ctx.clone(),
             AccountMutation {
@@ -254,16 +168,50 @@ async fn exercise(pg: bool) {
                 input: StartEpisode {
                     selector: EpisodeSelector::Name("working".into()),
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
         .await
         .unwrap();
-    match ambiguous.value {
-        EpisodeStartResult::Ambiguous(choices) => assert_eq!(choices.len(), 2),
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(resumed_name.value, EpisodeStartResult::Resumed(_)));
+    assert_eq!(result(resumed_name.value).id, original.id);
+
+    // Duplicate explicit name creation for the same owner is rejected cleanly.
+    let dup_err = service
+        .start_or_resume_episode(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 25).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: EpisodeId::parse("ses_DupName00001").unwrap(),
+                        name: Some("working".into()),
+                    },
+                    project_hint: None,
+                },
+            },
+        )
+        .await;
+    assert!(matches!(
+        dup_err,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::DuplicateKey
+    ));
+
+    // O(1) lookup by name returns the session when present and None when absent.
+    let by_name = service
+        .get_episode_by_name(ctx.clone(), "working".into())
+        .await
+        .unwrap()
+        .expect("named session must resolve");
+    assert_eq!(by_name.id, original.id);
+    assert!(
+        service
+            .get_episode_by_name(ctx.clone(), "no-such-session".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Saved role metadata must remain pinned to its current revision.
     let role = AbilityRef {
@@ -290,7 +238,7 @@ async fn exercise(pg: bool) {
         .unwrap()
         .push(summary.clone());
     original.active_role = Some(role.clone());
-    original = update(&service, &ctx, &original, 30, EpisodeLifecycle::Active).await;
+    original = update(&service, &ctx, &original, 30).await;
     assert_eq!(original.active_role, Some(role.clone()));
     let mut tip = summary.clone();
     tip.reference.revision = RevisionId::from_bytes([7; 16]);
@@ -320,9 +268,7 @@ async fn exercise(pg: bool) {
     );
     assert!(projected.active_role.is_none());
 
-    // An owned episode does not broaden a narrowed credential's read authority:
-    // a zero-read-grant credential cannot read the episode at all, and a class-narrowed
-    // credential still receives stripped unavailable bindings.
+    // An owned episode does not broaden a narrowed credential's read authority.
     let mut zero_read_grants = auth.spaces().clone();
     zero_read_grants.get_mut(&personal).unwrap().read_classes = BTreeSet::new();
     let zero_read = auth
@@ -408,50 +354,8 @@ async fn exercise(pg: bool) {
         budget(),
     );
     not_found(service.get_episode(other_ctx, original.id.clone()).await);
-    // Closing explicitly clears the project that was removed above.
-    fork.project_hint = None;
-    fork = update(&service, &ctx, &fork, 41, EpisodeLifecycle::Closed).await;
-    assert_eq!(fork.lifecycle, EpisodeLifecycle::Closed);
-    assert!(
-        service
-            .start_or_resume_episode(
-                ctx.clone(),
-                AccountMutation {
-                    identity: identity(&service, &ctx, 42).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::Id(fork.id.clone()),
-                        project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
-                    }
-                }
-            )
-            .await
-            .is_err()
-    );
-    // Idle resume does not fork or overwrite saved acknowledgement rows.
-    fixture.clock.0.fetch_add(31 * 60 * 1000, Ordering::SeqCst);
-    let resumed = service
-        .start_or_resume_episode(
-            ctx.clone(),
-            AccountMutation {
-                identity: identity(&service, &ctx, 43).await,
-                input: StartEpisode {
-                    selector: EpisodeSelector::Id(original.id.clone()),
-                    project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(resumed.value, EpisodeStartResult::Resumed(_)));
-    assert_eq!(
-        result(resumed.value).acknowledgements[&personal].seq.get(),
-        20
-    );
 
-    // Space-narrowed replay of Started::Ambiguous must not disclose episodes
-    // from excluded Spaces, and acknowledge_delta replay must survive episode close.
+    // Space-narrowed callers must never see or collide with hidden excluded-Space sessions.
     let amb_space_commit = service
         .create_space(
             ctx.clone(),
@@ -486,26 +390,6 @@ async fn exercise(pg: bool) {
             name: "Ambiguous Project".into(),
         },
     );
-    let e_personal = result(
-        service
-            .start_or_resume_episode(
-                amb_ctx.clone(),
-                AccountMutation {
-                    identity: identity(&service, &amb_ctx, 45).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: EpisodeId::parse("ses_AmbPers00001").unwrap(),
-                            name: Some("dup-name".into()),
-                        },
-                        project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
-                    },
-                },
-            )
-            .await
-            .unwrap()
-            .value,
-    );
     let e_shared_a = result(
         service
             .start_or_resume_episode(
@@ -515,10 +399,9 @@ async fn exercise(pg: bool) {
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
                             requested: EpisodeId::parse("ses_AmbShar00002").unwrap(),
-                            name: Some("dup-name".into()),
+                            name: Some("shared-only-name".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
@@ -526,59 +409,46 @@ async fn exercise(pg: bool) {
             .unwrap()
             .value,
     );
-    let amb_mutation = AccountMutation {
-        identity: identity(&service, &amb_ctx, 47).await,
-        input: StartEpisode {
-            selector: EpisodeSelector::Name("dup-name".into()),
-            project_hint: None,
-            guard: EpisodeRevisionGuard::Account,
-        },
-    };
-    let amb_res = service
-        .start_or_resume_episode(amb_ctx.clone(), amb_mutation.clone())
-        .await
-        .unwrap();
-    assert!(matches!(amb_res.value, EpisodeStartResult::Ambiguous(ref v) if v.len() == 2));
     let personal_only_ctx = AccountContext::new(
         amb_ctx.auth().restrict_to_space(&personal).unwrap(),
         budget(),
     );
     not_found(
         service
-            .start_or_resume_episode(personal_only_ctx, amb_mutation)
+            .get_episode_by_name(personal_only_ctx.clone(), "shared-only-name".into())
             .await,
     );
-
-    let ack_mut = AccountMutation {
-        identity: identity(&service, &amb_ctx, 48).await,
-        input: AcknowledgeDelta {
-            owner: AckOwner::Episode(e_personal.id.clone()),
-            delivered: ChangeCursor {
-                scope: fixture.catalog.entries.lock().unwrap()[&personal]
-                    .2
-                    .history
-                    .clone(),
-                after: SpaceSeq::new(5).unwrap(),
-            },
-        },
-    };
-    let ack_1 = service
-        .acknowledge_delta(amb_ctx.clone(), ack_mut.clone())
-        .await
-        .unwrap();
-    let _closed = update(
-        &service,
-        &amb_ctx,
-        &e_personal,
-        49,
-        EpisodeLifecycle::Closed,
-    )
-    .await;
-    let ack_2 = service
-        .acknowledge_delta(amb_ctx.clone(), ack_mut)
-        .await
-        .expect("acknowledge_delta replay must succeed after episode close");
-    assert_eq!(ack_2.value.seq, ack_1.value.seq);
+    not_found(
+        service
+            .start_or_resume_episode(
+                personal_only_ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &amb_ctx, 47).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::Name("shared-only-name".into()),
+                        project_hint: None,
+                    },
+                },
+            )
+            .await,
+    );
+    not_found(
+        service
+            .start_or_resume_episode(
+                personal_only_ctx,
+                AccountMutation {
+                    identity: identity(&service, &amb_ctx, 48).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::New {
+                            requested: EpisodeId::parse("ses_AmbPers00001").unwrap(),
+                            name: Some("shared-only-name".into()),
+                        },
+                        project_hint: None,
+                    },
+                },
+            )
+            .await,
+    );
 
     Box::pin(exercise_shared_isolation_and_revoked_space(
         &service,
@@ -605,9 +475,6 @@ async fn exercise_shared_isolation_and_revoked_space(
     other_id: &PrincipalId,
     other_session_token: &str,
 ) {
-    // Shared AgentRun bound to episode A in `amb_proj` must not read, bootstrap,
-    // touch, or update sibling episode B in the exact same project; an unbound
-    // Shared AgentRun must not access either episode.
     let e_shared_b = result(
         service
             .start_or_resume_episode(
@@ -620,7 +487,6 @@ async fn exercise_shared_isolation_and_revoked_space(
                             name: Some("sibling-shared".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
@@ -693,23 +559,15 @@ async fn exercise_shared_isolation_and_revoked_space(
     );
     assert!(matches!(
         service
-            .touch_episode(bound_ctx.clone(), e_shared_b.id.clone())
-            .await,
-        Err(PortError::Domain(DomainError::AccessDenied))
-    ));
-    assert!(matches!(
-        service
             .update_episode(
                 bound_ctx,
                 AccountMutation {
                     identity: identity(service, amb_ctx, 51).await,
                     input: EpisodeMutation::Full(EpisodeUpdate {
                         episode: e_shared_b.id.clone(),
-                        expected: e_shared_b.revision,
                         name: Some("hijack".into()),
                         active_role: None,
                         project_hint: Some(amb_proj.clone()),
-                        lifecycle: EpisodeLifecycle::Active,
                     }),
                 },
             )
@@ -718,8 +576,7 @@ async fn exercise_shared_isolation_and_revoked_space(
     ));
 
     // Unnarrowed, unpinned owner whose membership in the hinted Space is later
-    // revoked must still be able to inspect (`ProjectUnavailable`), clear
-    // `project_hint`, and close their own episode.
+    // revoked must still be able to inspect (`ProjectUnavailable`) and clear `project_hint`.
     let amb_space_ctx =
         SpaceContext::new(amb_ctx.auth().clone(), amb_space_history.clone(), budget()).unwrap();
     let added_rev = service
@@ -754,7 +611,6 @@ async fn exercise_shared_isolation_and_revoked_space(
                             name: Some("revoked-space-ep".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
@@ -791,26 +647,23 @@ async fn exercise_shared_isolation_and_revoked_space(
             .diagnostics
             .contains(&EpisodeDiagnostic::ProjectUnavailable)
     );
-    let closed_after_leave = service
+    let cleared_after_leave = service
         .update_episode(
             other_after_ctx.clone(),
             AccountMutation {
                 identity: identity(service, &other_after_ctx, 55).await,
                 input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: inspected.id.clone(),
-                    expected: inspected.revision,
                     name: inspected.name.clone(),
                     active_role: inspected.active_role.clone(),
                     project_hint: None,
-                    lifecycle: EpisodeLifecycle::Closed,
                 }),
             },
         )
         .await
-        .expect("unnarrowed owner must close episode after Space removal")
+        .expect("unnarrowed owner must clear project_hint after Space removal")
         .value;
-    assert_eq!(closed_after_leave.lifecycle, EpisodeLifecycle::Closed);
-    assert!(closed_after_leave.project_hint.is_none());
+    assert!(cleared_after_leave.project_hint.is_none());
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

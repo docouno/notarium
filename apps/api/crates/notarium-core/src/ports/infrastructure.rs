@@ -904,7 +904,7 @@ pub trait BackupParticipantPort: Send + Sync {
     ) -> PortFuture<'_, Box<dyn PreparedBackup>>;
     /// Rebind restored Spaces before serving the materialized backup. Canonical
     /// requires each cutoff to equal that Space's stored head, including zero.
-    /// Control clamps saved acknowledgements to those ceilings in the new histories.
+    /// Control validates the restored Space set without mutating client cursors.
     fn restore_cursors(
         &self,
         ctx: MaintenanceContext,

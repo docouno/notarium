@@ -1016,7 +1016,6 @@ async fn use_ability(
 #[derive(Deserialize, Serialize)]
 struct RoleBindPlan {
     already_active: bool,
-    expected: ControlRevision,
 }
 
 async fn bind_episode_role_from_mcp(
@@ -1047,18 +1046,12 @@ async fn bind_episode_role_from_mcp(
                 .control
                 .get_episode(call.account(), episode_id.clone())
                 .await?;
-            if episode.lifecycle == EpisodeLifecycle::Closed {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
             let already_active = episode.active_role.as_ref() == Some(role)
                 && episode.project_hint.as_ref() == project
                 && !episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
-            let prepared = RoleBindPlan {
-                already_active,
-                expected: episode.revision,
-            };
+            let prepared = RoleBindPlan { already_active };
             call.journal("bind-episode-role", || async move { Ok(prepared) })
                 .await?
         }
@@ -1074,7 +1067,6 @@ async fn bind_episode_role_from_mcp(
                 identity: call.account_identity(ControlRevision::ZERO, "activate-role-effect", 0),
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: episode_id.clone(),
-                    expected: plan.expected,
                     active_role: role.clone(),
                     project_hint: project.cloned(),
                 }),
@@ -1140,7 +1132,6 @@ pub(super) async fn activate_session_role(
                         ),
                         input: EpisodeMutation::BindRole(BindEpisodeRole {
                             episode: episode.id.clone(),
-                            expected: episode.revision,
                             active_role: summary.reference.clone(),
                             project_hint: episode.project_hint.clone(),
                         }),
@@ -1381,9 +1372,6 @@ pub async fn bind_chat_role(
         .control
         .get_episode(owner_account.clone(), episode_id.clone())
         .await?;
-    if episode.lifecycle == EpisodeLifecycle::Closed {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
     if episode.active_role.as_ref() == Some(&ability.reference)
         && episode.project_hint.as_ref() == project
         && !episode
@@ -1398,7 +1386,6 @@ pub async fn bind_chat_role(
     );
     let mutation = EpisodeMutation::BindRole(BindEpisodeRole {
         episode: episode.id,
-        expected: episode.revision,
         active_role: ability.reference,
         project_hint: project.cloned(),
     });

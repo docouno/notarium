@@ -75,8 +75,59 @@ CREATE INDEX schedule_run_retention ON v1_control.agent_schedule_runs(finished_a
     WHERE status IN ('succeeded','failed','unknown') AND finished_at IS NOT NULL;
 CREATE INDEX schedule_expired_run ON v1_control.agent_schedule_runs(expires_at,run_id)
     WHERE status IN ('claimed','running');
-CREATE INDEX episode_owner_name_open ON v1_control.agent_episodes(owner_id,name,episode_id)
-    WHERE lifecycle <> 'closed';
+
+CREATE TABLE v1_control.agent_sessions (
+    session_id TEXT COLLATE "C" NOT NULL PRIMARY KEY,
+    owner_id TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id),
+    name TEXT COLLATE "C",
+    project_id TEXT COLLATE "C",
+    active_role_id TEXT COLLATE "C",
+    updated_at BIGINT NOT NULL,
+    CHECK (coalesce(octet_length(session_id), 0) <= 2048),
+    CHECK (coalesce(octet_length(owner_id), 0) + coalesce(octet_length(name), 0) <= 2048)
+);
+CREATE UNIQUE INDEX session_owner_name ON v1_control.agent_sessions(owner_id, name) WHERE name IS NOT NULL;
+
+INSERT INTO v1_control.agent_sessions(session_id, owner_id, name, project_id, active_role_id, updated_at)
+SELECT
+    episode_id,
+    owner_id,
+    CASE
+        WHEN name IS NOT NULL AND ROW_NUMBER() OVER (
+            PARTITION BY owner_id, name
+            ORDER BY CASE WHEN lifecycle = 'closed' THEN 1 ELSE 0 END, last_seen_at DESC, episode_id DESC
+        ) = 1 THEN name
+        ELSE NULL
+    END,
+    CASE
+        WHEN project_space IS NOT NULL AND project_folder IS NOT NULL
+            THEN '{"space_id":"' || project_space || '","folder_id":"' || project_folder || '"}'
+        ELSE NULL
+    END,
+    active_role,
+    last_seen_at
+FROM v1_control.agent_episodes;
+
+DROP TABLE IF EXISTS v1_control.mcp_delta_session_cursors;
+DROP TABLE IF EXISTS v1_control.mcp_delta_owner_cursors;
+
+DO $$
+DECLARE
+    fk_name TEXT;
+BEGIN
+    SELECT c.conname INTO fk_name
+    FROM pg_catalog.pg_constraint c
+    WHERE c.conrelid = 'v1_control.agent_calls'::regclass
+      AND c.contype = 'f'
+      AND c.confrelid = 'v1_control.agent_episodes'::regclass;
+    IF fk_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE v1_control.agent_calls DROP CONSTRAINT %I', fk_name);
+    END IF;
+END $$;
+ALTER TABLE v1_control.agent_calls
+    ADD FOREIGN KEY (episode_id) REFERENCES v1_control.agent_sessions(session_id);
+DROP TABLE v1_control.agent_episodes;
+
 CREATE INDEX attachment_target_approved_id ON v1_control.provider_attachments(target_space,id)
     WHERE state = 'approved';
 CREATE INDEX attachment_target_project_approved_id ON v1_control.provider_attachments(target_space,target_project,id)

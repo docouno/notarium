@@ -1009,7 +1009,6 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
                             name: None,
                         },
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )

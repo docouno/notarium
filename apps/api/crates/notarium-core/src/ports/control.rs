@@ -1,6 +1,6 @@
 use super::{PortFuture, PortStream, context::*, provider::*, types::*};
 use crate::{auth::*, classes::*, ids::*, model::*, receipt::*, value::Timestamp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Opaque continuation bound by the producer to scope, filters and revisions.
 #[derive(Clone, Debug)]
@@ -244,12 +244,6 @@ pub struct SetAbilityMute {
     pub muted: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum EpisodeLifecycle {
-    Active,
-    Sleeping,
-    Closed,
-}
 #[derive(Clone, Debug)]
 pub struct AgentEpisode {
     pub id: EpisodeId,
@@ -257,28 +251,13 @@ pub struct AgentEpisode {
     pub name: Option<String>,
     pub active_role: Option<AbilityRef>,
     pub project_hint: Option<FolderRef>,
-    pub lifecycle: EpisodeLifecycle,
-    pub parent: Option<EpisodeId>,
-    pub revision: ControlRevision,
-    pub acknowledgements: BTreeMap<SpaceId, AcknowledgedCursor>,
+    pub updated_at_ms: i64,
     pub diagnostics: Vec<EpisodeDiagnostic>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EpisodeDiagnostic {
     ProjectUnavailable,
     RoleUnavailable,
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum NamedEpisodePreview {
-    NoMatch,
-    Unique(Option<FolderRef>),
-    ProjectUnavailable,
-    Ambiguous,
-}
-#[derive(Clone, Debug)]
-pub struct EpisodeChoice {
-    pub id: EpisodeId,
-    pub name: Option<String>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum EpisodeSelector {
@@ -287,46 +266,30 @@ pub enum EpisodeSelector {
         name: Option<String>,
     },
     Id(EpisodeId),
-    /// Resume an existing episode in place if sleeping or idle, or touch it if
-    /// already active, without ever forking a new episode.
-    Resume(EpisodeId),
     Name(String),
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum EpisodeRevisionGuard {
-    #[default]
-    Account,
-    Target,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
-    /// Initial hint for a new episode. Resume/fork retains the stored selection;
-    /// changing an existing selection requires EpisodeUpdate and its CAS.
+    /// Initial hint for a new session. Resume retains the stored selection;
+    /// changing an existing selection requires EpisodeUpdate.
     pub project_hint: Option<FolderRef>,
-    #[serde(default)]
-    pub guard: EpisodeRevisionGuard,
 }
 #[derive(Clone, Debug)]
 pub enum EpisodeStartResult {
     New(AgentEpisode),
     Resumed(AgentEpisode),
-    Forked(AgentEpisode),
-    Ambiguous(Vec<EpisodeChoice>),
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EpisodeUpdate {
     pub episode: EpisodeId,
-    pub expected: ControlRevision,
     pub name: Option<String>,
     pub active_role: Option<AbilityRef>,
     pub project_hint: Option<FolderRef>,
-    pub lifecycle: EpisodeLifecycle,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BindEpisodeRole {
     pub episode: EpisodeId,
-    pub expected: ControlRevision,
     pub active_role: AbilityRef,
     pub project_hint: Option<FolderRef>,
 }
@@ -334,16 +297,6 @@ pub struct BindEpisodeRole {
 pub enum EpisodeMutation {
     Full(EpisodeUpdate),
     BindRole(BindEpisodeRole),
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum AckOwner {
-    Account,
-    Episode(EpisodeId),
-}
-#[derive(Clone, Debug)]
-pub struct AcknowledgeDelta {
-    pub owner: AckOwner,
-    pub delivered: ChangeCursor,
 }
 #[derive(Clone, Debug)]
 pub struct ContextSelection {
@@ -357,7 +310,6 @@ pub struct ContextSelection {
 pub struct BootstrapContext {
     pub episode: AgentEpisode,
     pub selection: ContextSelection,
-    pub owner_acknowledgements: BTreeMap<SpaceId, AcknowledgedCursor>,
     pub continuation: Option<String>,
 }
 
@@ -494,22 +446,16 @@ pub trait ControlPort: Send + Sync {
         request: AccountMutation<StartEpisode>,
     ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
-    fn named_episode_project_hint(
+    fn get_episode_by_name(
         &self,
         ctx: AccountContext,
         name: String,
-    ) -> PortFuture<'_, NamedEpisodePreview>;
+    ) -> PortFuture<'_, Option<AgentEpisode>>;
     fn update_episode(
         &self,
         ctx: AccountContext,
         request: AccountMutation<EpisodeMutation>,
     ) -> PortFuture<'_, ControlCommit<AgentEpisode>>;
-    fn touch_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, ()>;
-    fn acknowledge_delta(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AcknowledgeDelta>,
-    ) -> PortFuture<'_, ControlCommit<AcknowledgedCursor>>;
     fn bootstrap_context(
         &self,
         ctx: AccountContext,

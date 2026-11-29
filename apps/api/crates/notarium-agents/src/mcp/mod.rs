@@ -188,7 +188,6 @@ pub struct ToolRegistry {
     engine: Arc<dyn EnginePort>,
     telemetry: Arc<dyn AgentTelemetryPort>,
     vector_search: bool,
-    bootstrap: session::BootstrapContinuations,
     note_cursors: read_tools::NoteCursors,
 }
 
@@ -273,7 +272,6 @@ impl ToolRegistry {
             engine,
             telemetry,
             vector_search: false,
-            bootstrap: Default::default(),
             note_cursors: Default::default(),
         }
     }
@@ -282,11 +280,6 @@ impl ToolRegistry {
     pub fn with_vector_search(mut self, available: bool) -> Self {
         self.vector_search = available;
         self
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_bootstrap_continuation_ttl_for_tests(&self, ttl: std::time::Duration) {
-        self.bootstrap.set_ttl(ttl);
     }
 
     pub async fn list_tools(

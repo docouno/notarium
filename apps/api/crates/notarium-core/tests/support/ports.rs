@@ -276,22 +276,16 @@ impl ControlPort for RejectingPorts {
             request: AccountMutation<StartEpisode>,
         ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
-    fn named_episode_project_hint(
+    fn get_episode_by_name(
             &self,
             ctx: AccountContext,
             name: String,
-        ) -> PortFuture<'_, NamedEpisodePreview>;
+        ) -> PortFuture<'_, Option<AgentEpisode>>;
     fn update_episode(
             &self,
             ctx: AccountContext,
             request: AccountMutation<EpisodeMutation>,
         ) -> PortFuture<'_, ControlCommit<AgentEpisode>>;
-    fn touch_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, ()>;
-    fn acknowledge_delta(
-            &self,
-            ctx: AccountContext,
-            request: AccountMutation<AcknowledgeDelta>,
-        ) -> PortFuture<'_, ControlCommit<AcknowledgedCursor>>;
     fn bootstrap_context(
             &self,
             ctx: AccountContext,

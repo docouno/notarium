@@ -1248,15 +1248,8 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
             .unwrap(),
         budget(),
     );
+    let _ = keeper_ctx;
     for result in [
-        fixture
-            .control
-            .touch_episode(shared_ctx.clone(), episode_id.clone())
-            .await,
-        fixture
-            .control
-            .touch_episode(keeper_ctx, episode_id.clone())
-            .await,
         fixture
             .control
             .update_episode(
@@ -1265,7 +1258,6 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
                     identity: identity(fixture, owner, 104).await,
                     input: EpisodeMutation::BindRole(BindEpisodeRole {
                         episode: episode_id.clone(),
-                        expected: ep.revision,
                         active_role: role_ref.clone(),
                         project_hint: None,
                     }),
@@ -1281,11 +1273,9 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
                     identity: identity(fixture, owner, 105).await,
                     input: EpisodeMutation::Full(EpisodeUpdate {
                         episode: episode_id.clone(),
-                        expected: ep.revision,
                         name: ep.name.clone(),
                         active_role: Some(role_ref),
                         project_hint: None,
-                        lifecycle: EpisodeLifecycle::Active,
                     }),
                 },
             )
@@ -1294,30 +1284,12 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
         fixture
             .control
             .start_or_resume_episode(
-                shared_ctx.clone(),
+                shared_ctx,
                 AccountMutation {
                     identity: identity(fixture, owner, 106).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::Id(episode_id.clone()),
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Target,
-                    },
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .acknowledge_delta(
-                shared_ctx,
-                AccountMutation {
-                    identity: identity(fixture, owner, 107).await,
-                    input: AcknowledgeDelta {
-                        owner: AckOwner::Episode(episode_id),
-                        delivered: notarium_core::receipt::ChangeCursor {
-                            scope: personal_scope.scope().clone(),
-                            after: SpaceSeq::new(1).unwrap(),
-                        },
                     },
                 },
             )
@@ -1396,7 +1368,6 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -1439,7 +1410,6 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -1457,7 +1427,6 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
@@ -1519,17 +1488,13 @@ async fn exact_causal_graph_and_control_replay_seams(
         .unwrap();
     assert_eq!(first_pref.revision, replayed_pref.revision);
 
-    // Tainted caller must be rejected on touch_episode, ability mute mutations,
+    // Tainted caller must be rejected on ability mute mutations,
     // and mute-only edit_ability before any control DB write or journal entry.
     assert!(
         tainted_owner.auth().taint().is_tainted(),
         "tainted_owner must be tainted at this stage"
     );
     let tainted_results = [
-        fixture
-            .control
-            .touch_episode(tainted_owner.clone(), ep_id.clone())
-            .await,
         fixture
             .control
             .set_ability_mute(
@@ -1821,7 +1786,6 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: StartEpisode {
                     selector: EpisodeSelector::Id(ep_id.clone()),
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::default(),
                 },
             },
         )
@@ -2708,7 +2672,6 @@ async fn episode_project_and_folder_journal_regressions(
                         name: Some("gone-project-guard".into()),
                     },
                     project_hint: Some(proj_gone_ref.clone()),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
@@ -2802,7 +2765,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_gone.clone(),
-                    expected: still_unavailable.revision,
                     active_role: research_role,
                     project_hint: None,
                 }),
@@ -3007,13 +2969,12 @@ async fn episode_project_and_folder_journal_regressions(
                         name: Some("live-project-bind-guard".into()),
                     },
                     project_hint: Some(live_proj_ref.clone()),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
         .await
         .unwrap();
-    let EpisodeStartResult::New(live_ep) = started_live.value else {
+    let EpisodeStartResult::New(_) = started_live.value else {
         panic!("expected new episode for live-project-bind-guard");
     };
     let shared_space_id = SpaceId::from_bytes([1; 16]);
@@ -3087,7 +3048,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_live_proj.clone(),
-                    expected: live_ep.revision,
                     active_role: other_space_role,
                     project_hint: None,
                 }),
@@ -3117,7 +3077,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_live_proj.clone(),
-                    expected: live_ep.revision,
                     active_role: same_proj_role.clone(),
                     project_hint: None,
                 }),
@@ -3151,7 +3110,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_live_proj.clone(),
-                    expected: same_proj_bind.value.revision,
                     active_role: same_proj_role.clone(),
                     project_hint: Some(live_proj_ref.clone()),
                 }),
@@ -3224,7 +3182,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_live_proj.clone(),
-                    expected: live_ep.revision,
                     active_role: same_proj_role.clone(),
                     project_hint: None,
                 }),
@@ -3257,7 +3214,6 @@ async fn episode_project_and_folder_journal_regressions(
                 },
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: ep_live_proj.clone(),
-                    expected: same_proj_bind.value.revision,
                     active_role: same_proj_role,
                     project_hint: Some(live_proj_ref),
                 }),
@@ -3402,7 +3358,7 @@ async fn role_cursor_and_schema_regressions(fixture: &RuntimeFixture, personal: 
             .len()
             >= 5_000
     );
-    assert!(reopened.structured_content.get("delta").is_some());
+    assert!(reopened.structured_content.get("delta").is_none());
 
     // 5. Provider tool schemas preserve integer bounds and const boolean constraints.
     let provider_run_auth = owner

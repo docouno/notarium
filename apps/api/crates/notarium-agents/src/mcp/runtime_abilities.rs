@@ -11,9 +11,9 @@ use notarium_core::{
     model::{FolderRef, Lifecycle, NoteRef},
     ports::{
         AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, AccountContext, CallBudget,
-        EpisodeDiagnostic, EpisodeLifecycle, GetNote, MAX_ATTACHED_SKILLS,
-        MAX_PROVIDER_SECONDARY_PROJECTS, PreferenceModelKind, ProviderSelection, SelectProvider,
-        SpaceContext, catalog::AbilitySummary,
+        EpisodeDiagnostic, GetNote, MAX_ATTACHED_SKILLS, MAX_PROVIDER_SECONDARY_PROJECTS,
+        PreferenceModelKind, ProviderSelection, SelectProvider, SpaceContext,
+        catalog::AbilitySummary,
     },
     receipt::CausalBasis,
 };
@@ -49,10 +49,9 @@ pub async fn interactive(
     if &current.id != episode || &current.owner != primary.auth().principal() {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if current.lifecycle != EpisodeLifecycle::Active
-        || current
-            .diagnostics
-            .contains(&EpisodeDiagnostic::RoleUnavailable)
+    if current
+        .diagnostics
+        .contains(&EpisodeDiagnostic::RoleUnavailable)
         || current
             .diagnostics
             .contains(&EpisodeDiagnostic::ProjectUnavailable)

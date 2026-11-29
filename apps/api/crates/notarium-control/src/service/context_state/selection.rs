@@ -236,31 +236,20 @@ impl ControlService {
                     let owner =
                         user_read(rtx.inner_mut(), current.auth().principal().as_str()).await?;
                     let loaded_ep = self.load_episode_db(rtx.inner_mut(), &current, &id).await?;
-                    let owner_ack_rows = self
-                        .acknowledgement_rows(rtx.inner_mut(), &current, None)
-                        .await?;
-                    Ok::<_, PortError>((owner, loaded_ep, owner_ack_rows))
+                    Ok::<_, PortError>((owner, loaded_ep))
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let (owner, loaded_ep, owner_ack_rows) = first_db?;
-        let had_project = loaded_ep.row.project_space.is_some();
-        let (
-            mut episode,
-            role_to_overlay,
-            selected,
-            personal,
-            owner_acknowledgements,
-            mut space_cache,
-        ) = budget
+        let (owner, loaded_ep) = first_db?;
+        let had_project = loaded_ep.row.project_id.is_some();
+        let (mut episode, role_to_overlay, selected, personal, mut space_cache) = budget
             .run(
                 async {
                     let mut space_cache = std::collections::BTreeMap::new();
-                    let (episode, role_to_overlay) = self
-                        .resolve_episode_catalog_cached(&current, loaded_ep, &mut space_cache)
-                        .await?;
+                    let (episode, role_to_overlay) =
+                        self.resolve_episode_catalog(&current, loaded_ep).await?;
                     let selected = if let Some(space) = space {
                         if current.auth().is_instance_space(&space) {
                             return Err(DomainError::ResourceNotFound.into());
@@ -334,17 +323,7 @@ impl ControlService {
                     } else {
                         String::new()
                     };
-                    let owner_acknowledgements = self
-                        .resolve_acknowledgements_cached(&current, owner_ack_rows, &mut space_cache)
-                        .await?;
-                    Ok::<_, PortError>((
-                        episode,
-                        role_to_overlay,
-                        selected,
-                        personal,
-                        owner_acknowledgements,
-                        space_cache,
-                    ))
+                    Ok::<_, PortError>((episode, role_to_overlay, selected, personal, space_cache))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -383,7 +362,7 @@ impl ControlService {
                             (
                                 "bootstrap",
                                 &id,
-                                episode.revision,
+                                episode.updated_at_ms,
                                 &selected,
                                 &space_scope,
                                 &episode.project_hint,
@@ -570,7 +549,6 @@ impl ControlService {
                 readable_spaces,
                 unavailable,
             },
-            owner_acknowledgements,
             continuation,
         })
     }

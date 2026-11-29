@@ -419,197 +419,55 @@ impl AgentRunSupervisor {
                 run.context(budget.remaining())?.budget,
             ))
         };
-        const MAX_EPISODE_GENERATIONS: u32 = 64;
-        for generation in 0..MAX_EPISODE_GENERATIONS {
-            let gen_bytes = generation.to_be_bytes();
-            let bytes = if generation == 0 {
-                derive_digest(
-                    "notarium.chats.episode.v1",
-                    &[
-                        run.scope.space_id.as_str().as_bytes(),
-                        run.thread.as_str().as_bytes(),
-                        run.auth.principal().as_str().as_bytes(),
-                    ],
-                )
-            } else {
-                derive_digest(
-                    "notarium.chats.episode.v1",
-                    &[
-                        run.scope.space_id.as_str().as_bytes(),
-                        run.thread.as_str().as_bytes(),
-                        run.auth.principal().as_str().as_bytes(),
-                        &gen_bytes,
-                    ],
-                )
-            };
-            let id =
-                EpisodeId::from_bytes(bytes.as_bytes()[..16].try_into().expect("sixteen bytes"));
-            match control.get_episode(account()?, id.clone()).await {
-                Ok(episode) if episode.id == id && &episode.owner == run.auth.principal() => {
-                    match episode.lifecycle {
-                        EpisodeLifecycle::Active => {
-                            if run.owner_auth.taint().is_tainted() {
-                                return Ok(id);
-                            }
-                            match control.touch_episode(account()?, id.clone()).await {
-                                Ok(()) => return Ok(id),
-                                Err(PortError::Domain(DomainError::ValidationFailed {
-                                    diagnostic,
-                                })) if diagnostic.reason == ValidationReason::InvalidState => {}
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        EpisodeLifecycle::Sleeping => {}
-                        EpisodeLifecycle::Closed => {
-                            // A closed chat episode must not permanently disable AI in this thread.
-                            continue;
-                        }
-                    }
-                    let resume_key = derive_key(
-                        "notarium.chats.resume-episode.v1",
-                        &[run.id.as_str().as_bytes(), &gen_bytes],
-                    );
-                    let resume_input = StartEpisode {
-                        selector: EpisodeSelector::Resume(id.clone()),
-                        project_hint: None,
-                        guard: EpisodeRevisionGuard::Target,
-                    };
-                    let principal = run.auth.principal().clone();
-                    let resumed = control
-                        .start_or_resume_episode(
-                            account()?,
-                            AccountMutation {
-                                identity: AccountCommandIdentity {
-                                    owner: principal.clone(),
-                                    actor: principal,
-                                    expected: ControlRevision::ZERO,
-                                    key: resume_key,
-                                    hash: bytes,
-                                },
-                                input: resume_input,
-                            },
-                        )
-                        .await;
-                    match resumed {
-                        Ok(resumed) => {
-                            return match resumed.value {
-                                EpisodeStartResult::Resumed(episode)
-                                    if episode.id == id
-                                        && &episode.owner == run.auth.principal() =>
-                                {
-                                    Ok(id)
-                                }
-                                _ => Err(invalid(ValidationReason::SourceMismatch)),
-                            };
-                        }
-                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                            if diagnostic.reason == ValidationReason::InvalidState =>
-                        {
-                            // Episode closed concurrently between read and resume.
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(_) => return Err(invalid(ValidationReason::SourceMismatch)),
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                    let request_key = if generation == 0 {
-                        derive_key(
-                            "notarium.chats.open-episode.v1",
-                            &[run.id.as_str().as_bytes()],
-                        )
-                    } else {
-                        derive_key(
-                            "notarium.chats.open-episode.v1",
-                            &[run.id.as_str().as_bytes(), &gen_bytes],
-                        )
-                    };
-                    let input = StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: id.clone(),
-                            name: None,
-                        },
-                        project_hint: run.project.clone(),
-                        guard: EpisodeRevisionGuard::Target,
-                    };
-                    let principal = run.auth.principal().clone();
-                    let opened = control
-                        .start_or_resume_episode(
-                            account()?,
-                            AccountMutation {
-                                identity: AccountCommandIdentity {
-                                    owner: principal.clone(),
-                                    actor: principal,
-                                    expected: ControlRevision::ZERO,
-                                    key: request_key,
-                                    hash: bytes,
-                                },
-                                input,
-                            },
-                        )
-                        .await?;
-                    return match opened.value {
-                        EpisodeStartResult::New(episode) | EpisodeStartResult::Resumed(episode)
-                            if episode.id == id && &episode.owner == run.auth.principal() =>
-                        {
-                            Ok(id)
-                        }
-                        _ => Err(invalid(ValidationReason::SourceMismatch)),
-                    };
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        // All deterministic episode generations are closed; open a run-scoped
-        // fallback episode so this thread can keep receiving answers.
-        let fallback_bytes = derive_digest(
-            "notarium.chats.episode-fallback.v1",
+        let bytes = derive_digest(
+            "notarium.chats.episode.v1",
             &[
                 run.scope.space_id.as_str().as_bytes(),
                 run.thread.as_str().as_bytes(),
                 run.auth.principal().as_str().as_bytes(),
-                run.id.as_str().as_bytes(),
             ],
         );
-        let fallback_id = EpisodeId::from_bytes(
-            fallback_bytes.as_bytes()[..16]
-                .try_into()
-                .expect("sixteen bytes"),
-        );
-        let request_key = derive_key(
-            "notarium.chats.open-episode-fallback.v1",
-            &[run.id.as_str().as_bytes()],
-        );
-        let principal = run.auth.principal().clone();
-        let opened = control
-            .start_or_resume_episode(
-                account()?,
-                AccountMutation {
-                    identity: AccountCommandIdentity {
-                        owner: principal.clone(),
-                        actor: principal,
-                        expected: ControlRevision::ZERO,
-                        key: request_key,
-                        hash: fallback_bytes,
-                    },
-                    input: StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: fallback_id.clone(),
-                            name: None,
+        let id = EpisodeId::from_bytes(bytes.as_bytes()[..16].try_into().expect("sixteen bytes"));
+        match control.get_episode(account()?, id.clone()).await {
+            Ok(episode) if episode.id == id && &episode.owner == run.auth.principal() => Ok(id),
+            Ok(_) => Err(invalid(ValidationReason::SourceMismatch)),
+            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                let request_key = derive_key(
+                    "notarium.chats.open-episode.v1",
+                    &[run.id.as_str().as_bytes()],
+                );
+                let principal = run.auth.principal().clone();
+                let opened = control
+                    .start_or_resume_episode(
+                        account()?,
+                        AccountMutation {
+                            identity: AccountCommandIdentity {
+                                owner: principal.clone(),
+                                actor: principal,
+                                expected: ControlRevision::ZERO,
+                                key: request_key,
+                                hash: bytes,
+                            },
+                            input: StartEpisode {
+                                selector: EpisodeSelector::New {
+                                    requested: id.clone(),
+                                    name: None,
+                                },
+                                project_hint: run.project.clone(),
+                            },
                         },
-                        project_hint: run.project.clone(),
-                        guard: EpisodeRevisionGuard::Target,
-                    },
-                },
-            )
-            .await?;
-        match opened.value {
-            EpisodeStartResult::New(episode) | EpisodeStartResult::Resumed(episode)
-                if episode.id == fallback_id && &episode.owner == run.auth.principal() =>
-            {
-                Ok(fallback_id)
+                    )
+                    .await?;
+                match opened.value {
+                    EpisodeStartResult::New(episode) | EpisodeStartResult::Resumed(episode)
+                        if episode.id == id && &episode.owner == run.auth.principal() =>
+                    {
+                        Ok(id)
+                    }
+                    _ => Err(invalid(ValidationReason::SourceMismatch)),
+                }
             }
-            _ => Err(invalid(ValidationReason::SourceMismatch)),
+            Err(error) => Err(error),
         }
     }
 

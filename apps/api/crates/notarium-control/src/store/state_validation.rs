@@ -110,16 +110,16 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 return Err(invalid(ValidationReason::InvalidState));
             }
         }
-        TargetRecord::AgentEpisodes {
-            parent_id,
-            active_role,
+        TargetRecord::AgentSessions {
             name,
+            project_id,
+            active_role_id,
             ..
         } => {
-            if let Some(parent) = parent_id {
-                EpisodeId::parse(parent)?;
+            if let Some(project) = project_id {
+                let _: FolderRef = parse(project)?;
             }
-            if let Some(role) = active_role {
+            if let Some(role) = active_role_id {
                 let reference: AbilityRef = parse(role)?;
                 validate_ability_ref(&reference)?;
             }

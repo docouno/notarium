@@ -1,6 +1,5 @@
-//! Account addressing and lossless session bootstrap delivery.
+//! Account addressing and lightweight session bootstrap.
 mod address;
-mod delta;
 
 use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
 use address::visible_projects;
@@ -8,7 +7,6 @@ pub(super) use address::{
     project_for_folder, readable_space, readable_spaces, resolve_project,
     resolve_project_for_direct_write, resolve_space, space,
 };
-pub(super) use delta::BootstrapContinuations;
 
 use notarium_core::{
     DomainError,
@@ -18,9 +16,8 @@ use notarium_core::{
     ids::{ControlRevision, EpisodeId},
     model::{FolderRef, NoteRef},
     ports::{
-        AccountMutation, AckOwner, AgentEpisode, BearerScope, CatalogDisclosure,
-        ControlPageRequest, EpisodeDiagnostic, EpisodeRevisionGuard, EpisodeSelector,
-        EpisodeStartResult, GetNote, MAX_PROJECT_BOOTSTRAP_VALUES, NamedEpisodePreview,
+        AccountMutation, AgentEpisode, CatalogDisclosure, ControlPageRequest, EpisodeDiagnostic,
+        EpisodeSelector, EpisodeStartResult, GetNote, MAX_PROJECT_BOOTSTRAP_VALUES,
         NoteMetadataSnapshot, NoteSnapshot, PageLimit, ProviderErrorCode, SpaceContext,
         StartEpisode,
     },
@@ -48,18 +45,11 @@ enum Format {
 struct StartArgs {
     project: Option<String>,
     role: Option<String>,
+    #[allow(dead_code)]
     task: Option<String>,
     session: Option<SessionLocator>,
-    continuation: Option<String>,
-    delivery_receipt: Option<String>,
-    #[serde(default = "acknowledge_by_default")]
-    acknowledge: bool,
     #[serde(default)]
     response_format: Format,
-}
-
-fn acknowledge_by_default() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -72,12 +62,9 @@ struct SessionLocator {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartPlan {
-    // Older journals fingerprinted the observed account revision. Preserve it on replay.
     expected: ControlRevision,
     requested: EpisodeId,
     project: Option<FolderRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_ack: Option<delta::PendingDeliveryAck>,
 }
 
 pub(super) async fn handle(
@@ -631,64 +618,24 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
     if !matches!(call.target, EgressTarget::ExternalMcp) {
         return Err(DomainError::AccessDenied.into());
     }
-    let new_selection = args.session.is_some()
-        || args.project.is_some()
-        || args.role.is_some()
-        || args.task.is_some();
-    if args.continuation.is_some() && new_selection {
-        return Err(invalid(ValidationReason::InvalidQuery));
-    }
-    // Bind the transport idempotency key to the normalized start_session arguments
-    // before branching across continuation, deliveryReceipt, and episode start so
-    // a single key cannot execute two distinct sub-operations.
-    call.journal("invocation", || async { Ok(true) }).await?;
-    if let Some(continuation) = args.continuation.as_deref() {
-        return Ok(json!({
-            "delta": delta::resume(call, continuation, args.delivery_receipt.as_deref(), args.acknowledge).await?
-        }));
-    }
     let requested = derive_episode_id(call);
-    let validated_selector = if new_selection || args.delivery_receipt.is_none() {
-        let sel = selector(
-            args.session.as_ref(),
-            args.task.as_deref(),
-            requested.clone(),
-        )?;
-        if let Some(handle) = args.project.as_deref() {
-            address::project_handle(handle)?;
-        }
-        if call.auth.taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
-        }
-        Some(sel)
-    } else {
-        None
-    };
-    let existing_plan: Option<StartPlan> = if validated_selector.is_some() {
-        call.lookup_journal::<StartPlan>("start-episode").await?
-    } else {
-        None
-    };
-    let mut preflight_plan: Option<StartPlan> = None;
-    if let Some(sel) = &validated_selector {
+    let sel = selector(args.session.as_ref(), requested.clone())?;
+    if let Some(handle) = args.project.as_deref() {
+        address::project_handle(handle)?;
+    }
+    if call.auth.taint().is_tainted() {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    let existing_plan: Option<StartPlan> =
+        call.lookup_journal::<StartPlan>("start-episode").await?;
+    let preflight_plan =
         if existing_plan.is_none() {
-            // Validate all session-start preconditions (delivery ticket, project,
-            // episode target/lifecycle, space-narrowed admission, and role) BEFORE
-            // committing `delta::deliver` or writing the start-episode journal so
-            // deterministic domain errors never advance the delta cursor or collapse
-            // into a `CommitEffect::Unknown / RetrySameCommand` retry loop.
-            let pending_ack = if let Some(receipt) = args.delivery_receipt.as_deref() {
-                delta::prepare_delivery(call, receipt, args.acknowledge).await?
-            } else {
-                None
-            };
             let project = match args.project.as_deref() {
                 Some(handle) => Some(resolve_project(call, handle).await?.folder),
                 None => None,
             };
-            let mut named_preview: Option<NamedEpisodePreview> = None;
-            let preflight_episode = match sel {
-                EpisodeSelector::Id(id) | EpisodeSelector::Resume(id) => {
+            let preflight_episode = match &sel {
+                EpisodeSelector::Id(id) => {
                     let episode = call
                         .registry
                         .control
@@ -698,45 +645,24 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                     Some(episode)
                 }
                 EpisodeSelector::Name(name) => {
-                    let preview = call
+                    let existing = call
                         .registry
                         .control
-                        .named_episode_project_hint(call.account(), name.clone())
+                        .get_episode_by_name(call.account(), name.clone())
                         .await?;
-                    match &preview {
-                        NamedEpisodePreview::Unique(hint) => {
-                            if let Some(requested_project) = &project
-                                && hint.as_ref() != Some(requested_project)
-                            {
-                                return Err(invalid(ValidationReason::ScopeMismatch));
-                            }
-                        }
-                        NamedEpisodePreview::ProjectUnavailable => {
-                            if project.is_some() {
-                                return Err(invalid(ValidationReason::ScopeMismatch));
-                            }
-                        }
-                        NamedEpisodePreview::NoMatch | NamedEpisodePreview::Ambiguous => {}
+                    if let Some(episode) = &existing {
+                        check_requested_project(project.as_ref(), episode)?;
                     }
-                    named_preview = Some(preview);
-                    None
+                    existing
                 }
                 EpisodeSelector::New { .. } => None,
             };
-            let creates_unmatched = matches!(sel, EpisodeSelector::New { .. })
-                || matches!(named_preview, Some(NamedEpisodePreview::NoMatch));
-            if creates_unmatched && project.is_none() {
-                if !call
-                    .auth
-                    .spaces()
-                    .values()
-                    .any(|grant| !grant.read_classes.is_empty())
-                    || call
-                        .auth
-                        .spaces()
-                        .values()
-                        .any(|grant| grant.project_root.is_some())
-                {
+            if preflight_episode.is_none() && project.is_none() {
+                if !call.auth.spaces().iter().any(|(id, grant)| {
+                    !call.auth.is_instance_space(id) && !grant.read_classes.is_empty()
+                }) || call.auth.spaces().iter().any(|(id, grant)| {
+                    !call.auth.is_instance_space(id) && grant.project_root.is_some()
+                }) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if call.auth.is_space_narrowed() {
@@ -761,54 +687,22 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             }
             if let Some(role_selector) = args.role.as_deref() {
                 let preview_project = if project.is_some() {
-                    Some(project.clone())
+                    project.clone()
                 } else {
-                    match sel {
-                        EpisodeSelector::Id(_) | EpisodeSelector::Resume(_) => Some(
-                            selected_project_for_episode(call, None, preflight_episode.as_ref())
-                                .await?,
-                        ),
-                        EpisodeSelector::Name(_) => match named_preview.as_ref() {
-                            Some(NamedEpisodePreview::NoMatch) => Some(None),
-                            Some(NamedEpisodePreview::Unique(hint)) => {
-                                Some(selected_project_for_hint(call, None, hint.as_ref()).await?)
-                            }
-                            Some(NamedEpisodePreview::ProjectUnavailable) => {
-                                return Err(DomainError::ResourceNotFound.into());
-                            }
-                            Some(NamedEpisodePreview::Ambiguous) | None => None,
-                        },
-                        EpisodeSelector::New { .. } => Some(None),
-                    }
+                    selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
                 };
-                if let Some(preview_project) = preview_project {
-                    ability_tools::validate_session_role(
-                        call,
-                        role_selector,
-                        preview_project.as_ref(),
-                    )
+                ability_tools::validate_session_role(call, role_selector, preview_project.as_ref())
                     .await?;
-                }
             }
-            if preflight_episode
-                .as_ref()
-                .is_some_and(|ep| ep.lifecycle == notarium_core::ports::EpisodeLifecycle::Closed)
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            preflight_plan = Some(StartPlan {
+            Some(StartPlan {
                 expected: ControlRevision::ZERO,
                 requested,
                 project,
-                pending_ack,
-            });
-        }
-    } else if let Some(receipt) = args.delivery_receipt.as_deref() {
-        let acknowledged = delta::deliver_journaled(call, receipt, args.acknowledge).await?;
-        return Ok(json!({ "acknowledged": acknowledged }));
-    }
+            })
+        } else {
+            None
+        };
     const SESSION_LABEL: &str = "notarium.mcp.start-session.v1";
-    let selector = validated_selector.expect("selector validated when starting session");
     let plan_replayed = existing_plan.is_some();
     let plan: StartPlan = match existing_plan {
         Some(plan) => plan,
@@ -821,7 +715,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                 })?
         }
     };
-    let selector = match selector {
+    let sel = match sel {
         EpisodeSelector::New { name, .. } => EpisodeSelector::New {
             name,
             requested: plan.requested,
@@ -836,9 +730,8 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             AccountMutation {
                 identity: call.account_identity(plan.expected, "start-episode", 0),
                 input: StartEpisode {
-                    selector,
+                    selector: sel,
                     project_hint: plan.project.clone(),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
@@ -849,25 +742,8 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
     let (episode, state) = match opened.value {
         EpisodeStartResult::New(episode) => (episode, "new"),
         EpisodeStartResult::Resumed(episode) => (episode, "resumed"),
-        EpisodeStartResult::Forked(episode) => (episode, "forked"),
-        EpisodeStartResult::Ambiguous(choices) => {
-            let recent: Vec<_> = choices
-                .into_iter()
-                .map(|choice| json!({ "id": choice.id, "name": choice.name }))
-                .collect();
-            return Ok(json!({ "recentSessions": recent }));
-        }
     };
     async {
-        if let Some(pending) = &plan.pending_ack {
-            delta::acknowledge_prepared(call, pending).await?;
-            if state == "forked"
-                && pending.is_for_parent(episode.parent.as_ref())
-            {
-                let child_pending = pending.for_episode(episode.id.clone());
-                delta::acknowledge_prepared(call, &child_pending).await?;
-            }
-        }
         if !plan_replayed {
             check_committed_project(plan.project.as_ref(), &episode)?;
         }
@@ -935,7 +811,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             "id": episode.id,
             "name": episode.name,
             "state": state,
-            "parentId": episode.parent,
         });
         if !diagnostics.is_empty() {
             session["diagnostics"] = json!(diagnostics);
@@ -957,35 +832,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         if let Some(project) = &episode.project_hint {
             output["project"] = project_bundle(call, project).await?;
         }
-        let (owner, acknowledgements, allow_ack) = if args.session.is_some() {
-            (
-                AckOwner::Episode(episode.id.clone()),
-                &context.episode.acknowledgements,
-                args.acknowledge,
-            )
-        } else {
-            // Read-scoped bearers may acknowledge only their own episode cursor,
-            // never advancing the account-wide baseline.
-            let allow_ack = args.acknowledge && call.auth.bearer_scope() != Some(BearerScope::Read);
-            (
-                AckOwner::Account,
-                &context.owner_acknowledgements,
-                allow_ack,
-            )
-        };
-        output["delta"] = if episode.lifecycle == notarium_core::ports::EpisodeLifecycle::Closed {
-            json!({ "changes": [], "complete": true })
-        } else {
-            delta::open(
-                call,
-                episode.id,
-                owner,
-                episode.project_hint,
-                acknowledgements,
-                allow_ack,
-            )
-            .await?
-        };
         Ok(output)
     }
     .await
@@ -994,13 +840,12 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
 
 fn selector(
     locator: Option<&SessionLocator>,
-    task: Option<&str>,
     requested: EpisodeId,
 ) -> Result<EpisodeSelector, PortError> {
     match locator {
         None => Ok(EpisodeSelector::New {
             requested,
-            name: task.and_then(session_name),
+            name: None,
         }),
         Some(SessionLocator {
             id: Some(id),

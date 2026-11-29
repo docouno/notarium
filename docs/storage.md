@@ -231,12 +231,14 @@ a fresh carrier at its stable note ID. Manually trashed categories require
 an explicit restore.
 The writer checks explicit revision or absence predicates and replays its
 receipt only while the memory slot remains authorized.
-Published ability manifests expose up to 256 auxiliary names of at most 1024
-UTF-8 bytes each. Access to an exact package revision requires visibility at
-publication and at its current location, and preserves `promoted_from` origin
-for project-only consent checks after Space republishing. Resource reads check
-both locations again after fetching the content. Catalog lookups return
-metadata and keep branch taint unchanged.
+Abilities are stored as ordinary Markdown notes (`DocClass::Skill`) under
+`.abilities/<slug>.md` in a project folder, a Space root (Personal or Shared),
+or the singleton instance-wide Space (`SpaceKind::Instance`), using YAML
+frontmatter for kind (`role` or `skill`), description, and skill link lists.
+Catalog helpers (`list_space_abilities`, `ability_summary`,
+`pin_schedule_abilities`) inspect live `.abilities/*.md` notes and pin exact
+note revisions for runtime activation and scheduled Keepers without mutating
+branch taint on metadata lookups.
 
 Upgrading the recognized version 1 manifest adds the receipt ledger and queued
 chat-input provenance in one transaction. Existing pending private inputs are
@@ -600,11 +602,14 @@ same example against an isolated prefix.
   Startup reconciles abandoned holds and pending local artifacts.
   The offline `notarium_canonical::backup::decode_postgres_spool_v1_bounded`
   API verifies the trailer and recognizes the exact linear manifests for schemas 1 through 10.
-  Schema version 9 adds `chat_threads.{active_run_epoch, active_run_generation, redaction_epoch}`
+  Schema version 10 drops the legacy `ability_packages` table and
+  `note_heads.ability_id` column (abilities now live as `.abilities/*.md`
+  `DocClass::Skill` notes), enforces singleton `SpaceKind::Instance` uniqueness,
+  and raises the inline chat entry limit to 1 MiB. Schema version 9 adds
+  `chat_threads.{active_run_epoch, active_run_generation, redaction_epoch}`
   for run fencing and O(1) folded-proof invalidation,
   `chat_entries.{human_origin, body_format, provenance_json}` (with typed `effect_kind`
-  inside the structured proposal JSON body), replaces `uq_ability_packages_active_slug`
-  with non-unique `idx_ability_packages_active_slug`, and adds secondary indexes for
+  inside the structured proposal JSON body), and secondary indexes for
   personal Space lookup (`idx_spaces_personal_owner`), receipt sequence scans
   (`idx_command_receipts_seq`), active project roots
   (`idx_folder_heads_active_projects_id`), incremental folder-change scans
@@ -614,10 +619,9 @@ same example against an isolated prefix.
   (`idx_chat_pending_inputs_consumed`), folder-alias parent scans
   (`idx_folder_aliases_parent_seq`), bounded active-note title lookups
   (`idx_note_heads_space_title_fold`), purge-fence sequence lookups
-  (`idx_revision_purge_fences_seq`), ability-kind filtering
-  (`idx_ability_packages_space_kind`), mint-and-purge successor scrubbing
+  (`idx_revision_purge_fences_seq`), mint-and-purge successor scrubbing
   (`idx_pending_purges_successor`), and `COLLATE "C"`-aligned keyset paging
-  (`idx_note_heads_keyset`, `idx_ability_packages_keyset`, `idx_chat_threads_keyset`,
+  (`idx_note_heads_keyset`, `idx_chat_threads_keyset`,
   plus `COLLATE "C"` on `idx_folder_heads_parent_lifecycle`).
   It returns typed rows in the original table and column order within the
   caller's byte budget. To materialize a historical spool, create an empty
@@ -627,7 +631,7 @@ same example against an isolated prefix.
 
   | Historical layout (manifest checksum prefix) | Apply to the empty version 10 target in order |
   | --- | --- |
-  | Schema v9 (`a906f0cf`) | None (identical table and column layout) |
+  | Schema v9 (`a906f0cf`) | Restore legacy `ability_packages` and `note_heads.ability_id` before importing a v9 spool (upgraded automatically on open) |
   | Schema v8 (`085e724d`) | `schema-v8-remove-agents.sql` |
   | Schema v7 (`1a3cfcfe`) | `schema-v8-remove-agents.sql`, then `schema-v7-chat-refs.sql` |
   | Common v1–v6 | `schema-v8-remove-agents.sql`, then `schema-v6-remove-projection.sql`, followed by the version-specific steps below |

@@ -1096,62 +1096,21 @@ target_tables! {
             validate_index(r.owner_id.len() + r.target_kind.len() + r.target_id.len() + 8 + r.entry_ref.len())?;
         })
     },
-    AgentEpisodes (AgentEpisodesRow, "agent_episodes") {
-        cols("episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13"): [
-            episode_id: String => id(EpisodeId),
+    AgentSessions (AgentSessionsRow, "agent_sessions") {
+        cols("session_id,owner_id,name,project_id,active_role_id,updated_at", "$1,$2,$3,$4,$5,$6"): [
+            session_id: String => id(EpisodeId),
             owner_id: String => id(PrincipalId),
             name: Option<String> => opt_text,
-            parent_id: Option<String> => opt_text,
-            active_role: Option<String> => opt_text,
-            project_space: Option<String> => opt_id(SpaceId),
-            project_folder: Option<String> => opt_id(FolderId),
-            lifecycle: String => text,
-            revision: i64 => num,
-            created_at: i64 => num,
-            last_seen_at: i64 => num,
-            closed_at: Option<i64> => num,
-            calls: i64 => num,
-        ]
-        pk(sqlite_order: "episode_id", pg_order: "episode_id COLLATE \"C\"", sqlite_gt: "episode_id > $1", pg_gt: "episode_id COLLATE \"C\" > $1", limit_param: "$2"): [
-            episode_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.episode_id.len())?;
-            validate_index(r.owner_id.len() + r.name.as_ref().map_or(0, String::len) + r.lifecycle.len() + 8 + r.episode_id.len())?;
-        })
-    },
-    McpDeltaOwnerCursors (McpDeltaOwnerCursorsRow, "mcp_delta_owner_cursors") {
-        cols("owner_id,space_id,history_incarnation,acked_space_seq,updated_at", "$1,$2,$3,$4,$5"): [
-            owner_id: String => id(PrincipalId),
-            space_id: String => id(SpaceId),
-            history_incarnation: Vec<u8> => blob,
-            acked_space_seq: i64 => num,
+            project_id: Option<String> => opt_text,
+            active_role_id: Option<String> => opt_text,
             updated_at: i64 => num,
         ]
-        pk(sqlite_order: "owner_id,space_id", pg_order: "owner_id COLLATE \"C\",space_id COLLATE \"C\"", sqlite_gt: "(owner_id,space_id) > ($1,$2)", pg_gt: "(owner_id COLLATE \"C\",space_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            owner_id: String,
-            space_id: String,
+        pk(sqlite_order: "session_id", pg_order: "session_id COLLATE \"C\"", sqlite_gt: "session_id > $1", pg_gt: "session_id COLLATE \"C\" > $1", limit_param: "$2"): [
+            session_id: String,
         ]
         indexes(|r| {
-            validate_index(r.owner_id.len() + r.space_id.len())?;
-            validate_index(r.space_id.len())?;
-        })
-    },
-    McpDeltaSessionCursors (McpDeltaSessionCursorsRow, "mcp_delta_session_cursors") {
-        cols("episode_id,space_id,history_incarnation,acked_space_seq,updated_at", "$1,$2,$3,$4,$5"): [
-            episode_id: String => id(EpisodeId),
-            space_id: String => id(SpaceId),
-            history_incarnation: Vec<u8> => blob,
-            acked_space_seq: i64 => num,
-            updated_at: i64 => num,
-        ]
-        pk(sqlite_order: "episode_id,space_id", pg_order: "episode_id COLLATE \"C\",space_id COLLATE \"C\"", sqlite_gt: "(episode_id,space_id) > ($1,$2)", pg_gt: "(episode_id COLLATE \"C\",space_id COLLATE \"C\") > ($1,$2)", limit_param: "$3"): [
-            episode_id: String,
-            space_id: String,
-        ]
-        indexes(|r| {
-            validate_index(r.episode_id.len() + r.space_id.len())?;
-            validate_index(r.space_id.len())?;
+            validate_index(r.session_id.len())?;
+            validate_index(r.owner_id.len() + r.name.as_ref().map_or(0, String::len))?;
         })
     },
     AgentTelemetryConfig (AgentTelemetryConfigRow, "agent_telemetry_config") {

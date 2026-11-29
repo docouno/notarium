@@ -788,7 +788,6 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                         name: None,
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )

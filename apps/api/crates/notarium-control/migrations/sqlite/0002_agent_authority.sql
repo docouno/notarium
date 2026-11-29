@@ -83,8 +83,125 @@ CREATE INDEX schedule_run_retention ON agent_schedule_runs(finished_at,run_id)
     WHERE status IN ('succeeded','failed','unknown') AND finished_at IS NOT NULL;
 CREATE INDEX schedule_expired_run ON agent_schedule_runs(expires_at,run_id)
     WHERE status IN ('claimed','running');
-CREATE INDEX episode_owner_name_open ON agent_episodes(owner_id,name,episode_id)
-    WHERE lifecycle <> 'closed';
+
+CREATE TABLE agent_sessions (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(user_id),
+    name TEXT,
+    project_id TEXT,
+    active_role_id TEXT,
+    updated_at INTEGER NOT NULL,
+    CHECK (instr(session_id, char(0)) = 0),
+    CHECK (instr(owner_id, char(0)) = 0),
+    CHECK (instr(name, char(0)) = 0),
+    CHECK (instr(project_id, char(0)) = 0),
+    CHECK (instr(active_role_id, char(0)) = 0),
+    CHECK (coalesce(length(CAST(session_id AS BLOB)), 0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)), 0) + coalesce(length(CAST(name AS BLOB)), 0) <= 2048)
+) STRICT;
+CREATE UNIQUE INDEX session_owner_name ON agent_sessions(owner_id, name) WHERE name IS NOT NULL;
+
+INSERT INTO agent_sessions(session_id, owner_id, name, project_id, active_role_id, updated_at)
+SELECT
+    episode_id,
+    owner_id,
+    CASE
+        WHEN name IS NOT NULL AND ROW_NUMBER() OVER (
+            PARTITION BY owner_id, name
+            ORDER BY CASE WHEN lifecycle = 'closed' THEN 1 ELSE 0 END, last_seen_at DESC, episode_id DESC
+        ) = 1 THEN name
+        ELSE NULL
+    END,
+    CASE
+        WHEN project_space IS NOT NULL AND project_folder IS NOT NULL
+            THEN '{"space_id":"' || project_space || '","folder_id":"' || project_folder || '"}'
+        ELSE NULL
+    END,
+    active_role,
+    last_seen_at
+FROM agent_episodes;
+
+DROP TABLE IF EXISTS mcp_delta_session_cursors;
+DROP TABLE IF EXISTS mcp_delta_owner_cursors;
+
+ALTER TABLE agent_call_details RENAME TO agent_call_details_v1;
+ALTER TABLE agent_retrievals RENAME TO agent_retrievals_v1;
+ALTER TABLE agent_calls RENAME TO agent_calls_v1;
+
+CREATE TABLE agent_calls (
+    call_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), principal TEXT NOT NULL, agent TEXT,
+    transport TEXT NOT NULL, request_id TEXT NOT NULL, episode_id TEXT REFERENCES agent_sessions(session_id),
+    tool TEXT NOT NULL, effect TEXT NOT NULL, domain TEXT NOT NULL, started_at INTEGER NOT NULL,
+    finished_at INTEGER, duration_ms INTEGER CHECK (duration_ms>=0), outcome TEXT, reason TEXT,
+    input_bytes INTEGER NOT NULL CHECK (input_bytes>=0), output_bytes INTEGER CHECK (output_bytes>=0),
+    summaries TEXT NOT NULL CHECK (length(summaries)<=4096), fingerprint BLOB NOT NULL CHECK (length(fingerprint)=32),
+    projection_version INTEGER NOT NULL CHECK (projection_version>=0), redacted INTEGER NOT NULL CHECK (redacted IN (0,1)),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0,1)), detail_capture_failed INTEGER NOT NULL CHECK (detail_capture_failed IN (0,1)),
+    CHECK (instr(call_id,char(0))=0),
+    CHECK (instr(owner_id,char(0))=0),
+    CHECK (instr(principal,char(0))=0),
+    CHECK (instr(agent,char(0))=0),
+    CHECK (instr(transport,char(0))=0),
+    CHECK (instr(request_id,char(0))=0),
+    CHECK (instr(episode_id,char(0))=0),
+    CHECK (instr(tool,char(0))=0),
+    CHECK (instr(effect,char(0))=0),
+    CHECK (instr(domain,char(0))=0),
+    CHECK (instr(outcome,char(0))=0),
+    CHECK (instr(reason,char(0))=0),
+    CHECK (instr(summaries,char(0))=0),
+    CHECK (coalesce(length(CAST(call_id AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + 8 + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(episode_id AS BLOB)),0) + 8 + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048)
+) STRICT;
+CREATE TABLE agent_call_details (
+    call_id TEXT NOT NULL PRIMARY KEY REFERENCES agent_calls(call_id) ON DELETE CASCADE,
+    payload TEXT NOT NULL CHECK (length(payload)<=65536), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    CHECK (instr(call_id,char(0))=0),
+    CHECK (instr(payload,char(0))=0),
+    CHECK (coalesce(length(CAST(call_id AS BLOB)),0) <= 2048)
+) STRICT;
+CREATE TABLE agent_retrievals (
+    retrieval_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), principal TEXT NOT NULL, agent TEXT,
+    call_id TEXT REFERENCES agent_calls(call_id), tool TEXT NOT NULL, query_summary TEXT NOT NULL CHECK (length(query_summary)<=4096),
+    filters TEXT NOT NULL CHECK (length(filters)<=4096), hit_refs TEXT NOT NULL CHECK (length(hit_refs)<=65536),
+    result_count INTEGER NOT NULL CHECK (result_count>=0), top_score REAL CHECK (top_score BETWEEN -1.7976931348623157e308 AND 1.7976931348623157e308), created_at INTEGER NOT NULL,
+    CHECK (instr(retrieval_id,char(0))=0),
+    CHECK (instr(owner_id,char(0))=0),
+    CHECK (instr(principal,char(0))=0),
+    CHECK (instr(agent,char(0))=0),
+    CHECK (instr(call_id,char(0))=0),
+    CHECK (instr(tool,char(0))=0),
+    CHECK (instr(query_summary,char(0))=0),
+    CHECK (instr(filters,char(0))=0),
+    CHECK (instr(hit_refs,char(0))=0),
+    CHECK (coalesce(length(CAST(retrieval_id AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + 8 + coalesce(length(CAST(retrieval_id AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(call_id AS BLOB)),0) <= 2048)
+) STRICT;
+
+INSERT INTO agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed)
+SELECT call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed FROM agent_calls_v1;
+INSERT INTO agent_call_details(call_id,payload,created_at,expires_at)
+SELECT call_id,payload,created_at,expires_at FROM agent_call_details_v1;
+INSERT INTO agent_retrievals(retrieval_id,owner_id,principal,agent,call_id,tool,query_summary,filters,hit_refs,result_count,top_score,created_at)
+SELECT retrieval_id,owner_id,principal,agent,call_id,tool,query_summary,filters,hit_refs,result_count,top_score,created_at FROM agent_retrievals_v1;
+
+DROP TABLE agent_retrievals_v1;
+DROP TABLE agent_call_details_v1;
+DROP TABLE agent_calls_v1;
+DROP TABLE agent_episodes;
+
+CREATE INDEX agent_call_owner ON agent_calls(owner_id,started_at,call_id);
+CREATE INDEX agent_call_episode ON agent_calls(owner_id,episode_id,started_at,call_id);
+CREATE INDEX agent_call_retention ON agent_calls(finished_at,call_id);
+CREATE INDEX agent_call_pending ON agent_calls(finished_at,started_at);
+CREATE INDEX detail_expiry ON agent_call_details(expires_at);
+CREATE INDEX detail_created ON agent_call_details(created_at,call_id);
+CREATE INDEX retrieval_retention ON agent_retrievals(created_at,retrieval_id);
+CREATE INDEX retrieval_owner ON agent_retrievals(owner_id,created_at,retrieval_id);
+CREATE INDEX retrieval_call ON agent_retrievals(call_id);
+
 ALTER TABLE provider_attachments RENAME TO provider_attachments_v1;
 CREATE TABLE provider_attachments (
     id TEXT NOT NULL PRIMARY KEY, resource_id TEXT NOT NULL REFERENCES provider_resources(id),

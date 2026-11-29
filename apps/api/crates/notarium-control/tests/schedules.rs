@@ -1052,7 +1052,6 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         name: Some("scope-ep".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -1067,11 +1066,9 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     identity: identity(&control, &ctx, 4).await,
                     input: EpisodeMutation::Full(EpisodeUpdate {
                         episode: ep_id.clone(),
-                        expected: ControlRevision::new(1).unwrap(),
                         name: Some("scope-ep".into()),
                         active_role: Some(role_pa1.clone()),
                         project_hint: bad_project,
-                        lifecycle: EpisodeLifecycle::Active,
                     }),
                 },
             )
@@ -1089,11 +1086,9 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                 identity: identity(&control, &ctx, 5).await,
                 input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: ep_id.clone(),
-                    expected: ControlRevision::new(1).unwrap(),
                     name: Some("scope-ep".into()),
                     active_role: Some(role_space_a.clone()),
                     project_hint: Some(project_b),
-                    lifecycle: EpisodeLifecycle::Active,
                 }),
             },
         )
@@ -1111,11 +1106,9 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                 identity: identity(&control, &ctx, 6).await,
                 input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: ep_id,
-                    expected: ControlRevision::new(1).unwrap(),
                     name: Some("scope-ep".into()),
                     active_role: Some(role_pa1.clone()),
                     project_hint: Some(project_a1.clone()),
-                    lifecycle: EpisodeLifecycle::Active,
                 }),
             },
         )

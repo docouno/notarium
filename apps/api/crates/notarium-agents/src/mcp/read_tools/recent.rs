@@ -2,18 +2,21 @@ use super::{
     super::{EgressTarget, ToolCallContext, corpus, decode, invalid, session},
     scope::targets,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use notarium_core::{
+    DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, NoteId, SpaceSeq},
+    ids::{EpisodeId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
     model::{FolderRef, Lifecycle},
     ports::{
         Change, ChangeKind, ChangeRead, ChangeReadResult, EntityId, GetNote, PageLimit,
         SpaceContext,
     },
     receipt::{CausalBasis, ChangeCursor},
+    value::Timestamp,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,10 +24,23 @@ const SPACE_WINDOW: u16 = 200;
 const MAX_CANDIDATES: usize = 200;
 const MAX_IN_APP_CANDIDATES: usize = 4096;
 const MAX_METADATA_PROBES: usize = 512;
+const CURSOR_PREFIX: &str = "ra1:";
+const MAX_CURSOR_BYTES: usize = 16_384;
+const MAX_CURSOR_SPACES: usize = 256;
 
 struct PreparedTarget {
     project_only: Option<FolderRef>,
     allowed_classes: Option<BTreeSet<DocClass>>,
+}
+
+struct SpaceProgress {
+    incarnation: HistoryIncarnation,
+    start_after: SpaceSeq,
+    emitted_through: SpaceSeq,
+    page_end: Option<SpaceSeq>,
+    last_seq: SpaceSeq,
+    stopped_early: bool,
+    foreign: bool,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +49,105 @@ struct Args {
     project: Option<String>,
     session: Option<EpisodeId>,
     limit: Option<u16>,
+    since: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSinceCursor {
+    v: u8,
+    s: Vec<(SpaceId, String, u64)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Since {
+    None,
+    Timestamp(Timestamp),
+    Cursor(BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>),
+}
+
+fn encode_incarnation(inc: &HistoryIncarnation) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in inc.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_incarnation(raw: &str) -> Result<HistoryIncarnation, PortError> {
+    if raw.len() != 32 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
+    let mut bytes = [0u8; 16];
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair =
+            std::str::from_utf8(chunk).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+        bytes[idx] =
+            u8::from_str_radix(pair, 16).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+    }
+    Ok(HistoryIncarnation::from_bytes(bytes))
+}
+
+fn parse_since(raw: Option<&str>) -> Result<Since, PortError> {
+    let Some(raw) = raw else {
+        return Ok(Since::None);
+    };
+    if raw.is_empty() || raw.len() > MAX_CURSOR_BYTES {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
+    if let Some(encoded) = raw.strip_prefix(CURSOR_PREFIX) {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+        if bytes.len() > MAX_CURSOR_BYTES {
+            return Err(invalid(ValidationReason::InvalidQuery));
+        }
+        let parsed: RawSinceCursor =
+            serde_json::from_slice(&bytes).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+        if parsed.v != 1 || parsed.s.len() > MAX_CURSOR_SPACES {
+            return Err(invalid(ValidationReason::InvalidQuery));
+        }
+        let mut map = BTreeMap::new();
+        for (space_id, inc_hex, seq_raw) in parsed.s {
+            let inc = decode_incarnation(&inc_hex)?;
+            let seq =
+                SpaceSeq::new(seq_raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+            if map.insert(space_id, (inc, seq)).is_some() {
+                return Err(invalid(ValidationReason::InvalidQuery));
+            }
+        }
+        return Ok(Since::Cursor(map));
+    }
+    let ts = Timestamp::parse(raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+    Ok(Since::Timestamp(ts))
+}
+
+fn encode_cursor(entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)]) -> Result<String, PortError> {
+    let raw = RawSinceCursor {
+        v: 1,
+        s: entries
+            .iter()
+            .map(|(space, inc, seq)| (space.clone(), encode_incarnation(inc), seq.get()))
+            .collect(),
+    };
+    let json = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    Ok(format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+}
+
+fn is_resync_error(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::CursorStale
+                    | ValidationReason::HistoryIncarnationMismatch
+                    | ValidationReason::GenerationMismatch
+                    | ValidationReason::PurgeResync
+                    | ValidationReason::InvalidCutoff
+            )
+    )
 }
 
 pub(super) async fn recent(
@@ -41,6 +156,9 @@ pub(super) async fn recent(
 ) -> Result<Value, PortError> {
     let args: Args = decode(args)?;
     let limit = usize::from(PageLimit::new(args.limit.unwrap_or(20))?.get());
+    let since = parse_since(args.since.as_deref())?;
+    let cursor_mode = matches!(since, Since::Cursor(_));
+    let has_since = !matches!(since, Since::None);
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), true).await?;
     let targets = resolved.targets;
     let targeted_project = resolved.targeted_project;
@@ -48,7 +166,9 @@ pub(super) async fn recent(
     let mut candidates = Vec::new();
     let mut prepared_targets: Vec<Option<PreparedTarget>> =
         (0..targets.len()).map(|_| None).collect();
+    let mut space_progress = BTreeMap::<SpaceId, SpaceProgress>::new();
     let mut truncated = false;
+    let mut resync_required = false;
     let mut observed_foreign = false;
     let outcome: Result<Value, PortError> = async {
         for (index, target) in targets.iter().enumerate() {
@@ -115,46 +235,121 @@ pub(super) async fn recent(
                 call.auth.taint().mark_external_read();
                 observed_foreign = true;
             }
-            if target.last_seq == SpaceSeq::ZERO {
-                observed_foreign |= foreign_space;
-                continue;
-            }
-            prepared_targets[index] = Some(prepared);
-            let after = SpaceSeq::new(
+            let default_window_after = SpaceSeq::new(
                 target
                     .last_seq
                     .get()
                     .saturating_sub(u64::from(SPACE_WINDOW)),
             )?;
-            let page = call
-                .registry
-                .engine
-                .recent_activity(
-                    if external {
-                        read_scope
+            let start_after = match &since {
+                Since::Cursor(map) => {
+                    if let Some(existing) = space_progress.get(&target.scope.space_id) {
+                        existing.start_after
                     } else {
-                        read_scope.with_preflight_taint()
-                    },
+                        let start = match map.get(&target.scope.space_id) {
+                            Some((inc, seq)) => {
+                                if inc != &target.scope.incarnation || *seq > target.last_seq {
+                                    resync_required = true;
+                                    default_window_after
+                                } else {
+                                    *seq
+                                }
+                            }
+                            None => SpaceSeq::ZERO,
+                        };
+                        space_progress.insert(
+                            target.scope.space_id.clone(),
+                            SpaceProgress {
+                                incarnation: target.scope.incarnation,
+                                start_after: start,
+                                emitted_through: start,
+                                page_end: None,
+                                last_seq: target.last_seq,
+                                stopped_early: false,
+                                foreign: foreign_space,
+                            },
+                        );
+                        start
+                    }
+                }
+                Since::None | Since::Timestamp(_) => {
+                    space_progress
+                        .entry(target.scope.space_id.clone())
+                        .or_insert(SpaceProgress {
+                            incarnation: target.scope.incarnation,
+                            start_after: default_window_after,
+                            emitted_through: target.last_seq,
+                            page_end: Some(target.last_seq),
+                            last_seq: target.last_seq,
+                            stopped_early: false,
+                            foreign: foreign_space,
+                        });
+                    default_window_after
+                }
+            };
+            if target.last_seq == SpaceSeq::ZERO || (cursor_mode && start_after == target.last_seq)
+            {
+                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.page_end = Some(target.last_seq);
+                }
+                observed_foreign |= foreign_space;
+                continue;
+            }
+            if cursor_mode && external && candidates.len() >= MAX_CANDIDATES {
+                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.stopped_early = true;
+                }
+                truncated = true;
+                continue;
+            }
+            prepared_targets[index] = Some(prepared);
+            let mut effective_after = start_after;
+            let space_window = PageLimit::new(SPACE_WINDOW)?;
+            let read_once = |scope: SpaceContext, after: SpaceSeq| {
+                call.registry.engine.recent_activity(
+                    scope,
                     ChangeRead::Log {
                         after: ChangeCursor {
                             scope: target.scope.clone(),
                             after,
                         },
                         through: target.last_seq,
-                        limit: PageLimit::new(SPACE_WINDOW)?,
+                        limit: space_window,
                     },
                 )
-                .await
-                .inspect_err(|error| {
-                    if foreign_space
-                        && !matches!(
-                            error,
-                            PortError::Domain(notarium_core::DomainError::ResourceNotFound)
-                        )
-                    {
-                        observed_foreign = true;
+            };
+            // Change-log discovery scans non-note entries (including chat threads) that
+            // `recent_activity` discards before emitting notes; always use preflight taint
+            // here so discarded chat threads never taint clean human callers. Surviving
+            // emitted notes still run full metadata authorization on `scope`.
+            let scope_for_log = read_scope.with_preflight_taint();
+            let mut page_result = read_once(scope_for_log.clone(), effective_after).await;
+            if cursor_mode
+                && (matches!(page_result, Ok(ChangeReadResult::Seed(_)))
+                    || page_result.as_ref().is_err_and(is_resync_error))
+            {
+                resync_required = true;
+                effective_after = default_window_after;
+                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.start_after = effective_after;
+                    prog.emitted_through = effective_after;
+                }
+                page_result = read_once(scope_for_log, effective_after).await;
+                if matches!(page_result, Ok(ChangeReadResult::Seed(_))) {
+                    if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                        prog.page_end = Some(target.last_seq);
                     }
-                })?;
+                    observed_foreign |= foreign_space;
+                    continue;
+                }
+            }
+            let page = page_result.inspect_err(|error| {
+                if foreign_space
+                    && !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                {
+                    observed_foreign = true;
+                }
+            })?;
             observed_foreign |= foreign_space;
             let ChangeReadResult::Log(page) = page else {
                 return Err(invalid(ValidationReason::InvalidState));
@@ -163,7 +358,17 @@ pub(super) async fn recent(
             if page.cutoff != target.last_seq || page.changes.len() > usize::from(SPACE_WINDOW) {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            truncated |= after > SpaceSeq::ZERO || !page.complete;
+            if cursor_mode {
+                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.page_end = Some(match prog.page_end {
+                        Some(prev) => prev.min(page.next.after),
+                        None => page.next.after,
+                    });
+                }
+                truncated |= !page.complete;
+            } else {
+                truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
+            }
             for change in page.changes {
                 let EntityId::Note(_) = &change.entity else {
                     continue;
@@ -184,36 +389,58 @@ pub(super) async fn recent(
                     // Rank-only revisions and purged rows have no authored note metadata.
                     continue;
                 }
+                if let Since::Timestamp(since_ts) = since
+                    && change
+                        .provenance
+                        .as_ref()
+                        .is_some_and(|facts| facts.modified_at < since_ts)
+                {
+                    continue;
+                }
                 candidates.push(Candidate { index, change });
                 if !external && candidates.len() > MAX_IN_APP_CANDIDATES {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
             }
-            if external && candidates.len() > MAX_CANDIDATES {
+            if !cursor_mode && external && candidates.len() > MAX_CANDIDATES {
                 candidates.sort_by(rank);
                 candidates.truncate(MAX_CANDIDATES);
                 truncated = true;
             }
         }
-        candidates.sort_by(rank);
+        if cursor_mode {
+            candidates.sort_by(rank_cursor);
+        } else {
+            candidates.sort_by(rank);
+        }
         let mut items = Vec::new();
         let mut handles = BTreeMap::<_, Option<String>>::new();
         let mut inactive_notes = BTreeSet::<(usize, NoteId)>::new();
         let mut scope_cache = BTreeMap::<usize, SpaceContext>::new();
         let mut metadata_probes = 0usize;
-        for Candidate { index, change } in candidates {
+        let mut stopped_at: Option<usize> = None;
+        for (pos, Candidate { index, change }) in candidates.iter().enumerate() {
             if items.len() == limit {
                 truncated = true;
+                stopped_at = Some(pos);
                 break;
             }
-            let EntityId::Note(id) = change.entity else {
+            let index = *index;
+            let EntityId::Note(ref id) = change.entity else {
                 return Err(invalid(ValidationReason::InvalidState));
             };
+            let target = &targets[index];
+            let advance_cursor = |progress: &mut BTreeMap<SpaceId, SpaceProgress>| {
+                if cursor_mode && let Some(prog) = progress.get_mut(&target.scope.space_id) {
+                    prog.emitted_through = prog.emitted_through.max(change.cursor.after);
+                }
+            };
             if inactive_notes.contains(&(index, id.clone())) {
+                advance_cursor(&mut space_progress);
                 continue;
             }
-            let target = &targets[index];
             let Some(prepared) = prepared_targets[index].as_ref() else {
+                advance_cursor(&mut space_progress);
                 continue;
             };
             if let std::collections::btree_map::Entry::Vacant(slot) = scope_cache.entry(index) {
@@ -224,12 +451,16 @@ pub(super) async fn recent(
                 if let Some(project) = &prepared.project_only {
                     scope = match scope.restrict_to_project(project) {
                         Ok(narrowed) => narrowed,
-                        Err(_) => continue,
+                        Err(_) => {
+                            advance_cursor(&mut space_progress);
+                            continue;
+                        }
                     };
                 }
                 slot.insert(scope);
             }
             let Some(base_scope) = scope_cache.get(&index) else {
+                advance_cursor(&mut space_progress);
                 continue;
             };
             if change.class.is_some_and(|class| {
@@ -239,6 +470,7 @@ pub(super) async fn recent(
                     .get(&target.scope.space_id)
                     .is_some_and(|grant| grant.read_classes.contains(&class))
             }) {
+                advance_cursor(&mut space_progress);
                 continue;
             }
             if !external {
@@ -268,39 +500,54 @@ pub(super) async fn recent(
                     .await
                 {
                     Ok(value) => value,
-                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) if corpus::hidden(&error) => {
+                        advance_cursor(&mut space_progress);
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
                 let metadata = &snapshot.metadata;
-                if metadata.reference().note_id != id || metadata.revision() != &change.revision {
+                if metadata.reference().note_id != *id || metadata.revision() != &change.revision {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }
                 if metadata.current_lifecycle() != Lifecycle::Active
                     || metadata.current_class() == DocClass::EncryptedNote
                 {
-                    inactive_notes.insert((index, id));
+                    inactive_notes.insert((index, id.clone()));
+                    advance_cursor(&mut space_progress);
                     continue;
                 }
                 if metadata.class() == DocClass::EncryptedNote {
+                    advance_cursor(&mut space_progress);
                     continue;
                 }
                 let Some(facts) = snapshot.provenance else {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 };
+                if let Since::Timestamp(since_ts) = since
+                    && facts.modified_at < since_ts
+                {
+                    continue;
+                }
                 if target
                     .project
                     .as_ref()
                     .is_some_and(|project| !metadata.in_project(project))
                 {
+                    advance_cursor(&mut space_progress);
                     continue;
                 }
                 match corpus::note_metadata(call, &scope, metadata).await {
                     Ok(()) => (),
-                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) if corpus::hidden(&error) => {
+                        advance_cursor(&mut space_progress);
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
                 facts
             };
+            advance_cursor(&mut space_progress);
             let project = if external {
                 if let Some(id) = &facts.project {
                     let project = FolderRef {
@@ -339,9 +586,46 @@ pub(super) async fn recent(
                 "modifiedAt": facts.modified_at,
             }));
         }
+        if cursor_mode {
+            if let Some(pos) = stopped_at {
+                for remaining in &candidates[pos..] {
+                    if let Some(prog) =
+                        space_progress.get_mut(&remaining.change.cursor.scope.space_id)
+                    {
+                        prog.stopped_early = true;
+                    }
+                }
+            }
+            for prog in space_progress.values_mut() {
+                if !prog.stopped_early
+                    && let Some(end) = prog.page_end
+                {
+                    prog.emitted_through = prog.emitted_through.max(end);
+                }
+                if prog.emitted_through < prog.last_seq {
+                    truncated = true;
+                }
+            }
+        }
         let mut result = json!({ "items": items });
-        if external {
+        if external || has_since {
+            let cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> = space_progress
+                .iter()
+                .map(|(space_id, prog)| {
+                    let seq = if cursor_mode {
+                        prog.emitted_through
+                    } else {
+                        prog.last_seq
+                    };
+                    (space_id.clone(), prog.incarnation, seq)
+                })
+                .collect();
+            if !external && space_progress.values().any(|prog| prog.foreign) {
+                call.commit_external_read();
+            }
             result["truncated"] = json!(truncated);
+            result["cursor"] = json!(encode_cursor(&cursor_entries)?);
+            result["resyncRequired"] = json!(resync_required);
         }
         Ok(result)
     }
@@ -372,6 +656,16 @@ fn rank(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
         .then_with(|| right.change.cursor.after.cmp(&left.change.cursor.after))
 }
 
+fn rank_cursor(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    left.change
+        .cursor
+        .scope
+        .space_id
+        .cmp(&right.change.cursor.scope.space_id)
+        .then_with(|| left.change.cursor.after.cmp(&right.change.cursor.after))
+        .then_with(|| left.index.cmp(&right.index))
+}
+
 fn kind(kind: ChangeKind) -> &'static str {
     match kind {
         ChangeKind::Create => "create",
@@ -382,5 +676,75 @@ fn kind(kind: ChangeKind) -> &'static str {
         ChangeKind::Restore => "restore",
         ChangeKind::Purge => "purge",
         ChangeKind::Redact => "redact",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_cursor_roundtrips_and_rejects_malformed_inputs() {
+        let s1 = SpaceId::from_bytes([1; 16]);
+        let s2 = SpaceId::from_bytes([2; 16]);
+        let i1 = HistoryIncarnation::from_bytes([0xA1; 16]);
+        let i2 = HistoryIncarnation::from_bytes([0xB2; 16]);
+        let encoded = encode_cursor(&[
+            (s1.clone(), i1, SpaceSeq::new(7).unwrap()),
+            (s2.clone(), i2, SpaceSeq::ZERO),
+        ])
+        .unwrap();
+        assert!(encoded.starts_with(CURSOR_PREFIX));
+        let parsed = parse_since(Some(&encoded)).unwrap();
+        assert_eq!(
+            parsed,
+            Since::Cursor(BTreeMap::from([
+                (s1.clone(), (i1, SpaceSeq::new(7).unwrap())),
+                (s2, (i2, SpaceSeq::ZERO)),
+            ]))
+        );
+
+        let ts = parse_since(Some("2026-11-28T12:34:56Z")).unwrap();
+        assert!(matches!(ts, Since::Timestamp(_)));
+        assert_eq!(parse_since(None).unwrap(), Since::None);
+
+        // Malformed ra1 cursor and bad timestamp both fail InvalidQuery.
+        assert!(matches!(
+            parse_since(Some("ra1:!!!not-base64!!!")),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ));
+        let bad_ver = format!(
+            "{CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(br#"{"v":2,"s":[]}"#)
+        );
+        assert!(matches!(
+            parse_since(Some(&bad_ver)),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ));
+        let dup_space = format!(
+            "{CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&RawSinceCursor {
+                    v: 1,
+                    s: vec![
+                        (s1.clone(), encode_incarnation(&i1), 1),
+                        (s1, encode_incarnation(&i1), 2),
+                    ],
+                })
+                .unwrap()
+            )
+        );
+        assert!(matches!(
+            parse_since(Some(&dup_space)),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ));
+        assert!(matches!(
+            parse_since(Some("not-a-timestamp")),
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ));
     }
 }

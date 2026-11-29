@@ -312,7 +312,7 @@ async fn exercise_seams(pg: bool) {
         .await;
     box_step(|| in_app_delete_note_replay_succeeds_with_same_key(&fixture, &personal)).await;
     box_step(|| keeper_one_shot_tick_handles_multi_boundary_clock_skew(&fixture)).await;
-    box_step(|| bootstrap_continuation_sliding_ttl_survives_multi_page_resync(&fixture)).await;
+    box_step(|| recent_activity_stateless_pagination_survives_multi_page_resync(&fixture)).await;
     box_step(|| folder_heads_space_updated_index_present(&fixture, pg)).await;
     box_step(|| tainted_personal_chat_in_shared_space_releases_claim_cleanly(&fixture, &personal))
         .await;
@@ -2912,7 +2912,7 @@ async fn cross_space_same_named_roles_keep_start_session_working(fixture: &Runti
     .await
     .expect("start_session({}) must succeed despite same-named roles in two Shared Spaces");
     assert!(started.structured_content["session"]["id"].is_string());
-    assert!(started.structured_content.get("delta").is_some());
+    assert!(started.structured_content.get("delta").is_none());
 
     let listed = call_mcp(
         &fixture.registry,
@@ -5637,26 +5637,9 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
         .get_episode(owner.clone(), ep0.clone())
         .await
         .unwrap();
-    fixture
-        .control
-        .update_episode(
-            owner.clone(),
-            AccountMutation {
-                identity: identity(fixture, &owner, 0xE6).await,
-                input: EpisodeMutation::Full(EpisodeUpdate {
-                    episode: loaded.id,
-                    expected: loaded.revision,
-                    name: loaded.name,
-                    active_role: loaded.active_role,
-                    project_hint: loaded.project_hint,
-                    lifecycle: EpisodeLifecycle::Closed,
-                }),
-            },
-        )
-        .await
-        .unwrap();
+    assert_eq!(loaded.id, ep0);
 
-    // Turn 2 on the SAME thread must cleanly open generation-1 episode and succeed!
+    // Turn 2 on the SAME thread reuses the deterministic flat session cleanly.
     supervisor
         .enqueue_input(
             owner.clone(),
@@ -5670,7 +5653,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                 id: PendingInputId::from_bytes([0xE7; 16]),
                 thread: thread.clone(),
                 expected_leaf: leaf1,
-                body: "Second turn after episode close".into(),
+                body: "Second turn on deterministic session".into(),
                 mentions_agent: false,
             },
             options,
@@ -5679,10 +5662,10 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
         .unwrap();
     let (mut wire2, _) = timeout(Duration::from_secs(12), read_request(&listener))
         .await
-        .expect("chat turn after closing deterministic episode must reach provider");
+        .expect("second chat turn on deterministic session must reach provider");
     send_ollama(
         &mut wire2,
-        json!({"role": "assistant", "content": "Recovered after close."}),
+        json!({"role": "assistant", "content": "Continued cleanly."}),
         "stop",
     )
     .await;
@@ -5690,7 +5673,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
     assert!(leaf2 > leaf1);
 
     // Part B: Named `start_session` with a typo in `role` fails WITHOUT creating
-    // an orphan active episode, so the corrected retry creates a `"new"` session (not `"forked"`).
+    // an orphan session, so the corrected retry creates a `"new"` session (not `"resumed"`).
     let typo = call_mcp(
         &fixture.registry,
         &owner,
@@ -5718,116 +5701,14 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
     .unwrap();
     assert_eq!(
         fixed.structured_content["session"]["state"], "new",
-        "corrected named start_session must be 'new', not 'forked' from an orphan episode"
+        "corrected named start_session must be 'new', not 'resumed' from an orphan session"
     );
 
-    // Part C: `start_session` with explicit `role` on a CLOSED `ProjectUnavailable`
-    // episode by `id` must reject BEFORE mutating or forking the episode.
+    // Part C: A named session bound to a now-trashed project reports `ProjectUnavailable`
+    // (never leaking the hidden raw `FolderRef`), and `start_session` with a role fails
+    // closed with `ResourceNotFound` without mutating the session.
     let owner = fresh_owner(fixture).await;
     let actor = owner.auth().principal().clone();
-    let gone_proj = create_project_folder(
-        fixture,
-        &scope,
-        &actor,
-        FolderId::from_bytes([0xEA; 16]),
-        "ep-gone-proj",
-    )
-    .await;
-    let ep_gone = EpisodeId::from_bytes([0xEA; 16]);
-    let started_gone = fixture
-        .control
-        .start_or_resume_episode(
-            owner.clone(),
-            AccountMutation {
-                identity: identity(fixture, &owner, 0xEA).await,
-                input: StartEpisode {
-                    selector: EpisodeSelector::New {
-                        requested: ep_gone.clone(),
-                        name: Some("closed-gone-ep".into()),
-                    },
-                    project_hint: Some(gone_proj.clone()),
-                    guard: EpisodeRevisionGuard::Target,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    let EpisodeStartResult::New(initial_gone) = started_gone.value else {
-        panic!("expected new episode for ep_gone");
-    };
-    fixture
-        .control
-        .update_episode(
-            owner.clone(),
-            AccountMutation {
-                identity: identity(fixture, &owner, 0xEB).await,
-                input: EpisodeMutation::Full(EpisodeUpdate {
-                    episode: initial_gone.id,
-                    expected: initial_gone.revision,
-                    name: initial_gone.name,
-                    active_role: initial_gone.active_role,
-                    project_hint: initial_gone.project_hint,
-                    lifecycle: EpisodeLifecycle::Closed,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let trashed_gone = fixture
-        .canonical
-        .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE folder_heads SET lifecycle_state='trashed' WHERE space_id='{}' AND folder_id='{}'",
-            scope.space_id.as_str(),
-            gone_proj.folder_id.as_str(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(trashed_gone, 1);
-    let ep_before = fixture
-        .control
-        .get_episode(owner.clone(), ep_gone.clone())
-        .await
-        .unwrap();
-    assert!(
-        ep_before
-            .diagnostics
-            .contains(&EpisodeDiagnostic::ProjectUnavailable)
-    );
-    let gone_reopen = call_mcp(
-        &fixture.registry,
-        &owner,
-        [0xEC; 16],
-        "start_session",
-        json!({ "session": { "id": ep_gone }, "role": "research" }),
-    )
-    .await;
-    assert!(
-        matches!(
-            gone_reopen,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "start_session with role on closed ProjectUnavailable episode must fail closed, got {:?}",
-        gone_reopen.err()
-    );
-    let ep_after = fixture
-        .control
-        .get_episode(owner.clone(), ep_gone)
-        .await
-        .unwrap();
-    assert_eq!(ep_after.revision, ep_before.revision);
-    assert_eq!(
-        fixture
-            .control
-            .named_episode_project_hint(owner.clone(), "closed-gone-ep".into())
-            .await
-            .unwrap(),
-        NamedEpisodePreview::NoMatch,
-        "failed start_session on closed ProjectUnavailable episode must not fork an active episode"
-    );
-
-    // Part C2: An ACTIVE named episode bound to a now-trashed project must return
-    // `NamedEpisodePreview::ProjectUnavailable` (never leaking the hidden raw `FolderRef`),
-    // and `start_session` with a role must fail closed with `ResourceNotFound`.
     let active_gone_proj = create_project_folder(
         fixture,
         &scope,
@@ -5836,6 +5717,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
         "ep-active-gone-proj",
     )
     .await;
+    let ep_gone = EpisodeId::from_bytes([0xE9; 16]);
     fixture
         .control
         .start_or_resume_episode(
@@ -5844,11 +5726,10 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                 identity: identity(fixture, &owner, 0xE9).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
-                        requested: EpisodeId::from_bytes([0xE9; 16]),
+                        requested: ep_gone.clone(),
                         name: Some("active-gone-ep".into()),
                     },
                     project_hint: Some(active_gone_proj.clone()),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
@@ -5864,14 +5745,34 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
         .await
         .unwrap();
     assert_eq!(trashed_active, 1);
-    assert_eq!(
-        fixture
-            .control
-            .named_episode_project_hint(owner.clone(), "active-gone-ep".into())
-            .await
-            .unwrap(),
-        NamedEpisodePreview::ProjectUnavailable,
-        "named_episode_project_hint must validate the stored project via catalog and never leak a trashed FolderRef"
+    let by_name = fixture
+        .control
+        .get_episode_by_name(owner.clone(), "active-gone-ep".into())
+        .await
+        .unwrap()
+        .expect("named session must still resolve for owner");
+    assert!(by_name.project_hint.is_none());
+    assert!(
+        by_name
+            .diagnostics
+            .contains(&EpisodeDiagnostic::ProjectUnavailable),
+        "get_episode_by_name must validate the stored project via catalog and never leak a trashed FolderRef"
+    );
+    let gone_reopen_id = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0xEC; 16],
+        "start_session",
+        json!({ "session": { "id": ep_gone }, "role": "research" }),
+    )
+    .await;
+    assert!(
+        matches!(
+            gone_reopen_id,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "start_session by id with role on ProjectUnavailable session must fail closed, got {:?}",
+        gone_reopen_id.err()
     );
     let active_gone_res = call_mcp(
         &fixture.registry,
@@ -5886,12 +5787,11 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
             active_gone_res,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "start_session on active named episode with trashed project must fail closed, got {:?}",
+        "start_session by name with role on ProjectUnavailable session must fail closed, got {:?}",
         active_gone_res.err()
     );
 
-    // Part D: Named session pre-validation preserves `recentSessions` on ambiguous names
-    // and resolves project-scoped roles on unique project-bound named sessions.
+    // Part D: Unique named session resolves project-scoped roles in place without explicit project.
     let personal_slug = fixture
         .canonical
         .read_space(&scope.space_id)
@@ -5922,49 +5822,6 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
     )
     .await
     .unwrap();
-    for (idx, tag) in [(1_u8, 0xEE_u8), (2_u8, 0xEF_u8)] {
-        fixture
-            .control
-            .start_or_resume_episode(
-                owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, &owner, tag).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::New {
-                            requested: EpisodeId::from_bytes([
-                                0xE0, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, idx,
-                            ]),
-                            name: Some("ambig-sprint".into()),
-                        },
-                        project_hint: Some(role_proj.clone()),
-                        guard: EpisodeRevisionGuard::Target,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let ambig_res = call_mcp(
-        &fixture.registry,
-        &owner,
-        [0xE1, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        "start_session",
-        json!({
-            "session": { "name": "ambig-sprint" },
-            "role": "proj-only-role",
-        }),
-    )
-    .await
-    .expect("ambiguous named start_session with project-scoped role must return recentSessions");
-    assert_eq!(
-        ambig_res.structured_content["recentSessions"]
-            .as_array()
-            .map(Vec::len),
-        Some(2),
-        "ambiguous named start_session must return both matching episodes: {}",
-        ambig_res.structured_content
-    );
-
     let unique_ep_id = EpisodeId::from_bytes([0xE0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
     fixture
         .control
@@ -5978,7 +5835,6 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                         name: Some("proj-unique-sprint".into()),
                     },
                     project_hint: Some(role_proj.clone()),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
@@ -5986,13 +5842,11 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
         .unwrap();
     let preview = fixture
         .control
-        .named_episode_project_hint(owner.clone(), "proj-unique-sprint".into())
+        .get_episode_by_name(owner.clone(), "proj-unique-sprint".into())
         .await
-        .unwrap();
-    assert_eq!(
-        preview,
-        NamedEpisodePreview::Unique(Some(role_proj.clone()))
-    );
+        .unwrap()
+        .expect("unique named session must resolve");
+    assert_eq!(preview.project_hint, Some(role_proj.clone()));
     let unique_res = call_mcp(
         &fixture.registry,
         &owner,
@@ -6006,8 +5860,12 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
     .await
     .expect("unique project-bound named session must resolve project-scoped role without explicit project");
     assert_eq!(
-        unique_res.structured_content["session"]["parentId"],
+        unique_res.structured_content["session"]["id"],
         json!(unique_ep_id)
+    );
+    assert_eq!(
+        unique_res.structured_content["session"]["state"],
+        json!("resumed")
     );
     assert_eq!(
         unique_res.structured_content["activeRole"]["name"],
@@ -6449,16 +6307,10 @@ async fn folder_heads_space_updated_index_present(fixture: &RuntimeFixture, pg: 
     );
 }
 
-/// Multi-page `start_session` delta pagination must renew the continuation
-/// idle TTL on each page while still expiring unused earlier tokens.
-async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: &RuntimeFixture) {
-    struct RestoreTtl(Arc<ToolRegistry>);
-    impl Drop for RestoreTtl {
-        fn drop(&mut self) {
-            self.0
-                .set_bootstrap_continuation_ttl_for_tests(Duration::from_secs(15 * 60));
-        }
-    }
+/// Multi-page stateless `recent_activity(since)` drains 45 new notes across
+/// small pages without server-side continuation state, and `start_session`
+/// rejects invalid locators upfront without mutating sessions.
+async fn recent_activity_stateless_pagination_survives_multi_page_resync(fixture: &RuntimeFixture) {
     let owner = fresh_owner(fixture).await;
     let actor = owner.auth().principal().clone();
     let shared = fixture
@@ -6470,7 +6322,7 @@ async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: 
                 input: CreateSpace {
                     id: SpaceId::from_bytes([0x41; 16]),
                     kind: SpaceKind::Shared,
-                    name: "Bootstrap Sliding TTL".into(),
+                    name: "Stateless Recent Pagination".into(),
                 },
             },
         )
@@ -6478,6 +6330,19 @@ async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: 
         .unwrap()
         .value;
     let owner = fresh_owner(fixture).await;
+    let baseline = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0x43, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "recent_activity",
+        json!({ "limit": 5 }),
+    )
+    .await
+    .unwrap();
+    let mut cursor = baseline.structured_content["cursor"]
+        .as_str()
+        .expect("baseline recent_activity must emit ra1 cursor")
+        .to_owned();
     let shared_ctx =
         SpaceContext::new(owner.auth().clone(), shared.history.clone(), budget()).unwrap();
     let root_folder = fixture
@@ -6486,8 +6351,10 @@ async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: 
         .await
         .unwrap()
         .root_folder_id;
-    // Create 45 notes (> 2 pages at PAGE_SIZE = 20) so pagination spans 3 pages.
+    let mut expected_ids = BTreeSet::new();
     for i in 0..45_u8 {
+        let note_id = NoteId::from_bytes([0x42, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i]);
+        expected_ids.insert(note_id.to_string());
         fixture
             .canonical
             .create_note(
@@ -6503,9 +6370,7 @@ async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: 
                     },
                     preconditions: Preconditions::default(),
                     input: CreateNote {
-                        note: NoteId::from_bytes([
-                            0x42, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i,
-                        ]),
+                        note: note_id,
                         parent: Some(root_folder.clone()),
                         slug: format!("ttl-note-{i:02}"),
                         class: DocClass::UserDoc,
@@ -6517,144 +6382,52 @@ async fn bootstrap_continuation_sliding_ttl_survives_multi_page_resync(fixture: 
             .await
             .unwrap();
     }
-
-    // First verify invalid session locator alongside deliveryReceipt fails
-    // upfront WITHOUT advancing the durable ack cursor (under default TTL so
-    // DB latency cannot eat into the short sliding-TTL window below).
-    let pre_page = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x43, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        "start_session",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        pre_page.structured_content["delta"]["complete"],
-        json!(false)
-    );
-    let pre_receipt = pre_page.structured_content["delta"]["deliveryReceipt"]
-        .as_str()
-        .expect("pre_page must emit a deliveryReceipt")
-        .to_owned();
-    let bad_session_with_receipt = call_mcp(
+    let bad_session = call_mcp(
         &fixture.registry,
         &fresh_owner(fixture).await,
         [0x43, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         "start_session",
-        json!({ "deliveryReceipt": pre_receipt, "session": {} }),
+        json!({ "session": {} }),
     )
     .await;
     assert!(
         matches!(
-            bad_session_with_receipt,
+            bad_session,
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidQuery
         ),
-        "start_session with invalid session locator and deliveryReceipt must fail with InvalidQuery, got {:?}",
-        bad_session_with_receipt.err()
+        "start_session with empty session locator must fail with InvalidQuery, got {:?}",
+        bad_session.err()
     );
-    let unacked_check = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x43, 0xBC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-        "start_session",
-        json!({ "acknowledge": false }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        unacked_check.structured_content["delta"]["complete"],
-        json!(false)
-    );
-    assert_eq!(
-        unacked_check.structured_content["delta"]["changes"],
-        pre_page.structured_content["delta"]["changes"],
-        "rejected start_session with invalid session locator must not advance durable ack cursor"
-    );
-
-    let _restore = RestoreTtl(fixture.registry.clone());
-    fixture
-        .registry
-        .set_bootstrap_continuation_ttl_for_tests(Duration::from_millis(1500));
-
-    let page1 = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x43; 16],
-        "start_session",
-        json!({}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(page1.structured_content["delta"]["complete"], json!(false));
-    let cont1 = page1.structured_content["delta"]["continuation"]
-        .as_str()
-        .expect("page 1 must emit a continuation cursor")
-        .to_owned();
-    let receipt1 = page1.structured_content["delta"]["deliveryReceipt"]
-        .as_str()
-        .expect("page 1 must emit a deliveryReceipt")
-        .to_owned();
-
-    // Sleep 850ms (< 1500ms TTL, generous margin against CI jitter) and advance to Page 2.
-    tokio::time::sleep(Duration::from_millis(850)).await;
-    let page2 = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x44; 16],
-        "start_session",
-        json!({ "continuation": cont1, "deliveryReceipt": receipt1 }),
-    )
-    .await
-    .expect("page 2 within idle TTL must succeed");
-    assert_eq!(page2.structured_content["delta"]["complete"], json!(false));
-    let cont2 = page2.structured_content["delta"]["continuation"]
-        .as_str()
-        .expect("page 2 must emit a continuation cursor")
-        .to_owned();
-    let receipt2 = page2.structured_content["delta"]["deliveryReceipt"]
-        .as_str()
-        .expect("page 2 must emit a deliveryReceipt")
-        .to_owned();
-
-    // Sleep another 850ms: total elapsed since Page 1 is 1700ms (> 1500ms), so `cont1`
-    // MUST be expired (`CursorStale`), while `cont2` (only 850ms idle) MUST still succeed!
-    tokio::time::sleep(Duration::from_millis(850)).await;
-    let expired1 = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x45; 16],
-        "start_session",
-        json!({ "continuation": cont1, "deliveryReceipt": receipt1 }),
-    )
-    .await;
-    assert!(
-        matches!(
-            expired1,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::CursorStale
-        ),
-        "old page-1 continuation past 1500ms TTL must fail with CursorStale, got {:?}",
-        expired1.err()
-    );
-    let page3 = call_mcp(
-        &fixture.registry,
-        &fresh_owner(fixture).await,
-        [0x46; 16],
-        "start_session",
-        json!({ "continuation": cont2, "deliveryReceipt": receipt2 }),
-    )
-    .await
-    .expect("page 3 must succeed under sliding TTL even past page 1's original deadline");
-    assert!(
-        page3.structured_content["delta"]["changes"]
-            .as_array()
-            .is_some_and(|changes| !changes.is_empty()),
-        "page 3 must deliver remaining changes: {}",
-        page3.structured_content
-    );
+    let mut seen = BTreeSet::new();
+    for page_idx in 0..10_u8 {
+        let page = call_mcp(
+            &fixture.registry,
+            &fresh_owner(fixture).await,
+            [0x44, page_idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            "recent_activity",
+            json!({ "since": cursor, "limit": 20 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.structured_content["resyncRequired"], json!(false));
+        for item in page.structured_content["items"].as_array().unwrap() {
+            if let Some(id) = item["noteId"].as_str() {
+                assert!(
+                    seen.insert(id.to_owned()),
+                    "stateless cursor must not duplicate note {id}"
+                );
+            }
+        }
+        cursor = page.structured_content["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if page.structured_content["truncated"] == json!(false) {
+            break;
+        }
+    }
+    assert_eq!(seen, expected_ids);
 }
 
 #[inline(never)]
@@ -13025,16 +12798,12 @@ async fn authority_narrowing_chat_and_replay_seams(
                             name: Some("personal-bind-guard".into()),
                         },
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
             .await
             .unwrap();
-        let ep_p_rev = match ep_p_created.value {
-            EpisodeStartResult::New(ep) => ep.revision,
-            other => panic!("expected New episode, got {other:?}"),
-        };
+        assert!(matches!(ep_p_created.value, EpisodeStartResult::New(_)));
         let personal_run_auth = owner
             .auth()
             .for_agent_run(
@@ -13054,7 +12823,6 @@ async fn authority_narrowing_chat_and_replay_seams(
                         identity: acc_id(71).await,
                         input: EpisodeMutation::BindRole(BindEpisodeRole {
                             episode: ep_personal.clone(),
-                            expected: ep_p_rev,
                             active_role: sched_role.clone(),
                             project_hint: Some(sa_p1.clone()),
                         }),
@@ -14032,7 +13800,7 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .unwrap();
 
     let clean_log_caller = fresh_owner(fixture).await;
-    let mut log_resp = fixture
+    let _log_resp = fixture
         .registry
         .call_tool(
             McpInvocationContext {
@@ -14048,30 +13816,24 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .await
         .unwrap()
         .structured_content;
-    let mut log_step = 2u8;
-    while let Some(cont) = log_resp["delta"]["continuation"].as_str() {
-        log_resp = fixture
-            .registry
-            .call_tool(
-                McpInvocationContext {
-                    account: clean_log_caller.clone(),
-                    target: EgressTarget::ExternalMcp,
-                    request_key: CommandKey::from_bytes([
-                        0xD5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, log_step,
-                    ]),
-                },
-                "start_session",
-                json!({ "continuation": cont }),
-            )
-            .await
-            .unwrap()
-            .structured_content;
-        log_step = log_step.checked_add(1).unwrap();
-        assert!(log_step < 32, "delta log continuation loop exceeded bound");
-    }
+    let _ = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: clean_log_caller.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "recent_activity",
+            json!({ "limit": 20 }),
+        )
+        .await
+        .unwrap();
     assert!(
         !clean_log_caller.auth().taint().is_tainted(),
-        "start_session ChangeRead::Log must not taint a clean human caller via discarded chat threads"
+        "start_session and recent_activity must not taint a clean human caller via discarded chat threads"
     );
 
     // Second: after a note purge (triggering PurgeResync -> ChangeRead::Seed),
@@ -14158,7 +13920,7 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .unwrap();
 
     let clean_caller = fresh_owner(fixture).await;
-    let mut resp = fixture
+    let resp = fixture
         .registry
         .call_tool(
             McpInvocationContext {
@@ -14174,30 +13936,25 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         .await
         .unwrap()
         .structured_content;
-    let mut step_idx = 2u8;
-    while let Some(cont) = resp["delta"]["continuation"].as_str() {
-        resp = fixture
-            .registry
-            .call_tool(
-                McpInvocationContext {
-                    account: clean_caller.clone(),
-                    target: EgressTarget::ExternalMcp,
-                    request_key: CommandKey::from_bytes([
-                        0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, step_idx,
-                    ]),
-                },
-                "start_session",
-                json!({ "continuation": cont }),
-            )
-            .await
-            .unwrap()
-            .structured_content;
-        step_idx = step_idx.checked_add(1).unwrap();
-        assert!(step_idx < 32, "delta continuation loop exceeded bound");
-    }
+    let _ = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: clean_caller.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "recent_activity",
+            json!({ "limit": 20 }),
+        )
+        .await
+        .unwrap();
+    let _ = resp;
     assert!(
         !clean_caller.auth().taint().is_tainted(),
-        "start_session Seed after PurgeResync must not taint a clean human caller via discarded chat threads"
+        "start_session and recent_activity after purge must not taint a clean human caller via discarded chat threads"
     );
 }
 
@@ -14873,13 +14630,12 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         name: Some("ep-p2".into()),
                     },
                     project_hint: Some(s1_p2.clone()),
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
         .await
         .unwrap();
-    let EpisodeStartResult::New(ep_p2_info) = created_p2.value else {
+    let EpisodeStartResult::New(_ep_p2_info) = created_p2.value else {
         panic!("expected new episode");
     };
     fixture
@@ -14894,16 +14650,14 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         name: Some("ep-s2".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
         .await
         .unwrap();
 
-    // Narrowed caller pinned to s1_p1 must not start/resume/fork/update/touch/ack ep_s1_p2
-    // or ep_s2, nor create an unscoped (project_hint: None) episode, nor ack delta with
-    // project_root or partial read_classes.
+    // Narrowed caller pinned to s1_p1 must not resume/update ep_s1_p2 or ep_s2,
+    // nor create an unscoped (project_hint: None) session.
     let pinned_p1 = AccountContext::new(owner.auth().restrict_to_project(s1_p1).unwrap(), budget());
     let only_s1 = AccountContext::new(
         owner
@@ -14926,9 +14680,8 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                 AccountMutation {
                     identity: identity(fixture, &owner, 0xF2).await,
                     input: StartEpisode {
-                        selector: EpisodeSelector::Resume(ep_s1_p2.clone()),
+                        selector: EpisodeSelector::Id(ep_s1_p2.clone()),
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Target,
                     },
                 },
             )
@@ -14945,38 +14698,30 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     input: StartEpisode {
                         selector: EpisodeSelector::Name("ep-s2".into()),
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    let s1_named_new = fixture
-        .control
-        .start_or_resume_episode(
-            only_s1_and_personal.clone(),
-            AccountMutation {
-                identity: identity(fixture, &owner, 0xF3).await,
-                input: StartEpisode {
-                    selector: EpisodeSelector::Name("ep-s2".into()),
-                    project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
+    // Under UNIQUE(owner_id, name), a narrowed caller without S2 cannot resume or duplicate `ep-s2`.
+    assert!(matches!(
+        fixture
+            .control
+            .start_or_resume_episode(
+                only_s1_and_personal.clone(),
+                AccountMutation {
+                    identity: identity(fixture, &owner, 0xF3).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::Name("ep-s2".into()),
+                        project_hint: None,
+                    },
                 },
-            },
-        )
-        .await
-        .expect("narrowed caller with Personal Space starting episode with hidden excluded-Space name must create New instead of leaking existence");
-    match s1_named_new.value {
-        EpisodeStartResult::New(ep) => {
-            assert_ne!(
-                ep.id, ep_s2,
-                "must not resume hidden excluded-Space episode"
-            );
-            assert!(ep.project_hint.is_none());
-        }
-        other => panic!("expected EpisodeStartResult::New, got {other:?}"),
-    }
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let _ = ep_s2;
     assert!(matches!(
         fixture
             .control
@@ -14990,7 +14735,6 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                             name: None,
                         },
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
@@ -15006,54 +14750,15 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     identity: identity(fixture, &owner, 0xF5).await,
                     input: EpisodeMutation::Full(EpisodeUpdate {
                         episode: ep_s1_p2.clone(),
-                        expected: ep_p2_info.revision,
                         name: Some("hijacked".into()),
                         active_role: None,
                         project_hint: Some(s1_p1.clone()),
-                        lifecycle: EpisodeLifecycle::Closed,
                     }),
                 },
             )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert!(matches!(
-        fixture
-            .control
-            .touch_episode(pinned_p1.clone(), ep_s1_p2.clone())
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
-    ));
-    let real_pat = fixture.pat(BearerScope::Write, false).await;
-    let mut partial_grants = real_pat.auth().spaces().clone();
-    partial_grants
-        .get_mut(&s1_history.space_id)
-        .unwrap()
-        .read_classes
-        .remove(&DocClass::Skill);
-    let partial_read =
-        AccountContext::new(real_pat.auth().for_pat(partial_grants).unwrap(), budget());
-    for restricted in [pinned_p1.clone(), partial_read] {
-        assert!(matches!(
-            fixture
-                .control
-                .acknowledge_delta(
-                    restricted,
-                    AccountMutation {
-                        identity: identity(fixture, &owner, 0xF6).await,
-                        input: AcknowledgeDelta {
-                            owner: AckOwner::Account,
-                            delivered: notarium_core::receipt::ChangeCursor {
-                                scope: s1_history.clone(),
-                                after: SpaceSeq::ZERO,
-                            },
-                        },
-                    },
-                )
-                .await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
-    }
 
     // context_state: project-pinned caller cannot read Space/Personal scope or see hidden
     // ContextSetIds in list_context_sets continuation cursors, nor mutate via delete/attach.
@@ -15977,7 +15682,6 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                         ]),
                     },
                     project_hint: Some(s2_p1.clone()),
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -15986,7 +15690,6 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         .value;
     let s2_ep_id = match s2_ep {
         EpisodeStartResult::New(ep) | EpisodeStartResult::Resumed(ep) => ep.id,
-        other => panic!("expected started episode, got {other:?}"),
     };
     assert!(matches!(
         fixture
@@ -16007,15 +15710,15 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    let hint_preview = fixture
-        .control
-        .named_episode_project_hint(pat_s1.clone(), "hidden-s2-ep".into())
-        .await
-        .unwrap();
-    assert_eq!(
-        hint_preview,
-        NamedEpisodePreview::NoMatch,
-        "named_episode_project_hint must filter unadmitted episodes for narrowed callers"
+    assert!(
+        matches!(
+            fixture
+                .control
+                .get_episode_by_name(pat_s1.clone(), "hidden-s2-ep".into())
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "get_episode_by_name must reject excluded-Space sessions for narrowed callers"
     );
 
     // (3) Cleartext pagination cursors in list_favorites, list_context_entries (notes),
@@ -17166,29 +16869,47 @@ async fn authority_and_cursor_edge_seams(
         "begin_agent_call must hide excluded-Space episode from narrowed PAT, got {begin_hidden_ep:?}"
     );
 
-    // 7b. EpisodeSelector::Name resumes sole visible s1 episode even when a hidden s2 episode shares its name.
+    // 7b. EpisodeSelector::Name resumes sole visible s1 session in place, and duplicate
+    //     name creation across Spaces for the same owner is rejected under UNIQUE(owner_id, name).
     let dup_s1_id = EpisodeId::from_bytes([0xE9, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let dup_s2_id = EpisodeId::from_bytes([0xE9, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
-    for (k, eid, proj) in [(0x52_u8, &dup_s1_id, s1_p1), (0x53_u8, &dup_s2_id, s2_p1)] {
+    fixture
+        .control
+        .start_or_resume_episode(
+            owner.clone(),
+            AccountMutation {
+                identity: identity(fixture, owner, 0x52).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: dup_s1_id.clone(),
+                        name: Some("dup-vis-hid".into()),
+                    },
+                    project_hint: Some(s1_p1.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
         fixture
             .control
             .start_or_resume_episode(
                 owner.clone(),
                 AccountMutation {
-                    identity: identity(fixture, owner, k).await,
+                    identity: identity(fixture, owner, 0x53).await,
                     input: StartEpisode {
                         selector: EpisodeSelector::New {
-                            requested: eid.clone(),
+                            requested: dup_s2_id,
                             name: Some("dup-vis-hid".into()),
                         },
-                        project_hint: Some(proj.clone()),
-                        guard: EpisodeRevisionGuard::Account,
+                        project_hint: Some(s2_p1.clone()),
                     },
                 },
             )
-            .await
-            .unwrap();
-    }
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::DuplicateKey
+    ));
     let dup_res = fixture
         .control
         .start_or_resume_episode(
@@ -17198,18 +16919,14 @@ async fn authority_and_cursor_edge_seams(
                 input: StartEpisode {
                     selector: EpisodeSelector::Name("dup-vis-hid".into()),
                     project_hint: Some(s1_p1.clone()),
-                    guard: EpisodeRevisionGuard::Target,
                 },
             },
         )
         .await
-        .expect(
-            "narrowed PAT must resume/fork sole visible named episode despite hidden duplicate",
-        );
+        .expect("narrowed PAT must resume visible named session in place");
     match dup_res.value {
         EpisodeStartResult::Resumed(ep) => assert_eq!(ep.id, dup_s1_id),
-        EpisodeStartResult::Forked(ep) => assert_eq!(ep.parent.as_ref(), Some(&dup_s1_id)),
-        other => panic!("expected Resumed/Forked of sole visible s1 episode, got {other:?}"),
+        other => panic!("expected Resumed of s1 session, got {other:?}"),
     }
 
     // 7c. list_notes with own-Space cursor + missing foreign path fails scope check before directory() without taint.
@@ -18073,7 +17790,6 @@ async fn oracle_and_link_many_seams(
                         name: Some("foreign-hint-taint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -18757,7 +18473,6 @@ async fn foreign_oracle_and_management_seams(
                         name: Some("foreign-hint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -19806,12 +19521,53 @@ async fn hardened_removed_space_episode_seams(
         "start_session",
         json!({
             "session": { "name": "h6a-removed-space-ep" },
+        }),
+    )
+    .await
+    .expect("unnarrowed caller must reopen same-named session with ProjectUnavailable diagnostics after Space removal");
+    assert!(bob_reopened.structured_content["session"]["id"].is_string());
+    assert_eq!(
+        bob_reopened.structured_content["session"]["diagnostics"],
+        json!(["project_unavailable"])
+    );
+    let bob_ep_id = EpisodeId::parse(
+        bob_reopened.structured_content["session"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    fixture
+        .control
+        .update_episode(
+            bob_acc2.clone(),
+            AccountMutation {
+                identity: identity(fixture, &bob_acc2, 0xEE).await,
+                input: EpisodeMutation::Full(EpisodeUpdate {
+                    episode: bob_ep_id,
+                    name: Some("h6a-removed-space-ep".into()),
+                    active_role: None,
+                    project_hint: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let bob_with_role = call_mcp(
+        &fixture.registry,
+        &bob_acc2,
+        [0xED, 13, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+        "start_session",
+        json!({
+            "session": { "name": "h6a-removed-space-ep" },
             "role": sys_role,
         }),
     )
     .await
-    .expect("unnarrowed caller must reopen same-named episode with role after Space removal");
-    assert!(bob_reopened.structured_content["session"]["id"].is_string());
+    .expect("after clearing unavailable project_hint, caller can activate system role");
+    assert_eq!(
+        bob_with_role.structured_content["activeRole"]["name"],
+        sys_role
+    );
     let _ = p_rm;
 }
 
@@ -22535,7 +22291,6 @@ async fn verify_part_i_mcp_hardening(
                         name: None,
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -22559,43 +22314,7 @@ async fn verify_part_i_mcp_hardening(
         .get_episode(owner.clone(), closed_ep.clone())
         .await
         .unwrap();
-    let mut ep_close_id = identity(fixture, &owner, 0xA2).await;
-    ep_close_id.key = CommandKey::from_bytes([0xF0, 9, 12, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]);
-    fixture
-        .control
-        .update_episode(
-            owner.clone(),
-            AccountMutation {
-                identity: ep_close_id,
-                input: EpisodeMutation::Full(EpisodeUpdate {
-                    episode: closed_ep.clone(),
-                    expected: live_ep.revision,
-                    name: live_ep.name,
-                    project_hint: live_ep.project_hint,
-                    active_role: live_ep.active_role,
-                    lifecycle: EpisodeLifecycle::Closed,
-                }),
-            },
-        )
-        .await
-        .unwrap();
-    let closed_use_role = call_mcp(
-        &fixture.registry,
-        &owner,
-        [0xF0, 9, 12, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
-        "use_role",
-        json!({ "role": "closed-ep-role", "session": closed_ep }),
-    )
-    .await;
-    assert!(
-        matches!(
-            closed_use_role,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::InvalidState
-        ),
-        "use_role on closed episode with identical active_role must fail InvalidState, got {:?}",
-        closed_use_role.err()
-    );
+    assert!(live_ep.active_role.is_some());
     let _ = closed_role;
     // 11. Replayed ExternalMcp `edit_note` enforces current write authority, and replayed
     //     trashed-source `link` enforces taint before metadata lookup.
@@ -22836,7 +22555,7 @@ async fn verify_part_i_contract_and_chat_hardening(
         wide_folder_err.err()
     );
 
-    // 14. `bind_chat_role` on a Closed episode with matching active_role fails InvalidState.
+    // 14. `bind_chat_role` on a flat session with matching active_role is idempotent.
     let s2_owner_sc =
         SpaceContext::new(owner.auth().clone(), s2_history.clone(), budget()).unwrap();
     let personal_owner_sc =
@@ -22865,7 +22584,7 @@ async fn verify_part_i_contract_and_chat_hardening(
         )
         .unwrap();
     let bind_run_sc = SpaceContext::new(bind_run_auth, personal_history.clone(), budget()).unwrap();
-    let closed_bind_err = notarium_agents::mcp::bind_chat_role_for_test(
+    notarium_agents::mcp::bind_chat_role_for_test(
         &fixture.registry,
         owner.clone(),
         bind_run_sc,
@@ -22875,15 +22594,8 @@ async fn verify_part_i_contract_and_chat_hardening(
         None,
         &bind_run,
     )
-    .await;
-    assert!(
-        matches!(
-            closed_bind_err,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::InvalidState
-        ),
-        "bind_chat_role on closed episode with matching role must fail InvalidState, got {closed_bind_err:?}"
-    );
+    .await
+    .expect("bind_chat_role on flat session with matching role must succeed idempotently");
 
     // 15. Write-only grant (`read_classes = {}`) cannot read chat threads, and `read_chat`
     //     filters unreadable `referenced_notes` (e.g., EncryptedNote for UserDoc-only reader).
@@ -23158,13 +22870,12 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
     );
     let orphan_check = fixture
         .control
-        .named_episode_project_hint(owner.clone(), "no-orphan-proj-role-ep".into())
+        .get_episode_by_name(owner.clone(), "no-orphan-proj-role-ep".into())
         .await
         .unwrap();
-    assert_eq!(
-        orphan_check,
-        NamedEpisodePreview::NoMatch,
-        "failed start_session must not commit an orphaned episode"
+    assert!(
+        orphan_check.is_none(),
+        "failed start_session must not commit an orphaned session"
     );
     let use_role_err = call_mcp(
         &fixture.registry,
@@ -23634,7 +23345,6 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                         name: Some("keeper-hidden-personal-ep".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -23677,13 +23387,14 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert_eq!(
-        fixture
-            .control
-            .named_episode_project_hint(s2_keeper_ctx, "keeper-hidden-personal-ep".into(),)
-            .await
-            .unwrap(),
-        NamedEpisodePreview::NoMatch,
+    assert!(
+        matches!(
+            fixture
+                .control
+                .get_episode_by_name(s2_keeper_ctx, "keeper-hidden-personal-ep".into())
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
         "space-level Keeper must not probe owner's Personal episodes by name"
     );
 
@@ -23722,39 +23433,35 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
         disabled_out_of_proj.err()
     );
 
-    // 8. start_session with valid deliveryReceipt + invalid project must fail deterministically
-    //    (ResourceNotFound) rather than collapsing into CommitEffect::Unknown / RetrySameCommand.
-    let seeded_session = call_mcp(
+    // 8. start_session with invalid project must fail deterministically (ResourceNotFound)
+    //    without leaving an orphan session.
+    let bad_proj = call_mcp(
         &fixture.registry,
         owner,
-        [0xD8, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xD8, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         "start_session",
-        json!({ "session": { "name": "delivery-receipt-seed" } }),
+        json!({
+            "session": { "name": "missing-proj-no-orphan" },
+            "project": "no-such-space/no-such-proj",
+        }),
     )
-    .await
-    .unwrap()
-    .structured_content;
-    if let Some(receipt) = seeded_session["delta"]["deliveryReceipt"].as_str() {
-        let bad_with_receipt = call_mcp(
-            &fixture.registry,
-            owner,
-            [0xD8, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            "start_session",
-            json!({
-                "deliveryReceipt": receipt,
-                "project": "no-such-space/no-such-proj",
-            }),
-        )
-        .await;
-        assert!(
-            matches!(
-                bad_with_receipt,
-                Err(PortError::Domain(DomainError::ResourceNotFound))
-            ),
-            "start_session with deliveryReceipt + missing project must return deterministic ResourceNotFound, got {:?}",
-            bad_with_receipt.err()
-        );
-    }
+    .await;
+    assert!(
+        matches!(
+            bad_proj,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "start_session with missing project must return deterministic ResourceNotFound, got {:?}",
+        bad_proj.err()
+    );
+    assert!(
+        fixture
+            .control
+            .get_episode_by_name(owner.clone(), "missing-proj-no-orphan".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     box_step(|| {
         verify_part_k_provenance_link_isolation_and_failover(
@@ -23818,7 +23525,6 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                         name: None,
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -23845,7 +23551,6 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                         name: None,
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -24561,10 +24266,9 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
         "revoked UserDoc provenance from failed edit_note must block any follow-up provider HTTP egress"
     );
 
-    // 5. `start_session` with `deliveryReceipt` + named session conflicting `project` must fail
-    //    `ScopeMismatch` before advancing ACK, AND failover replay on a fresh `ToolRegistry`
-    //    (empty in-memory bootstrap cache) must succeed idempotently.
-    let seeded_named = call_mcp(
+    // 5. `start_session` with named session conflicting `project` must fail `ScopeMismatch`,
+    //    AND failover replay on a fresh `ToolRegistry` must succeed idempotently.
+    let _seeded_named = call_mcp(
         &fixture.registry,
         owner,
         [0xD9, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
@@ -24577,57 +24281,48 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
     .await
     .unwrap()
     .structured_content;
-    if let Some(receipt) = seeded_named["delta"]["deliveryReceipt"].as_str() {
-        let conflict = call_mcp(
-            &fixture.registry,
-            owner,
-            [0xD9, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            "start_session",
-            json!({
-                "deliveryReceipt": receipt,
-                "project": s2_proj_b_handle,
-                "session": { "name": "part-k-failover-ep" },
-            }),
-        )
-        .await;
-        assert!(
-            matches!(
-                conflict,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::ScopeMismatch
-            ),
-            "start_session with deliveryReceipt + conflicting named session project must fail ScopeMismatch, got {:?}",
-            conflict.err()
-        );
-        let failover_key = [0xD9, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-        let first_ok = call_mcp(
-            &fixture.registry,
-            owner,
-            failover_key,
-            "start_session",
-            json!({
-                "deliveryReceipt": receipt,
-                "session": { "name": "part-k-failover-ep" },
-            }),
-        )
-        .await
-        .expect("start_session with preserved deliveryReceipt must succeed after rejected ScopeMismatch")
-        .structured_content;
-        let replayed_ok = call_mcp(
-            &local.registry,
-            owner,
-            failover_key,
-            "start_session",
-            json!({
-                "deliveryReceipt": receipt,
-                "session": { "name": "part-k-failover-ep" },
-            }),
-        )
-        .await
-        .expect("replaying journaled start_session with deliveryReceipt on a fresh ToolRegistry (failover) must succeed")
-        .structured_content;
-        assert_eq!(replayed_ok["session"]["id"], first_ok["session"]["id"]);
-    }
+    let conflict = call_mcp(
+        &fixture.registry,
+        owner,
+        [0xD9, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "start_session",
+        json!({
+            "project": s2_proj_b_handle,
+            "session": { "name": "part-k-failover-ep" },
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            conflict,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "start_session with conflicting named session project must fail ScopeMismatch, got {:?}",
+        conflict.err()
+    );
+    let failover_key = [0xD9, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let first_ok = call_mcp(
+        &fixture.registry,
+        owner,
+        failover_key,
+        "start_session",
+        json!({ "session": { "name": "part-k-failover-ep" } }),
+    )
+    .await
+    .expect("start_session must succeed after rejected ScopeMismatch")
+    .structured_content;
+    let replayed_ok = call_mcp(
+        &local.registry,
+        owner,
+        failover_key,
+        "start_session",
+        json!({ "session": { "name": "part-k-failover-ep" } }),
+    )
+    .await
+    .expect("replaying journaled start_session on a fresh ToolRegistry (failover) must succeed")
+    .structured_content;
+    assert_eq!(replayed_ok["session"]["id"], first_ok["session"]["id"]);
 
     // 6. `list_notes` with renamed project's new handle + old path (`alias-old/docs`) resolves alias.
     let alias_proj = FolderId::from_bytes([0xD9, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -25073,89 +24768,30 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
         );
     }
 
-    // Part 11: `start_session` with a `deliveryReceipt` targeting an `Ambiguous` named session
-    // must return `recentSessions` WITHOUT advancing the account delivery cursor.
-    let ambig_a = call_mcp(
+    // Part 11: Named `start_session` resumes in place deterministically (never forks or returns Ambiguous).
+    let named_a = call_mcp(
         &fixture.registry,
         owner,
         [0xD9, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         "start_session",
-        json!({ "task": "ambig-ack-check" }),
+        json!({ "session": { "name": "flat-resume-check" } }),
     )
     .await
     .unwrap()
     .structured_content;
-    let ambig_id_a = EpisodeId::parse(ambig_a["session"]["id"].as_str().unwrap()).unwrap();
-    // Fork via named start_session while active so two open episodes share "ambig-ack-check".
-    let _ambig_b = call_mcp(
+    assert_eq!(named_a["session"]["state"], json!("new"));
+    let named_b = call_mcp(
         &fixture.registry,
         owner,
         [0xD9, 49, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         "start_session",
-        json!({ "session": { "name": "ambig-ack-check" } }),
-    )
-    .await
-    .unwrap();
-    let _ = ambig_id_a;
-    // Start a third session to obtain a fresh unacknowledged deliveryReceipt.
-    let fresh_start = call_mcp(
-        &fixture.registry,
-        owner,
-        [0xD9, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        "start_session",
-        json!({ "task": "ambig-ack-source" }),
+        json!({ "session": { "name": "flat-resume-check" } }),
     )
     .await
     .unwrap()
     .structured_content;
-    if let Some(receipt) = fresh_start["delta"]["deliveryReceipt"].as_str() {
-        let fresh_ep_id = EpisodeId::parse(fresh_start["session"]["id"].as_str().unwrap()).unwrap();
-        let before_acks = fixture
-            .control
-            .bootstrap_context(
-                owner.clone(),
-                fresh_ep_id.clone(),
-                None,
-                ControlPageRequest::new(10, None).unwrap(),
-            )
-            .await
-            .unwrap()
-            .owner_acknowledgements;
-        let ambig_res = call_mcp(
-            &fixture.registry,
-            owner,
-            [0xD9, 51, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            "start_session",
-            json!({
-                "session": { "name": "ambig-ack-check" },
-                "deliveryReceipt": receipt,
-                "acknowledge": true,
-            }),
-        )
-        .await
-        .unwrap()
-        .structured_content;
-        assert!(
-            ambig_res["recentSessions"]
-                .as_array()
-                .is_some_and(|arr| arr.len() >= 2),
-            "expected Ambiguous recentSessions, got {ambig_res}"
-        );
-        let after_boot = fixture
-            .control
-            .bootstrap_context(
-                owner.clone(),
-                fresh_ep_id,
-                None,
-                ControlPageRequest::new(10, None).unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            after_boot.owner_acknowledgements, before_acks,
-            "Ambiguous start_session must not advance owner delta acknowledgements"
-        );
-    }
+    assert_eq!(named_b["session"]["state"], json!("resumed"));
+    assert_eq!(named_b["session"]["id"], named_a["session"]["id"]);
     let _ = pers_root;
 }
 
@@ -25346,30 +24982,23 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
         "replaying already-active use_role must not revert active_role from B back to A"
     );
 
-    // 3. `start_session` single idempotency key must reject a mismatched `deliveryReceipt`.
+    // 3. `start_session` single idempotency key must reject a mismatched session name.
     let mismatch_key = [0xE1, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let first_start = call_mcp(
+    let _first_start = call_mcp(
         &fixture.registry,
         &owner,
         mismatch_key,
         "start_session",
-        json!({ "task": "receipt-conflict-check" }),
+        json!({ "session": { "name": "idemp-conflict-a" } }),
     )
     .await
-    .unwrap()
-    .structured_content;
-    let first_receipt = first_start["delta"]["deliveryReceipt"]
-        .as_str()
-        .unwrap_or("bogus-receipt");
+    .unwrap();
     let conflict_err = call_mcp(
         &fixture.registry,
         &owner,
         mismatch_key,
         "start_session",
-        json!({
-            "task": "receipt-conflict-check",
-            "deliveryReceipt": format!("{first_receipt}-different"),
-        }),
+        json!({ "session": { "name": "idemp-conflict-b" } }),
     )
     .await;
     assert!(
@@ -25377,7 +25006,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
             conflict_err,
             Err(PortError::Domain(DomainError::IdempotencyKeyReused))
         ),
-        "reusing start_session key with mismatched deliveryReceipt must fail IdempotencyKeyReused, got {:?}",
+        "reusing start_session key with mismatched session name must fail IdempotencyKeyReused, got {:?}",
         conflict_err.err()
     );
 

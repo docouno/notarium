@@ -806,8 +806,8 @@ fn mcp_coverage_has_28_named_operations_and_typed_method_witnesses() {
     );
     let _ = (
         <dyn ControlPort>::start_or_resume_episode,
+        <dyn ControlPort>::get_episode_by_name,
         <dyn ControlPort>::bootstrap_context,
-        <dyn ControlPort>::acknowledge_delta,
         <dyn ControlPort>::list_ability_mutes,
         <dyn ControlPort>::set_ability_mute,
         <dyn ControlPort>::narrow_auth_for_provider,

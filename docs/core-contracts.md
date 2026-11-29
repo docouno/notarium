@@ -262,15 +262,14 @@ following fields, in addition to its command-specific input.
 | --- | --- |
 | Edit, trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
 | Move or rename a folder, rename a project, fork or append to a chat, consume pending input, redact a chat entry | `revision` on the folder or thread |
-| Create a note or chat, queue chat input, publish an ability package, roll back an agent run, create or cancel a content job | Empty envelope |
+| Create a note (including atomic folder creation) or chat, queue chat input, roll back an agent run, create or cancel a content job | Empty envelope |
 
 Batch note and link items follow the corresponding single-operation rule.
 An unsupported field produces `InvalidState` after checking command identity
 and before using a receipt. It needs no knowledge of resource existence.
 Supported conditions are checked under current resource authority. A schema
-update that supplies a note revision requires an existing note. The expected
-package revision, queue base leaf and job cancellation lease belong to their
-typed inputs.
+update that supplies a note revision requires an existing note. The queue base
+leaf and job cancellation lease belong to their typed inputs.
 
 `rollback_agent_run_by_id` is the sole canonical rollback command and resolves
 run provenance directly inside the canonical owner. Its command identity binds
@@ -422,18 +421,18 @@ ports.
 
 | Consumer tools | Typed operations |
 | --- | --- |
-| `start_session` | Start/resume episode, bootstrap context, acknowledge delta, read changes |
-| `list_abilities` | Discover abilities |
-| `use_role`, `use_skill` | Resolve exact ability; only role selection updates the episode |
+| `start_session` | Start/resume flat session, bootstrap context and visible abilities |
+| `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) |
+| `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
-| `list_notes`, `recent_activity` | Note listing, scoped activity/change page |
+| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page with optional `since` (`ra1:` cursor or RFC-3339 timestamp) |
 | `search`, `recall` | Search/recall and structural snapshots |
-| `get_note`, `get_ability` | Note snapshot/view query, ability descriptor/package read |
-| `create_ability`, `edit_ability`, `delete_ability` | Publish protected package, protected lifecycle, binding update |
-| `create_note`, `create_notes`, `edit_note` | Create, ordered batch outcomes, edit |
+| `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
+| `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |
+| `create_note`, `create_notes`, `edit_note` | Atomic create (with intermediate folders), ordered batch outcomes, edit |
 | `remember_about_user`, `remember_about_project` | Resolve fixed memory target, append memory |
 | `link`, `link_many` | Typed link and bounded batch |
-| `delete_note`, `move_note`, `rename_note` | Note lifecycle and location commands |
+| `delete_note`, `move_note`, `rename_note` | Note lifecycle and atomic location commands |
 | `move_folder`, `rename_folder`, `rename_project` | Stable folder/project mutations |
 
 Chat create/fork/append/queue/consume/redact, board moves, graph tiers, content jobs,

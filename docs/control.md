@@ -36,11 +36,11 @@ binding columns (`approved_skills`, `keeper_log_id`,
 `keeper_project_folder_id`), recreating `schedule_due`, `schedule_deleted`,
 and `schedule_run_retention` as partial indexes aligned to their scan orders,
 and adding `schedule_owner_live`, `schedule_owner_project_live`,
-`schedule_expired_run`, `episode_owner_name_open`,
+`schedule_expired_run`, `session_owner_name`,
 `attachment_target_approved_id`, `attachment_target_project_approved_id`,
-`call_run`, `ability_trail_destination`,
-`ability_preference_placement`, `favorite_note_order`, and
-`context_order_lookup`. Existing bearers default to no
+`call_run`, `favorite_note_order`, and
+`context_order_lookup`, replacing legacy episode/cursor and ability-overlay
+tables with flat `agent_sessions` and `ability_mutes`. Existing bearers default to no
 ability-authoring opt-in. Existing schedules with unverified skill approvals
 require explicit review before a provider call.
 
@@ -74,17 +74,16 @@ refuses a ready epoch or an existing epoch with an unsupported version. A target
 without an epoch requires an epoch-one migrating witness on the first page;
 resuming an existing target requires the same version and migrating state.
 `begin_target_import` / `append` / `finish` keep one transaction across bounded
-pages. Episode-parent and refresh-rotation references are checked at commit, so
+pages. Refresh-rotation references are checked at commit, so
 primary-key export order can be restored without loading the corpus into memory.
 `import_target_batch` is a convenience for a complete cut fitting in one page.
 Constraint failures, cancellation and expiry roll back the whole cut. Dropping
 an active append future also invalidates the cut; a retained handle cannot commit
 a partially appended page. Import does not publish a ready
 epoch or parse an earlier product's database schema. Account-state payloads must
-decode to their runtime types, including telemetry request IDs, episode roles and
-ability trails. Trail payloads use `AbilityTrailPayload` and must agree with their
-source and destination columns. JSON strings used as SQL keys must exactly match
-`serde_json::to_string` of the corresponding core type: ability placements,
+decode to their runtime types, including telemetry request IDs, session roles
+and project hints. JSON strings used as SQL keys must exactly match
+`serde_json::to_string` of the corresponding core type:
 project `FolderRef` scope keys and `NoteRef` ordering keys. Import rejects alternate
 formatting before commit; it does not silently merge or normalize conflicting
 keys. Current canonical existence, ownership and lifecycle are still checked by
@@ -520,9 +519,7 @@ where their resources have attachments, locking those Spaces in order. All locks
 
 Every source Space needs the sender's personal attachment consent. Shared content
 also requires a currently approved Space or project attachment. Project-only
-approval checks each source's current canonical ancestry (and `promoted_from`
-origin for Space abilities promoted from a project and republished at Space
-scope); a selected project is not evidence that unrelated content belongs to it. Shared disclosure excludes
+approval checks each source's current canonical ancestry; a selected project is not evidence that unrelated content belongs to it. Shared disclosure excludes
 profiles, and encrypted notes never leave through a provider. Consent expiry
 limits the active request deadline. Without explicit resource/model selection,
 preference order is personal, project, then Space, keyed separately by
@@ -615,26 +612,21 @@ selects candidates: the registry must atomically exclude live calls before recov
 settles unknown spending. Failed finalization remains recoverable; recovery never
 resends or refunds an abandoned call on an assumption that it was unsent.
 
-## Episodes, context references and abilities
+## Sessions, context references and abilities
 
-Episodes belong to an account, independent of its browser sessions. New episodes
-have explicit IDs and replayable commands. An active ID forks a fresh episode;
-a sleeping episode or one idle for at least 30 minutes resumes. Forks copy separate
-acknowledgement rows. Name lookup returns bounded ID/name choices when ambiguous.
-Management updates check both the account and episode revisions. MCP starts
-serialize selection under the owner lock. MCP role activation checks the episode
-revision, so an unrelated account change preserves the validity of the request.
-Closed episodes cannot resume. Accepting an external tool call updates the
-active episode in the audit transaction. Activity advances at most once per
-minute and preserves the selection revision.
-
-Acknowledgements are monotonic MAX values keyed by owner or episode, Space and
-history incarnation. The catalog checks the current history and delivered sequence
-ceiling. They never combine unrelated Spaces. Concurrent acknowledgements may use
-the same observed account revision: this commutative operation fingerprints it but
-does not impose an account CAS precondition. Reads project saved references through
-current authority. Unavailable project/role selections produce diagnostics instead
-of disclosing their metadata or silently choosing a replacement.
+Agent sessions (`agent_sessions`) belong to an account independently of browser
+sessions, storing `(session_id, owner_id, name, project_id, active_role_id,
+updated_at)` with a partial unique index `session_owner_name` on
+`(owner_id, name) WHERE name IS NOT NULL`. Starting by explicit `id` or unique
+`name` creates the row or resumes it in place without forking, idle timeouts, or
+closed lifecycle states; unnamed starts (`name = NULL`) open a fresh session per
+command key. `get_episode_by_name` performs an indexed O(1) lookup by
+`(owner_id, name)` and returns `ResourceNotFound` when a named session belongs
+to a Space outside a narrowed caller's visibility (never revealing or duplicating
+hidden sessions). Management updates and MCP starts serialize under the owner
+lock, and reads project saved references through current authority: unavailable
+project or role selections surface diagnostics instead of disclosing metadata or
+silently choosing a replacement.
 
 `ContextAdminPort` stores reference bundles, attachments, pins, order and typed
 Note/Folder favorites. Bundles contain at most 200 references and have at most 64
@@ -646,44 +638,31 @@ comparison and revision invalidation keep concurrent edits coherent. Consumers'
 content permissions remain independent. Deletion removes dangling order entries.
 
 Bootstrap selection accepts an optional current Space. It must match an available
-saved project; otherwise the caller must explicitly update the episode. Selection orders project, Space, personal context and favorites, retaining each
+saved project; otherwise the caller must explicitly update the session. Selection orders project, Space, personal context and favorites, retaining each
 NoteRef's first occurrence via bounded in-memory deduplication over indexed SQL
 reads before keyset paging. Scope pin and attachment queries fail closed (`BudgetExceeded`) above 4,096 rows per scope (and above 8,192 expanded scope items); favorite scans are bounded at
 4,096 candidate rows per page; unauthorized or out-of-project favorites are
 skipped without emitting empty pages or disclosing their count via
 `unavailable` or continuations. Folder favorites are never expanded into a
-corpus. Cursors bind authority, episode
+corpus. Cursors bind authority, session
 selection and metadata revisions. `users.metadata_revision` changes with reference
-preferences; the separate account CAS revision also changes for acknowledgements,
-which do not invalidate an unchanged preference page.
+preferences.
 
-The catalog owns current note/folder facts, current ability tips and immutable
-package revisions. Control stores availability, selected-project bindings, personal
-preferences and typed placement trails. Effective precedence is project, Space,
-personal, then System. A disabled, unhealthy or wrong-kind candidate shadows lower precedence. For
-bare-name resolution (`resolve_ability`, `use_role`, `use_skill`),
-equal-precedence ambiguity fails rather than choosing arbitrarily; runtime
-discovery (`list_abilities` with `view: "runtime"` and `start_session`) returns
+Canonical storage owns current note/folder facts and `.abilities/*.md`
+(`DocClass::Skill`) ability notes across project folders, Space roots, and the
+singleton `SpaceKind::Instance` Space. Control exposes `instance_space` lookup
+and stores per-user suppression in `ability_mutes` (replacing legacy ability
+availability, binding, preference, and placement-trail tables). Effective
+precedence is project, Space, Instance, then System. A muted or wrong-kind
+candidate yields to visible candidates per scope rules. For bare-name resolution
+(`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
+arbitrarily; runtime discovery (`list_abilities` and `start_session`) returns
 all distinct-identity equal-precedence winners across accessible Spaces so
-callers can address them by exact `ref`.
-Exact selections and `get_ability` accept an optional contextual `project` so
-selected-project Space abilities resolve consistently, and reject stale revisions.
-Both paths enforce canonical visibility at publication and at the current location
-before returning the descriptor or its auxiliary file names.
-Trails bind exact typed references, stop
-at 16 hops and reject cycles. Discovery preserves continuation across filtered
-pages within its bounded scan budget and never emits a lower candidate as a duplicate of the selected winner.
-`ControlPort` / `ControlPlane` also exposes episode touches, ability preferences
-and trails, and `mcp_dedup` idempotency lookup/recording.
-Authoring-view discovery and `inspect_ability` require ordinary read access to the
-package. Inspection returns its descriptor and saved availability and preference
-metadata, including for disabled packages. Package and binding mutations require
-`AbilityWrite` and write access to the target. The authoring transaction validates
-credential lineage under the owner lock, then takes ordered exclusive Space
-admission locks before applying a mutation or replaying a receipt. Authored
-binding, preference and promotion settlement compares the observed overlay
-revisions without coupling to unrelated account-revision bumps. The canonical
-store owns package content.
+callers can address them by exact `ref`. `ControlPort` / `ControlPlane` also
+exposes `get_episode_by_name`, `ability_mutes` mutations/reads, and `mcp_dedup`
+idempotency lookup/recording. Authoring `.abilities/*.md` notes requires
+`Cap::AbilityWrite` and write access to the target Space (with admin authority
+required for `SpaceKind::Instance`).
 
 Memory targets are fixed account/project/category references. Categories are
 bounded lowercase slugs, not filesystem paths. Control verifies current authority,
@@ -698,8 +677,8 @@ provide separate CAS checks. A schedule has an immutable Space and an optional e
 FolderRef. The approval candidate reports the current role revision and current
 revisions of the role's declared skills within that scope. The owner submits the
 reviewed references on creation or explicit re-approval. Control pins the canonical
-Space, project and package revisions through the approval transaction and verifies
-live ability availability. An ordinary edit retains the previous approval. Pausing
+Space, project and ability note revisions through the approval transaction and verifies
+live ability visibility. An ordinary edit retains the previous approval. Pausing
 the exact existing definition remains possible after its role or project disappears.
 Definitions contain a private title and initial prompt, redacted in Debug. Receipts
 persist the schedule ID and omit private configuration. Titles allow
@@ -721,7 +700,7 @@ See [scheduled Keepers](agents.md#scheduled-keepers).
 
 Trusted `Scheduler` authority lists due schedules, claims slots and records terminal
 results. A claim checks the expected revision, saved slot, current owner/membership,
-Space/project and all approved package revisions. Role or skill drift pauses the
+Space/project and all approved ability note revisions. Role or skill drift pauses the
 schedule. Control computes the next occurrence from the schedule calendar and
 `max(slot, now)` inside the claim transaction, so the unique `(schedule, slot)`
 run and next-slot advancement commit together without scheduler clock-probing
@@ -749,7 +728,7 @@ The next distinct due slot can still be claimed through its fresh revision.
 Each scheduled effect checks the owner auth version, current membership, Space
 admission/history, run lease/status/expiry and schedule configuration revision,
 then intersects the original delegation. The context has one Space, an optional
-project pin, no `AbilityWrite`, AgentMemory writes and read-only approved packages.
+project pin, no `AbilityWrite`, AgentMemory writes and read-only approved abilities.
 Each run snapshots a Keeper log ID for that schedule, Space and project. Changing
 the project starts a separate log. A project-scoped reader cannot discover the
 old log through a run receipt. Provider deadlines also respect run expiry. Advancing

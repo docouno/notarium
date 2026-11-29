@@ -31,7 +31,6 @@ pub(super) async fn stored_legacy_episodes_and_notes_round_trip_through_mcp(
                             name: None,
                         },
                         project_hint: None,
-                        guard: EpisodeRevisionGuard::Account,
                     },
                 },
             )
@@ -41,26 +40,6 @@ pub(super) async fn stored_legacy_episodes_and_notes_round_trip_through_mcp(
             panic!("expected a fresh stored episode")
         };
         assert_eq!(seeded.id.as_str(), spelling);
-        // An active recent episode deliberately forks. Persist a sleeping
-        // episode to verify exact-ID resume rather than the fork contract.
-        fixture
-            .control
-            .update_episode(
-                owner.clone(),
-                AccountMutation {
-                    identity: identity(fixture, owner, 252 + index as u8).await,
-                    input: EpisodeMutation::Full(EpisodeUpdate {
-                        episode: seeded.id,
-                        expected: seeded.revision,
-                        name: seeded.name,
-                        active_role: seeded.active_role,
-                        project_hint: seeded.project_hint,
-                        lifecycle: EpisodeLifecycle::Sleeping,
-                    }),
-                },
-            )
-            .await
-            .unwrap();
         let resumed = call(
             fixture,
             owner,
@@ -162,7 +141,6 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
                 name: None,
             },
             project_hint: None,
-            guard: EpisodeRevisionGuard::Account,
         },
     };
     let saved = fixture
@@ -170,10 +148,8 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         .start_or_resume_episode(human.clone(), start.clone())
         .await
         .unwrap();
-    let mut replay_target = start.clone();
-    replay_target.input.guard = EpisodeRevisionGuard::Target;
     let replayed = plane
-        .start_or_resume_episode(human.clone(), replay_target)
+        .start_or_resume_episode(human.clone(), start.clone())
         .await
         .unwrap();
     assert_eq!(saved.revision, replayed.revision);
@@ -187,16 +163,6 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         requested: EpisodeId::from_bytes([111; 16]),
         name: None,
     };
-    assert!(matches!(
-        fixture
-            .control
-            .start_or_resume_episode(human.clone(), second.clone())
-            .await,
-        Err(PortError::Domain(
-            DomainError::ControlRevisionConflict { .. }
-        ))
-    ));
-    second.input.guard = EpisodeRevisionGuard::Target;
     plane
         .start_or_resume_episode(human.clone(), second)
         .await
@@ -228,11 +194,9 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         identity: identity(&fixture, human, 112).await,
         input: EpisodeMutation::Full(EpisodeUpdate {
             episode: ep.id.clone(),
-            expected: ep.revision,
             name: ep.name,
             active_role: Some(first_role.reference.clone()),
             project_hint: None,
-            lifecycle: EpisodeLifecycle::Active,
         }),
     };
     let saved = fixture
@@ -246,34 +210,24 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
         .unwrap();
     assert_eq!(saved.revision, replay.revision);
 
-    let mut binding = AccountMutation {
+    let binding = AccountMutation {
         identity: notarium_core::receipt::AccountCommandIdentity {
             key: CommandKey::from_bytes([113; 16]),
             ..identity(&fixture, human, 113).await
         },
         input: EpisodeMutation::BindRole(BindEpisodeRole {
             episode: ep.id,
-            expected: ep.revision,
             active_role: next_role.reference.clone(),
             project_hint: None,
         }),
     };
-    assert!(matches!(
-        plane.update_episode(human.clone(), binding.clone()).await,
-        Err(PortError::Domain(
-            DomainError::ControlRevisionConflict { .. }
-        ))
-    ));
-    if let EpisodeMutation::BindRole(ref mut inner) = binding.input {
-        inner.expected = saved.value.revision;
-    }
     let rebound = plane.update_episode(human.clone(), binding).await.unwrap();
     assert_eq!(rebound.value.active_role, Some(next_role.reference));
     fixture.close().await;
 }
 
 #[tokio::test]
-async fn ordinary_mcp_calls_keep_an_active_episode_forkable() {
+async fn ordinary_mcp_calls_resume_flat_session_in_place() {
     let fixture = RuntimeFixture::open_named(false, "episode_mcp_activity").await;
     let human = &fixture.human;
     let start = call(&fixture, human, 115, "start_session", json!({}))
@@ -301,7 +255,12 @@ async fn ordinary_mcp_calls_keep_an_active_episode_forkable() {
     )
     .await
     .unwrap();
-    assert_eq!(joined.structured_content["session"]["state"], "forked");
-    assert_eq!(joined.structured_content["session"]["parentId"], session);
+    assert_eq!(joined.structured_content["session"]["state"], "resumed");
+    assert_eq!(joined.structured_content["session"]["id"], session);
+    assert!(
+        joined.structured_content["session"]
+            .get("parentId")
+            .is_none()
+    );
     fixture.close().await;
 }

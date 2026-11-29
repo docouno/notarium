@@ -59,21 +59,14 @@ fn client(name: String, metadata: Option<String>) -> TargetRecord {
         last_seen_at: None,
     }
 }
-fn episode(n: u8, parent: Option<u8>) -> TargetRecord {
-    TargetRecord::AgentEpisodes {
-        episode_id: EpisodeId::from_bytes([n; 16]).to_string(),
+fn episode(n: u8) -> TargetRecord {
+    TargetRecord::AgentSessions {
+        session_id: EpisodeId::from_bytes([n; 16]).to_string(),
         owner_id: PrincipalId::from_bytes([1; 16]).to_string(),
         name: None,
-        parent_id: parent.map(|p| EpisodeId::from_bytes([p; 16]).to_string()),
-        active_role: None,
-        project_space: None,
-        project_folder: None,
-        lifecycle: "active".into(),
-        revision: 0,
-        created_at: 0,
-        last_seen_at: 0,
-        closed_at: None,
-        calls: 0,
+        project_id: None,
+        active_role_id: None,
+        updated_at: 0,
     }
 }
 fn refresh(n: u8, next: Option<u8>) -> TargetRecord {
@@ -443,8 +436,8 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             &[
                 grant,
                 family,
-                episode(2, None),
-                episode(1, Some(2)),
+                episode(2),
+                episode(1),
                 refresh(2, None),
                 refresh(1, Some(2)),
             ],
@@ -462,7 +455,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     )
     .await;
     let mut pages = Vec::new();
-    for table in [TargetTable::AgentEpisodes, TargetTable::OauthRefreshTokens] {
+    for table in [TargetTable::AgentSessions, TargetTable::OauthRefreshTokens] {
         let first = cut.page(table, None, 1).await.unwrap();
         assert!(first.continuation.is_some());
         let second = cut.page(table, first.continuation, 1).await.unwrap();
@@ -471,7 +464,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         pages.push(second.records);
     }
     cut.close().await.unwrap();
-    observer.execute("DELETE FROM agent_episodes").await;
+    observer.execute("DELETE FROM agent_sessions").await;
     observer.execute("DELETE FROM oauth_refresh_tokens").await;
     observer
         .execute("UPDATE v1_storage_epoch SET state='migrating'")
@@ -480,13 +473,13 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         .begin_target_import(ctx(ServicePurpose::Restore))
         .await
         .unwrap();
-    // PK ordering emits both children before their parents, across page boundaries.
+    // PK ordering emits refresh token children before their parents across page boundaries.
     for page in &pages {
         import.append(page).await.unwrap();
     }
     import.finish().await.unwrap();
     assert_eq!(
-        observer.count("SELECT count(*) FROM agent_episodes").await,
+        observer.count("SELECT count(*) FROM agent_sessions").await,
         2
     );
     assert_eq!(
@@ -500,7 +493,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
         .await
         .unwrap();
     import
-        .append(&[user(3), episode(3, Some(4))])
+        .append(&[user(3), refresh(3, Some(4))])
         .await
         .unwrap();
     assert!(
@@ -509,7 +502,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     );
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
     assert_eq!(
-        observer.count("SELECT count(*) FROM agent_episodes").await,
+        observer.count("SELECT count(*) FROM agent_sessions").await,
         2
     );
 

@@ -494,9 +494,17 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
     let claim_hash = [0xCD_u8; 32];
     let user_id = PrincipalId::from_bytes([11; 16]).to_string();
     let space_id = SpaceId::from_bytes([12; 16]).to_string();
+    let folder_id = FolderId::from_bytes([0x1A; 16]).to_string();
     let grant_id = OAuthGrantId::from_bytes([13; 16]).to_string();
     let schedule_id = ScheduleId::from_bytes([14; 16]).to_string();
     let run_id = AgentRunId::from_bytes([15; 16]).to_string();
+    let ep_old = EpisodeId::from_bytes([0x21; 16]).to_string();
+    let ep_new = EpisodeId::from_bytes([0x22; 16]).to_string();
+    let call_old = RequestId::from_bytes([0x23; 16]).to_string();
+    let call_new = RequestId::from_bytes([0x24; 16]).to_string();
+    let retr_id = RequestId::from_bytes([0x25; 16]).to_string();
+    let expected_project_json =
+        format!("{{\"space_id\":\"{space_id}\",\"folder_id\":\"{folder_id}\"}}");
 
     // 1. SQLite: bootstrap 0001-only schema, populate all 5 tables touched by 0002, then open ControlStore::sqlite.
     {
@@ -591,6 +599,69 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .execute(&pool)
         .await
         .unwrap();
+        // Seed duplicate-named 0001 agent_episodes + cursor tables + child agent_calls/details/retrievals.
+        sqlx::query(
+            "INSERT INTO agent_episodes(episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls) \
+             VALUES($1,$2,'sprint',NULL,NULL,NULL,NULL,'closed',1,100,150,150,1), \
+                   ($3,$2,'sprint',$1,NULL,$4,$5,'active',2,200,250,NULL,2)",
+        )
+        .bind(&ep_old)
+        .bind(&user_id)
+        .bind(&ep_new)
+        .bind(&space_id)
+        .bind(&folder_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mcp_delta_owner_cursors(owner_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,100)",
+        )
+        .bind(&user_id)
+        .bind(&space_id)
+        .bind([1u8; 16].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mcp_delta_session_cursors(episode_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,100)",
+        )
+        .bind(&ep_new)
+        .bind(&space_id)
+        .bind([1u8; 16].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed) \
+             VALUES($1,$2,$2,NULL,'mcp',$1,$3,'search','read','control',100,110,10,'succeeded',NULL,8,8,'null',$4,1,1,0,0), \
+                   ($5,$2,$2,NULL,'mcp',$5,$6,'search','read','control',200,210,10,'succeeded',NULL,8,8,'null',$4,1,1,0,0)",
+        )
+        .bind(&call_old)
+        .bind(&user_id)
+        .bind(&ep_old)
+        .bind(hash32.as_slice())
+        .bind(&call_new)
+        .bind(&ep_new)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_call_details(call_id,payload,created_at,expires_at) VALUES($1,'{}',200,900)",
+        )
+        .bind(&call_new)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_retrievals(retrieval_id,owner_id,principal,agent,call_id,tool,query_summary,filters,hit_refs,result_count,top_score,created_at) \
+             VALUES($1,$2,$2,NULL,$3,'search','q','{}','[]',0,NULL,200)",
+        )
+        .bind(&retr_id)
+        .bind(&user_id)
+        .bind(&call_new)
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
     }
     let upgraded_sqlite = ControlStore::sqlite(&DataRoot::new(&root)).await.unwrap();
@@ -673,6 +744,39 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
             .execute(&mut conn)
             .await
             .unwrap();
+        // Verify agent_episodes -> agent_sessions migration and preserved agent_calls FK chain.
+        let (old_name, old_proj, old_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT name, project_id, updated_at FROM agent_sessions WHERE session_id=$1",
+        )
+        .bind(&ep_old)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!((old_name, old_proj, old_ts), (None, None, 150));
+        let (new_name, new_proj, new_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT name, project_id, updated_at FROM agent_sessions WHERE session_id=$1",
+        )
+        .bind(&ep_new)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            (new_name.as_deref(), new_proj.as_deref(), new_ts),
+            (Some("sprint"), Some(expected_project_json.as_str()), 250)
+        );
+        let calls_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_calls")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let details_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_call_details")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let retr_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_retrievals")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!((calls_cnt, details_cnt, retr_cnt), (2, 1, 1));
         conn.close().await.unwrap();
     }
 
@@ -801,6 +905,68 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .execute(&mut *conn)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.agent_episodes(episode_id,owner_id,name,parent_id,active_role,project_space,project_folder,lifecycle,revision,created_at,last_seen_at,closed_at,calls) \
+             VALUES($1,$2,'sprint',NULL,NULL,NULL,NULL,'closed',1,100,150,150,1), \
+                   ($3,$2,'sprint',$1,NULL,$4,$5,'active',2,200,250,NULL,2)",
+        )
+        .bind(&ep_old)
+        .bind(&user_id)
+        .bind(&ep_new)
+        .bind(&space_id)
+        .bind(&folder_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.mcp_delta_owner_cursors(owner_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,100)",
+        )
+        .bind(&user_id)
+        .bind(&space_id)
+        .bind([1u8; 16].as_slice())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.mcp_delta_session_cursors(episode_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,100)",
+        )
+        .bind(&ep_new)
+        .bind(&space_id)
+        .bind([1u8; 16].as_slice())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed) \
+             VALUES($1,$2,$2,NULL,'mcp',$1,$3,'search','read','control',100,110,10,'succeeded',NULL,8,8,'null',$4,1,1,0,0), \
+                   ($5,$2,$2,NULL,'mcp',$5,$6,'search','read','control',200,210,10,'succeeded',NULL,8,8,'null',$4,1,1,0,0)",
+        )
+        .bind(&call_old)
+        .bind(&user_id)
+        .bind(&ep_old)
+        .bind(hash32.as_slice())
+        .bind(&call_new)
+        .bind(&ep_new)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.agent_call_details(call_id,payload,created_at,expires_at) VALUES($1,'{}',200,900)",
+        )
+        .bind(&call_new)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.agent_retrievals(retrieval_id,owner_id,principal,agent,call_id,tool,query_summary,filters,hit_refs,result_count,top_score,created_at) \
+             VALUES($1,$2,$2,NULL,$3,'search','q','{}','[]',0,NULL,200)",
+        )
+        .bind(&retr_id)
+        .bind(&user_id)
+        .bind(&call_new)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
         drop(conn);
         pool.close().await;
     }
@@ -891,6 +1057,39 @@ async fn upgrade_from_0001_to_0002_preserves_populated_rows_both_dialects() {
         .execute(&mut conn)
         .await
         .unwrap();
+        let (old_name, old_proj, old_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT name, project_id, updated_at FROM v1_control.agent_sessions WHERE session_id=$1",
+        )
+        .bind(&ep_old)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!((old_name, old_proj, old_ts), (None, None, 150));
+        let (new_name, new_proj, new_ts): (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT name, project_id, updated_at FROM v1_control.agent_sessions WHERE session_id=$1",
+        )
+        .bind(&ep_new)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            (new_name.as_deref(), new_proj.as_deref(), new_ts),
+            (Some("sprint"), Some(expected_project_json.as_str()), 250)
+        );
+        let calls_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v1_control.agent_calls")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let details_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM v1_control.agent_call_details")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        let retr_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v1_control.agent_retrievals")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!((calls_cnt, details_cnt, retr_cnt), (2, 1, 1));
         conn.close().await.unwrap();
     }
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {db_name}")))

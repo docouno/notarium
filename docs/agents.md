@@ -11,8 +11,9 @@ composition layers.
 `ToolRegistry` uses one set of input schemas for discovery, validation and
 provider tools. An external read PAT or OAuth token discovers 12 of the 28
 names, including full inspection of visible abilities. A write token
-discovers all 28. Invocation by name uses the same scope check. Publishing,
-editing and trashing ability packages also require live `Cap::AbilityWrite`.
+discovers all 28. Invocation by name uses the same scope check. Authoring,
+editing and deleting ability notes (`.abilities/*.md`, `DocClass::Skill`) also
+require live `Cap::AbilityWrite`.
 That capability requires a separate interactive attestation or a durable
 write-token opt-in, and is unavailable to chat runs and Keepers. See the
 [tool name and port mapping](core-contracts.md#port-operation-coverage).
@@ -21,58 +22,58 @@ Use the same command key when retrying a logical request within the seven-day
 tool journal window. The registry binds it to the credential and normalized
 arguments. Compound actions reserve a content-free plan and use canonical
 receipts for individual effects. Each external corpus mutation registers its
-credential and target Space with Control, including intermediate folder creation.
+credential and target Space with Control, including intermediate folder creation
+inside atomic `create_note_at` and `move_note_to` commands.
 The canonical writer acquires the registration under its storage locks,
 checks the earlier of the call deadline and credential expiry before commit,
 and holds the registration through transaction settlement. Tool
 telemetry records typed operations, references and counters. Each result
 includes self-contained Markdown in `content[0].text` and machine-readable
-fields in `structuredContent`. The text contains the revision and continuation
+fields in `structuredContent`. The text contains the revision and cursor
 values needed for the next call and escapes untrusted control tags. Explicit
 role and skill activation preserves the selected instruction bodies.
-Ability binding and promotion retries preserve the package and binding
-preconditions when an unrelated account change advances the account revision.
 
-`create_note` requires an unused destination and accepts the legacy optional
-`versionToken`. `create_notes` commits each item independently and returns
-outcomes in input order. A `toTitle` link becomes a stable ID when exactly one
-other committed item matches the title (a self-reference to the note being
-created remains authored by title). Otherwise, the link remains authored by
-title. The tool journals each item's link decision before the edit, so retries
-recover the same receipt even when another item later succeeds. Operational or
-rate-limit failures during link upgrades propagate with `CommitEffect::Unknown`
-and `RetryAdvice::RetrySameCommand` so callers retry with the same key; a
-`linkError` on a successful item reports a deterministic domain failure of the
-link upgrade.
+`create_note` creates missing intermediate folders atomically with the note in
+one canonical command (`create_note_at`), requires an unused destination and
+accepts the legacy optional `versionToken`. `create_notes` commits each item
+independently and returns outcomes in input order. A `toTitle` link becomes a
+stable ID when exactly one other committed item matches the title (a
+self-reference to the note being created remains authored by title). Otherwise,
+the link remains authored by title. The tool journals each item's link decision
+before the edit, so retries recover the same receipt even when another item
+later succeeds. Operational or rate-limit failures during link upgrades
+propagate with `CommitEffect::Unknown` and `RetryAdvice::RetrySameCommand` so
+callers retry with the same key; a `linkError` on a successful item reports a
+deterministic domain failure of the link upgrade.
 Confirmed creation proposals persist the title links shown during review.
 
-`start_session` opens an episode by starting, resuming or forking it. Pass the
-returned `session.id` on subsequent non-continuation calls to keep the episode
-active; when draining a bootstrap delta, pass `delta.nextAction.arguments`
-as-is (without adding `session`).
-Folder listing, moves and renames resolve relative paths using the explicit
-project, then the project bound to the episode. Follow `delta.nextAction` to
-drain the bootstrap delta. Bootstrap continuations bind the caller, episode and
-original Space cuts (`cursor_stale` on expiry or failover), while `list_notes`
-cursors bind the caller, folder, filter criteria and cut (`cursor_scope_mismatch`
-on same-Space scope mismatch, `ResourceNotFound` when the target resolves in a
-different Space, `cursor_stale` on expiry or failover); both live in bounded
-per-instance memory with per-principal quotas inside the global cap.
-Multi-instance MCP deployments should use sticky session routing; when a
-continuation or cursor misses after failover or expiry, callers receive
-`cursor_stale` and restart from the last acknowledged boundary or page start.
-When acknowledgement is enabled, the next continuation or final
-`deliveryReceipt` advances only to the last delivered complete command.
-Read-scoped bearer tokens (`BearerScope::Read`) may acknowledge only their own
-explicit `session` (`{id}` or `{name}`) episode cursor (`AckOwner::Episode`);
-without `session` they behave as `acknowledge: false` and never advance the
-account-wide baseline. Passing `role` to `start_session` with a read-scoped
-bearer renders the role inline without persisting an episode role binding, and
-`use_role` with `session` returns `AccessDenied`.
-Pass `acknowledge: false` to inspect without advancing the saved cursor.
+`start_session` creates or resumes a flat session row in place by `session.id`
+or unique `(owner, session.name)` (or opens a fresh unnamed session when only
+`task` is supplied) and returns profile, project/context pointers and visible
+abilities without server-side delta cursors or bootstrap continuations. Pass
+the returned `session.id` on subsequent calls to reuse the session's bound
+project and role. Folder listing, moves and renames resolve relative paths
+using the explicit project, then the project bound to the session.
+`list_notes` cursors bind the caller, folder, filter criteria and cut
+(`cursor_scope_mismatch` on same-Space scope mismatch, `ResourceNotFound` when
+the target resolves in a different Space, `cursor_stale` on expiry or failover)
+and live in bounded per-instance memory with per-principal quotas inside the
+global cap. Multi-instance MCP deployments should use sticky session routing
+for `list_notes` paging; when a `list_notes` cursor misses after failover or
+expiry, callers receive `cursor_stale` and restart from the page start.
+`recent_activity` is stateless and accepts an optional `since` parameter: either
+an RFC-3339 timestamp or an opaque multi-Space `ra1:` watermark cursor returned
+by an earlier `recent_activity` call. When `since` carries an `ra1:` cursor,
+`recent_activity` drains changes in ascending `(space_id, seq)` order across
+accessible Spaces without missing entries across small page limits, emits the
+next `cursor` and `truncated` flag, and sets `resyncRequired: true` if any
+Space's history incarnation shifted, rewound, or required resync. Read-scoped
+bearer tokens (`BearerScope::Read`) passing `role` to `start_session` render
+the role inline without persisting a session role binding, and `use_role` with
+`session` returns `AccessDenied`.
 Tools return `versionToken` for optimistic-concurrency preconditions on
 subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
-read-only provenance records (`start_session` profile/delta, `recent_activity`)
+read-only provenance records (`start_session` profile, `recent_activity`)
 report the observed `revision`.
 `edit_note.view` accepts nested YAML mappings (such as `nota` `filter:` trees)
 and validates the resulting `nota` view specification against the Space schema
@@ -80,15 +81,20 @@ before committing.
 
 `SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
 their supporting skills. Supply the same decorated catalog to control inventory
-and provider disclosure. Owned packages resolve through the canonical catalog
-and runtime activation pins their exact revisions. Directory browsing uses
+and provider disclosure. User-authored roles and skills are ordinary Markdown
+notes under `.abilities/*.md` (`DocClass::Skill`) living in a project folder, a
+Space root (Personal or Shared), or the singleton instance-wide Space
+(`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
+Effective precedence is project, Space, Instance, then System; runtime
+activation pins exact canonical note revisions. Directory browsing uses
 canonical folder paths and cover notes. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
 a per-source token cap that defaults to half the requested budget.
 External results use the current class and read fences. Provider results also
-require consent for the actual source and its project placement, including
-`promoted_from` provenance for Space abilities promoted from a project and
-republished at Space scope. Encrypted notes are excluded from both surfaces.
+require consent for the actual source and its project placement; reading
+instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
+branch taint while still enforcing `DocClass::Skill` egress consent. Encrypted
+notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
 within a run's pinned Space under the same provider, project and class consent

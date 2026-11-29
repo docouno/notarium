@@ -275,20 +275,13 @@ async fn payloads(pg: bool) {
     cases.push((
         "nested role reference",
         vec![],
-        TargetRecord::AgentEpisodes {
-            episode_id: EpisodeId::from_bytes([34; 16]).to_string(),
+        TargetRecord::AgentSessions {
+            session_id: EpisodeId::from_bytes([34; 16]).to_string(),
             owner_id: owner.clone(),
             name: None,
-            parent_id: None,
-            active_role: Some(bad_role.to_string()),
-            project_space: None,
-            project_folder: None,
-            lifecycle: "active".into(),
-            revision: 0,
-            created_at: 0,
-            last_seen_at: 0,
-            closed_at: None,
-            calls: 0,
+            project_id: None,
+            active_role_id: Some(bad_role.to_string()),
+            updated_at: 0,
         },
     ));
     let mut history = serde_json::to_value(&catalog.history).unwrap();

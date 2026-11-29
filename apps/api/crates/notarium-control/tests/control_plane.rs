@@ -247,7 +247,6 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         name: Some("concurrency-ep".into()),
                     },
                     project_hint: None,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -382,7 +381,19 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         let episode_id = episode_id.clone();
         set.spawn(async move {
             if i < 2 {
-                plane.touch_episode(ctx, episode_id).await?;
+                let owner = ctx.auth().principal().clone();
+                plane
+                    .start_or_resume_episode(
+                        ctx,
+                        AccountMutation {
+                            identity: command(&owner, &owner, 90 + i, ControlRevision::ZERO),
+                            input: StartEpisode {
+                                selector: EpisodeSelector::Id(episode_id),
+                                project_hint: None,
+                            },
+                        },
+                    )
+                    .await?;
             } else if i < 7 {
                 plane
                     .record_mcp_dedup(

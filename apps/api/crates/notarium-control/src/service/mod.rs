@@ -10,6 +10,7 @@ mod control_port;
 pub use control_port::ControlPlane;
 mod episodes;
 mod lifecycle;
+mod mcp_dedup;
 mod metadata;
 pub mod oauth;
 pub mod oidc;

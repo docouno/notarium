@@ -759,7 +759,6 @@ async fn sqlite_instance_space_and_ability_mutes() {
 }
 
 #[tokio::test]
-#[ignore = "requires database fixture"]
 async fn postgres_instance_space_and_ability_mutes() {
     instance_space_and_ability_mutes(true).await;
 }
@@ -770,7 +769,6 @@ async fn sqlite_narrow_auth_for_provider() {
 }
 
 #[tokio::test]
-#[ignore = "requires database fixture"]
 async fn postgres_narrow_auth_for_provider() {
     narrow_auth_for_provider_enforces_single_tx_ceilings(true).await;
 }

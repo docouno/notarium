@@ -137,7 +137,7 @@ async fn project_scoped_mcp_reads_follow_committed_changes() {
         &scoped,
         12,
         "start_session",
-        json!({"project":project, "acknowledge":false}),
+        json!({"project":project}),
     )
     .await
     .unwrap();

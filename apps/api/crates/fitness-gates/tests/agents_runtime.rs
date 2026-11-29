@@ -635,7 +635,7 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
         &read,
         9,
         "start_session",
-        json!({"role":"fixture-guide", "session":{"name":episode_name}, "acknowledge":false}),
+        json!({"role":"fixture-guide", "session":{"name":episode_name}}),
     )
     .await
     .unwrap();
@@ -688,7 +688,10 @@ async fn verify_external_tools_and_memory(fixture: &RuntimeFixture) -> SpaceCont
 async fn external_registry_and_memory(pg: bool) {
     let mut fixture = RuntimeFixture::open(pg).await;
     let scoped = Box::pin(verify_external_tools_and_memory(&fixture)).await;
-    Box::pin(session_delivery_is_lossless(&fixture, &scoped)).await;
+    Box::pin(recent_activity_since_drains_multi_space_losslessly(
+        &fixture, &scoped,
+    ))
+    .await;
     Box::pin(keeper_calendar_cases::calendar_scope_and_orphan(
         &mut fixture,
         &scoped,
@@ -717,7 +720,31 @@ async fn external_registry_and_memory(pg: bool) {
     fixture.close().await;
 }
 
-async fn session_delivery_is_lossless(fixture: &RuntimeFixture, scope: &SpaceContext) {
+async fn recent_activity_since_drains_multi_space_losslessly(
+    fixture: &RuntimeFixture,
+    scope: &SpaceContext,
+) {
+    fn encode_b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
     let second = fixture
         .control
         .create_space(
@@ -727,7 +754,7 @@ async fn session_delivery_is_lossless(fixture: &RuntimeFixture, scope: &SpaceCon
                 input: CreateSpace {
                     id: SpaceId::from_bytes([44; 16]),
                     kind: notarium_core::auth::SpaceKind::Shared,
-                    name: "Second delta Space".into(),
+                    name: "Second activity Space".into(),
                 },
             },
         )
@@ -742,28 +769,10 @@ async fn session_delivery_is_lossless(fixture: &RuntimeFixture, scope: &SpaceCon
     let second = SpaceContext::new(authority, second.history, budget()).unwrap();
     let reader = &fixture.pat(BearerScope::Read, false).await;
     let writer = &fixture.pat(BearerScope::Write, false).await;
-    let mut expected = BTreeSet::new();
-    for tag in 20..=42 {
-        expected.insert(append_note(fixture, scope, tag).await.to_string());
-    }
-    expected.insert(append_note(fixture, &second, 44).await.to_string());
-    let second_cutoff = fixture
-        .canonical
-        .read_space(&second.scope().space_id)
-        .await
-        .unwrap()
-        .last_seq;
-    let cutoff = fixture
-        .canonical
-        .read_space(&scope.scope().space_id)
-        .await
-        .unwrap()
-        .last_seq;
 
-    // A read-scoped bearer without `session` never advances `AckOwner::Account`
-    // (it behaves like `acknowledge: false`), while with `session` it advances only
-    // its own `AckOwner::Episode`.
-    let read_no_session = call(
+    // Repeated unnamed start_session calls with identical `task` produce distinct sessions
+    // without colliding on UNIQUE(owner_id, name) and never return legacy delta/parentId keys.
+    let task_a = call(
         fixture,
         reader,
         56,
@@ -772,219 +781,201 @@ async fn session_delivery_is_lossless(fixture: &RuntimeFixture, scope: &SpaceCon
     )
     .await
     .unwrap();
-    let read_ep = EpisodeId::parse(
-        read_no_session.structured_content["session"]["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    if let Some(receipt) = read_no_session.structured_content["delta"]["deliveryReceipt"].as_str() {
-        let acked = call(
-            fixture,
-            reader,
-            149,
-            "start_session",
-            json!({"deliveryReceipt": receipt}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(acked.structured_content["acknowledged"], false);
-    }
-    assert_eq!(
-        owner_ack(fixture, reader, read_ep.clone(), scope).await,
-        SpaceSeq::ZERO
-    );
-    assert_eq!(
-        owner_ack(fixture, reader, read_ep.clone(), &second).await,
-        SpaceSeq::ZERO
-    );
-    let mut read_page = call(
+    let task_b = call(
         fixture,
         reader,
         57,
         "start_session",
-        json!({"session": {"name": "read-scoped-ep"}}),
+        json!({"task": "Read-only baseline check"}),
     )
     .await
     .unwrap();
-    let named_ep = EpisodeId::parse(
-        read_page.structured_content["session"]["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut read_key = 150u8;
-    loop {
-        let delta = read_page.structured_content["delta"].clone();
-        if let Some(next) = delta["continuation"].as_str() {
-            read_page = call(
-                fixture,
-                reader,
-                read_key,
-                "start_session",
-                json!({"continuation": next}),
-            )
-            .await
-            .unwrap();
-            read_key += 1;
-            continue;
-        }
-        if let Some(receipt) = delta["deliveryReceipt"].as_str() {
-            let acked = call(
-                fixture,
-                reader,
-                read_key,
-                "start_session",
-                json!({"deliveryReceipt": receipt}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(acked.structured_content["acknowledged"], true);
-        }
-        break;
+    assert_eq!(task_a.structured_content["session"]["state"], "new");
+    assert_eq!(task_b.structured_content["session"]["state"], "new");
+    assert_ne!(
+        task_a.structured_content["session"]["id"],
+        task_b.structured_content["session"]["id"]
+    );
+    assert!(task_a.structured_content.get("delta").is_none());
+    assert!(
+        task_a.structured_content["session"]
+            .get("parentId")
+            .is_none()
+    );
+
+    // Capture a baseline cursor before appending notes across two Spaces.
+    let baseline = call(fixture, writer, 58, "recent_activity", json!({"limit": 10}))
+        .await
+        .unwrap();
+    assert_eq!(baseline.structured_content["resyncRequired"], false);
+    let mut cursor = baseline.structured_content["cursor"]
+        .as_str()
+        .expect("recent_activity returns opaque ra1 cursor")
+        .to_owned();
+    assert!(cursor.starts_with("ra1:"));
+
+    let mut expected = BTreeSet::new();
+    for tag in 20..=42 {
+        expected.insert(append_note(fixture, scope, tag).await.to_string());
     }
-    let read_ctx = fixture
-        .control
-        .bootstrap_context(
-            reader.clone(),
-            named_ep,
-            None,
-            ControlPageRequest::new(1, None).unwrap(),
+    expected.insert(append_note(fixture, &second, 44).await.to_string());
+    expected.insert(append_note(fixture, &second, 45).await.to_string());
+
+    // Drain all 25 new notes across both Spaces using small pages (`limit: 7`) with stateless `since`.
+    let mut seen = BTreeSet::new();
+    let mut key = 60u8;
+    loop {
+        let page = call(
+            fixture,
+            reader,
+            key,
+            "recent_activity",
+            json!({"since": cursor, "limit": 7}),
         )
         .await
         .unwrap();
-    assert_eq!(
-        read_ctx
-            .episode
-            .acknowledgements
-            .get(&scope.scope().space_id)
-            .map_or(SpaceSeq::ZERO, |ack| ack.seq),
-        cutoff
-    );
-    assert_eq!(
-        read_ctx
-            .episode
-            .acknowledgements
-            .get(&second.scope().space_id)
-            .map_or(SpaceSeq::ZERO, |ack| ack.seq),
-        second_cutoff
-    );
-    assert_eq!(
-        read_ctx
-            .owner_acknowledgements
-            .get(&scope.scope().space_id)
-            .map_or(SpaceSeq::ZERO, |ack| ack.seq),
-        SpaceSeq::ZERO
-    );
-    assert_eq!(
-        read_ctx
-            .owner_acknowledgements
-            .get(&second.scope().space_id)
-            .map_or(SpaceSeq::ZERO, |ack| ack.seq),
-        SpaceSeq::ZERO
-    );
-
-    let mut page = call(
-        fixture,
-        writer,
-        60,
-        "start_session",
-        json!({"task":"Verify deliveries"}),
-    )
-    .await
-    .unwrap();
-    let episode =
-        EpisodeId::parse(page.structured_content["session"]["id"].as_str().unwrap()).unwrap();
-    assert!(page.content[0].text.contains("continue_"));
-    assert!(owner_ack(fixture, writer, episode.clone(), scope).await < cutoff);
-    assert!(owner_ack(fixture, writer, episode.clone(), &second).await < second_cutoff);
-    let late = append_note(fixture, scope, 43).await.to_string();
-
-    let mut seen = BTreeSet::new();
-    let mut key = 61;
-    let mut preview_key = 73;
-    let final_receipt = loop {
-        let delta = &page.structured_content["delta"];
-        let changes = delta["changes"].as_array().unwrap();
-        assert!(changes.len() <= 20);
-        for note in changes
-            .iter()
-            .filter_map(|change| change["noteId"].as_str())
-        {
-            assert_ne!(note, late);
+        key += 1;
+        assert!(key <= 75, "stateless cursor drain must terminate");
+        assert_eq!(page.structured_content["resyncRequired"], false);
+        let items = page.structured_content["items"].as_array().unwrap();
+        assert!(items.len() <= 7);
+        for note in items.iter().filter_map(|item| item["noteId"].as_str()) {
             if expected.contains(note) {
                 assert!(
                     seen.insert(note.to_owned()),
-                    "repeated revision in continuation"
+                    "repeated revision across stateless since cursor pages: {note}"
                 );
             }
         }
-        if let Some(receipt) = delta["deliveryReceipt"].as_str() {
-            let before = owner_ack(fixture, writer, episode.clone(), scope).await;
-            let other_before = owner_ack(fixture, writer, episode.clone(), &second).await;
-            let preview = call(
-                fixture,
-                writer,
-                preview_key,
-                "start_session",
-                json!({
-                    "deliveryReceipt":receipt, "acknowledge":false,
-                }),
-            )
-            .await
-            .unwrap();
-            preview_key += 1;
-            assert_eq!(preview.structured_content["acknowledged"], false);
-            assert_eq!(
-                owner_ack(fixture, writer, episode.clone(), scope).await,
-                before
-            );
-            assert_eq!(
-                owner_ack(fixture, writer, episode.clone(), &second).await,
-                other_before
-            );
+        cursor = page.structured_content["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if page.structured_content["truncated"] == json!(false) {
+            break;
         }
-        if let Some(next) = delta["continuation"].as_str() {
-            page = call(
-                fixture,
-                writer,
-                key,
-                "start_session",
-                json!({"continuation":next}),
-            )
-            .await
-            .unwrap();
-            key += 1;
-            assert!(key <= 70);
-        } else {
-            assert_eq!(delta["complete"], true);
-            break delta["deliveryReceipt"].as_str().unwrap().to_owned();
-        }
-    };
+    }
     assert_eq!(seen, expected);
+
+    // Polling again at the settled cursor returns zero items and truncated=false.
+    let empty_poll = call(
+        fixture,
+        reader,
+        76,
+        "recent_activity",
+        json!({"since": cursor, "limit": 20}),
+    )
+    .await
+    .unwrap();
     assert!(
-        owner_ack(fixture, writer, episode.clone(), scope).await < cutoff
-            || owner_ack(fixture, writer, episode.clone(), &second).await < second_cutoff
+        empty_poll.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    for key in [71, 72] {
+    assert_eq!(empty_poll.structured_content["truncated"], false);
+    assert_eq!(empty_poll.structured_content["resyncRequired"], false);
+
+    // A late note written after the drain is returned cleanly on the next poll.
+    let late = append_note(fixture, scope, 43).await.to_string();
+    let tail = call(
+        fixture,
+        writer,
+        77,
+        "recent_activity",
+        json!({"since": cursor, "limit": 20}),
+    )
+    .await
+    .unwrap();
+    let tail_notes: Vec<&str> = tail.structured_content["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["noteId"].as_str())
+        .collect();
+    assert_eq!(tail_notes, vec![late.as_str()]);
+    assert_eq!(tail.structured_content["truncated"], false);
+    assert_eq!(tail.structured_content["resyncRequired"], false);
+
+    // RFC-3339 timestamp filter works and rejects invalid formats.
+    let future_ts = call(
+        fixture,
+        reader,
+        78,
+        "recent_activity",
+        json!({"since": "2099-01-01T00:00:00Z", "limit": 20}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        future_ts.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(future_ts.structured_content["resyncRequired"], false);
+    let past_ts = call(
+        fixture,
+        reader,
+        79,
+        "recent_activity",
+        json!({"since": "2000-01-01T00:00:00Z", "limit": 5}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        past_ts.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(
         call(
             fixture,
-            writer,
-            key,
-            "start_session",
-            json!({"deliveryReceipt":final_receipt}),
+            reader,
+            80,
+            "recent_activity",
+            json!({"since": "ra1:bad-base64!!!"})
         )
         .await
-        .unwrap();
-    }
-    assert_eq!(
-        owner_ack(fixture, writer, episode.clone(), scope).await,
-        cutoff
+        .is_err()
     );
-    assert_eq!(
-        owner_ack(fixture, writer, episode, &second).await,
-        second_cutoff
+    assert!(
+        call(
+            fixture,
+            reader,
+            81,
+            "recent_activity",
+            json!({"since": "not-a-timestamp"})
+        )
+        .await
+        .is_err()
     );
+
+    // Mismatched HistoryIncarnation in a stateless cursor flags resyncRequired: true
+    // and emits a fresh cursor with the live incarnation.
+    let wrong_inc_payload = serde_json::to_vec(&json!({
+        "v": 1,
+        "s": [[scope.scope().space_id.as_str(), "ff".repeat(16), 1]]
+    }))
+    .unwrap();
+    let stale_cursor = format!("ra1:{}", encode_b64url(&wrong_inc_payload));
+    let resynced = call(
+        fixture,
+        reader,
+        82,
+        "recent_activity",
+        json!({"since": stale_cursor, "limit": 10}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resynced.structured_content["resyncRequired"], true);
+    let refreshed_cursor = resynced.structured_content["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(refreshed_cursor, stale_cursor);
 }
 
 async fn append_note(fixture: &RuntimeFixture, scope: &SpaceContext, tag: u8) -> NoteId {
@@ -1014,27 +1005,6 @@ async fn append_note(fixture: &RuntimeFixture, scope: &SpaceContext, tag: u8) ->
         .await
         .unwrap();
     note
-}
-
-async fn owner_ack(
-    fixture: &RuntimeFixture,
-    reader: &AccountContext,
-    episode: EpisodeId,
-    scope: &SpaceContext,
-) -> SpaceSeq {
-    fixture
-        .control
-        .bootstrap_context(
-            reader.clone(),
-            episode,
-            None,
-            ControlPageRequest::new(1, None).unwrap(),
-        )
-        .await
-        .unwrap()
-        .owner_acknowledgements
-        .get(&scope.scope().space_id)
-        .map_or(SpaceSeq::ZERO, |ack| ack.seq)
 }
 
 #[tokio::test]

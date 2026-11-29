@@ -5,7 +5,6 @@ use notarium_core::{
     ids::*,
     model::*,
     ports::{control::*, *},
-    receipt::*,
     value::Timestamp,
 };
 use std::sync::Arc;
@@ -122,12 +121,12 @@ impl ControlPort for ControlPlane {
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         Box::pin(self.control.get_episode(ctx, episode))
     }
-    fn named_episode_project_hint(
+    fn get_episode_by_name(
         &self,
         ctx: AccountContext,
         name: String,
-    ) -> PortFuture<'_, NamedEpisodePreview> {
-        Box::pin(self.control.named_episode_project_hint(ctx, name))
+    ) -> PortFuture<'_, Option<AgentEpisode>> {
+        Box::pin(self.control.get_episode_by_name(ctx, name))
     }
     fn update_episode(
         &self,
@@ -135,16 +134,6 @@ impl ControlPort for ControlPlane {
         request: AccountMutation<EpisodeMutation>,
     ) -> PortFuture<'_, ControlCommit<AgentEpisode>> {
         Box::pin(self.control.update_episode(ctx, request))
-    }
-    fn touch_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, ()> {
-        Box::pin(self.control.touch_episode(ctx, episode))
-    }
-    fn acknowledge_delta(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AcknowledgeDelta>,
-    ) -> PortFuture<'_, ControlCommit<AcknowledgedCursor>> {
-        Box::pin(self.control.acknowledge_delta(ctx, request))
     }
     fn bootstrap_context(
         &self,

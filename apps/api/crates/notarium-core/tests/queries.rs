@@ -417,20 +417,6 @@ fn restored_history_invalidates_receipts_cursors_commands_and_external_ack() {
         .unwrap_err()
         .requires_resync()
     );
-    let mut ack = AcknowledgedCursor {
-        scope: scope(1),
-        seq: seq(101),
-    }
-    .restore(scope(2), seq(100))
-    .unwrap();
-    assert_eq!(ack.seq, seq(100));
-    assert!(
-        ack.acknowledge(&ChangeCursor {
-            scope: scope(1),
-            after: seq(101)
-        })
-        .is_err()
-    );
     let command = CommandIdentity {
         scope: scope(1),
         actor: PrincipalId::from_bytes([1; 16]),

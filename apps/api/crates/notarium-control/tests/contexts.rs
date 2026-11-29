@@ -9,7 +9,7 @@ use notarium_core::{
     ids::*,
     model::*,
     ports::{control::*, *},
-    receipt::{AccountCommandIdentity, ChangeCursor},
+    receipt::AccountCommandIdentity,
 };
 use support::*;
 
@@ -136,7 +136,6 @@ async fn episode(
                         name: None,
                     },
                     project_hint: project,
-                    guard: EpisodeRevisionGuard::Account,
                 },
             },
         )
@@ -375,22 +374,6 @@ async fn exercise_owner_context(
         .unwrap();
     assert_eq!(first.selection.pinned, vec![a.clone()]);
     assert_eq!(first.selection.space, Some(shared.space.id.clone()));
-    service
-        .acknowledge_delta(
-            ctx.clone(),
-            AccountMutation {
-                identity: identity(service, ctx, 10).await,
-                input: AcknowledgeDelta {
-                    owner: AckOwner::Account,
-                    delivered: ChangeCursor {
-                        scope: shared.history.clone(),
-                        after: SpaceSeq::ZERO,
-                    },
-                },
-            },
-        )
-        .await
-        .unwrap();
     let next = service
         .bootstrap_context(
             ctx.clone(),
@@ -1433,21 +1416,14 @@ fn exercise_narrowed_episode_isolation<'a>(
                 .await,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
-        assert!(matches!(
-            service
-                .touch_episode(shared_pat_ctx.clone(), personal_ep.clone())
-                .await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ));
+        let _ = personal_ep_info;
         let update_mut = AccountMutation {
             identity: identity(service, ctx, 57).await,
             input: EpisodeMutation::Full(EpisodeUpdate {
                 episode: personal_ep.clone(),
-                expected: personal_ep_info.revision,
                 name: Some("personal-private-name".into()),
                 active_role: None,
                 project_hint: None,
-                lifecycle: EpisodeLifecycle::Active,
             }),
         };
         service

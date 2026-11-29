@@ -111,21 +111,15 @@ async fn state_import(pg: bool) {
         detail_capture_failed: 0,
     };
     let episode_id_str = EpisodeId::from_bytes([22; 16]).to_string();
-    let episode = |episode_id: String, active_role: Option<String>| TargetRecord::AgentEpisodes {
-        episode_id,
-        owner_id: owner.clone(),
-        name: Some("Imported episode".into()),
-        parent_id: None,
-        active_role,
-        project_space: None,
-        project_folder: None,
-        lifecycle: "active".into(),
-        revision: 1,
-        created_at: 0,
-        last_seen_at: 0,
-        closed_at: None,
-        calls: 0,
-    };
+    let episode =
+        |session_id: String, active_role_id: Option<String>| TargetRecord::AgentSessions {
+            session_id,
+            owner_id: owner.clone(),
+            name: Some("Imported episode".into()),
+            project_id: None,
+            active_role_id,
+            updated_at: 0,
+        };
     let pin = |target_id: String| TargetRecord::ContextScopePins {
         owner_id: owner.clone(),
         target_kind: "project".into(),

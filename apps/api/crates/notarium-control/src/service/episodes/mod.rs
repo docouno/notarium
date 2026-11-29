@@ -1,6 +1,4 @@
-//! Owner-bound episodes and independent per-Space delivery acknowledgements.
-mod cursors;
-pub(crate) const OPEN_EPISODES_BY_NAME_SQLITE_SQL: &str = "SELECT * FROM agent_episodes WHERE owner_id=$1 AND name=$2 AND lifecycle<>'closed' AND episode_id>$3 ORDER BY episode_id LIMIT $4";
+//! Lightweight owner-bound agent sessions.
 use super::{
     ControlService,
     authority::*,
@@ -26,22 +24,31 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) const SESSION_BY_OWNER_NAME_SQLITE_SQL: &str =
+    "SELECT * FROM agent_sessions WHERE owner_id=$1 AND name=$2";
+
 #[derive(Serialize, Deserialize)]
 enum Started {
     New(EpisodeId),
     Resumed(EpisodeId),
-    Forked(EpisodeId),
-    Ambiguous(Vec<EpisodeId>),
 }
-pub(super) fn stored_project_ref(row: &AgentEpisodesRow) -> Result<Option<FolderRef>, PortError> {
-    match (&row.project_space, &row.project_folder) {
-        (Some(space), Some(folder)) => Ok(Some(FolderRef {
-            space_id: SpaceId::parse(space)?,
-            folder_id: FolderId::parse(folder)?,
-        })),
-        (None, None) => Ok(None),
-        _ => Err(invalid(ValidationReason::InvalidState)),
-    }
+
+pub(super) fn stored_project_ref(row: &AgentSessionsRow) -> Result<Option<FolderRef>, PortError> {
+    row.project_id
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str::<FolderRef>(raw)
+                .map_err(|_| invalid(ValidationReason::InvalidState))
+        })
+        .transpose()
+}
+
+fn encode_project_ref(project: Option<&FolderRef>) -> Result<Option<String>, PortError> {
+    project
+        .map(|reference| {
+            serde_json::to_string(reference).map_err(|_| invalid(ValidationReason::InvalidQuery))
+        })
+        .transpose()
 }
 
 pub(super) fn episode_project_admitted(
@@ -163,7 +170,7 @@ pub(super) fn episode_visible_to_narrowed(
     }
 }
 
-fn name(value: Option<&str>) -> Result<(), PortError> {
+fn validate_name(value: Option<&str>) -> Result<(), PortError> {
     if value.is_some_and(|value| {
         value.is_empty() || value.chars().count() > 128 || value.contains('\0')
     }) {
@@ -171,60 +178,62 @@ fn name(value: Option<&str>) -> Result<(), PortError> {
     }
     Ok(())
 }
+
 pub(super) async fn episode(
     tx: &mut Transaction,
     owner: &PrincipalId,
     id: &EpisodeId,
-) -> Result<AgentEpisodesRow, PortError> {
-    rows!(tx,AgentEpisodesRow,fetch_optional,
-        "SELECT * FROM agent_episodes WHERE owner_id=$1 AND episode_id=$2",
-        "SELECT * FROM v1_control.agent_episodes WHERE owner_id=$1 AND episode_id=$2";owner.as_str(),id.as_str())?
-        .ok_or(DomainError::ResourceNotFound.into())
-}
-/// Activity and selection have independent concurrency boundaries. A tool heartbeat
-/// cannot invalidate an in-flight role binding or overwrite a later heartbeat.
-pub(super) async fn touch_active(
-    tx: &mut Transaction,
-    row: &AgentEpisodesRow,
-    now: i64,
-) -> Result<(), PortError> {
-    if row.lifecycle == "active"
-        && now
-            .checked_sub(row.last_seen_at)
-            .is_some_and(|age| age >= 60_000)
-    {
-        execute!(tx,
-            "UPDATE agent_episodes SET last_seen_at=$1,calls=$2 WHERE episode_id=$3 AND last_seen_at=$4 AND lifecycle='active'",
-            "UPDATE v1_control.agent_episodes SET last_seen_at=$1,calls=$2 WHERE episode_id=$3 AND last_seen_at=$4 AND lifecycle='active'";
-            now,next(row.calls)?,&row.episode_id,row.last_seen_at)?;
-    }
-    Ok(())
+) -> Result<AgentSessionsRow, PortError> {
+    rows!(
+        tx,
+        AgentSessionsRow,
+        fetch_optional,
+        "SELECT * FROM agent_sessions WHERE owner_id=$1 AND session_id=$2",
+        "SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND session_id=$2";
+        owner.as_str(),
+        id.as_str()
+    )?
+    .ok_or_else(|| DomainError::ResourceNotFound.into())
 }
 
-fn lifecycle(value: &str) -> Result<EpisodeLifecycle, PortError> {
-    match value {
-        "active" => Ok(EpisodeLifecycle::Active),
-        "sleeping" => Ok(EpisodeLifecycle::Sleeping),
-        "closed" => Ok(EpisodeLifecycle::Closed),
-        _ => Err(invalid(ValidationReason::InvalidState)),
-    }
+async fn session_by_name(
+    tx: &mut Transaction,
+    owner: &str,
+    name: &str,
+) -> Result<Option<AgentSessionsRow>, PortError> {
+    rows!(
+        tx,
+        AgentSessionsRow,
+        fetch_optional,
+        SESSION_BY_OWNER_NAME_SQLITE_SQL,
+        "SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2";
+        owner,
+        name
+    )
 }
+
 async fn bump_owner(tx: &mut Transaction, owner: &UsersRow) -> Result<ControlRevision, PortError> {
     let revision = next(owner.revision)?;
-    execute!(tx,"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
+    execute!(
+        tx,
+        "UPDATE users SET revision=$1 WHERE user_id=$2",
+        "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";
+        revision,
+        &owner.user_id
+    )?;
     Ok(ControlRevision::new(revision as u64)?)
 }
+
 pub(in super::super) struct LoadedEpisodeDb {
-    pub(in super::super) row: AgentEpisodesRow,
-    pub(in super::super) ack_rows: Vec<(SpaceId, Vec<u8>, i64)>,
+    pub(in super::super) row: AgentSessionsRow,
     active_role: Option<AbilityRef>,
 }
+
 enum LoadedStartedDb {
     New(LoadedEpisodeDb),
     Resumed(LoadedEpisodeDb),
-    Forked(LoadedEpisodeDb),
-    Ambiguous(Vec<EpisodeChoice>),
 }
+
 impl ControlService {
     pub(in super::super) async fn load_episode_db(
         &self,
@@ -252,75 +261,60 @@ impl ControlService {
         allow_shared_unnamed_chat: bool,
     ) -> Result<LoadedEpisodeDb, PortError> {
         let row = episode(tx, ctx.auth().principal(), id).await?;
+        let owner = user_read(tx, ctx.auth().principal().as_str()).await?;
+        self.finish_loaded_row(ctx, &owner, row, allow_shared_unnamed_chat.then_some(id))
+    }
+
+    fn finish_loaded_row(
+        &self,
+        ctx: &AccountContext,
+        owner: &UsersRow,
+        row: AgentSessionsRow,
+        shared_chat_episode: Option<&EpisodeId>,
+    ) -> Result<LoadedEpisodeDb, PortError> {
         if row.owner_id != ctx.auth().principal().as_str() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let owner = user_read(tx, ctx.auth().principal().as_str()).await?;
         if !episode_visible_to_narrowed(
             ctx.auth(),
             owner.personal_space_id.as_deref(),
             stored_project_ref(&row)?.as_ref(),
             row.name.as_deref(),
-            allow_shared_unnamed_chat.then_some(id),
+            shared_chat_episode,
         ) {
             return Err(DomainError::ResourceNotFound.into());
         }
         let active_role = row
-            .active_role
+            .active_role_id
             .as_deref()
             .map(|value| {
                 serde_json::from_str::<AbilityRef>(value)
                     .map_err(|_| invalid(ValidationReason::InvalidState))
             })
             .transpose()?;
-        let ack_rows = self.acknowledgement_rows(tx, ctx, Some(id)).await?;
-        Ok(LoadedEpisodeDb {
-            row,
-            ack_rows,
-            active_role,
-        })
+        Ok(LoadedEpisodeDb { row, active_role })
     }
+
     pub(in super::super) async fn resolve_episode_catalog(
         &self,
         ctx: &AccountContext,
         loaded: LoadedEpisodeDb,
     ) -> Result<(AgentEpisode, Option<AbilityRef>), PortError> {
-        let mut space_cache = std::collections::BTreeMap::new();
-        self.resolve_episode_catalog_cached(ctx, loaded, &mut space_cache)
-            .await
-    }
-    pub(in super::super) async fn resolve_episode_catalog_cached(
-        &self,
-        ctx: &AccountContext,
-        loaded: LoadedEpisodeDb,
-        space_cache: &mut std::collections::BTreeMap<SpaceId, Option<CatalogSpace>>,
-    ) -> Result<(AgentEpisode, Option<AbilityRef>), PortError> {
-        let LoadedEpisodeDb {
-            row,
-            ack_rows,
-            active_role,
-        } = loaded;
+        let LoadedEpisodeDb { row, active_role } = loaded;
         if row.owner_id != ctx.auth().principal().as_str() {
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut diagnostics = Vec::new();
-        let project_hint = match (row.project_space, row.project_folder) {
-            (Some(space), Some(folder)) => {
-                let reference = FolderRef {
-                    space_id: SpaceId::parse(&space)?,
-                    folder_id: FolderId::parse(&folder)?,
-                };
-                match self.catalog_project(ctx, &reference).await {
-                    Ok(_) => Some(reference),
-                    Err(error) if hidden(&error) => {
-                        diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
-                        None
-                    }
-                    Err(error) => return Err(error),
+        let project_hint = match stored_project_ref(&row)? {
+            Some(reference) => match self.catalog_project(ctx, &reference).await {
+                Ok(_) => Some(reference),
+                Err(error) if hidden(&error) => {
+                    diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
+                    None
                 }
-            }
-            (None, None) => None,
-            _ => return Err(invalid(ValidationReason::InvalidState)),
+                Err(error) => return Err(error),
+            },
+            None => None,
         };
         let role_to_check_mute = if let Some(reference) = active_role {
             match self
@@ -336,10 +330,7 @@ impl ControlService {
         } else {
             None
         };
-        let id = EpisodeId::parse(&row.episode_id)?;
-        let acknowledgements = self
-            .resolve_acknowledgements_cached(ctx, ack_rows, space_cache)
-            .await?;
+        let id = EpisodeId::parse(&row.session_id)?;
         Ok((
             AgentEpisode {
                 id,
@@ -347,15 +338,13 @@ impl ControlService {
                 name: row.name,
                 active_role: None,
                 project_hint,
-                lifecycle: lifecycle(&row.lifecycle)?,
-                parent: row.parent_id.as_deref().map(EpisodeId::parse).transpose()?,
-                revision: ControlRevision::new(row.revision as u64)?,
-                acknowledgements,
+                updated_at_ms: row.updated_at,
                 diagnostics,
             },
             role_to_check_mute,
         ))
     }
+
     async fn finish_episode_projection(
         &self,
         budget: &OperationBudget,
@@ -387,6 +376,7 @@ impl ControlService {
         }
         Ok(episode)
     }
+
     async fn load_started_db(
         &self,
         tx: &mut Transaction,
@@ -400,32 +390,9 @@ impl ControlService {
             Started::Resumed(id) => {
                 LoadedStartedDb::Resumed(self.load_episode_db_strict(tx, ctx, &id).await?)
             }
-            Started::Forked(id) => {
-                LoadedStartedDb::Forked(self.load_episode_db_strict(tx, ctx, &id).await?)
-            }
-            Started::Ambiguous(ids) => {
-                if ids.len() > 200 {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                let owner = user_read(tx, ctx.auth().principal().as_str()).await?;
-                let mut choices = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let row = episode(tx, ctx.auth().principal(), &id).await?;
-                    if !episode_visible_to_narrowed(
-                        ctx.auth(),
-                        owner.personal_space_id.as_deref(),
-                        stored_project_ref(&row)?.as_ref(),
-                        row.name.as_deref(),
-                        None,
-                    ) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    choices.push(EpisodeChoice { id, name: row.name });
-                }
-                LoadedStartedDb::Ambiguous(choices)
-            }
         })
     }
+
     pub async fn get_episode(
         &self,
         ctx: AccountContext,
@@ -446,6 +413,47 @@ impl ControlService {
         self.finish_episode_projection(&budget, CommitEffect::NotCommitted, &current, loaded?)
             .await
     }
+
+    pub async fn get_episode_by_name(
+        &self,
+        ctx: AccountContext,
+        episode_name: String,
+    ) -> Result<Option<AgentEpisode>, PortError> {
+        validate_name(Some(&episode_name))?;
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let (mut rtx, auth) = self
+            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+            .await?;
+        let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+        let loaded = budget
+            .run(
+                async {
+                    if matches!(current.auth().kind(), PrincipalKind::Keeper(_)) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let owner =
+                        user_read(rtx.inner_mut(), current.auth().principal().as_str()).await?;
+                    let Some(row) =
+                        session_by_name(rtx.inner_mut(), &owner.user_id, &episode_name).await?
+                    else {
+                        return Ok(None);
+                    };
+                    self.finish_loaded_row(&current, &owner, row, None)
+                        .map(Some)
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await;
+        budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+        match loaded? {
+            Some(loaded) => self
+                .finish_episode_projection(&budget, CommitEffect::NotCommitted, &current, loaded)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub async fn start_or_resume_episode(
         &self,
         ctx: AccountContext,
@@ -468,25 +476,12 @@ impl ControlService {
         if ctx.auth().taint().is_tainted() {
             return Err(DomainError::CrossSpaceTainted.into());
         }
-        let guard = request.input.guard;
         match &request.input.selector {
-            EpisodeSelector::New { name: value, .. } => name(value.as_deref())?,
-            EpisodeSelector::Name(value) => name(Some(value))?,
-            EpisodeSelector::Id(_) | EpisodeSelector::Resume(_) => (),
+            EpisodeSelector::New { name: value, .. } => validate_name(value.as_deref())?,
+            EpisodeSelector::Name(value) => validate_name(Some(value))?,
+            EpisodeSelector::Id(_) => (),
         }
-        #[derive(Serialize)]
-        struct StartEpisodeHash<'a> {
-            selector: &'a EpisodeSelector,
-            project_hint: &'a Option<FolderRef>,
-        }
-        let command = Command::new(
-            request.identity,
-            "start-episode",
-            &StartEpisodeHash {
-                selector: &request.input.selector,
-                project_hint: &request.input.project_hint,
-            },
-        )?;
+        let command = Command::new(request.identity, "start-episode", &request.input)?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let prechecked_project = if matches!(
@@ -509,146 +504,135 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, current, started_value, replayed_loaded) = budget.run(async {
-            let auth = self.revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref()).await?;
-            if matches!(auth.kind(), PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)) {
-                return Err(DomainError::AccessDenied.into());
-            }
-            if auth.taint().is_tainted() {
-                return Err(DomainError::CrossSpaceTainted.into());
-            }
-            let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-            let owner = user(tx.inner_mut(), current.auth().principal().as_str()).await?;
-            if let Some((revision, saved)) = command.replay::<Started>(tx.inner_mut()).await? {
-                let loaded = self.load_started_db(tx.inner_mut(), &current, saved.value).await?;
-                return Ok((revision, current, None, Some(loaded)));
-            }
-            if guard == EpisodeRevisionGuard::Account {
-                expect_revision(&owner, command.identity.expected)?;
-            }
-            let now = self.clock.now_ms()?;
-            let (existing, requested, chosen_name) = match &request.input.selector {
-                EpisodeSelector::New { requested, name } => (None, requested.clone(), name.clone()),
-                EpisodeSelector::Id(id) | EpisodeSelector::Resume(id) => (Some(episode(tx.inner_mut(), current.auth().principal(), id).await?), EpisodeId::from_bytes(crate::auth::token::random()?), None),
-                EpisodeSelector::Name(name) => {
-                    let mut after = String::new();
-                    let mut admitted_rows: Vec<AgentEpisodesRow> = Vec::new();
-                    let mut scanned = 0usize;
-                    loop {
-                        let fetch_limit = 64usize.min((4096usize + 1).saturating_sub(scanned)).max(1) as i64;
-                        let batch = rows!(
+        let (revision, current, started_value, replayed_loaded) = budget
+            .run(
+                async {
+                    let auth = self
+                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .await?;
+                    if matches!(
+                        auth.kind(),
+                        PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
+                    ) {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if auth.taint().is_tainted() {
+                        return Err(DomainError::CrossSpaceTainted.into());
+                    }
+                    let current =
+                        AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+                    let owner = user(tx.inner_mut(), current.auth().principal().as_str()).await?;
+                    if let Some((revision, saved)) =
+                        command.replay::<Started>(tx.inner_mut()).await?
+                    {
+                        let loaded = self
+                            .load_started_db(tx.inner_mut(), &current, saved.value)
+                            .await?;
+                        return Ok((revision, current, None, Some(loaded)));
+                    }
+                    let now = self.clock.now_ms()?;
+                    let (existing, requested, chosen_name) = match &request.input.selector {
+                        EpisodeSelector::New { requested, name } => {
+                            if let Some(name_str) = name.as_deref()
+                                && let Some(conflict) =
+                                    session_by_name(tx.inner_mut(), &owner.user_id, name_str)
+                                        .await?
+                            {
+                                if !episode_visible_to_narrowed(
+                                    current.auth(),
+                                    owner.personal_space_id.as_deref(),
+                                    stored_project_ref(&conflict)?.as_ref(),
+                                    conflict.name.as_deref(),
+                                    None,
+                                ) {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                return Err(invalid(ValidationReason::DuplicateKey));
+                            }
+                            (None, requested.clone(), name.clone())
+                        }
+                        EpisodeSelector::Id(id) => (
+                            Some(episode(tx.inner_mut(), current.auth().principal(), id).await?),
+                            id.clone(),
+                            None,
+                        ),
+                        EpisodeSelector::Name(name) => {
+                            let existing =
+                                session_by_name(tx.inner_mut(), &owner.user_id, name).await?;
+                            let requested = EpisodeId::from_bytes(crate::auth::token::random()?);
+                            (existing, requested, Some(name.clone()))
+                        }
+                    };
+                    let started = if let Some(old) = existing {
+                        let old_project = stored_project_ref(&old)?;
+                        if !episode_visible_to_narrowed(
+                            current.auth(),
+                            owner.personal_space_id.as_deref(),
+                            old_project.as_ref(),
+                            old.name.as_deref(),
+                            None,
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        if let Some(project) = &request.input.project_hint
+                            && old_project.as_ref() != Some(project)
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
+                        execute!(
                             tx.inner_mut(),
-                            AgentEpisodesRow,
-                            fetch_all,
-                            OPEN_EPISODES_BY_NAME_SQLITE_SQL,
-                            "SELECT * FROM v1_control.agent_episodes WHERE owner_id=$1 AND name=$2 AND lifecycle<>'closed' AND episode_id>$3 ORDER BY episode_id LIMIT $4";
-                            &owner.user_id,
-                            name,
-                            &after,
-                            fetch_limit
+                            "UPDATE agent_sessions SET updated_at=$1 WHERE session_id=$2",
+                            "UPDATE v1_control.agent_sessions SET updated_at=$1 WHERE session_id=$2";
+                            now,
+                            &old.session_id
                         )?;
-                        let batch_len = batch.len();
-                        for row in batch {
-                            scanned = scanned.saturating_add(1);
-                            if scanned > 4096 {
-                                return Err(invalid(ValidationReason::BudgetExceeded));
-                            }
-                            after = row.episode_id.clone();
-                            let project = stored_project_ref(&row)?;
-                            if !episode_project_admitted(
-                                current.auth(),
-                                owner.personal_space_id.as_deref(),
-                                project.as_ref(),
-                                row.name.as_deref(),
-                                None,
-                            ) {
-                                continue;
-                            }
-                            admitted_rows.push(row);
-                            if admitted_rows.len() > 200 {
-                                return Err(invalid(ValidationReason::BudgetExceeded));
-                            }
+                        Started::Resumed(EpisodeId::parse(&old.session_id)?)
+                    } else {
+                        prechecked_project?;
+                        if !episode_project_admitted(
+                            current.auth(),
+                            owner.personal_space_id.as_deref(),
+                            request.input.project_hint.as_ref(),
+                            chosen_name.as_deref(),
+                            None,
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
                         }
-                        if batch_len < usize::try_from(fetch_limit).unwrap_or(usize::MAX) {
-                            break;
+                        let collision = rows!(
+                            tx.inner_mut(),
+                            AgentSessionsRow,
+                            fetch_optional,
+                            "SELECT * FROM agent_sessions WHERE session_id=$1",
+                            "SELECT * FROM v1_control.agent_sessions WHERE session_id=$1";
+                            requested.as_str()
+                        )?;
+                        if collision.is_some() {
+                            return Err(DomainError::ResourceNotFound.into());
                         }
-                    }
-                    if admitted_rows.len() > 1 {
-                        let admitted = admitted_rows
-                            .iter()
-                            .map(|row| EpisodeId::parse(&row.episode_id))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let value = Started::Ambiguous(admitted);
-                        let revision = bump_owner(tx.inner_mut(), &owner).await?;
-                        let saved = SavedResult { value, events: vec![] };
-                        command.save(tx.inner_mut(), revision, &saved, now).await?;
-                        return Ok((revision, current, Some(saved.value), None));
-                    }
-                    (
-                        admitted_rows.into_iter().next(),
-                        EpisodeId::from_bytes(crate::auth::token::random()?),
-                        Some(name.clone()),
-                    )
+                        let row = AgentSessionsRow {
+                            session_id: requested.to_string(),
+                            owner_id: owner.user_id.clone(),
+                            name: chosen_name,
+                            project_id: encode_project_ref(request.input.project_hint.as_ref())?,
+                            active_role_id: None,
+                            updated_at: now,
+                        };
+                        let record = TargetRecord::from(row);
+                        record.validate()?;
+                        record.insert_or_conflict(tx.inner_mut()).await?;
+                        Started::New(requested)
+                    };
+                    let revision = bump_owner(tx.inner_mut(), &owner).await?;
+                    let saved = SavedResult {
+                        value: started,
+                        events: vec![],
+                    };
+                    command.save(tx.inner_mut(), revision, &saved, now).await?;
+                    Ok((revision, current, Some(saved.value), None))
                 },
-            };
-            let started = if let Some(mut old) = existing {
-                if !episode_visible_to_narrowed(
-                    current.auth(),
-                    owner.personal_space_id.as_deref(),
-                    stored_project_ref(&old)?.as_ref(),
-                    old.name.as_deref(),
-                    None,
-                ) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if guard == EpisodeRevisionGuard::Target && let Some(project) = &request.input.project_hint
-                    && (old.project_space.as_deref() != Some(project.space_id.as_str())
-                        || old.project_folder.as_deref() != Some(project.folder_id.as_str())) {
-                    return Err(invalid(ValidationReason::ScopeMismatch));
-                }
-                if old.lifecycle == "closed" { return Err(invalid(ValidationReason::InvalidState)); }
-                // An idle episode can resume without requiring an always-on timer;
-                // EpisodeSelector::Resume always wakes or touches in place without forking.
-                let idle = now.checked_sub(old.last_seen_at).is_some_and(|age| age >= 30 * 60 * 1000);
-                let resume_in_place = matches!(request.input.selector, EpisodeSelector::Resume(_));
-                if old.lifecycle == "sleeping" || idle || resume_in_place {
-                    old.revision = next(old.revision)?;
-                    execute!(tx.inner_mut(),"UPDATE agent_episodes SET lifecycle='active',last_seen_at=$1,revision=$2 WHERE episode_id=$3","UPDATE v1_control.agent_episodes SET lifecycle='active',last_seen_at=$1,revision=$2 WHERE episode_id=$3";now,old.revision,&old.episode_id)?;
-                    Started::Resumed(EpisodeId::parse(&old.episode_id)?)
-                } else {
-                    let row = AgentEpisodesRow { episode_id: requested.to_string(), owner_id: owner.user_id.clone(), name: old.name,
-                        parent_id: Some(old.episode_id.clone()), active_role: old.active_role, project_space: old.project_space,
-                        project_folder: old.project_folder, lifecycle: "active".into(), revision: 1, created_at: now,
-                        last_seen_at: now, closed_at: None, calls: 0 };
-                    let record = TargetRecord::from(row); record.validate()?; record.insert_or_conflict(tx.inner_mut()).await?;
-                    self.fork_acknowledgements(tx.inner_mut(), &old.episode_id, &requested).await?;
-                    Started::Forked(requested)
-                }
-            } else {
-                prechecked_project?;
-                if !episode_project_admitted(
-                    current.auth(),
-                    owner.personal_space_id.as_deref(),
-                    request.input.project_hint.as_ref(),
-                    chosen_name.as_deref(),
-                    None,
-                ) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let collision = rows!(tx.inner_mut(),AgentEpisodesRow,fetch_optional,"SELECT * FROM agent_episodes WHERE episode_id=$1","SELECT * FROM v1_control.agent_episodes WHERE episode_id=$1";requested.as_str())?;
-                if collision.is_some() { return Err(DomainError::ResourceNotFound.into()); }
-                let row = AgentEpisodesRow { episode_id: requested.to_string(), owner_id: owner.user_id.clone(), name: chosen_name,
-                    parent_id: None, active_role: None, project_space: request.input.project_hint.as_ref().map(|p| p.space_id.to_string()),
-                    project_folder: request.input.project_hint.as_ref().map(|p| p.folder_id.to_string()), lifecycle: "active".into(),
-                    revision: 1, created_at: now, last_seen_at: now, closed_at: None, calls: 0 };
-                let record = TargetRecord::from(row); record.validate()?; record.insert_or_conflict(tx.inner_mut()).await?;
-                Started::New(requested)
-            };
-            let revision = bump_owner(tx.inner_mut(), &owner).await?;
-            let saved = SavedResult { value: started, events: vec![] };
-            command.save(tx.inner_mut(), revision, &saved, now).await?;
-            Ok((revision, current, Some(saved.value), None))
-        }, CommitEffect::NotCommitted).await?;
+                CommitEffect::NotCommitted,
+            )
+            .await?;
         budget.commit_tx(tx).await?;
         let value = async {
             let loaded = match replayed_loaded {
@@ -676,11 +660,6 @@ impl ControlService {
                     self.finish_episode_projection(&budget, CommitEffect::Unknown, &current, ep)
                         .await?,
                 ),
-                LoadedStartedDb::Forked(ep) => EpisodeStartResult::Forked(
-                    self.finish_episode_projection(&budget, CommitEffect::Unknown, &current, ep)
-                        .await?,
-                ),
-                LoadedStartedDb::Ambiguous(choices) => EpisodeStartResult::Ambiguous(choices),
             };
             Ok(value)
         }
@@ -688,95 +667,7 @@ impl ControlService {
         .map_err(post_commit_episode_read_error)?;
         Ok(ControlCommit { value, revision })
     }
-    pub async fn named_episode_project_hint(
-        &self,
-        ctx: AccountContext,
-        episode_name: String,
-    ) -> Result<NamedEpisodePreview, PortError> {
-        name(Some(&episode_name))?;
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let (mut tx, auth) = self
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
-            .await?;
-        let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        let preview = budget
-            .run(
-                async {
-                    let owner =
-                        user_read(tx.inner_mut(), current.auth().principal().as_str()).await?;
-                    let mut after = String::new();
-                    let mut first_project: Option<Option<FolderRef>> = None;
-                    let mut admitted_count = 0usize;
-                    let mut scanned = 0usize;
-                    loop {
-                        let fetch_limit = 64usize.min((4096usize + 1).saturating_sub(scanned)).max(1) as i64;
-                        let matches = rows!(
-                            tx.inner_mut(),
-                            AgentEpisodesRow,
-                            fetch_all,
-                            OPEN_EPISODES_BY_NAME_SQLITE_SQL,
-                            "SELECT * FROM v1_control.agent_episodes WHERE owner_id=$1 AND name=$2 AND lifecycle<>'closed' AND episode_id>$3 ORDER BY episode_id LIMIT $4";
-                            current.auth().principal().as_str(),
-                            &episode_name,
-                            &after,
-                            fetch_limit
-                        )?;
-                        let batch_len = matches.len();
-                        for row in matches {
-                            scanned = scanned.saturating_add(1);
-                            if scanned > 4096 {
-                                return Err(invalid(ValidationReason::BudgetExceeded));
-                            }
-                            after = row.episode_id.clone();
-                            let project = stored_project_ref(&row)?;
-                            if !episode_project_admitted(
-                                current.auth(),
-                                owner.personal_space_id.as_deref(),
-                                project.as_ref(),
-                                row.name.as_deref(),
-                                None,
-                            ) {
-                                continue;
-                            }
-                            if first_project.is_none() {
-                                first_project = Some(project);
-                            }
-                            admitted_count = admitted_count.saturating_add(1);
-                            if admitted_count > 200 {
-                                return Err(invalid(ValidationReason::BudgetExceeded));
-                            }
-                        }
-                        if batch_len < usize::try_from(fetch_limit).unwrap_or(usize::MAX) {
-                            break;
-                        }
-                    }
-                    match admitted_count {
-                        0 => Ok(NamedEpisodePreview::NoMatch),
-                        1 => Ok(NamedEpisodePreview::Unique(first_project.flatten())),
-                        _ => Ok(NamedEpisodePreview::Ambiguous),
-                    }
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await;
-        budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
-        match preview? {
-            NamedEpisodePreview::Unique(Some(reference)) => {
-                match budget
-                    .run(
-                        self.catalog_project(&current, &reference),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await
-                {
-                    Ok(_) => Ok(NamedEpisodePreview::Unique(Some(reference))),
-                    Err(error) if hidden(&error) => Ok(NamedEpisodePreview::ProjectUnavailable),
-                    Err(error) => Err(error),
-                }
-            }
-            other => Ok(other),
-        }
-    }
+
     pub async fn update_episode(
         &self,
         ctx: AccountContext,
@@ -790,7 +681,7 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<EpisodeMutation>,
     ) -> Result<ControlCommit<AgentEpisode>, PortError> {
-        let (episode_id, expected, project_hint, active_role, full_fields) = match &request.input {
+        let (episode_id, project_hint, active_role, full_name) = match &request.input {
             EpisodeMutation::Full(update) => {
                 if ctx.auth().bearer_scope() == Some(BearerScope::Read) {
                     return Err(DomainError::SpaceReadOnly.into());
@@ -804,13 +695,12 @@ impl ControlService {
                 if ctx.auth().taint().is_tainted() {
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
-                name(update.name.as_deref())?;
+                validate_name(update.name.as_deref())?;
                 (
                     update.episode.clone(),
-                    update.expected,
                     update.project_hint.clone(),
                     update.active_role.clone(),
-                    Some((update.name.clone(), update.lifecycle)),
+                    Some(update.name.clone()),
                 )
             }
             EpisodeMutation::BindRole(bind) => {
@@ -827,7 +717,6 @@ impl ControlService {
                 }
                 (
                     bind.episode.clone(),
-                    bind.expected,
                     bind.project_hint.clone(),
                     Some(bind.active_role.clone()),
                     None,
@@ -857,7 +746,7 @@ impl ControlService {
             } else {
                 Ok(())
             };
-            let preserved = if full_fields.is_none() && project_hint.is_none() {
+            let preserved = if full_name.is_none() && project_hint.is_none() {
                 let mut rtx = self.store.read(budget.clone()).await?;
                 let existing = budget
                     .run(
@@ -925,126 +814,167 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, current, saved_id) = budget.run(async {
-            let auth = self.revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref()).await?;
-            if full_fields.is_some() {
-                if auth.bearer_scope() == Some(BearerScope::Read) {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
-                if matches!(auth.kind(), PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)) {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                if auth.taint().is_tainted() {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
-            } else {
-                if matches!(
-                    auth.kind(),
-                    PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                ) || auth.chat_audience() == Some(ChatAudience::Shared)
-                    || auth.bearer_scope() == Some(BearerScope::Read)
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                if auth.taint().is_tainted() {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
-            }
-            let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-            let owner = user(tx.inner_mut(), current.auth().principal().as_str()).await?;
-            if let Some((revision, saved)) = command.replay::<EpisodeId>(tx.inner_mut()).await? {
-                let replayed = episode(tx.inner_mut(), current.auth().principal(), &saved.value).await?;
-                let replayed_project = stored_project_ref(&replayed)?;
-                if !episode_visible_to_narrowed(
-                    current.auth(),
-                    owner.personal_space_id.as_deref(),
-                    replayed_project.as_ref(),
-                    replayed.name.as_deref(),
-                    None,
-                ) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                return Ok((revision, current, saved.value));
-            }
-            prechecked_project?;
-            let prechecked_role = prechecked_role?;
-            if full_fields.is_some() {
-                expect_revision(&owner, command.identity.expected)?;
-            }
-            let old = episode(tx.inner_mut(), current.auth().principal(), &episode_id).await?;
-            let old_project = stored_project_ref(&old)?;
-            if !episode_visible_to_narrowed(
-                current.auth(),
-                owner.personal_space_id.as_deref(),
-                old_project.as_ref(),
-                old.name.as_deref(),
-                None,
-            ) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if old.revision as u64 != expected.get() {
-                return Err(DomainError::ControlRevisionConflict { current: ControlRevision::new(old.revision as u64)? }.into());
-            }
-            if old.lifecycle == "closed" { return Err(invalid(ValidationReason::InvalidState)); }
-            let is_full = full_fields.is_some();
-            let effective_project = if !is_full && project_hint.is_none() {
-                match old_project {
-                    Some(preserved) => match prechecked_preserved {
-                        Some(Ok(checked)) if checked == preserved => Some(preserved),
-                        Some(Ok(_)) | None => return Err(DomainError::ResourceNotFound.into()),
-                        Some(Err(error)) => return Err(error),
-                    },
-                    None => None,
-                }
-            } else {
-                project_hint.clone()
-            };
-            let next_name_preview = match &full_fields {
-                Some((name, _)) => name.as_deref(),
-                None => old.name.as_deref(),
-            };
-            if !episode_project_admitted(
-                current.auth(),
-                owner.personal_space_id.as_deref(),
-                effective_project.as_ref(),
-                next_name_preview,
-                None,
-            ) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if let Some(summary) = prechecked_role
-                && (!super::abilities::role_scope_matches_project(
-                    &summary.reference.scope,
-                    effective_project.as_ref(),
-                ) || super::abilities::is_ability_muted_db(
-                    tx.inner_mut(),
-                    current.auth().principal(),
-                    &summary.reference.identity,
-                )
-                .await?)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let (next_name, next_lifecycle) = match full_fields {
-                Some((name, lc)) => (name, lc),
-                None => (old.name.clone(), lifecycle(&old.lifecycle)?),
-            };
-            let active_role = active_role.as_ref().map(serde_json::to_string).transpose().map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-            let project_space = effective_project.as_ref().map(|p| p.space_id.to_string());
-            let project_folder = effective_project.as_ref().map(|p| p.folder_id.to_string());
-            let state = match next_lifecycle { EpisodeLifecycle::Active => "active", EpisodeLifecycle::Sleeping => "sleeping", EpisodeLifecycle::Closed => "closed" };
-            let now = self.clock.now_ms()?;
-            let closed_at = (state == "closed").then_some(now);
-            let episode_revision = next(old.revision)?;
-            execute!(tx.inner_mut(),
-                "UPDATE agent_episodes SET name=$1,active_role=$2,project_space=$3,project_folder=$4,lifecycle=$5,revision=$6,last_seen_at=$7,closed_at=$8 WHERE episode_id=$9",
-                "UPDATE v1_control.agent_episodes SET name=$1,active_role=$2,project_space=$3,project_folder=$4,lifecycle=$5,revision=$6,last_seen_at=$7,closed_at=$8 WHERE episode_id=$9";
-                &next_name,&active_role,&project_space,&project_folder,state,episode_revision,now,closed_at,&old.episode_id)?;
-            let revision = bump_owner(tx.inner_mut(), &owner).await?;
-            let saved = SavedResult { value: episode_id.clone(), events: vec![] };
-            command.save(tx.inner_mut(), revision, &saved, now).await?;
-            Ok((revision, current, saved.value))
-        }, CommitEffect::NotCommitted).await?;
+        let (revision, current, saved_id) = budget
+            .run(
+                async {
+                    let auth = self
+                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .await?;
+                    if full_name.is_some() {
+                        if auth.bearer_scope() == Some(BearerScope::Read) {
+                            return Err(DomainError::SpaceReadOnly.into());
+                        }
+                        if matches!(
+                            auth.kind(),
+                            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+                        ) {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        if auth.taint().is_tainted() {
+                            return Err(DomainError::CrossSpaceTainted.into());
+                        }
+                    } else {
+                        if matches!(
+                            auth.kind(),
+                            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+                        ) || auth.chat_audience() == Some(ChatAudience::Shared)
+                            || auth.bearer_scope() == Some(BearerScope::Read)
+                        {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        if auth.taint().is_tainted() {
+                            return Err(DomainError::CrossSpaceTainted.into());
+                        }
+                    }
+                    let current =
+                        AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+                    let owner = user(tx.inner_mut(), current.auth().principal().as_str()).await?;
+                    if let Some((revision, saved)) =
+                        command.replay::<EpisodeId>(tx.inner_mut()).await?
+                    {
+                        let replayed =
+                            episode(tx.inner_mut(), current.auth().principal(), &saved.value)
+                                .await?;
+                        let replayed_project = stored_project_ref(&replayed)?;
+                        if !episode_visible_to_narrowed(
+                            current.auth(),
+                            owner.personal_space_id.as_deref(),
+                            replayed_project.as_ref(),
+                            replayed.name.as_deref(),
+                            None,
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        return Ok((revision, current, saved.value));
+                    }
+                    prechecked_project?;
+                    let prechecked_role = prechecked_role?;
+                    let old =
+                        episode(tx.inner_mut(), current.auth().principal(), &episode_id).await?;
+                    let old_project = stored_project_ref(&old)?;
+                    if !episode_visible_to_narrowed(
+                        current.auth(),
+                        owner.personal_space_id.as_deref(),
+                        old_project.as_ref(),
+                        old.name.as_deref(),
+                        None,
+                    ) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let is_full = full_name.is_some();
+                    let effective_project = if !is_full && project_hint.is_none() {
+                        match old_project {
+                            Some(preserved) => match prechecked_preserved {
+                                Some(Ok(checked)) if checked == preserved => Some(preserved),
+                                Some(Ok(_)) | None => {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                Some(Err(error)) => return Err(error),
+                            },
+                            None => None,
+                        }
+                    } else {
+                        project_hint.clone()
+                    };
+                    let next_name = match full_name {
+                        Some(name) => name,
+                        None => old.name.clone(),
+                    };
+                    if !episode_project_admitted(
+                        current.auth(),
+                        owner.personal_space_id.as_deref(),
+                        effective_project.as_ref(),
+                        next_name.as_deref(),
+                        None,
+                    ) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if let Some(new_name) = next_name.as_deref()
+                        && old.name.as_deref() != Some(new_name)
+                        && let Some(conflict) =
+                            session_by_name(tx.inner_mut(), &owner.user_id, new_name).await?
+                    {
+                        if !episode_visible_to_narrowed(
+                            current.auth(),
+                            owner.personal_space_id.as_deref(),
+                            stored_project_ref(&conflict)?.as_ref(),
+                            conflict.name.as_deref(),
+                            None,
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        return Err(invalid(ValidationReason::DuplicateKey));
+                    }
+                    if let Some(summary) = prechecked_role
+                        && (!super::abilities::role_scope_matches_project(
+                            &summary.reference.scope,
+                            effective_project.as_ref(),
+                        ) || super::abilities::is_ability_muted_db(
+                            tx.inner_mut(),
+                            current.auth().principal(),
+                            &summary.reference.identity,
+                        )
+                        .await?)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let active_role_id = active_role
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+                    let project_id = encode_project_ref(effective_project.as_ref())?;
+                    let now = self.clock.now_ms()?;
+                    TargetRecord::from(AgentSessionsRow {
+                        session_id: old.session_id.clone(),
+                        owner_id: old.owner_id.clone(),
+                        name: next_name.clone(),
+                        project_id: project_id.clone(),
+                        active_role_id: active_role_id.clone(),
+                        updated_at: now,
+                    })
+                    .validate()?;
+                    execute!(
+                        tx.inner_mut(),
+                        "UPDATE agent_sessions SET name=$1,project_id=$2,active_role_id=$3,updated_at=$4 WHERE session_id=$5",
+                        "UPDATE v1_control.agent_sessions SET name=$1,project_id=$2,active_role_id=$3,updated_at=$4 WHERE session_id=$5";
+                        &next_name,
+                        &project_id,
+                        &active_role_id,
+                        now,
+                        &old.session_id
+                    )?;
+                    let revision = bump_owner(tx.inner_mut(), &owner).await?;
+                    let saved = SavedResult {
+                        value: episode_id.clone(),
+                        events: vec![],
+                    };
+                    command.save(tx.inner_mut(), revision, &saved, now).await?;
+                    Ok((revision, current, saved.value))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
         budget.commit_tx(tx).await?;
         let value = async {
             let mut rtx = self.store.read(budget.clone()).await?;
@@ -1061,58 +991,6 @@ impl ControlService {
         .await
         .map_err(post_commit_episode_read_error)?;
         Ok(ControlCommit { revision, value })
-    }
-    /// Trusted accepted-call path. It cannot change role, project or acknowledgements.
-    pub async fn touch_episode(&self, ctx: AccountContext, id: EpisodeId) -> Result<(), PortError> {
-        if matches!(
-            ctx.auth().kind(),
-            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-        ) {
-            return Err(access_denied());
-        }
-        if ctx.auth().taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
-        }
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let keeper = self
-            .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
-            .await?;
-        let mut tx = self.store.write(budget.clone()).await?;
-        budget
-            .run(
-                async {
-                    let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
-                        .await?;
-                    if matches!(
-                        auth.kind(),
-                        PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-                    ) {
-                        return Err(access_denied());
-                    }
-                    if auth.taint().is_tainted() {
-                        return Err(DomainError::CrossSpaceTainted.into());
-                    }
-                    let owner = user_read(tx.inner_mut(), auth.principal().as_str()).await?;
-                    let row = episode(tx.inner_mut(), auth.principal(), &id).await?;
-                    if !episode_visible_to_narrowed(
-                        &auth,
-                        owner.personal_space_id.as_deref(),
-                        stored_project_ref(&row)?.as_ref(),
-                        row.name.as_deref(),
-                        None,
-                    ) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if row.lifecycle != "active" {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    touch_active(tx.inner_mut(), &row, self.clock.now_ms()?).await
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        budget.commit_tx(tx).await
     }
 }
 
