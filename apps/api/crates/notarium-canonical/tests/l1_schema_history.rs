@@ -1302,6 +1302,33 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         .is_err(),
         "PG v1 must reject obsolete staged_chat owner_kind"
     );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES ($1,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject obsolete body_format = 2 on chat_entries"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_proposals(
+                space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                effect_kind, envelope_json, envelope_blake3, created_space_seq
+             ) VALUES ($1,'thread',1,1,'c1','create_note','{}',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject model_entry_seq >= entry_seq in chat_proposals"
+    );
     let _ = raw.close().await;
     fixtures.drop_pg_schema(&schema).await;
 }

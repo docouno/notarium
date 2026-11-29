@@ -613,6 +613,22 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "chat_proposals",
+        primary_key: &["space_id", "thread_id", "entry_seq"],
+        columns: &[
+            col("space_id", Text, false),
+            col("thread_id", Text, false),
+            col("entry_seq", Int, false),
+            col("model_entry_seq", Int, false),
+            col("call_id", Text, false),
+            col("effect_kind", Text, false),
+            col("envelope_json", Text, false),
+            col("envelope_blake3", Bytes, false),
+            col("created_space_seq", Int, false),
+        ],
+        indexes: &["idx_chat_proposals_model_entry"],
+    },
+    TableSpec {
         name: "chat_pending_inputs",
         primary_key: &["space_id", "thread_id", "input_id"],
         columns: &[

@@ -599,7 +599,7 @@ CREATE TABLE IF NOT EXISTS chat_entries (
     redacted_at_seq BIGINT,
     checkpoint_stale INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_stale IN (0, 1)),
     human_origin INTEGER CHECK (human_origin IN (0, 1)),
-    body_format INTEGER NOT NULL DEFAULT 0 CHECK (body_format IN (0, 1, 2)),
+    body_format INTEGER NOT NULL DEFAULT 0 CHECK (body_format IN (0, 1)),
     provenance_json TEXT,
     PRIMARY KEY (space_id, thread_id, entry_seq),
     CONSTRAINT chat_entries_body_check CHECK (
@@ -660,6 +660,32 @@ CREATE INDEX IF NOT EXISTS idx_chat_entry_note_refs_created
 
 CREATE INDEX IF NOT EXISTS idx_chat_entry_note_refs_target
     ON chat_entry_note_refs (space_id, target_space_id, created_space_seq, thread_id, entry_seq, ref_ordinal);
+
+CREATE TABLE IF NOT EXISTS chat_proposals (
+    space_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    entry_seq BIGINT NOT NULL CHECK (entry_seq >= 1),
+    model_entry_seq BIGINT NOT NULL CHECK (model_entry_seq >= 1 AND model_entry_seq < entry_seq),
+    call_id TEXT NOT NULL,
+    effect_kind TEXT NOT NULL CHECK (effect_kind IN (
+        'create_note', 'move_note', 'edit_note', 'rename_note',
+        'trash_note', 'link', 'append_memory'
+    )),
+    envelope_json TEXT NOT NULL CHECK (
+        octet_length(envelope_json) > 0
+        AND octet_length(envelope_json) <= 262144
+    ),
+    envelope_blake3 BYTEA NOT NULL CHECK (octet_length(envelope_blake3) = 32),
+    created_space_seq BIGINT NOT NULL CHECK (created_space_seq >= 1),
+    PRIMARY KEY (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, entry_seq)
+        REFERENCES chat_entries (space_id, thread_id, entry_seq) ON DELETE CASCADE,
+    FOREIGN KEY (space_id, thread_id, model_entry_seq)
+        REFERENCES chat_entries (space_id, thread_id, entry_seq) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_proposals_model_entry
+    ON chat_proposals (space_id, thread_id, model_entry_seq, entry_seq);
 
 CREATE TABLE IF NOT EXISTS chat_pending_inputs (
     space_id TEXT NOT NULL,

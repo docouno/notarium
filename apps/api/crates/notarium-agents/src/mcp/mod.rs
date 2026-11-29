@@ -161,13 +161,7 @@ impl McpToolResult {
             payload["previewTruncated"] = Value::Bool(true);
             result = Self::new(tool, payload, None, result.provenance)?;
         }
-        let encoded = serde_json::to_vec(&serde_json::json!({
-            "text": result.content[0].text,
-            "envelope": draft.envelope,
-        }))
-        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        // Leave space for the canonical framing wrapper around the structured body.
-        if encoded.len() > AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
+        if draft.envelope.len() > AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         let effect = tool

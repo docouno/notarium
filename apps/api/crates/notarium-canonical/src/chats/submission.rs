@@ -314,6 +314,7 @@ async fn submit_tx(
                 tainted: false,
             },
             format: content::BodyFormat::Plain,
+            proposal: None,
             provenance_json: None,
             staged,
             receipt_kind: UserInputReceipt::Submission,

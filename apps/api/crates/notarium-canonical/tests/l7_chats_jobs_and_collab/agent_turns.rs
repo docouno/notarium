@@ -1062,7 +1062,15 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
         )
         .await
         .unwrap();
-    // Redacting the referenced Model invalidates the still-visible Tool.
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM chat_proposals")
+            .await
+            .unwrap(),
+        1,
+        "confirmed proposal must be stored in dedicated chat_proposals table"
+    );
+    // Redacting the referenced Model atomically deletes the proposal row and invalidates the still-visible Tool.
     store
         .redact_chat_entry(
             owner_source,
@@ -1078,6 +1086,14 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM chat_proposals")
+            .await
+            .unwrap(),
+        0,
+        "redacting the model turn must atomically delete chat_proposals rows in the same tx"
+    );
     let cut = store.read_space(&target.space_id).await.unwrap().last_seq;
     for item in [request, stale] {
         assert!(matches!(

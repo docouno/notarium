@@ -511,58 +511,25 @@ fn decode_prefix_row(
     thread_id: &ChatThreadId,
     row: PrefixChainRow,
 ) -> Result<(ChatEntry, content::PayloadRow), PortError> {
-    let seq = queue::seq_from_db(row.entry_seq)?;
-    let parent = row.parent_seq.map(queue::seq_from_db).transpose()?;
-    let anc_16 = row.anc_16_seq.map(queue::seq_from_db).transpose()?;
-    let anc_256 = row.anc_256_seq.map(queue::seq_from_db).transpose()?;
-    let kind = entry_kind_from_db(&row.kind, row.tool_call_id.clone())?;
-    let body = if kind == ChatEntryKind::Redacted {
-        ChatBody::Redacted
-    } else if let Some(txt) = &row.inline_text {
-        ChatBody::Inline(txt.clone())
-    } else if let Some(bytes) = &row.payload_blake3 {
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| internal_not_committed("corrupt_chat_blob", "digest != 32B"))?;
-        ChatBody::Blob(ContentDigest::from_bytes(arr))
-    } else {
-        return Err(internal_not_committed(
-            "corrupt_chat_body",
-            "entry lacks inline_text and payload_blake3",
-        ));
-    };
-    let author = PrincipalId::parse(&row.author_id)
-        .map_err(|_| internal_not_committed("corrupt_chat_author", "invalid PrincipalId"))?;
-    let run = row
-        .agent_run_id
-        .as_deref()
-        .map(AgentRunId::parse)
-        .transpose()
-        .map_err(|_| internal_not_committed("corrupt_chat_run", "invalid AgentRunId"))?;
-    let referenced_notes: Vec<NoteRef> =
-        if kind == ChatEntryKind::Redacted || row.referenced_notes_json == "[]" {
-            Vec::new()
-        } else {
-            serde_json::from_str(&row.referenced_notes_json)
-                .map_err(|err| internal_not_committed("corrupt_chat_refs", err.to_string()))?
-        };
-    let depth = u32::try_from(row.branch_depth)
-        .map_err(|_| internal_not_committed("corrupt_chat_depth", "invalid depth"))?;
-    let entry = ChatEntry {
-        thread: thread_id.clone(),
-        seq,
-        parent,
-        is_chain_node: row.is_chain_node != 0,
-        depth,
-        ancestors: build_ancestors_vec(anc_16, anc_256),
-        author,
-        run,
-        kind,
-        body,
-        tainted: row.ext_space_tainted != 0,
-        referenced_notes,
-    };
+    let entry = read::decode_chat_entry(
+        thread_id,
+        read::RawChatEntryRow {
+            entry_seq: row.entry_seq,
+            parent_seq: row.parent_seq,
+            kind: row.kind.clone(),
+            tool_call_id: row.tool_call_id.clone(),
+            author_id: row.author_id.clone(),
+            agent_run_id: row.agent_run_id.clone(),
+            inline_text: row.inline_text.clone(),
+            payload_blake3: row.payload_blake3.clone(),
+            referenced_notes_json: row.referenced_notes_json,
+            ext_space_tainted: i64::from(row.ext_space_tainted),
+            is_chain_node: i64::from(row.is_chain_node),
+            branch_depth: i64::from(row.branch_depth),
+            anc_16_seq: row.anc_16_seq,
+            anc_256_seq: row.anc_256_seq,
+        },
+    )?;
     let payload = content::PayloadRow {
         entry_seq: row.entry_seq,
         parent_seq: row.parent_seq,

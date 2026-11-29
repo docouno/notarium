@@ -750,6 +750,31 @@ impl ConfirmedEffectKind {
     pub fn is_move(self) -> bool {
         self == Self::MoveNote
     }
+
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::CreateNote => "create_note",
+            Self::MoveNote => "move_note",
+            Self::EditNote => "edit_note",
+            Self::RenameNote => "rename_note",
+            Self::TrashNote => "trash_note",
+            Self::Link => "link",
+            Self::AppendMemory => "append_memory",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "create_note" => Some(Self::CreateNote),
+            "move_note" => Some(Self::MoveNote),
+            "edit_note" => Some(Self::EditNote),
+            "rename_note" => Some(Self::RenameNote),
+            "trash_note" => Some(Self::TrashNote),
+            "link" => Some(Self::Link),
+            "append_memory" => Some(Self::AppendMemory),
+            _ => None,
+        }
+    }
 }
 /// The chat owner attests these facts after verifying the immutable carrier
 /// pair. No request decoder can mint the witness.
@@ -767,6 +792,7 @@ pub struct ChatProposalWitness {
     call_id: CommandKey,
     tool_name: String,
     effect_kind: ConfirmedEffectKind,
+    envelope_digest: ContentDigest,
     model: ChatProposalEntryWitness,
     tool: ChatProposalEntryWitness,
 }
@@ -781,6 +807,7 @@ impl ChatProposalWitness {
         call_id: CommandKey,
         tool_name: String,
         effect_kind: ConfirmedEffectKind,
+        envelope_digest: ContentDigest,
         model: ChatProposalEntryWitness,
         tool: ChatProposalEntryWitness,
     ) -> DomainResult<Self> {
@@ -803,6 +830,7 @@ impl ChatProposalWitness {
             call_id,
             tool_name,
             effect_kind,
+            envelope_digest,
             model,
             tool,
         })
@@ -836,6 +864,9 @@ impl ChatProposalWitness {
     }
     pub fn effect_kind(&self) -> ConfirmedEffectKind {
         self.effect_kind
+    }
+    pub fn envelope_digest(&self) -> ContentDigest {
+        self.envelope_digest
     }
     pub fn model(&self) -> &ChatProposalEntryWitness {
         &self.model

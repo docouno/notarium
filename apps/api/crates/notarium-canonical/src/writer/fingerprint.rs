@@ -58,6 +58,7 @@ impl UnboundCommand {
                     &witness.tool().seq.get().to_be_bytes(),
                     witness.tool().revision.as_str().as_bytes(),
                     witness.tool().digest.as_bytes(),
+                    witness.envelope_digest().as_bytes(),
                 ],
             );
             self.0.fingerprint_proof = Some(Arc::new(ConfirmedCommandProof {

@@ -15,8 +15,6 @@ use crate::{domain::common::CommandDeadline, runtime::SpaceRecord};
 use checkpoint::PageReader;
 pub(crate) use checkpoint::ProofFoldCache;
 
-const MODEL_MARKER: &str = "\u{FDD0}notarium_model_turn_v1\n";
-const PROPOSAL_MARKER: &str = "\u{FDD0}notarium_proposed_diff_v1\n";
 pub(super) const MAX_TURN_BYTES: usize = ChatInputBody::MAX_ENTRY_BYTES;
 const MAX_TURN_CALLS: usize = 64;
 
@@ -31,7 +29,6 @@ pub(super) fn require_human_text(text: &str) -> Result<(), PortError> {
 pub(super) enum BodyFormat {
     Plain = 0,
     Model = 1,
-    Proposal = 2,
 }
 
 impl BodyFormat {
@@ -48,14 +45,15 @@ pub(super) struct ModelTurn {
     tool_calls: Vec<ProviderToolCall>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ProposalTurn {
-    text: String,
-    envelope: String,
-    effect_kind: ConfirmedEffectKind,
+pub(super) struct PreparedProposal {
+    pub(super) envelope: String,
+    pub(super) effect_kind: ConfirmedEffectKind,
+    pub(super) envelope_digest: ContentDigest,
 }
 
-pub(super) fn prepare(input: &mut AppendChat) -> Result<BodyFormat, PortError> {
+pub(super) fn prepare(
+    input: &mut AppendChat,
+) -> Result<(BodyFormat, Option<PreparedProposal>), PortError> {
     if let Some(proof) = &input.provenance {
         if proof.origins.len() > ChatProvenance::MAX_ORIGINS
             || proof.projects.len() > notarium_core::ports::MAX_PROVIDER_SECONDARY_PROJECTS
@@ -89,35 +87,34 @@ pub(super) fn prepare(input: &mut AppendChat) -> Result<BodyFormat, PortError> {
             || input.provenance.is_none()
             || envelope.is_empty()
             || envelope.len() > MAX_TURN_BYTES
+            || envelope.contains('\0')
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
         let ChatInputBody::Text(text) = &input.body;
+        if text.contains('\0') {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         if text.len() > MAX_TURN_BYTES {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
-        let turn = ProposalTurn {
-            text: text.clone(),
-            envelope,
-            effect_kind,
-        };
-        return encode_bounded(
-            input,
-            PROPOSAL_MARKER,
-            &turn,
-            BodyFormat::Proposal,
-            "encode_chat_proposal",
-        );
+        let envelope_digest =
+            ContentDigest::from_bytes(*blake3::hash(envelope.as_bytes()).as_bytes());
+        return Ok((
+            BodyFormat::Plain,
+            Some(PreparedProposal {
+                envelope,
+                effect_kind,
+                envelope_digest,
+            }),
+        ));
     }
     if input.proposed_effect.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     let ChatInputBody::Text(text) = &input.body;
     if input.kind == ChatEntryKind::Model
-        && (input.interruption.is_some()
-            || !input.tool_calls.is_empty()
-            || text.starts_with('\u{FDD0}')
-            || text.contains('\0'))
+        && (input.interruption.is_some() || !input.tool_calls.is_empty() || text.contains('\0'))
     {
         let mut ids = BTreeSet::new();
         if input.tool_calls.len() > MAX_TURN_CALLS
@@ -135,18 +132,13 @@ pub(super) fn prepare(input: &mut AppendChat) -> Result<BodyFormat, PortError> {
             interruption: input.interruption,
             tool_calls: std::mem::take(&mut input.tool_calls),
         };
-        return encode_bounded(
-            input,
-            MODEL_MARKER,
-            &turn,
-            BodyFormat::Model,
-            "encode_chat_model_turn",
-        );
+        let format = encode_bounded(input, &turn, BodyFormat::Model, "encode_chat_model_turn")?;
+        return Ok((format, None));
     }
     if text.contains('\0') {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    Ok(BodyFormat::Plain)
+    Ok((BodyFormat::Plain, None))
 }
 
 struct BoundedByteWriter {
@@ -175,17 +167,15 @@ impl std::io::Write for BoundedByteWriter {
 
 fn encode_bounded<T: Serialize>(
     input: &mut AppendChat,
-    marker: &str,
     payload: &T,
     format: BodyFormat,
     error_code: &'static str,
 ) -> Result<BodyFormat, PortError> {
     let mut writer = BoundedByteWriter {
-        buf: Vec::with_capacity(marker.len().saturating_add(256).min(MAX_TURN_BYTES)),
+        buf: Vec::with_capacity(256.min(MAX_TURN_BYTES)),
         limit: MAX_TURN_BYTES,
         exceeded: false,
     };
-    writer.buf.extend_from_slice(marker.as_bytes());
     if let Err(error) = serde_json::to_writer(&mut writer, payload) {
         if writer.exceeded {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -652,19 +642,8 @@ pub(super) async fn hydrate_body(
 }
 
 fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
-    let payload = text.strip_prefix(MODEL_MARKER).ok_or_else(|| {
-        internal_not_committed("chat_model_marker", "missing model envelope marker")
-    })?;
-    serde_json::from_str(payload)
+    serde_json::from_str(text)
         .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))
-}
-
-fn decode_proposal(text: &str) -> Result<ProposalTurn, PortError> {
-    let payload = text.strip_prefix(PROPOSAL_MARKER).ok_or_else(|| {
-        internal_not_committed("chat_proposal_marker", "missing proposal envelope marker")
-    })?;
-    serde_json::from_str(payload)
-        .map_err(|error| internal_not_committed("decode_chat_proposal", error.to_string()))
 }
 
 /// Decode the durable body before exposing transcript or search text.
@@ -672,7 +651,6 @@ pub(super) fn decode_turn(format: i32, kind: &str, body: String) -> Result<Model
     let text = match (format, kind) {
         (0, _) => body,
         (1, "model") => return decode_model(&body),
-        (2, "tool") => decode_proposal(&body)?.text,
         _ => {
             return Err(internal_not_committed(
                 "chat_body_format",
@@ -878,6 +856,332 @@ pub(super) async fn hydrate_payloads_bounded(
     Ok((results, truncated_len))
 }
 
+struct StoredProposalMeta {
+    model_entry_seq: ThreadEntrySeq,
+    call_id: CommandKey,
+    effect_kind: ConfirmedEffectKind,
+    envelope_digest: ContentDigest,
+}
+
+struct StoredProposalRow {
+    meta: StoredProposalMeta,
+    envelope_json: String,
+}
+
+fn parse_proposal_meta(
+    model_entry_seq: i64,
+    call_id: &str,
+    effect_kind: &str,
+    envelope_blake3: Vec<u8>,
+) -> Result<StoredProposalMeta, PortError> {
+    let model_entry_seq = queue::seq_from_db(model_entry_seq)?;
+    let call_id = CommandKey::parse(call_id)
+        .map_err(|_| internal_not_committed("corrupt_proposal_call_id", "invalid call_id"))?;
+    let effect_kind = ConfirmedEffectKind::from_db_str(effect_kind)
+        .ok_or_else(|| internal_not_committed("corrupt_proposal_effect", "invalid effect_kind"))?;
+    let digest: [u8; 32] = envelope_blake3
+        .try_into()
+        .map_err(|_| internal_not_committed("corrupt_proposal_digest", "digest != 32B"))?;
+    Ok(StoredProposalMeta {
+        model_entry_seq,
+        call_id,
+        effect_kind,
+        envelope_digest: ContentDigest::from_bytes(digest),
+    })
+}
+
+pub(super) async fn find_proposal_model_entry_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    parent_opt: Option<ThreadEntrySeq>,
+    author: &PrincipalId,
+    run_opt: Option<&AgentRunId>,
+) -> Result<ThreadEntrySeq, PortError> {
+    let Some(expected_run) = run_opt.map(AgentRunId::as_str) else {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    };
+    type ProposalParentRow = (Option<i64>, String, i32, String, Option<String>);
+    let mut cursor = parent_opt;
+    for _ in 0..MAX_TURN_CALLS {
+        let Some(seq) = cursor else {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        };
+        let row: Option<ProposalParentRow> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "SELECT parent_seq,
+                        CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
+                        body_format, author_id, agent_run_id
+                 FROM chat_entries
+                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(seq.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_proposal_model", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT parent_seq,
+                        CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
+                        body_format, author_id, agent_run_id
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(seq.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_proposal_model", err))?,
+        };
+        let Some((next_parent, kind, body_format, row_author, row_run)) = row else {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        };
+        if row_author != author.as_str() || row_run.as_deref() != Some(expected_run) {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        if kind == "model" && body_format == BodyFormat::Model.db() {
+            return Ok(seq);
+        }
+        if kind != "tool" {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        cursor = next_parent.map(queue::seq_from_db).transpose()?;
+    }
+    Err(DomainError::validation(ValidationReason::InvalidState).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn insert_chat_proposal_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    entry_seq: ThreadEntrySeq,
+    model_entry_seq: ThreadEntrySeq,
+    call_id: &str,
+    proposal: &PreparedProposal,
+    created_space_seq: SpaceSeq,
+) -> Result<(), PortError> {
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query(
+                "INSERT INTO chat_proposals (
+                     space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                     effect_kind, envelope_json, envelope_blake3, created_space_seq
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(entry_seq.get() as i64)
+            .bind(model_entry_seq.get() as i64)
+            .bind(call_id)
+            .bind(proposal.effect_kind.as_db_str())
+            .bind(proposal.envelope.as_str())
+            .bind(proposal.envelope_digest.as_bytes().as_slice())
+            .bind(created_space_seq.get() as i64)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_insert_proposal", err.to_string()))?;
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query(
+                "INSERT INTO chat_proposals (
+                     space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                     effect_kind, envelope_json, envelope_blake3, created_space_seq
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(entry_seq.get() as i64)
+            .bind(model_entry_seq.get() as i64)
+            .bind(call_id)
+            .bind(proposal.effect_kind.as_db_str())
+            .bind(proposal.envelope.as_str())
+            .bind(proposal.envelope_digest.as_bytes().as_slice())
+            .bind(created_space_seq.get() as i64)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_insert_proposal", err.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn clear_chat_proposals_for_redaction_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    redacted_seq: i64,
+    redacted_kind: &str,
+) -> Result<(), PortError> {
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query(
+                "DELETE FROM chat_proposals
+                 WHERE space_id = ? AND thread_id = ?
+                   AND (entry_seq = ? OR model_entry_seq = ?)",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(redacted_seq)
+            .bind(redacted_seq)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_delete_proposals", err.to_string()))?;
+            if redacted_kind == "tool" {
+                sqlx::query(
+                    "WITH RECURSIVE desc_tools(entry_seq, depth) AS (
+                         SELECT entry_seq, 1
+                         FROM chat_entries
+                         WHERE space_id = ? AND thread_id = ? AND parent_seq = ? AND kind = 'tool'
+                         UNION ALL
+                         SELECT e.entry_seq, d.depth + 1
+                         FROM desc_tools d
+                         JOIN chat_entries e
+                           ON e.space_id = ? AND e.thread_id = ? AND e.parent_seq = d.entry_seq
+                         WHERE e.kind = 'tool' AND d.depth < 64
+                     )
+                     DELETE FROM chat_proposals
+                     WHERE space_id = ? AND thread_id = ?
+                       AND model_entry_seq < ?
+                       AND entry_seq IN (SELECT entry_seq FROM desc_tools)",
+                )
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(redacted_seq)
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(redacted_seq)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_delete_desc_proposals", err.to_string())
+                })?;
+            }
+        }
+        BackendConn::Postgres(conn) => {
+            sqlx::query(
+                "DELETE FROM chat_proposals
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND (entry_seq = $3 OR model_entry_seq = $3)",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(redacted_seq)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_delete_proposals", err.to_string()))?;
+            if redacted_kind == "tool" {
+                sqlx::query(
+                    "WITH RECURSIVE desc_tools(entry_seq, depth) AS (
+                         SELECT entry_seq, 1
+                         FROM chat_entries
+                         WHERE space_id = $1 AND thread_id = $2 AND parent_seq = $3 AND kind = 'tool'
+                         UNION ALL
+                         SELECT e.entry_seq, d.depth + 1
+                         FROM desc_tools d
+                         JOIN chat_entries e
+                           ON e.space_id = $1 AND e.thread_id = $2 AND e.parent_seq = d.entry_seq
+                         WHERE e.kind = 'tool' AND d.depth < 64
+                     )
+                     DELETE FROM chat_proposals
+                     WHERE space_id = $1 AND thread_id = $2
+                       AND model_entry_seq < $3
+                       AND entry_seq IN (SELECT entry_seq FROM desc_tools)",
+                )
+                .bind(space.as_str())
+                .bind(thread.as_str())
+                .bind(redacted_seq)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_delete_desc_proposals", err.to_string())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_proposal_row_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    entry: ThreadEntrySeq,
+) -> Result<StoredProposalRow, PortError> {
+    let row: Option<(i64, String, String, String, Vec<u8>)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT model_entry_seq, call_id, effect_kind, envelope_json, envelope_blake3
+             FROM chat_proposals
+             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+        )
+        .bind(space.as_str())
+        .bind(thread.as_str())
+        .bind(entry.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_load_proposal", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT model_entry_seq, call_id, effect_kind, envelope_json, envelope_blake3
+             FROM chat_proposals
+             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+        )
+        .bind(space.as_str())
+        .bind(thread.as_str())
+        .bind(entry.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_load_proposal", err))?,
+    };
+    let Some((model_entry_seq, call_id, effect_kind, envelope_json, envelope_blake3)) = row else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    let meta = parse_proposal_meta(model_entry_seq, &call_id, &effect_kind, envelope_blake3)?;
+    Ok(StoredProposalRow {
+        meta,
+        envelope_json,
+    })
+}
+
+async fn load_proposal_meta_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    entry: ThreadEntrySeq,
+) -> Result<StoredProposalMeta, PortError> {
+    let row: Option<(i64, String, String, Vec<u8>)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT model_entry_seq, call_id, effect_kind, envelope_blake3
+             FROM chat_proposals
+             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+        )
+        .bind(space.as_str())
+        .bind(thread.as_str())
+        .bind(entry.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_load_proposal_meta", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT model_entry_seq, call_id, effect_kind, envelope_blake3
+             FROM chat_proposals
+             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+        )
+        .bind(space.as_str())
+        .bind(thread.as_str())
+        .bind(entry.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_load_proposal_meta", err))?,
+    };
+    let Some((model_entry_seq, call_id, effect_kind, envelope_blake3)) = row else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    parse_proposal_meta(model_entry_seq, &call_id, &effect_kind, envelope_blake3)
+}
+
 /// Exact read for human approval. This method returns an attestation for the
 /// action that existed at the read cut. A writer must validate it at commit.
 pub(super) async fn read_chat_proposal(
@@ -891,7 +1195,7 @@ pub(super) async fn read_chat_proposal(
     let started = tokio::time::Instant::now();
     let scope = ctx.scope().clone();
     let writer_auth = auth.clone();
-    let (space, thread, tool, model) = store
+    let (space, thread, proposal, tool, model) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -911,44 +1215,45 @@ pub(super) async fn read_chat_proposal(
                     thread.project_folder.as_ref(),
                     true,
                 )?;
+                let proposal =
+                    load_proposal_row_tx(tx, &scope.space_id, &request.thread, request.entry)
+                        .await?;
                 let tool =
                     load_payload(tx, &scope.space_id, &request.thread, request.entry).await?;
+                let model = load_payload(
+                    tx,
+                    &scope.space_id,
+                    &request.thread,
+                    proposal.meta.model_entry_seq,
+                )
+                .await?;
                 if tool.kind != "tool"
-                    || tool.body_format != BodyFormat::Proposal.db()
+                    || tool.body_format != BodyFormat::Plain.db()
+                    || tool.tool_call_id.as_deref() != Some(proposal.meta.call_id.as_str())
                     || tool.ext_space_tainted == 0
                     || tool.agent_run_id.is_none()
                     || tool.author_id != thread.owner.as_str()
                     || tool.provenance_json.is_none()
+                    || model.kind != "model"
+                    || model.body_format != BodyFormat::Model.db()
+                    || model.author_id != tool.author_id
+                    || model.agent_run_id != tool.agent_run_id
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let mut parent = tool.parent_seq;
-                for _ in 0..MAX_TURN_CALLS {
-                    let entry = parent.ok_or(DomainError::ResourceNotFound)?;
-                    let previous = load_payload(
-                        tx,
-                        &scope.space_id,
-                        &request.thread,
-                        queue::seq_from_db(entry)?,
-                    )
-                    .await?;
-                    if previous.author_id != tool.author_id
-                        || previous.agent_run_id != tool.agent_run_id
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if previous.kind == "model" && previous.body_format == BodyFormat::Model.db() {
-                        return Ok((space, thread, tool, previous));
-                    }
-                    if previous.kind != "tool" {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    parent = previous.parent_seq;
-                }
-                Err(DomainError::ResourceNotFound.into())
+                Ok((space, thread, proposal, tool, model))
             })
         })
         .await?;
+
+    let computed_digest =
+        ContentDigest::from_bytes(*blake3::hash(proposal.envelope_json.as_bytes()).as_bytes());
+    if computed_digest != proposal.meta.envelope_digest {
+        return Err(internal_not_committed(
+            "corrupt_proposal_digest",
+            "proposal envelope digest mismatch",
+        ));
+    }
 
     let raw_model = hydrate_body(
         store,
@@ -960,11 +1265,7 @@ pub(super) async fn read_chat_proposal(
         MAX_TURN_BYTES as u64,
     )
     .await?;
-    let call_id = CommandKey::parse(
-        tool.tool_call_id
-            .as_deref()
-            .ok_or(DomainError::ResourceNotFound)?,
-    )?;
+    let call_id = proposal.meta.call_id;
     let turn = decode_model(&raw_model)?;
     let tool_name = turn
         .tool_calls
@@ -972,7 +1273,7 @@ pub(super) async fn read_chat_proposal(
         .find(|call| call.id.as_str() == call_id.as_str())
         .ok_or(DomainError::ResourceNotFound)?
         .name;
-    let raw_tool = hydrate_body(
+    let text = hydrate_body(
         store,
         &space.scope,
         tool.inline_text.clone(),
@@ -982,11 +1283,6 @@ pub(super) async fn read_chat_proposal(
         MAX_TURN_BYTES as u64,
     )
     .await?;
-    let ProposalTurn {
-        text,
-        envelope,
-        effect_kind,
-    } = decode_proposal(&raw_tool)?;
     let content = transcript(ctx.auth(), &space.space, &thread, &tool, text)?;
     let witness = ChatProposalWitness::attest_canonical(
         space.scope.clone(),
@@ -994,12 +1290,15 @@ pub(super) async fn read_chat_proposal(
         thread.thread_id,
         call_id,
         tool_name,
-        effect_kind,
+        proposal.meta.effect_kind,
+        proposal.meta.envelope_digest,
         proposal_entry(&model)?,
         proposal_entry(&tool)?,
     )?;
     Ok(CanonicalChatProposal::from_canonical(
-        content, envelope, witness,
+        content,
+        proposal.envelope_json,
+        witness,
     ))
 }
 
@@ -1073,10 +1372,16 @@ pub(crate) async fn verify_confirmed_chat_step_tx(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
+    let meta =
+        load_proposal_meta_tx(tx, &source.space_id, witness.thread(), witness.tool().seq).await?;
     let tool = load_payload(tx, &source.space_id, witness.thread(), witness.tool().seq).await?;
     let model = load_payload(tx, &source.space_id, witness.thread(), witness.model().seq).await?;
-    if tool.kind != "tool"
-        || tool.body_format != BodyFormat::Proposal.db()
+    if meta.model_entry_seq != witness.model().seq
+        || meta.call_id != *witness.call_id()
+        || meta.effect_kind != witness.effect_kind()
+        || meta.envelope_digest != witness.envelope_digest()
+        || tool.kind != "tool"
+        || tool.body_format != BodyFormat::Plain.db()
         || tool.tool_call_id.as_deref() != Some(witness.call_id().as_str())
         || tool.provenance_json.is_none()
         || tool.ext_space_tainted == 0
