@@ -485,33 +485,21 @@ impl EventBusPort for RejectingPorts {
         }
 }
 impl SessionRevocationPort for RejectingPorts {
+    fn is_active(&self, _selector: &RevocationSelector) -> bool {
+        false
+    }
     reject! {
-    fn fence_inactive_provider(
+    fn register(
             &self,
             ctx: MaintenanceContext,
-            call: RequestId,
-        ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>>;
-    fn register_provider(
-            &self,
-            ctx: MaintenanceContext,
-            selectors: Vec<RevocationSelector>,
+            selectors: Vec<VersionedSelector>,
             cancellation: Cancellation,
-        ) -> PortFuture<'_, Box<dyn RevocationLease>>;
-    fn register_canonical_effect(
-            &self,
-            ctx: MaintenanceContext,
-            selectors: Vec<RevocationSelector>,
-            cancellation: Cancellation,
-        ) -> PortFuture<'_, std::sync::Arc<dyn CanonicalEffectRegistration>>;
-    fn fence_provider(
-            &self,
-            ctx: MaintenanceContext,
-            selectors: Vec<RevocationSelector>,
         ) -> PortFuture<'_, Box<dyn RevocationLease>>;
     fn revoke(
             &self,
             ctx: MaintenanceContext,
             selector: RevocationSelector,
+            authority_version: AuthorityVersion,
             reason: RevocationReason,
         ) -> PortFuture<'_, ()>;
         }

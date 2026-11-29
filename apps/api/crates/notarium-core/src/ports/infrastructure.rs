@@ -735,7 +735,31 @@ pub enum RevocationSelector {
     },
     Space(SpaceId),
 }
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub type AuthorityVersion = u64;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct VersionedSelector {
+    pub selector: RevocationSelector,
+    pub observed_version: AuthorityVersion,
+}
+
+impl VersionedSelector {
+    pub const fn new(selector: RevocationSelector, observed_version: AuthorityVersion) -> Self {
+        Self {
+            selector,
+            observed_version,
+        }
+    }
+
+    pub const fn terminal(selector: RevocationSelector) -> Self {
+        Self {
+            selector,
+            observed_version: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationReason {
     Logout,
@@ -744,75 +768,56 @@ pub enum RevocationReason {
     SpaceClosed,
     CredentialRemoved,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevocationNotice {
+    pub selector: RevocationSelector,
+    pub authority_version: AuthorityVersion,
+    pub reason: RevocationReason,
+}
+
+pub trait RevocationSubscriber: Send + Sync {
+    fn on_revocation<'a>(
+        &'a self,
+        ctx: MaintenanceContext,
+        notice: RevocationNotice,
+    ) -> PortFuture<'a, ()>;
+}
+
 pub trait SessionRevocationPort: Send + Sync {
-    /// Register only after locking and revalidating all selected database
-    /// authorities. Keep the lease until the socket is closed; release it BEFORE
-    /// acquiring a database transaction for usage settlement. The registry owner
-    /// coordinates all service instances, cancels on lease/connection loss, and
-    /// never admits a registration through an active mutation fence.
-    fn register_provider(
+    /// Register freshly revalidated selectors and their observed per-selector
+    /// monotonic authority versions. Any selector already revoked at a higher
+    /// `authority_version` fails admission immediately without blocking Control.
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>>;
-    /// Register before a short read-only credential check. Revocation cancels
-    /// queued effects without waiting for them to acquire Canonical locks.
-    fn register_canonical_effect(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>>;
-    /// Close matching admissions, cancel provider calls and canonical effects,
-    /// and drain active effects and sockets. The caller holds Control authority
-    /// locks and retains this fence through COMMIT/ROLLBACK.
-    /// Selector batches are acquired atomically; implementations must not wait
-    /// for Control database settlement while draining registrations.
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>>;
-    /// Recovery alone may claim an inactive call. Atomically return None when
-    /// any live registration/fence exists for this call; otherwise close its
-    /// admissions until the returned lease drops. Never cancel an active call
-    /// merely because another process considers its database row old.
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>>;
-    /// Completion means all admitted registrations and run callbacks are invalidated.
-    /// The service budget's request ID identifies the durable event and remains
-    /// stable across retries, allowing the registry owner to deduplicate delivery.
+
+    /// O(1) liveness check used by provider call recovery to avoid settling an
+    /// active in-flight call.
+    fn is_active(&self, selector: &RevocationSelector) -> bool;
+
+    /// Advance the selector's revocation high-water mark to `authority_version`,
+    /// cancel matching live registrations with `observed_version < authority_version`,
+    /// and notify registered subscribers asynchronously.
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()>;
-}
 
-/// A cancellable registration prepared before the Control authority snapshot.
-/// Each SQL execution or receipt read enters after acquiring its storage locks.
-pub trait CanonicalEffectRegistration: Send + Sync {
-    /// Narrow this registration to the credential lifetime observed after registration.
-    /// Both queued and active leases enforce the earlier of this and the call deadline.
-    fn restrict_until(&self, deadline: std::time::Instant) -> Result<(), crate::error::PortError>;
-
-    fn check(&self) -> Result<(), crate::error::PortError>;
-
-    /// Enter atomically against a revocation fence. A canceled registration or
-    /// a matching fence denies entry without waiting for the fence to drop.
-    /// Hold the returned lease through SQL settlement. No Control mutation or
-    /// model call may run while holding this lease.
-    fn begin(self: Arc<Self>) -> PortFuture<'static, Box<dyn RevocationLease>>;
+    /// Attach a subscriber (such as live collaboration eviction) to receive
+    /// revocation notices after cancellation.
+    fn subscribe(&self, _subscriber: Arc<dyn RevocationSubscriber>) {}
 }
 
 /// Loss of distributed registry authority invalidates a lease and cancels every
-/// associated call. A local cache alone cannot implement this Cloud contract.
-pub trait RevocationLease: Send {
+/// associated call.
+pub trait RevocationLease: Send + Sync {
     fn check(&self) -> Result<(), crate::error::PortError>;
 }
 

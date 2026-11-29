@@ -137,6 +137,11 @@ pub(super) enum ManagerScope {
     AllowSpaceNarrowed,
     TargetScoped,
 }
+pub(super) struct ActiveSpaceGrants {
+    pub spaces: BTreeMap<SpaceId, SpaceGrant>,
+    pub space_versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+    pub instance_space: Option<SpaceId>,
+}
 impl ControlService {
     /// Account-wide management mutations require an untainted, unpinned
     /// interactive human with checked perimeter/CSRF attestation
@@ -302,41 +307,43 @@ impl ControlService {
         ability_write: bool,
         lock: bool,
     ) -> Result<EngineAuthContext, PortError> {
-        let (spaces, instance_space) = self.active_space_grants(tx, user, lock).await?;
+        let grants = self.active_space_grants(tx, user, lock).await?;
         Ok(EngineAuthContext::for_human(
             VerifiedHuman::attest(
                 PrincipalId::parse(&user.user_id)?,
                 source,
-                spaces,
+                grants.spaces,
                 ability_write,
             )
             .with_human_management(human_management)
             .with_credential(credential)
-            .with_instance_space(instance_space),
+            .with_instance_space(grants.instance_space)
+            .with_principal_version(user.auth_version as u64)
+            .with_space_versions(grants.space_versions),
         ))
     }
     pub(super) async fn active_instance_space(
         tx: &mut Transaction,
         lock: bool,
-    ) -> Result<Option<SpaceId>, PortError> {
+    ) -> Result<Option<(SpaceId, AuthorityVersion, AuthorityVersion)>, PortError> {
         let row = if lock {
             rows!(
                 tx,
-                (String,),
+                (String, i64, i64),
                 fetch_optional,
-                "SELECT i.space_id FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
-                "SELECT i.space_id FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active' FOR SHARE OF i,s";
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active' FOR SHARE OF i,s";
             )?
         } else {
             rows!(
                 tx,
-                (String,),
+                (String, i64, i64),
                 fetch_optional,
-                "SELECT i.space_id FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
-                "SELECT i.space_id FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'";
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'";
             )?
         };
-        row.map(|(id,)| SpaceId::parse(&id).map_err(PortError::from))
+        row.map(|(id, epoch, rev)| Ok((SpaceId::parse(&id)?, epoch as u64, rev as u64)))
             .transpose()
     }
     pub(super) async fn active_space_grants(
@@ -344,7 +351,7 @@ impl ControlService {
         tx: &mut Transaction,
         user: &UsersRow,
         lock: bool,
-    ) -> Result<(BTreeMap<SpaceId, SpaceGrant>, Option<SpaceId>), PortError> {
+    ) -> Result<ActiveSpaceGrants, PortError> {
         if user.disabled_at.is_some() {
             return Err(denied());
         }
@@ -352,27 +359,29 @@ impl ControlService {
         // bound fails the whole admission instead of silently dropping Spaces.
         let limit = i64::from(self.config.max_auth_spaces) + 1;
         let memberships = if lock {
-            rows!(tx,SpaceMembersRow,fetch_all,
-                "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
+            rows!(tx,(String, String, i64, i64),fetch_all,
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
         } else {
-            rows!(tx,SpaceMembersRow,fetch_all,
-                "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
+            rows!(tx,(String, String, i64, i64),fetch_all,
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
         };
         if memberships.len() > usize::from(self.config.max_auth_spaces) {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         let mut spaces = BTreeMap::new();
-        for member in memberships {
-            let role = match member.role.as_str() {
+        let mut space_versions = BTreeMap::new();
+        for (space_id, role_str, admission_epoch, revision) in memberships {
+            let role = match role_str.as_str() {
                 "owner" => SpaceRole::Owner,
                 "editor" => SpaceRole::Editor,
                 "viewer" => SpaceRole::Viewer,
                 _ => return Err(denied()),
             };
+            let space_id = SpaceId::parse(&space_id)?;
             spaces.insert(
-                SpaceId::parse(&member.space_id)?,
+                space_id.clone(),
                 SpaceGrant {
                     role,
                     read_classes: DocClass::all(),
@@ -384,9 +393,10 @@ impl ControlService {
                     project_root: None,
                 },
             );
+            space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
         }
-        let instance_space = Self::active_instance_space(tx, lock).await?;
-        if let Some(inst) = &instance_space {
+        let instance_row = Self::active_instance_space(tx, lock).await?;
+        let instance_space = if let Some((inst, epoch, rev)) = instance_row {
             let skill_only = std::collections::BTreeSet::from([DocClass::Skill]);
             let grant = if user.is_admin == 1 {
                 SpaceGrant {
@@ -404,8 +414,16 @@ impl ControlService {
                 }
             };
             spaces.insert(inst.clone(), grant);
-        }
-        Ok((spaces, instance_space))
+            space_versions.insert(inst.clone(), (epoch, rev));
+            Some(inst)
+        } else {
+            None
+        };
+        Ok(ActiveSpaceGrants {
+            spaces,
+            space_versions,
+            instance_space,
+        })
     }
     pub(super) async fn revoke_principal(
         &self,

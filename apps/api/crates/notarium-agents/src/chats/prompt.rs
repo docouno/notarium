@@ -829,7 +829,10 @@ mod tests {
             }),
             revocation_scope: ProviderRevocationScope {
                 owner: PrincipalId::from_bytes([3; 16]),
+                owner_version: 0,
+                resource_version: 0,
                 credential: None,
+                credential_version: 0,
             },
         };
         let space = SpaceId::from_bytes([4; 16]);
@@ -929,7 +932,10 @@ mod tests {
             }),
             revocation_scope: ProviderRevocationScope {
                 owner: PrincipalId::from_bytes([13; 16]),
+                owner_version: 0,
+                resource_version: 0,
                 credential: None,
+                credential_version: 0,
             },
         };
         let space = SpaceId::from_bytes([14; 16]);
@@ -1047,7 +1053,10 @@ mod tests {
             }),
             revocation_scope: ProviderRevocationScope {
                 owner: PrincipalId::from_bytes([19; 16]),
+                owner_version: 0,
+                resource_version: 0,
                 credential: None,
+                credential_version: 0,
             },
             runtime_epochs: ProviderRuntimeEpochs {
                 resource: std::num::NonZeroU64::MIN,
@@ -1239,7 +1248,10 @@ mod tests {
             completion: None,
             revocation_scope: ProviderRevocationScope {
                 owner: author,
+                owner_version: 0,
+                resource_version: 0,
                 credential: None,
+                credential_version: 0,
             },
             runtime_epochs: ProviderRuntimeEpochs {
                 resource: std::num::NonZeroU64::MIN,

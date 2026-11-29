@@ -193,48 +193,31 @@ impl ClusterRunAuthority for SharedAuthority {
 }
 
 impl SessionRevocationPort for SharedAuthority {
-    fn register_canonical_effect(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
-        self.hub
-            .register_canonical_effect(ctx, selectors, cancellation)
-    }
-
-    fn register_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.hub.register_provider(ctx, selectors, cancellation)
+        self.hub.register(ctx, selectors, cancellation)
     }
 
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.hub.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.hub.fence_inactive_provider(ctx, call)
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.hub.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.hub.revoke(ctx, selector, reason)
+        self.hub.revoke(ctx, selector, authority_version, reason)
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.hub.subscribe(subscriber);
     }
 }
 
@@ -447,19 +430,21 @@ async fn fenced_ownership_recovers_pending_inputs(
         Err(PortError::Unavailable(_))
     ));
     assert!(old_authority.observed(&RunOwnershipTransition::Recover {
-        previous: first_run
+        previous: first_run.clone()
     }));
-    let fence = old_authority
-        .fence_provider(
+    old_authority
+        .revoke(
             maintenance(),
-            vec![RevocationSelector::ProviderResource(
-                local.resource.id.clone(),
-            )],
+            RevocationSelector::AgentRun {
+                space: scope.space_id.clone(),
+                run: first_run,
+            },
+            1,
+            RevocationReason::PermissionChanged,
         )
         .await
         .unwrap();
     assert_socket_closed(&mut blocked).await;
-    drop(fence);
     let live = wait_idle(&fixture, &primary, reader, &thread_id).await;
     assert_eq!(live.head, first_post.value.seq);
     let replay = peer
@@ -636,7 +621,9 @@ async fn fenced_ownership_recovers_pending_inputs(
         let next_pause = match phase {
             StopDuring::RegisterOwner => None,
             StopDuring::ReadBranch => Some(fixture.projections.pause_chat_read()),
-            StopDuring::RecoverInSql => Some(fixture.projections.pause_active_sql_effect()),
+            StopDuring::RecoverInSql => Some(engine::ProjectionFixtures::pause_active_sql_effect(
+                &fixture.canonical,
+            )),
         };
         let (operation_token, release) = if let Some((entered, release)) = next_pause {
             resume.send(()).unwrap();

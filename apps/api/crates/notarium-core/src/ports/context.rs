@@ -1,8 +1,8 @@
-use super::{CanonicalEffectRegistration, ChatProposalWitness, PortFuture, RevocationLease};
+use super::{ChatProposalWitness, RevocationLease};
 use crate::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, SecretString},
-    error::ValidationReason,
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
     model::{FolderRef, HistoryScope},
     receipt::CommandIdentity,
@@ -226,7 +226,7 @@ pub struct SpaceContext {
     auth: EngineAuthContext,
     scope: HistoryScope,
     confirmed_chat_step: Option<Arc<ConfirmedChatStep>>,
-    canonical_effect: Option<CanonicalEffectAdmission>,
+    canonical_effect: Option<AuthorityGuard>,
     pub budget: CallBudget,
 }
 impl SpaceContext {
@@ -293,11 +293,11 @@ impl SpaceContext {
         Ok(self)
     }
     /// Bind freshly revalidated Control authority for one bounded operation.
-    /// Canonical enters this registration under its own storage locks.
+    /// Canonical checks this guard synchronously at each storage boundary.
     pub fn with_canonical_effect(
         mut self,
         current: &AccountContext,
-        registration: Arc<dyn CanonicalEffectRegistration>,
+        guard: AuthorityGuard,
     ) -> DomainResult<Self> {
         if self.canonical_effect.is_some() {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority));
@@ -307,10 +307,10 @@ impl SpaceContext {
             return Err(DomainError::ResourceNotFound);
         }
         self.budget = current.budget.clone();
-        self.canonical_effect = Some(CanonicalEffectAdmission(registration));
+        self.canonical_effect = Some(guard);
         Ok(self)
     }
-    pub fn canonical_effect(&self) -> Option<&CanonicalEffectAdmission> {
+    pub fn canonical_effect(&self) -> Option<&AuthorityGuard> {
         self.canonical_effect.as_ref()
     }
     pub fn restrict_to_project(mut self, project: &FolderRef) -> DomainResult<Self> {
@@ -343,25 +343,81 @@ impl SpaceContext {
     }
 }
 
-/// Carry the prepared registration to each Canonical storage boundary.
+/// Carry the freshly registered revocation lease and deadline to each
+/// Canonical storage boundary for synchronous O(1) validity checks.
 #[derive(Clone)]
-pub struct CanonicalEffectAdmission(Arc<dyn CanonicalEffectRegistration>);
+pub struct AuthorityGuard {
+    caller_cancellation: Cancellation,
+    cancellation: Cancellation,
+    deadline: Option<std::time::Instant>,
+    lease: Arc<dyn RevocationLease>,
+}
 
-impl CanonicalEffectAdmission {
-    /// Check queued authority without entering the protected SQL interval.
-    pub fn check(&self) -> Result<(), crate::error::PortError> {
-        self.0.check()
+impl AuthorityGuard {
+    pub fn new(
+        caller_cancellation: Cancellation,
+        cancellation: Cancellation,
+        deadline: Option<std::time::Instant>,
+        lease: Arc<dyn RevocationLease>,
+    ) -> Self {
+        Self {
+            caller_cancellation,
+            cancellation,
+            deadline,
+            lease,
+        }
     }
 
-    pub fn begin(&self) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.0.clone().begin()
+    pub fn cancellation(&self) -> &Cancellation {
+        &self.cancellation
+    }
+
+    /// Check authority synchronously without blocking on cross-service locks.
+    pub fn check(&self) -> Result<(), PortError> {
+        self.lease.check()?;
+        if self.caller_cancellation.is_cancelled() {
+            return Err(PortError::Cancelled(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xA1; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("non-retryable operational failure"),
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            return Err(PortError::DeadlineExceeded(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xA2; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("non-retryable operational failure"),
+            ));
+        }
+        if self.cancellation.is_cancelled() {
+            return Err(PortError::Cancelled(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xA1; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("non-retryable operational failure"),
+            ));
+        }
+        Ok(())
     }
 }
 
-impl fmt::Debug for CanonicalEffectAdmission {
+impl fmt::Debug for AuthorityGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CanonicalEffectAdmission")
-            .finish_non_exhaustive()
+        f.debug_struct("AuthorityGuard").finish_non_exhaustive()
     }
 }
 

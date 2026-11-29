@@ -65,7 +65,9 @@ async fn supervised_chat_case(postgres: bool) {
         logout: evidence(),
     };
     Box::pin(supervised_turn_survives_disconnect_and_stops_cleanly(
-        &fixture, &scoped, claimant,
+        &mut fixture,
+        &scoped,
+        claimant,
     ))
     .await;
     fixture.close().await;
@@ -102,11 +104,11 @@ struct LogoutClaimant {
 }
 
 async fn supervised_turn_survives_disconnect_and_stops_cleanly(
-    fixture: &RuntimeFixture,
+    fixture: &mut RuntimeFixture,
     personal: &SpaceContext,
     claimant: LogoutClaimant,
 ) {
-    let owner = &fixture.human;
+    let owner = &fixture.human.clone();
     let scope = personal.scope();
     let thread = ChatThreadId::from_bytes([241; 16]);
     let actor = owner.auth().principal();
@@ -1619,7 +1621,7 @@ async fn settle_lost_claim_acknowledgements(
 }
 
 async fn revoked_admission_cannot_publish(
-    fixture: &RuntimeFixture,
+    fixture: &mut RuntimeFixture,
     personal: &SpaceContext,
     supervisor: &AgentRunSupervisor,
     thread: &ChatThreadId,
@@ -1632,7 +1634,24 @@ async fn revoked_admission_cannot_publish(
         .await
         .unwrap()
         .last_seq;
-    for claim in [false, true] {
+    for (index, claim) in [false, true].into_iter().enumerate() {
+        let session_token = mint(TokenKind::Session).unwrap();
+        fixture
+            .storage
+            .observer
+            .seed_session(
+                &actor,
+                &AuthSessionId::from_bytes([0x91 + index as u8; 16]),
+                &session_token,
+                fixture.storage.clock.0.load(Ordering::SeqCst),
+            )
+            .await;
+        let logout_evidence =
+            || support::evidence(AuthEvidenceKind::Session, session_token.secret.expose());
+        let caller = AccountContext::new(
+            fixture.control.resolve(logout_evidence()).await.unwrap(),
+            budget(),
+        );
         let (entered, release) = if claim {
             fixture.projections.pause_chat_claim()
         } else {
@@ -1640,7 +1659,6 @@ async fn revoked_admission_cannot_publish(
         };
         let supervisor = supervisor.clone();
         let options = options.clone();
-        let caller = fixture.human.clone();
         let sender = actor.clone();
         let scope = personal.scope().clone();
         let target = thread.clone();
@@ -1685,23 +1703,13 @@ async fn revoked_admission_cannot_publish(
             .await
             .unwrap()
             .unwrap();
-        let revocations = fixture.revocations.clone();
-        let selector = RevocationSelector::Principal(actor.clone());
-        let fence = tokio::spawn(async move {
-            revocations
-                .fence_provider(
-                    MaintenanceContext {
-                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                        budget: budget(),
-                    },
-                    vec![selector],
-                )
-                .await
-        });
+        let control = fixture.control.clone();
+        let logout = logout_evidence();
+        let revoke = tokio::spawn(async move { control.logout(logout).await });
         timeout(Duration::from_secs(15), token.cancelled())
             .await
             .unwrap();
-        let fence = timeout(Duration::from_secs(15), fence)
+        timeout(Duration::from_secs(15), revoke)
             .await
             .unwrap()
             .unwrap()
@@ -1712,7 +1720,6 @@ async fn revoked_admission_cannot_publish(
             Err(PortError::Cancelled(error))
                 if error.effect() == notarium_core::error::CommitEffect::NotCommitted
         ));
-        drop(fence);
         let head = branch(fixture, personal, thread, ThreadEntrySeq::ZERO)
             .await
             .thread;

@@ -60,12 +60,17 @@ impl Room {
     }
 
     pub async fn checkpoint(&mut self, budget: &CallBudget) -> Result<(), PortError> {
-        let revoke_watermark = self.hub.upgrade().map(|hub| hub.current_revoke_seq());
+        let eviction_gen = self.policy_eviction_pending.load(Ordering::Acquire);
         if self.first_dirty.is_some() {
             self.settle(budget, false).await?;
         }
-        if let Some(watermark) = revoke_watermark {
-            self.prune_settled_revocations(watermark);
+        if eviction_gen != 0 {
+            let _ = self.policy_eviction_pending.compare_exchange(
+                eviction_gen,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         Ok(())
     }

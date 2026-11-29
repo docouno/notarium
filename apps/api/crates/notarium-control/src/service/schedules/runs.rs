@@ -432,7 +432,8 @@ impl ControlService {
                                 &auth, run.clone(),
                                 note_refs(&info.definition.approved_role, &info.approved_skills),
                                 system_names(&info.definition.approved_role, &info.approved_skills),
-                            )?.with_verified_keeper_log(log_id.clone())?;
+                            )?.with_verified_keeper_log(log_id.clone())?
+                            .with_schedule_version(row.config_revision as u64);
                             let current = AccountContext::new(keeper.clone(), budget.context(ctx.budget.request.clone()));
                             if self.verify_schedule_approval_db(tx.inner_mut(), &current, scope, abilities).await? {
                                 (None, Some((keeper, admission, history.clone())))
@@ -455,14 +456,15 @@ impl ControlService {
                 if let Some(reason) = reason {
                     let label: String = parse(&json(&reason)?)?;
                     let revision = next(row.revision)?;
+                    let config_revision = next(row.config_revision)?;
                     execute!(tx.inner_mut(),
                         "UPDATE agent_schedules SET paused_reason=$1,revision=$2,config_revision=$3,updated_at=$4 WHERE schedule_id=$5",
                         "UPDATE v1_control.agent_schedules SET paused_reason=$1,revision=$2,config_revision=$3,updated_at=$4 WHERE schedule_id=$5";
-                        label,revision,next(row.config_revision)?,now,request.schedule.as_str()
+                        label,revision,config_revision,now,request.schedule.as_str()
                     )?;
                     let event = super::super::outbox::enqueue(
                         tx.inner_mut(), RevocationSelector::Schedule(request.schedule.clone()),
-                        RevocationReason::PermissionChanged, revision, now,
+                        RevocationReason::PermissionChanged, config_revision, now,
                     ).await?;
                     return Ok((ScheduleClaim::Paused(reason), vec![event], None));
                 }
@@ -544,7 +546,7 @@ impl ControlService {
             let now=self.clock.now_ms()?;
             execute!(tx.inner_mut(),"UPDATE agent_schedule_runs SET status=$1,finished_at=$2 WHERE run_id=$3","UPDATE v1_control.agent_schedule_runs SET status=$1,finished_at=$2 WHERE run_id=$3";&status,now,result.run.as_str())?;
             row.status=status;row.finished_at=Some(now);
-            let event=super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::ScheduledRun(result.run.clone()),RevocationReason::Expired,row.lease_epoch,now).await?;
+            let event=super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::ScheduledRun(result.run.clone()),RevocationReason::Expired,row.lease_epoch.max(1),now).await?;
             Ok((receipt(&row)?,vec![event.clone()],vec![event]))
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;

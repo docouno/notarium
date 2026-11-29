@@ -1859,26 +1859,31 @@ async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work
         1
     );
 
-    // Register a new provider call authorized under the member's post-commit role.
+    // Register a new provider call authorized under the member's post-commit role,
+    // carrying the post-commit admission epoch observed from Control SQL.
+    let post_commit_auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, second.token.expose()))
+        .await
+        .unwrap();
     let active_cancel = Cancellation::default();
     let active_lease = fixture
         .revoker
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![RevocationSelector::Membership {
-                space: scope.space_id.clone(),
-                principal: second.account.id.clone(),
-            }],
+            post_commit_auth
+                .selectors_for_revocation([&scope.space_id])
+                .unwrap(),
             active_cancel.clone(),
         )
         .await
         .unwrap();
 
-    // Replaying the saved receipt must resume event delivery via `flush_event`
-    // without calling `fence_provider` (which would cancel the active call).
+    // Replaying the saved receipt delivers the committed revocation event at
+    // the committed admission epoch; monotonic versioning must not cancel work
+    // authorized at or after that epoch.
     fixture.revoker.fail.store(false, Ordering::SeqCst);
     let replayed = service
         .change_membership(context, demotion)

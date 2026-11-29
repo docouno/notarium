@@ -100,9 +100,29 @@ pub(crate) struct RoomHandle {
     last_self_seq: Arc<AtomicU64>,
     pending_note_seq: Arc<AtomicU64>,
     pending_broad_change: Arc<AtomicBool>,
+    policy_eviction_pending: Arc<AtomicU64>,
 }
 
 impl RoomHandle {
+    pub fn mark_policy_eviction_pending(&self) {
+        self.policy_eviction_pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn policy_eviction_gen(&self) -> u64 {
+        self.policy_eviction_pending.load(Ordering::Acquire)
+    }
+
+    pub fn clear_policy_eviction_pending(&self, seen_gen: u64) {
+        if seen_gen != 0 {
+            let _ = self.policy_eviction_pending.compare_exchange(
+                seen_gen,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     pub fn scope(&self) -> &HistoryScope {
         &self.lease.scope
     }
@@ -252,6 +272,7 @@ impl RoomHandle {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_pending: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -290,6 +311,7 @@ pub(crate) struct Room {
     lease: Arc<RoomLease>,
     slug: watch::Sender<String>,
     last_self_seq: Arc<AtomicU64>,
+    policy_eviction_pending: Arc<AtomicU64>,
     twin: TwinDoc,
     carrier: RoomCarrierState,
     last_seq: u64,
@@ -323,6 +345,7 @@ impl Room {
         let (commands, receiver) = mpsc::channel(MAILBOX_CAPACITY);
         let (slug, file) = watch::channel(slug);
         let last_self_seq = Arc::new(AtomicU64::new(record.updated_seq.get()));
+        let policy_eviction_pending = Arc::new(AtomicU64::new(0));
         let handle = RoomHandle {
             lease: lease.clone(),
             commands,
@@ -334,6 +357,7 @@ impl Room {
             last_self_seq: Arc::clone(&last_self_seq),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_pending: Arc::clone(&policy_eviction_pending),
         };
         let dirty = record.carrier_dirty.then(Instant::now);
         let room = Self {
@@ -343,6 +367,7 @@ impl Room {
             lease,
             slug,
             last_self_seq,
+            policy_eviction_pending,
             twin: prepared.twin,
             carrier: prepared.carrier,
             last_seq: 0,
@@ -495,16 +520,18 @@ impl Room {
                         continue;
                     }
                     () = handle.peers_changed.notified() => {
-                        let revoke_watermark =
-                            self.hub.upgrade().map(|hub| hub.current_revoke_seq());
+                        let eviction_gen = self.policy_eviction_pending.load(Ordering::Acquire);
                         if self.reap_peers() {
                             self.carrier.last_writer_auth = None;
                             self.carrier.last_writer_peer = None;
                             self.checkpoint(&self.budget()).await?;
-                        } else if self.first_dirty.is_none()
-                            && let Some(watermark) = revoke_watermark
-                        {
-                            self.prune_settled_revocations(watermark);
+                        } else if self.first_dirty.is_none() && eviction_gen != 0 {
+                            let _ = self.policy_eviction_pending.compare_exchange(
+                                eviction_gen,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                         }
                         continue;
                     }
@@ -773,15 +800,6 @@ impl Room {
             self.checkpoint(&self.budget()).await?;
         }
         Ok(())
-    }
-
-    fn prune_settled_revocations(&self, watermark: u64) {
-        if let Some(hub) = self.hub.upgrade() {
-            let key = (self.lease.scope.space_id.clone(), self.lease.note.clone());
-            hub.prune_settled_revocations(&key, watermark, |peer_id| {
-                !self.peers.contains_key(&peer_id)
-            });
-        }
     }
 
     fn has_writers(&self) -> bool {
@@ -1329,6 +1347,7 @@ mod tests {
             last_self_seq: Arc::new(AtomicU64::new(0)),
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
+            policy_eviction_pending: Arc::new(AtomicU64::new(0)),
         }
     }
 

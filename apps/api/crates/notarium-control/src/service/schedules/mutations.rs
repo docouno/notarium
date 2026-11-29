@@ -223,7 +223,7 @@ impl ControlService {
                                 err
                             }
                         })?;
-                    (input.id, Some(info), false)
+                    (input.id, Some(info), None)
                 }
                 Change::Update(input) => {
                     let row = locked_row.expect("update pre-locked schedule");
@@ -299,20 +299,21 @@ impl ControlService {
                         "UPDATE agent_schedules SET project_folder_id=$1,title=$2,init_prompt=$3,cron_expr=$4,timezone=$5,approved_role=$6,approved_skills=$7,budgets=$8,next_slot_utc_ms=$9,paused_reason=$10,revision=$11,config_revision=$12,updated_at=$13 WHERE schedule_id=$14",
                         "UPDATE v1_control.agent_schedules SET project_folder_id=$1,title=$2,init_prompt=$3,cron_expr=$4,timezone=$5,approved_role=$6,approved_skills=$7,budgets=$8,next_slot_utc_ms=$9,paused_reason=$10,revision=$11,config_revision=$12,updated_at=$13 WHERE schedule_id=$14";
                         project,&input.definition.title,&input.definition.init_prompt,&input.definition.cron,&input.definition.timezone,approved,skills,limits,next_slot_ms,reason,next_rev,next_config_rev,now,input.schedule.as_str())?;
-                    (input.schedule, Some(info), true)
+                    (input.schedule, Some(info), Some(next_config_rev))
                 }
                 Change::Delete(input) => {
                     let row = locked_row.expect("delete pre-locked schedule");
                     if row.owner_id!=owner.user_id || row.deleted_at.is_some() {return Err(DomainError::ResourceNotFound.into());}
                     expect(&row,input.expected)?;
-                    execute!(tx.inner_mut(),"UPDATE agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4","UPDATE v1_control.agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4";now,next(row.revision)?,next(row.config_revision)?,input.schedule.as_str())?;
-                    (input.schedule, None, true)
+                    let next_config_rev = next(row.config_revision)?;
+                    execute!(tx.inner_mut(),"UPDATE agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4","UPDATE v1_control.agent_schedules SET title='',init_prompt='',deleted_at=$1,revision=$2,config_revision=$3,updated_at=$1 WHERE schedule_id=$4";now,next(row.revision)?,next_config_rev,input.schedule.as_str())?;
+                    (input.schedule, None, Some(next_config_rev))
                 }
             };
             let revision = next(owner.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
             let mut events = Vec::new();
-            if revoke {events.push(super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Schedule(id.clone()),RevocationReason::PermissionChanged,revision,now).await?);}
+            if let Some(schedule_version) = revoke {events.push(super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Schedule(id.clone()),RevocationReason::PermissionChanged,schedule_version,now).await?);}
             let revision = ControlRevision::new(revision as u64)?;
             let saved_receipt = committed_schedule.as_ref().map(|info| SavedScheduleReceipt {
                 id: info.id.clone(),

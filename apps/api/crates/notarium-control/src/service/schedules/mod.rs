@@ -367,8 +367,11 @@ impl ControlService {
         } else {
             SpaceRole::Editor
         };
-        let instance_space = Self::active_instance_space(tx, lock).await?;
-        if instance_space.as_ref() == Some(space) {
+        let instance_row = Self::active_instance_space(tx, lock).await?;
+        if instance_row
+            .as_ref()
+            .is_some_and(|(inst, _, _)| inst == space)
+        {
             return Ok(None);
         }
         let mut read_classes = DocClass::all();
@@ -384,7 +387,11 @@ impl ControlService {
                 project_root: None,
             },
         )]);
-        if let Some(inst) = &instance_space {
+        let mut space_versions = BTreeMap::from([(
+            space.clone(),
+            (admission.admission_epoch as u64, admission.revision as u64),
+        )]);
+        let instance_space = if let Some((inst, inst_epoch, inst_rev)) = instance_row {
             spaces.insert(
                 inst.clone(),
                 SpaceGrant {
@@ -394,11 +401,17 @@ impl ControlService {
                     project_root: None,
                 },
             );
-        }
+            space_versions.insert(inst.clone(), (inst_epoch, inst_rev));
+            Some(inst)
+        } else {
+            None
+        };
         let auth = EngineAuthContext::for_human(
             VerifiedHuman::attest(PrincipalId::parse(&owner.user_id)?, source, spaces, false)
                 .with_credential(credential)
-                .with_instance_space(instance_space),
+                .with_instance_space(instance_space)
+                .with_principal_version(owner.auth_version as u64)
+                .with_space_versions(space_versions),
         )
         .mark_spaces_narrowed();
         Ok(Some((auth, admission)))
@@ -482,7 +495,8 @@ impl ControlService {
                 note_refs(&info.definition.approved_role, &skills),
                 system_names(&info.definition.approved_role, &skills),
             )?
-            .with_verified_keeper_log(log)?;
+            .with_verified_keeper_log(log)?
+            .with_schedule_version(current.config_revision as u64);
         let history: HistoryScope = parse(&running.history_scope)?;
         let prechecked = keeper.ok_or_else(denied)?;
         if prechecked.space != space

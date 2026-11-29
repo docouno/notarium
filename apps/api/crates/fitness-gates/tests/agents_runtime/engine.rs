@@ -24,91 +24,50 @@ pub struct TestEngine(pub CanonicalStore, pub Arc<ProjectionFixtures>);
 
 pub struct TestRevocations(pub Arc<RevocationHub>, pub Arc<ProjectionFixtures>);
 
-struct ObservingEffectRegistration {
-    inner: Arc<dyn CanonicalEffectRegistration>,
+struct ObservingLease {
+    inner: Box<dyn RevocationLease>,
     fixtures: Arc<ProjectionFixtures>,
-    cancellation: Cancellation,
 }
 
-impl CanonicalEffectRegistration for ObservingEffectRegistration {
-    fn restrict_until(&self, deadline: std::time::Instant) -> Result<(), PortError> {
-        self.inner.restrict_until(deadline)
-    }
-
+impl RevocationLease for ObservingLease {
     fn check(&self) -> Result<(), PortError> {
+        self.fixtures
+            .admitted_sql_effects
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.check()
-    }
-
-    fn begin(self: Arc<Self>) -> PortFuture<'static, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            let lease = self.inner.clone().begin().await?;
-            self.fixtures
-                .admitted_sql_effects
-                .fetch_add(1, Ordering::Relaxed);
-            let pause = self.fixtures.active_sql_effect.lock().unwrap().take();
-            if let Some(pause) = pause {
-                let _ = pause.entered.send(self.cancellation.clone());
-                let _ = pause.release.await;
-            }
-            Ok(lease)
-        })
     }
 }
 
 impl SessionRevocationPort for TestRevocations {
-    fn register_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.0.register_provider(ctx, selectors, cancellation)
-    }
-
-    fn register_canonical_effect(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
         let fixtures = Arc::clone(&self.1);
-        let cancel_clone = cancellation.clone();
         Box::pin(async move {
-            let inner = self
-                .0
-                .register_canonical_effect(ctx, selectors, cancellation)
-                .await?;
-            Ok(Arc::new(ObservingEffectRegistration {
-                inner,
-                fixtures,
-                cancellation: cancel_clone,
-            }) as Arc<dyn CanonicalEffectRegistration>)
+            let inner = self.0.register(ctx, selectors, cancellation).await?;
+            Ok(Box::new(ObservingLease { inner, fixtures }) as Box<dyn RevocationLease>)
         })
     }
 
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.0.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.0.fence_inactive_provider(ctx, call)
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.0.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.0.revoke(ctx, selector, reason)
+        self.0.revoke(ctx, selector, authority_version, reason)
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.0.subscribe(subscriber);
     }
 }
 
@@ -139,7 +98,6 @@ pub struct ProjectionFixtures {
     after_chat_claim: Mutex<Option<MutationPause>>,
     arm_pause_chat_read_after_cleared: Mutex<Option<MutationPause>>,
     before_chat_read: Mutex<Option<MutationPause>>,
-    active_sql_effect: Mutex<Option<MutationPause>>,
     submit_unknown_then_not_committed: Mutex<u8>,
     lose_claim_acks: Mutex<usize>,
     lose_finish_acks: Mutex<usize>,
@@ -298,9 +256,20 @@ impl ProjectionFixtures {
     }
 
     pub fn pause_active_sql_effect(
-        &self,
+        store: &CanonicalStore,
     ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
-        MutationPause::install(&self.active_sql_effect)
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *store
+            .writer_faults()
+            .expect("writer faults enabled in tests")
+            .active_sql_pause_once
+            .lock()
+            .unwrap() = Some(notarium_canonical::writer::ActiveSqlPauseGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
     }
 
     pub fn install(&self, fixture: ProjectionFixture) {

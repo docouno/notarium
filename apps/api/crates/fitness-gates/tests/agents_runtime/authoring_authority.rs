@@ -24,49 +24,32 @@ struct CountingClusterAuthority {
 }
 
 impl SessionRevocationPort for CountingClusterAuthority {
-    fn register_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.revocations
-            .register_provider(ctx, selectors, cancellation)
+        self.revocations.register(ctx, selectors, cancellation)
     }
 
-    fn register_canonical_effect(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
-        self.revocations
-            .register_canonical_effect(ctx, selectors, cancellation)
-    }
-
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.revocations.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.revocations.fence_inactive_provider(ctx, call)
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.revocations.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.revocations.revoke(ctx, selector, reason)
+        self.revocations
+            .revoke(ctx, selector, authority_version, reason)
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.revocations.subscribe(subscriber);
     }
 }
 
@@ -159,24 +142,19 @@ async fn revoke_during_active_sql<T, R>(
     mutation: impl Future<Output = Result<T, PortError>>,
     revocation: impl Future<Output = Result<R, PortError>>,
 ) -> PortError {
-    // Pause inside the WriteBatchActor SQL transaction right after the active
-    // authority lease is acquired.
-    let (entered, release) = fixture.projections.pause_active_sql_effect();
+    // Pause inside the WriteBatchActor SQL transaction right before its
+    // pre-commit AuthorityGuard check. Revocation must settle immediately
+    // without blocking on the SQL writer, cancel the guard, and roll back the
+    // transaction cleanly once released.
+    let (entered, release) =
+        engine::ProjectionFixtures::pause_active_sql_effect(&fixture.canonical);
     let revoke = async {
         let cancellation = entered
             .await
             .expect("the operation entered its active SQL transaction");
-        tokio::pin!(revocation);
-        tokio::select! {
-            () = cancellation.cancelled() => (),
-            _ = &mut revocation => panic!("revocation returned while the active SQL transaction was still held"),
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(50)) => (),
-            _ = &mut revocation => panic!("revocation must wait until the active SQL transaction settles"),
-        }
-        release.send(()).unwrap();
         revocation.await.unwrap();
+        assert!(cancellation.is_cancelled());
+        release.send(()).unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(10), async {
         tokio::join!(mutation, revoke)
@@ -193,25 +171,18 @@ async fn revoke_during_fenced_replay<T, R>(
     mutation: impl Future<Output = Result<T, PortError>>,
     revocation: impl Future<Output = Result<R, PortError>>,
 ) -> PortError {
-    // Pause inside `begin_canonical_effect()` so bypassing guarded receipt
-    // lookup (for example via an unfenced SQLite Phase-1 read) can never pass.
-    let (entered, release) = fixture.projections.pause_active_sql_effect();
+    // Pause inside guarded receipt lookup right before the post-read
+    // AuthorityGuard check so bypassing authority verification on replay
+    // cannot pass.
+    let (entered, release) =
+        engine::ProjectionFixtures::pause_active_sql_effect(&fixture.canonical);
     let revoke = async {
         let cancellation = entered
             .await
-            .expect("the replayed operation must enter begin_canonical_effect()");
-        tokio::pin!(revocation);
-        tokio::select! {
-            () = cancellation.cancelled() => {
-                let _ = release.send(());
-                revocation.await.unwrap();
-            }
-            res = &mut revocation => {
-                res.unwrap();
-                assert!(cancellation.is_cancelled());
-                let _ = release.send(());
-            }
-        }
+            .expect("the replayed operation must reach guarded receipt verification");
+        revocation.await.unwrap();
+        assert!(cancellation.is_cancelled());
+        let _ = release.send(());
     };
     let (result, ()) = timeout(Duration::from_secs(10), async {
         tokio::join!(mutation, revoke)

@@ -1,6 +1,6 @@
-//! In-process revocation authority for the exclusive local DataRoot owner.
-//! All registry transitions are synchronous. Provider sockets and bounded
-//! canonical effects drain while the Control writer is fenced.
+//! Agents-local run tracking, pending chat credentials, and thread redaction
+//! coordination layered on top of `notarium_control::CancellationRegistry`.
+use notarium_control::CancellationRegistry;
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, PrincipalKind},
@@ -8,14 +8,15 @@ use notarium_core::{
     ids::*,
     model::HistoryScope,
     ports::{
-        Cancellation, CanonicalEffectRegistration, MaintenanceContext, PortFuture,
-        ProviderSelection, RevocationLease, RevocationReason, RevocationSelector, ServicePurpose,
-        SessionRevocationPort,
+        AuthorityVersion, CallBudget, Cancellation, MaintenanceContext, PortFuture,
+        ProviderSelection, RevocationLease, RevocationNotice, RevocationReason, RevocationSelector,
+        RevocationSubscriber, ServiceAuthority, ServicePurpose, SessionRevocationPort,
+        VersionedSelector,
     },
     receipt::CommandIdentity,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -23,12 +24,10 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::chats::ChatRunOptions;
 
-type Selectors = BTreeSet<RevocationSelector>;
 type RegistrationId = u64;
-const MAX_SELECTORS: usize = 512;
-const RECENT_EVENTS: usize = 4096;
 const MAX_PENDING_CREDENTIALS: usize = 4096;
 const PENDING_CREDENTIAL_TTL: Duration = Duration::from_secs(90 * 60);
+const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ThreadRedactionState {
@@ -38,6 +37,7 @@ pub(crate) struct ThreadRedactionState {
 
 #[derive(Clone)]
 pub struct RevocationHub {
+    registry: CancellationRegistry,
     inner: Arc<Inner>,
 }
 
@@ -50,38 +50,19 @@ struct Inner {
 struct State {
     closed: bool,
     next: RegistrationId,
-    provider: BTreeMap<RegistrationId, Registered>,
-    canonical_effects: BTreeMap<RegistrationId, CanonicalRegistration>,
-    runs: BTreeMap<AgentRunId, Registered>,
-    viewers: BTreeMap<RegistrationId, Registered>,
-    fences: BTreeMap<RegistrationId, Selectors>,
+    runs: BTreeMap<AgentRunId, LocalRun>,
+    stopping_runs: BTreeMap<(SpaceId, AgentRunId), usize>,
     pending: BTreeMap<PendingCredentialKey, PendingCredential>,
     thread_redactions:
         BTreeMap<(HistoryScope, ChatThreadId), Weak<watch::Sender<ThreadRedactionState>>>,
-    events: BTreeMap<RequestId, EventDelivery>,
-    event_order: VecDeque<RequestId>,
 }
 
-struct Registered {
-    selectors: Selectors,
+struct LocalRun {
+    space: SpaceId,
     cancellation: Cancellation,
     thread: Option<(HistoryScope, ChatThreadId)>,
-    run_owner: Option<(PrincipalId, bool)>,
-}
-
-struct CanonicalRegistration {
-    entry: Registered,
-    deadline: Instant,
-    active: usize,
-    revoked: bool,
-}
-
-enum EventDelivery {
-    Applying {
-        cancellations: Vec<Cancellation>,
-        waiters: usize,
-    },
-    Applied,
+    run_owner: (PrincipalId, bool),
+    _leases: Vec<Box<dyn RevocationLease>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -98,12 +79,12 @@ pub(crate) struct PendingCredential {
     auth: EngineAuthContext,
     options: ChatRunOptions,
     cancellation: Cancellation,
+    lease: Arc<dyn RevocationLease>,
     pub(crate) handoff: Arc<tokio::sync::Mutex<()>>,
     registration: RegistrationId,
     registered_at: Instant,
     command_key: CommandKey,
     command_hash: ContentDigest,
-    selectors: Selectors,
     submitters: usize,
 }
 
@@ -129,6 +110,24 @@ pub(crate) struct PendingRegistration {
     id: RegistrationId,
 }
 
+struct PendingCleanupSubscriber(Weak<Inner>);
+
+impl RevocationSubscriber for PendingCleanupSubscriber {
+    fn on_revocation<'a>(
+        &'a self,
+        _ctx: MaintenanceContext,
+        _notice: RevocationNotice,
+    ) -> PortFuture<'a, ()> {
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .lock()
+                .pending
+                .retain(|_, entry| !entry.cancellation.is_cancelled());
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl State {
     fn ensure_open(&self) -> Result<(), PortError> {
         if self.closed {
@@ -145,54 +144,6 @@ impl State {
         Ok(self.next)
     }
 
-    fn fenced(&self, selectors: &Selectors) -> bool {
-        self.fences
-            .values()
-            .any(|other| !other.is_disjoint(selectors))
-    }
-
-    fn has_active_effect(&self, selectors: &Selectors) -> bool {
-        self.provider
-            .values()
-            .any(|call| !call.selectors.is_disjoint(selectors))
-            || self
-                .canonical_effects
-                .values()
-                .any(|effect| effect.active != 0 && !effect.entry.selectors.is_disjoint(selectors))
-    }
-
-    fn take_matching(
-        &mut self,
-        matches: impl Fn(&Selectors) -> bool,
-        clear_pending: bool,
-    ) -> Vec<Cancellation> {
-        let mut cancellations = self
-            .provider
-            .values()
-            .chain(self.runs.values())
-            .chain(self.viewers.values())
-            .filter(|entry| matches(&entry.selectors))
-            .map(|entry| entry.cancellation.clone())
-            .collect::<Vec<_>>();
-        for effect in self.canonical_effects.values_mut() {
-            if matches(&effect.entry.selectors) {
-                effect.revoked = true;
-                cancellations.push(effect.entry.cancellation.clone());
-            }
-        }
-        if clear_pending {
-            self.pending.retain(|_, entry| {
-                if matches(&entry.selectors) {
-                    cancellations.push(entry.cancellation.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        cancellations
-    }
-
     fn sweep_expired_pending(&mut self, now: Instant) -> Vec<Cancellation> {
         let mut expired = Vec::new();
         let active_threads: BTreeSet<(&HistoryScope, &ChatThreadId)> = self
@@ -203,9 +154,10 @@ impl State {
         self.pending.retain(|key, entry| {
             let live_handoff = entry.handoff.try_lock().is_err();
             let active_thread = active_threads.contains(&(&key.scope, &key.thread));
-            if !live_handoff
-                && !active_thread
-                && now.saturating_duration_since(entry.registered_at) >= PENDING_CREDENTIAL_TTL
+            if entry.cancellation.is_cancelled()
+                || (!live_handoff
+                    && !active_thread
+                    && now.saturating_duration_since(entry.registered_at) >= PENDING_CREDENTIAL_TTL)
             {
                 expired.push(entry.cancellation.clone());
                 false
@@ -214,61 +166,6 @@ impl State {
             }
         });
         expired
-    }
-
-    fn event_targets(
-        &mut self,
-        event: &RequestId,
-        selector: &RevocationSelector,
-    ) -> Vec<Cancellation> {
-        match self.events.get_mut(event) {
-            Some(EventDelivery::Applying {
-                cancellations,
-                waiters,
-            }) => {
-                *waiters += 1;
-                return cancellations.clone();
-            }
-            Some(EventDelivery::Applied) => return Vec::new(),
-            None => (),
-        }
-        let cancellations = self.take_matching(|other| other.contains(selector), true);
-        self.events.insert(
-            event.clone(),
-            EventDelivery::Applying {
-                cancellations: cancellations.clone(),
-                waiters: 1,
-            },
-        );
-        cancellations
-    }
-
-    fn release_applying_event(&mut self, event: &RequestId) {
-        let should_remove = match self.events.get_mut(event) {
-            Some(EventDelivery::Applying { waiters, .. }) => {
-                *waiters = waiters.saturating_sub(1);
-                *waiters == 0
-            }
-            _ => false,
-        };
-        if should_remove {
-            self.events.remove(event);
-        }
-    }
-
-    fn apply_event(&mut self, event: RequestId) {
-        let Some(entry) = self.events.get_mut(&event) else {
-            return;
-        };
-        if matches!(entry, EventDelivery::Applied) {
-            return;
-        }
-        *entry = EventDelivery::Applied;
-        self.event_order.push_back(event);
-        if self.event_order.len() > RECENT_EVENTS {
-            let expired = self.event_order.pop_front().expect("bounded event history");
-            self.events.remove(&expired);
-        }
     }
 }
 
@@ -283,24 +180,42 @@ impl Inner {
 }
 
 impl RevocationHub {
-    /// A process-local authority requires the exclusive, live DataRoot owner.
-    /// Serving Cloud instances require a composed shared authority adapter.
+    /// Process-local revocation coordinator backed by a fresh `CancellationRegistry`.
     pub fn new_local() -> Self {
+        Self::from_registry(CancellationRegistry::new())
+    }
+
+    /// Share an existing `CancellationRegistry` (for example one connected to
+    /// PostgreSQL `LISTEN/NOTIFY` across service pods).
+    pub fn from_registry(registry: CancellationRegistry) -> Self {
         let (changed, _) = watch::channel(());
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State::default()),
-                changed,
-            }),
-        }
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State::default()),
+            changed,
+        });
+        registry.subscribe(Arc::new(PendingCleanupSubscriber(Arc::downgrade(&inner))));
+        Self { registry, inner }
+    }
+
+    pub fn registry(&self) -> &CancellationRegistry {
+        &self.registry
     }
 
     /// Loss of local owner or shutdown is permanent for this hub generation.
     pub fn close(&self) {
+        self.registry.close();
         let cancellations = {
             let mut state = self.inner.lock();
             state.closed = true;
-            state.take_matching(|_| true, true)
+            let mut all: Vec<Cancellation> = state
+                .runs
+                .values()
+                .map(|run| run.cancellation.clone())
+                .collect();
+            for (_, entry) in std::mem::take(&mut state.pending) {
+                all.push(entry.cancellation);
+            }
+            all
         };
         cancel_all(cancellations);
         self.inner.notify();
@@ -325,8 +240,6 @@ impl RevocationHub {
         thread: Option<(HistoryScope, ChatThreadId)>,
         sender: Option<(&PendingCredentialKey, &PendingCredential)>,
     ) -> Result<RunRevocationLease, PortError> {
-        let budget = RevocationBudget::new(ctx)?;
-        budget.check()?;
         let run = match auth.kind() {
             PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) => run,
             _ => return Err(invalid(ValidationReason::InvalidAuthority)),
@@ -344,30 +257,39 @@ impl RevocationHub {
         if cancellation.is_cancelled() {
             return Err(cancelled());
         }
+        let reg_lease = self
+            .registry
+            .register_sync(&ctx, selectors, cancellation.clone())?;
         let mut state = self.inner.lock();
         state.ensure_open()?;
         // A regrant must never revive a revoked input. Validate its original
-        // registration and publish the run to revocation under the same lock.
+        // registration and publish the run under the same lock.
         if let Some((key, sender)) = sender
-            && state
-                .pending
-                .get(key)
-                .is_none_or(|entry| entry.registration != sender.registration)
+            && state.pending.get(key).is_none_or(|entry| {
+                entry.registration != sender.registration
+                    || entry.cancellation.is_cancelled()
+                    || entry.lease.check().is_err()
+            })
         {
             return Err(cancelled());
         }
-        if state.fenced(&selectors) || state.runs.contains_key(run) {
+        if state
+            .stopping_runs
+            .contains_key(&(primary.clone(), run.clone()))
+            || state.runs.contains_key(run)
+        {
             return Err(revocation_unavailable());
         }
         let shared_group = matches!(auth.kind(), PrincipalKind::AgentRun(_))
             && auth.chat_audience() == Some(notarium_core::auth::ChatAudience::Shared);
         state.runs.insert(
             run.clone(),
-            Registered {
-                selectors,
+            LocalRun {
+                space: primary.clone(),
                 cancellation: cancellation.clone(),
                 thread,
-                run_owner: Some((auth.principal().clone(), shared_group)),
+                run_owner: (auth.principal().clone(), shared_group),
+                _leases: vec![reg_lease],
             },
         );
         Ok(RunRevocationLease {
@@ -386,41 +308,19 @@ impl RevocationHub {
         space: &SpaceId,
         cancellation: Cancellation,
     ) -> Result<ViewerRevocationLease, PortError> {
-        RevocationBudget::new(ctx)?.check()?;
         if !matches!(
             auth.kind(),
             PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
         ) {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
-        if cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
         let selectors = auth.selectors_for_revocation([space])?;
-        let mut state = self.inner.lock();
-        state.ensure_open()?;
-        if state.fenced(&selectors) {
-            return Err(revocation_unavailable());
-        }
-        let id = state.allocate()?;
-        state.viewers.insert(
-            id,
-            Registered {
-                selectors,
-                cancellation: cancellation.clone(),
-                thread: None,
-                run_owner: None,
-            },
-        );
-        Ok(ViewerRevocationLease {
-            hub: self.clone(),
-            id,
-            cancellation,
-        })
+        let lease = self.registry.register_sync(&ctx, selectors, cancellation)?;
+        Ok(ViewerRevocationLease(lease))
     }
 
-    /// A run chooses a provider after the durable claim. Track that selection
-    /// before dispatch and revalidate it in Control after adjoining selectors.
+    /// A run chooses a provider after the durable claim. Register that provider's
+    /// selectors on the run's cancellation token before dispatch.
     pub(crate) fn bind_run_provider(
         &self,
         lease: &RunRevocationLease,
@@ -431,16 +331,24 @@ impl RevocationHub {
         }
         lease.check()?;
         let selectors = selection.revocation_scope.selectors(&selection.provider);
+        let ctx = MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+            budget: CallBudget {
+                request: RequestId::from_bytes([0; 16]),
+                remaining: Duration::from_secs(5),
+                cancellation: lease.cancellation.clone(),
+            },
+        };
+        let provider_lease =
+            self.registry
+                .register_sync(&ctx, selectors, lease.cancellation.clone())?;
         let mut state = self.inner.lock();
         state.ensure_open()?;
-        if state.fenced(&selectors) {
-            return Err(revocation_unavailable());
-        }
         let entry = state
             .runs
             .get_mut(&lease.run)
             .ok_or_else(revocation_unavailable)?;
-        entry.selectors.extend(selectors);
+        entry._leases.push(provider_lease);
         Ok(())
     }
 
@@ -452,8 +360,6 @@ impl RevocationHub {
         identity: &CommandIdentity,
         options: ChatRunOptions,
     ) -> Result<PendingRegistration, PortError> {
-        let budget = RevocationBudget::new(ctx)?;
-        budget.check()?;
         key.scope.check(&identity.scope)?;
         if auth.principal() != &identity.actor {
             return Err(invalid(ValidationReason::InvalidAuthority));
@@ -465,14 +371,16 @@ impl RevocationHub {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
         let selectors = auth.selectors_for_revocation(std::iter::once(&key.scope.space_id))?;
+        let pending_cancel = Cancellation::default();
+        let reg_lease = self
+            .registry
+            .register_sync(&ctx, selectors, pending_cancel.clone())?;
         let now = Instant::now();
         let (expired, result) = {
             let mut state = self.inner.lock();
             state.ensure_open()?;
             let expired = state.sweep_expired_pending(now);
-            let outcome = if state.fenced(&selectors) {
-                Err(revocation_unavailable())
-            } else if let Some(existing) = state.pending.get_mut(&key) {
+            let outcome = if let Some(existing) = state.pending.get_mut(&key) {
                 if existing.command_key != identity.key
                     || existing.command_hash != identity.hash
                     || existing.options != options
@@ -497,12 +405,12 @@ impl RevocationHub {
                     PendingCredential {
                         auth,
                         options,
-                        selectors,
+                        cancellation: pending_cancel,
+                        lease: Arc::from(reg_lease),
                         command_key: identity.key.clone(),
                         command_hash: identity.hash,
                         registration,
                         registered_at: now,
-                        cancellation: Cancellation::default(),
                         handoff: Arc::default(),
                         submitters: 1,
                     },
@@ -519,7 +427,12 @@ impl RevocationHub {
     }
 
     pub(crate) fn pending(&self, key: &PendingCredentialKey) -> Option<PendingCredential> {
-        self.inner.lock().pending.get(key).cloned()
+        self.inner
+            .lock()
+            .pending
+            .get(key)
+            .filter(|entry| !entry.cancellation.is_cancelled())
+            .cloned()
     }
 
     pub fn has_pending(
@@ -531,11 +444,12 @@ impl RevocationHub {
         self.inner
             .lock()
             .pending
-            .contains_key(&PendingCredentialKey {
+            .get(&PendingCredentialKey {
                 scope: scope.clone(),
                 thread: thread.clone(),
                 input: input.clone(),
             })
+            .is_some_and(|entry| !entry.cancellation.is_cancelled())
     }
 
     pub(crate) fn finish_pending(&self, key: &PendingCredentialKey) {
@@ -566,16 +480,15 @@ impl RevocationHub {
         selected: &PendingCredential,
     ) -> Result<bool, PortError> {
         let state = self.inner.lock();
-        if !state
-            .pending
-            .get(key)
-            .is_some_and(|entry| entry.registration == selected.registration)
-        {
+        let Some(entry) = state.pending.get(key) else {
+            return Ok(false);
+        };
+        if entry.registration != selected.registration {
             return Ok(false);
         }
         state.ensure_open()?;
-        if state.fenced(&selected.selectors) {
-            return Err(revocation_unavailable());
+        if entry.cancellation.is_cancelled() || entry.lease.check().is_err() {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -689,16 +602,16 @@ impl RevocationHub {
         cancel_all(cancellations);
     }
 
-    /// Fence, cancel, and wait for any local in-flight chat or Keeper run
+    /// Stop, cancel, and wait for any local in-flight chat or Keeper run
     /// matching `(space, run)` that `caller` is authorized to stop (either a
-    /// Shared-Space group run or the run's own principal) to drop its run lease,
-    /// provider calls, and canonical effects before executing a rollback.
+    /// Shared-Space group run or the run's own principal) to drop its run lease
+    /// and any associated provider/canonical registrations before rollback.
     pub(crate) async fn stop_and_drain_run(
         &self,
         space: &SpaceId,
         run: &AgentRunId,
         caller: &PrincipalId,
-        budget: &notarium_core::ports::CallBudget,
+        budget: &CallBudget,
     ) -> Result<Option<RollbackRunGuard>, PortError> {
         if budget.cancellation.is_cancelled() {
             return Err(cancelled());
@@ -713,47 +626,54 @@ impl RevocationHub {
             space: space.clone(),
             run: run.clone(),
         };
-        let (guard, cancellations) = {
+        let (guard, run_cancellation) = {
             let mut state = self.inner.lock();
             state.ensure_open()?;
             if let Some(entry) = state.runs.get(run)
-                && entry.selectors.contains(&selector)
-                && let Some((owner, shared_group)) = &entry.run_owner
-                && !*shared_group
-                && owner != caller
+                && &entry.space == space
             {
-                return Ok(None);
-            }
-            let fence_id = state.allocate()?;
-            state
-                .fences
-                .insert(fence_id, Selectors::from([selector.clone()]));
-            let mut to_cancel = Vec::new();
-            if let Some(entry) = state.runs.get(run)
-                && entry.selectors.contains(&selector)
-            {
-                to_cancel.push(entry.cancellation.clone());
-            }
-            for call in state.provider.values() {
-                if call.selectors.contains(&selector) {
-                    to_cancel.push(call.cancellation.clone());
+                let (owner, shared_group) = &entry.run_owner;
+                if !*shared_group && owner != caller {
+                    return Ok(None);
                 }
             }
-            for effect in state.canonical_effects.values_mut() {
-                if effect.entry.selectors.contains(&selector) {
-                    effect.revoked = true;
-                    to_cancel.push(effect.entry.cancellation.clone());
-                }
-            }
+            let key = (space.clone(), run.clone());
+            *state.stopping_runs.entry(key.clone()).or_insert(0) += 1;
+            let cancel = state
+                .runs
+                .get(run)
+                .filter(|entry| &entry.space == space)
+                .map(|entry| entry.cancellation.clone());
             (
                 RollbackRunGuard {
                     hub: self.clone(),
-                    fence_id,
+                    key,
                 },
-                to_cancel,
+                cancel,
             )
         };
-        cancel_all(cancellations);
+        if let Some(c) = run_cancellation {
+            c.cancel();
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            let _ = self
+                .registry
+                .revoke(
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                        budget: CallBudget {
+                            request: budget.request.clone(),
+                            remaining: rem,
+                            cancellation: budget.cancellation.clone(),
+                        },
+                    },
+                    selector.clone(),
+                    1,
+                    RevocationReason::PermissionChanged,
+                )
+                .await;
+        }
         let mut updates = self.inner.changed.subscribe();
         loop {
             let drained = {
@@ -762,16 +682,8 @@ impl RevocationHub {
                 let run_active = state
                     .runs
                     .get(run)
-                    .is_some_and(|entry| entry.selectors.contains(&selector));
-                let provider_active = state
-                    .provider
-                    .values()
-                    .any(|call| call.selectors.contains(&selector));
-                let effect_active = state
-                    .canonical_effects
-                    .values()
-                    .any(|effect| effect.active != 0 && effect.entry.selectors.contains(&selector));
-                !run_active && !provider_active && !effect_active
+                    .is_some_and(|entry| &entry.space == space);
+                !run_active && !self.registry.is_active(&selector)
             };
             if drained {
                 return Ok(Some(guard));
@@ -781,31 +693,16 @@ impl RevocationHub {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(PortError::DeadlineExceeded(
-                    OperationalFailure::new(
-                        ContentDigest::from_bytes(
-                            *blake3::hash(b"rollback run drain deadline").as_bytes(),
-                        ),
-                        CommitEffect::NotCommitted,
-                        RetryAdvice::RetrySameCommand,
-                        true,
-                    )
-                    .expect("valid deadline failure"),
-                ));
+                return Err(rollback_drain_deadline());
             }
+            let poll_for = remaining.min(DRAIN_POLL_INTERVAL);
             tokio::select! {
                 biased;
                 () = budget.cancellation.cancelled() => return Err(cancelled()),
-                () = tokio::time::sleep(remaining) => {
-                    return Err(PortError::DeadlineExceeded(
-                        OperationalFailure::new(
-                            ContentDigest::from_bytes(*blake3::hash(b"rollback run drain deadline").as_bytes()),
-                            CommitEffect::NotCommitted,
-                            RetryAdvice::RetrySameCommand,
-                            true,
-                        )
-                        .expect("valid deadline failure"),
-                    ));
+                () = tokio::time::sleep(poll_for) => {
+                    if Instant::now() >= deadline {
+                        return Err(rollback_drain_deadline());
+                    }
                 }
                 changed = updates.changed() => {
                     if changed.is_err() {
@@ -855,12 +752,19 @@ impl Drop for ThreadRedactionGuard {
 
 pub(crate) struct RollbackRunGuard {
     hub: RevocationHub,
-    fence_id: RegistrationId,
+    key: (SpaceId, AgentRunId),
 }
 
 impl Drop for RollbackRunGuard {
     fn drop(&mut self) {
-        self.hub.inner.lock().fences.remove(&self.fence_id);
+        let mut state = self.hub.inner.lock();
+        if let Some(count) = state.stopping_runs.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.stopping_runs.remove(&self.key);
+            }
+        }
+        drop(state);
         self.hub.inner.notify();
     }
 }
@@ -907,418 +811,42 @@ impl Drop for RunRevocationLease {
     }
 }
 
-pub struct ViewerRevocationLease {
-    hub: RevocationHub,
-    id: RegistrationId,
-    cancellation: Cancellation,
-}
+pub struct ViewerRevocationLease(Box<dyn RevocationLease>);
 
 impl RevocationLease for ViewerRevocationLease {
     fn check(&self) -> Result<(), PortError> {
-        self.hub.inner.lock().ensure_open()?;
-        if self.cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for ViewerRevocationLease {
-    fn drop(&mut self) {
-        self.hub.inner.lock().viewers.remove(&self.id);
-    }
-}
-
-enum RegistryLeaseKind {
-    Provider(Cancellation),
-    Fence,
-}
-
-struct RegistryLease {
-    hub: RevocationHub,
-    id: RegistrationId,
-    kind: RegistryLeaseKind,
-}
-
-impl RevocationLease for RegistryLease {
-    fn check(&self) -> Result<(), PortError> {
-        self.hub.inner.lock().ensure_open()?;
-        if let RegistryLeaseKind::Provider(cancellation) = &self.kind
-            && cancellation.is_cancelled()
-        {
-            return Err(cancelled());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for RegistryLease {
-    fn drop(&mut self) {
-        {
-            let mut state = self.hub.inner.lock();
-            match self.kind {
-                RegistryLeaseKind::Provider(_) => {
-                    state.provider.remove(&self.id);
-                }
-                RegistryLeaseKind::Fence => {
-                    state.fences.remove(&self.id);
-                }
-            }
-        }
-        self.hub.inner.notify();
-    }
-}
-
-struct EffectRegistration {
-    hub: RevocationHub,
-    id: RegistrationId,
-    caller_cancellation: Cancellation,
-    cancellation: Cancellation,
-}
-
-impl EffectRegistration {
-    fn check_state(&self, state: &State) -> Result<(), PortError> {
-        state.ensure_open()?;
-        if self.caller_cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        let entry = state
-            .canonical_effects
-            .get(&self.id)
-            .ok_or_else(revocation_unavailable)?;
-        if Instant::now() >= entry.deadline {
-            return Err(deadline_exceeded());
-        }
-        if entry.revoked || self.cancellation.is_cancelled() || state.fenced(&entry.entry.selectors)
-        {
-            return Err(cancelled());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for EffectRegistration {
-    fn drop(&mut self) {
-        self.hub.inner.lock().canonical_effects.remove(&self.id);
-    }
-}
-
-impl CanonicalEffectRegistration for EffectRegistration {
-    fn restrict_until(&self, deadline: std::time::Instant) -> Result<(), PortError> {
-        let mut state = self.hub.inner.lock();
-        let entry = state
-            .canonical_effects
-            .get_mut(&self.id)
-            .ok_or_else(revocation_unavailable)?;
-        entry.deadline = entry.deadline.min(Instant::from_std(deadline));
-        self.check_state(&state)
-    }
-
-    fn check(&self) -> Result<(), PortError> {
-        self.check_state(&self.hub.inner.lock())
-    }
-
-    fn begin(self: Arc<Self>) -> PortFuture<'static, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            let mut state = self.hub.inner.lock();
-            self.check_state(&state)?;
-            let registration = state
-                .canonical_effects
-                .get_mut(&self.id)
-                .ok_or_else(revocation_unavailable)?;
-            registration.active = registration
-                .active
-                .checked_add(1)
-                .ok_or_else(revocation_unavailable)?;
-            drop(state);
-            Ok(Box::new(ActiveCanonicalEffect(self)) as Box<dyn RevocationLease>)
-        })
-    }
-}
-
-struct ActiveCanonicalEffect(Arc<EffectRegistration>);
-
-impl RevocationLease for ActiveCanonicalEffect {
-    fn check(&self) -> Result<(), PortError> {
-        self.0.check_state(&self.0.hub.inner.lock())
-    }
-}
-
-impl Drop for ActiveCanonicalEffect {
-    fn drop(&mut self) {
-        let inner = &self.0.hub.inner;
-        if let Some(entry) = inner.lock().canonical_effects.get_mut(&self.0.id) {
-            entry.active -= 1;
-        }
-        inner.notify();
+        self.0.check()
     }
 }
 
 impl SessionRevocationPort for RevocationHub {
-    fn register_canonical_effect(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
-        Box::pin(async move {
-            let budget = RevocationBudget::new(ctx)?;
-            let selectors = checked_selectors(selectors)?;
-            let mut changes = self.inner.changed.subscribe();
-            loop {
-                budget.check()?;
-                if cancellation.is_cancelled() {
-                    return Err(cancelled());
-                }
-                {
-                    let mut state = self.inner.lock();
-                    state.ensure_open()?;
-                    if !state.fenced(&selectors) {
-                        let id = state.allocate()?;
-                        state.canonical_effects.insert(
-                            id,
-                            CanonicalRegistration {
-                                entry: Registered {
-                                    selectors,
-                                    cancellation: cancellation.clone(),
-                                    thread: None,
-                                    run_owner: None,
-                                },
-                                deadline: budget.deadline,
-                                active: 0,
-                                revoked: false,
-                            },
-                        );
-                        let owner = EffectRegistration {
-                            hub: self.clone(),
-                            id,
-                            caller_cancellation: budget.cancellation,
-                            cancellation,
-                        };
-                        return Ok(Arc::new(owner) as Arc<dyn CanonicalEffectRegistration>);
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => return Err(cancelled()),
-                    result = budget.changed(&mut changes) => result?,
-                }
-            }
-        })
-    }
-
-    fn register_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            let budget = RevocationBudget::new(ctx)?;
-            let selectors = checked_selectors(selectors)?;
-            let mut changes = self.inner.changed.subscribe();
-            loop {
-                budget.check()?;
-                if cancellation.is_cancelled() {
-                    return Err(cancelled());
-                }
-                {
-                    let mut state = self.inner.lock();
-                    state.ensure_open()?;
-                    if !state.fenced(&selectors) {
-                        let id = state.allocate()?;
-                        state.provider.insert(
-                            id,
-                            Registered {
-                                selectors,
-                                cancellation: cancellation.clone(),
-                                thread: None,
-                                run_owner: None,
-                            },
-                        );
-                        return Ok(Box::new(RegistryLease {
-                            hub: self.clone(),
-                            id,
-                            kind: RegistryLeaseKind::Provider(cancellation),
-                        }) as Box<dyn RevocationLease>);
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => return Err(cancelled()),
-                    result = budget.changed(&mut changes) => result?,
-                }
-            }
-        })
+        self.registry.register(ctx, selectors, cancellation)
     }
 
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            let budget = RevocationBudget::new(ctx)?;
-            budget.check()?;
-            let selectors = checked_selectors(selectors)?;
-            let mut changes = self.inner.changed.subscribe();
-            let (fence, cancellations) = {
-                let mut state = self.inner.lock();
-                state.ensure_open()?;
-                let id = state.allocate()?;
-                state.fences.insert(id, selectors.clone());
-                let cancellations =
-                    state.take_matching(|other| !other.is_disjoint(&selectors), false);
-                let fence = RegistryLease {
-                    hub: self.clone(),
-                    id,
-                    kind: RegistryLeaseKind::Fence,
-                };
-                (fence, cancellations)
-            };
-            cancel_all(cancellations);
-            loop {
-                budget.check()?;
-                {
-                    let state = self.inner.lock();
-                    state.ensure_open()?;
-                    if !state.has_active_effect(&selectors) {
-                        return Ok(Box::new(fence) as Box<dyn RevocationLease>);
-                    }
-                }
-                budget.changed(&mut changes).await?;
-            }
-        })
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async move {
-            RevocationBudget::new(ctx)?.check()?;
-            let selectors = Selectors::from([RevocationSelector::ProviderCall(call)]);
-            let mut state = self.inner.lock();
-            state.ensure_open()?;
-            if state.fenced(&selectors) || state.has_active_effect(&selectors) {
-                return Ok(None);
-            }
-            let id = state.allocate()?;
-            state.fences.insert(id, selectors);
-            Ok(Some(Box::new(RegistryLease {
-                hub: self.clone(),
-                id,
-                kind: RegistryLeaseKind::Fence,
-            }) as Box<dyn RevocationLease>))
-        })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.registry.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
-        _reason: RevocationReason,
+        authority_version: AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        Box::pin(async move {
-            struct ApplyingEventGuard {
-                hub: RevocationHub,
-                request: RequestId,
-                applied: bool,
-            }
-            impl Drop for ApplyingEventGuard {
-                fn drop(&mut self) {
-                    if !self.applied {
-                        self.hub.inner.lock().release_applying_event(&self.request);
-                    }
-                }
-            }
-            let request = ctx.budget.request.clone();
-            let budget = RevocationBudget::new(ctx)?;
-            budget.check()?;
-            let mut changes = self.inner.changed.subscribe();
-            let (cancellations, mut guard) = {
-                let mut state = self.inner.lock();
-                state.ensure_open()?;
-                if matches!(state.events.get(&request), Some(EventDelivery::Applied)) {
-                    return Ok(());
-                }
-                let cancellations = state.event_targets(&request, &selector);
-                (
-                    cancellations,
-                    ApplyingEventGuard {
-                        hub: self.clone(),
-                        request: request.clone(),
-                        applied: false,
-                    },
-                )
-            };
-            // An in-flight duplicate repeats the same signals. A completed
-            // duplicate cannot cancel a newly authorized registration.
-            cancel_all(cancellations);
-            loop {
-                budget.check()?;
-                {
-                    let mut state = self.inner.lock();
-                    state.ensure_open()?;
-                    if !state.canonical_effects.values().any(|effect| {
-                        effect.active != 0
-                            && effect.revoked
-                            && effect.entry.selectors.contains(&selector)
-                    }) {
-                        state.apply_event(request);
-                        guard.applied = true;
-                        return Ok(());
-                    }
-                }
-                budget.changed(&mut changes).await?;
-            }
-        })
-    }
-}
-
-struct RevocationBudget {
-    deadline: Instant,
-    cancellation: Cancellation,
-}
-
-impl RevocationBudget {
-    fn new(ctx: MaintenanceContext) -> Result<Self, PortError> {
-        ctx.authority.require(ServicePurpose::Revocation)?;
-        let deadline = Instant::now()
-            .checked_add(ctx.budget.remaining)
-            .ok_or_else(|| invalid(ValidationReason::InvalidLimit))?;
-        Ok(Self {
-            deadline,
-            cancellation: ctx.budget.cancellation,
-        })
+        self.registry
+            .revoke(ctx, selector, authority_version, reason)
     }
 
-    fn check(&self) -> Result<(), PortError> {
-        if self.cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        if Instant::now() >= self.deadline {
-            return Err(deadline_exceeded());
-        }
-        Ok(())
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.registry.subscribe(subscriber);
     }
-
-    async fn changed(&self, changes: &mut watch::Receiver<()>) -> Result<(), PortError> {
-        tokio::select! {
-            biased;
-            () = self.cancellation.cancelled() => Err(cancelled()),
-            () = tokio::time::sleep_until(self.deadline) => Err(deadline_exceeded()),
-            result = changes.changed() => result.map_err(|_| revocation_unavailable()),
-        }
-    }
-}
-
-fn checked_selectors(selectors: Vec<RevocationSelector>) -> Result<Selectors, PortError> {
-    if selectors.is_empty() || selectors.len() > MAX_SELECTORS {
-        return Err(invalid(ValidationReason::InvalidLimit));
-    }
-    Ok(selectors.into_iter().collect())
 }
 
 fn cancel_all(cancellations: Vec<Cancellation>) {
@@ -1347,6 +875,18 @@ fn cancelled() -> PortError {
 
 fn deadline_exceeded() -> PortError {
     PortError::DeadlineExceeded(failure("revocation deadline"))
+}
+
+fn rollback_drain_deadline() -> PortError {
+    PortError::DeadlineExceeded(
+        OperationalFailure::new(
+            ContentDigest::from_bytes(*blake3::hash(b"rollback run drain deadline").as_bytes()),
+            CommitEffect::NotCommitted,
+            RetryAdvice::RetrySameCommand,
+            true,
+        )
+        .expect("valid deadline failure"),
+    )
 }
 
 fn revocation_unavailable() -> PortError {

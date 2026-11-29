@@ -873,6 +873,7 @@ async fn revocation_overrides_queued_policy_output(
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Principal(principal),
+        1,
         RevocationReason::Logout,
     )
     .await

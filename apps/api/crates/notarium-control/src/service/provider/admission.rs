@@ -163,7 +163,7 @@ pub(super) struct HeaderMaterial {
 }
 pub(super) struct Validated {
     pub auth: EngineAuthContext,
-    pub selectors: Vec<RevocationSelector>,
+    pub selectors: Vec<VersionedSelector>,
     pub spaces: Vec<SpaceId>,
     pub disclosed_classes: BTreeSet<DocClass>,
     pub disclosed_project_only: Option<FolderRef>,
@@ -270,12 +270,10 @@ impl ProviderService {
             allow_search_indexing,
         } = authority;
         let users = rows!(tx,UsersRow,fetch_all,"SELECT * FROM users WHERE user_id IN ($1,$2) ORDER BY user_id","SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),&snapshot.resource.owner_id)?;
-        if !users
+        let owner_user = users
             .iter()
-            .any(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
-        {
-            return Err(selection::unavailable());
-        }
+            .find(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
+            .ok_or_else(selection::unavailable)?;
         let auth = if allow_search_indexing {
             self.control
                 .revalidate_for_embedding(tx, ctx.auth(), keeper)
@@ -317,7 +315,7 @@ impl ProviderService {
         {
             return Err(selection::unavailable());
         }
-        let credential_epoch = if let Some(expected) = &snapshot.credential {
+        let (credential_epoch, credential_version) = if let Some(expected) = &snapshot.credential {
             let credential = credential(tx, &expected.id).await?;
             if credential.owner_id != resource.owner_id
                 || credential.runtime_epoch != expected.runtime_epoch
@@ -326,12 +324,12 @@ impl ProviderService {
             {
                 return Err(selection::unavailable());
             }
-            Some(credential.consent_epoch)
+            (Some(credential.consent_epoch), credential.revision as u64)
         } else {
             if resource.credential_id.is_some() {
                 return Err(selection::unavailable());
             }
-            None
+            (None, 0)
         };
         if let Some(expected) = &snapshot.model {
             let model = model_info(&model(tx, &resource.id, expected.id.as_str()).await?)?.model;
@@ -789,15 +787,21 @@ impl ProviderService {
             }) {
                 return Err(invalid(ValidationReason::NotReady));
             }
-            selectors.insert(RevocationSelector::SearchEmbeddingDefault(space.id.clone()));
+            selectors.push(VersionedSelector::new(
+                RevocationSelector::SearchEmbeddingDefault(space.id.clone()),
+                auth.space_revision(&space.id),
+            ));
         }
         let revocation_scope = ProviderRevocationScope {
             owner: PrincipalId::parse(&resource.owner_id)?,
+            owner_version: owner_user.auth_version as u64,
+            resource_version: resource.revision as u64,
             credential: snapshot
                 .credential
                 .as_ref()
                 .map(|row| CredentialId::parse(&row.id))
                 .transpose()?,
+            credential_version,
         };
         selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse(&resource.id)?));
         let expires_at_ms = crate::service::sessions::credential_expiry(

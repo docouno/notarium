@@ -19,9 +19,9 @@ use notarium_core::{
     ids::{ContentDigest, LineageEpoch, NoteId, RequestId, SpaceId},
     model::HistoryScope,
     ports::{
-        CallBudget, Cancellation, CanonicalEffectRegistration, MaintenanceContext, PortFuture,
-        RevocationLease, RevocationReason, RevocationSelector, ServiceAuthority, ServicePurpose,
-        SessionRevocationPort, SpaceContext,
+        AuthorityVersion, CallBudget, Cancellation, MaintenanceContext, PortFuture,
+        RevocationNotice, RevocationReason, RevocationSelector, RevocationSubscriber,
+        ServiceAuthority, ServicePurpose, SessionRevocationPort, SpaceContext,
     },
 };
 use tokio::{
@@ -153,22 +153,9 @@ pub(crate) struct HubInner {
     space_room_counts: Mutex<HashMap<SpaceId, usize>>,
     peer_capacity: Arc<Semaphore>,
     peers: Mutex<HashMap<u64, PeerRegistration>>,
-    pending_revoke_settlement: Mutex<PendingRevokeSettlement>,
     unsettled_shutdown_rooms: Mutex<HashSet<(HistoryScope, NoteId)>>,
-    revocation_events: Arc<Mutex<CollabEventTracker>>,
     accept_closed: Cancellation,
     shutdown: Cancellation,
-}
-
-#[derive(Default)]
-struct PendingRevokeSettlement {
-    seq: u64,
-    rooms: HashMap<RoomKey, HashMap<u64, PendingRevoke>>,
-}
-
-struct PendingRevoke {
-    rev_seq: u64,
-    ctx: SpaceContext,
 }
 
 struct PeerRegistration {
@@ -213,9 +200,7 @@ impl CollabHub {
             slots: Mutex::default(),
             active: Mutex::default(),
             peers: Mutex::default(),
-            pending_revoke_settlement: Mutex::default(),
             unsettled_shutdown_rooms: Mutex::default(),
-            revocation_events: Arc::new(Mutex::new(CollabEventTracker::default())),
             accept_closed: Cancellation::default(),
             shutdown: Cancellation::default(),
         });
@@ -234,17 +219,12 @@ impl CollabHub {
             .register_collab_interceptor(Arc::new(WeakInterceptor(Arc::downgrade(&self.0))))
     }
 
-    /// Wrap the composition owner's shared registry so post-commit revocations
-    /// settle rooms before the control plane finishes a Space close.
-    pub fn revocations(
-        &self,
-        registry: Arc<dyn SessionRevocationPort>,
-    ) -> Arc<dyn SessionRevocationPort> {
-        Arc::new(CollabRevocations {
-            hub: Arc::downgrade(&self.0),
-            registry,
-            events: Arc::clone(&self.0.revocation_events),
-        })
+    /// Subscribe this hub to a shared `SessionRevocationPort` so post-commit
+    /// revocations evict matching peers and settle affected rooms cleanly.
+    pub fn subscribe_revocations(&self, registry: &dyn SessionRevocationPort) {
+        registry.subscribe(Arc::new(CollabRevocationSubscriber(Arc::downgrade(
+            &self.0,
+        ))));
     }
 
     pub fn active_room_count(&self) -> usize {
@@ -480,46 +460,19 @@ impl CollabHub {
         &self,
         ctx: &MaintenanceContext,
         selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> Result<(), PortError> {
+        ctx.authority.require(ServicePurpose::Revocation)?;
         let deadline = Instant::now()
             .checked_add(ctx.budget.remaining)
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
-        self.revoke_inner(ctx, selector, reason, true, None, deadline)
-            .await
-    }
-
-    async fn revoke_inner(
-        &self,
-        ctx: &MaintenanceContext,
-        selector: &RevocationSelector,
-        reason: RevocationReason,
-        evict_peers: bool,
-        evicted_event: Option<&RequestId>,
-        deadline: Instant,
-    ) -> Result<(), PortError> {
-        ctx.authority.require(ServicePurpose::Revocation)?;
-        let mut affected = if evict_peers {
-            let evicted = self.0.evict_matching(selector);
-            if let Some(event_id) = evicted_event {
-                self.0
-                    .revocation_events
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .mark_peers_evicted(event_id.clone());
-            }
-            evicted
-        } else {
-            HashSet::new()
-        };
-        let (pending_rooms, snapshot_seq) = self.0.matching_pending_revoke_settlement(selector);
-        affected.extend(pending_rooms);
+        let mut affected = self.0.evict_matching(selector, authority_version);
         let close_space = match (selector, reason) {
             (RevocationSelector::Space(space), RevocationReason::SpaceClosed) => Some(space),
             _ => None,
         };
         if let Some(space) = close_space {
-            // The registration fence already cancelled all eligible peers.
             // Wait for in-flight durable opens to reach their room actor before
             // taking the final snapshot of rooms to close.
             let slots: Vec<_> = {
@@ -538,24 +491,23 @@ impl CollabHub {
                 drop(lock_slot(&slot, &budget).await?);
             }
         }
-        let targeted_rooms: Vec<(RoomKey, RoomHandle, bool)> = self
+        let targeted_rooms: Vec<(RoomHandle, bool, u64)> = self
             .0
             .active_rooms()
             .into_iter()
             .filter_map(|room| {
                 let key = (room.scope().space_id.clone(), room.note().clone());
                 let close = close_space == Some(&room.scope().space_id);
-                let targeted = close || affected.remove(&key);
-                targeted.then_some((key, room, close))
+                let eviction_gen = room.policy_eviction_gen();
+                let targeted = close || affected.remove(&key) || eviction_gen != 0;
+                targeted.then_some((room, close, eviction_gen))
             })
             .collect();
 
         let settle_one_room = |hub: Arc<HubInner>,
-                               key: RoomKey,
                                room: RoomHandle,
                                close: bool,
-                               selector: RevocationSelector,
-                               snapshot_seq: u64,
+                               eviction_gen: u64,
                                budget: CallBudget,
                                deadline: Instant| async move {
             let needs_unhosted_recovery = if room.stopped().is_cancelled() {
@@ -613,23 +565,21 @@ impl CollabHub {
                     }
                 }
             }
-            hub.clear_pending_revoke_settlement(&key, &selector, snapshot_seq);
+            room.clear_policy_eviction_pending(eviction_gen);
             Ok(())
         };
 
         let mut pending_iter = targeted_rooms.into_iter();
         let mut draining = tokio::task::JoinSet::new();
         for _ in 0..LIFECYCLE_DRAIN_CONCURRENCY {
-            let Some((key, room, close)) = pending_iter.next() else {
+            let Some((room, close, eviction_gen)) = pending_iter.next() else {
                 break;
             };
             draining.spawn(settle_one_room(
                 Arc::clone(&self.0),
-                key,
                 room,
                 close,
-                selector.clone(),
-                snapshot_seq,
+                eviction_gen,
                 ctx.budget.clone(),
                 deadline,
             ));
@@ -647,14 +597,12 @@ impl CollabHub {
                     });
                 }
             }
-            if let Some((key, room, close)) = pending_iter.next() {
+            if let Some((room, close, eviction_gen)) = pending_iter.next() {
                 draining.spawn(settle_one_room(
                     Arc::clone(&self.0),
-                    key,
                     room,
                     close,
-                    selector.clone(),
-                    snapshot_seq,
+                    eviction_gen,
                     ctx.budget.clone(),
                     deadline,
                 ));
@@ -664,41 +612,40 @@ impl CollabHub {
             return Err(error);
         }
 
-        // Any remaining `affected` key was no longer in `active` when we
-        // scanned. If it still carries pending revocation entries, its room
-        // exited without settling cleanly; recover it before clearing.
-        for key in affected {
-            let pending_scopes =
-                self.0
-                    .pending_revoke_scopes_if_inactive(&key, selector, snapshot_seq);
-            for scope in pending_scopes {
-                let slot = self.0.slot(&scope, &key.1);
-                let mut rem = ctx.budget.clone();
+        // Recover any room that recently exited without settling cleanly (for
+        // example after a storage lease fence during a policy eviction).
+        let unsettled: Vec<(HistoryScope, NoteId)> = self
+            .0
+            .unsettled_shutdown_rooms
+            .lock()
+            .expect("shutdown rooms")
+            .iter()
+            .filter(|(scope, _)| close_space.is_none_or(|space| space == &scope.space_id))
+            .cloned()
+            .collect();
+        for (scope, note) in unsettled {
+            let slot = self.0.slot(&scope, &note);
+            let mut rem = ctx.budget.clone();
+            rem.remaining = deadline.saturating_duration_since(Instant::now());
+            let held = lock_slot(&slot, &rem).await?;
+            let live_replaced = held
+                .as_ref()
+                .is_some_and(|live| self.0.is_live_replacement(live, &scope));
+            if !live_replaced {
                 rem.remaining = deadline.saturating_duration_since(Instant::now());
-                let held = lock_slot(&slot, &rem).await?;
-                let live_replaced = held
-                    .as_ref()
-                    .is_some_and(|live| self.0.is_live_replacement(live, &scope));
-                if !live_replaced {
-                    rem.remaining = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout_at(
-                        deadline,
-                        self.0.recover_unhosted(&rem, &scope, &key.1),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(PortError::Domain(DomainError::ValidationFailed {
-                            diagnostic,
-                        }))) if diagnostic.reason
-                            == ValidationReason::HistoryIncarnationMismatch => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => return Err(deadline_error(b"collab_revocation_recovery")),
-                    }
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.0.recover_unhosted(&rem, &scope, &note),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })))
+                        if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(deadline_error(b"collab_revocation_recovery")),
                 }
             }
-            self.0
-                .clear_pending_if_inactive(&key, selector, snapshot_seq);
         }
         if let Some(space) = close_space {
             self.settle_unhosted_before_archive(space, ctx.budget.clone(), deadline)
@@ -777,150 +724,18 @@ impl HubInner {
         self.accept_closed.clone()
     }
 
-    pub fn current_revoke_seq(&self) -> u64 {
-        self.pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement")
-            .seq
-    }
-
     /// Lock order across `HubInner` is strictly:
-    /// `peers` -> `active` -> `{pending_revoke_settlement, unsettled_shutdown_rooms}`
-    /// (the two leaf mutexes under `active` are never nested inside each other).
+    /// `peers` -> `active` -> `unsettled_shutdown_rooms`.
     pub fn unregister_peer(&self, id: u64, revoked: bool) {
         let mut peers = self.peers.lock().expect("peer registry");
         if revoked && let Some(peer) = peers.get(&id) {
             let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
             let active = self.active.lock().expect("active rooms");
-            if active.contains_key(&key) {
-                let mut pending = self
-                    .pending_revoke_settlement
-                    .lock()
-                    .expect("pending revoke settlement");
-                pending.seq = pending.seq.saturating_add(1);
-                let rev_seq = pending.seq;
-                pending.rooms.entry(key).or_default().insert(
-                    id,
-                    PendingRevoke {
-                        rev_seq,
-                        ctx: peer.ctx.clone(),
-                    },
-                );
+            if let Some(room) = active.get(&key) {
+                room.mark_policy_eviction_pending();
             }
         }
         peers.remove(&id);
-    }
-
-    fn matching_pending_revoke_settlement(
-        &self,
-        selector: &RevocationSelector,
-    ) -> (HashSet<RoomKey>, u64) {
-        let pending = self
-            .pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement");
-        let matched = pending
-            .rooms
-            .iter()
-            .filter(|(_, entries)| {
-                entries
-                    .values()
-                    .any(|entry| matches_selector(&entry.ctx, selector))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        (matched, pending.seq)
-    }
-
-    fn clear_pending_revoke_settlement(
-        &self,
-        key: &RoomKey,
-        selector: &RevocationSelector,
-        through_seq: u64,
-    ) {
-        let mut pending = self
-            .pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement");
-        if let Some(entries) = pending.rooms.get_mut(key) {
-            entries.retain(|_, entry| {
-                entry.rev_seq > through_seq || !matches_selector(&entry.ctx, selector)
-            });
-            if entries.is_empty() {
-                pending.rooms.remove(key);
-            }
-        }
-    }
-
-    fn pending_revoke_scopes_if_inactive(
-        &self,
-        key: &RoomKey,
-        selector: &RevocationSelector,
-        through_seq: u64,
-    ) -> Vec<HistoryScope> {
-        let active = self.active.lock().expect("active rooms");
-        if active.contains_key(key) {
-            return Vec::new();
-        }
-        let pending = self
-            .pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement");
-        let Some(entries) = pending.rooms.get(key) else {
-            return Vec::new();
-        };
-        let mut scopes = Vec::new();
-        for entry in entries.values() {
-            if entry.rev_seq <= through_seq && matches_selector(&entry.ctx, selector) {
-                let scope = entry.ctx.scope();
-                if !scopes.contains(scope) {
-                    scopes.push(scope.clone());
-                }
-            }
-        }
-        scopes
-    }
-
-    fn clear_pending_if_inactive(
-        &self,
-        key: &RoomKey,
-        selector: &RevocationSelector,
-        through_seq: u64,
-    ) {
-        let active = self.active.lock().expect("active rooms");
-        if active.contains_key(key) {
-            return;
-        }
-        let mut pending = self
-            .pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement");
-        if let Some(entries) = pending.rooms.get_mut(key) {
-            entries.retain(|_, entry| {
-                entry.rev_seq > through_seq || !matches_selector(&entry.ctx, selector)
-            });
-            if entries.is_empty() {
-                pending.rooms.remove(key);
-            }
-        }
-    }
-
-    pub fn prune_settled_revocations(
-        &self,
-        key: &RoomKey,
-        through_seq: u64,
-        is_peer_gone: impl Fn(u64) -> bool,
-    ) {
-        let mut pending = self
-            .pending_revoke_settlement
-            .lock()
-            .expect("pending revoke settlement");
-        if let Some(entries) = pending.rooms.get_mut(key) {
-            entries.retain(|&peer_id, entry| entry.rev_seq > through_seq || !is_peer_gone(peer_id));
-            if entries.is_empty() {
-                pending.rooms.remove(key);
-            }
-        }
     }
 
     pub fn has_live_slot(&self, scope: &HistoryScope, note: &NoteId) -> bool {
@@ -1039,13 +854,6 @@ impl HubInner {
                     .lock()
                     .expect("shutdown rooms")
                     .remove(&(room.scope().clone(), room.note().clone()));
-                // Keep pending revocation entries intact when the room exited
-                // without settling so `revoke()` knows it must run durable recovery.
-                self.pending_revoke_settlement
-                    .lock()
-                    .expect("pending revoke settlement")
-                    .rooms
-                    .remove(&key);
             }
         }
     }
@@ -1086,29 +894,21 @@ impl HubInner {
         }
     }
 
-    fn evict_matching(&self, selector: &RevocationSelector) -> HashSet<RoomKey> {
+    fn evict_matching(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
+    ) -> HashSet<RoomKey> {
         let selected: Vec<_> = {
             let peers = self.peers.lock().expect("peer registry");
             let active = self.active.lock().expect("active rooms");
-            let mut pending = self
-                .pending_revoke_settlement
-                .lock()
-                .expect("pending revoke settlement");
             peers
-                .iter()
-                .filter(|(_, peer)| matches_selector(&peer.ctx, selector))
-                .filter_map(|(&id, peer)| {
+                .values()
+                .filter(|peer| matches_selector_versioned(&peer.ctx, selector, authority_version))
+                .filter_map(|peer| {
                     let key = (peer.ctx.scope().space_id.clone(), peer.note.clone());
-                    if active.contains_key(&key) {
-                        pending.seq = pending.seq.saturating_add(1);
-                        let rev_seq = pending.seq;
-                        pending.rooms.entry(key.clone()).or_default().insert(
-                            id,
-                            PendingRevoke {
-                                rev_seq,
-                                ctx: peer.ctx.clone(),
-                            },
-                        );
+                    if let Some(room) = active.get(&key) {
+                        room.mark_policy_eviction_pending();
                     }
                     Some((key, peer.guard.upgrade()?))
                 })
@@ -1961,33 +1761,44 @@ async fn watch_storage(
     }
 }
 
-fn matches_selector(ctx: &SpaceContext, selector: &RevocationSelector) -> bool {
+fn matches_selector_versioned(
+    ctx: &SpaceContext,
+    selector: &RevocationSelector,
+    authority_version: AuthorityVersion,
+) -> bool {
     let auth = ctx.auth();
     let credential = auth.credential();
-    match selector {
-        RevocationSelector::Space(space) => space == &ctx.scope().space_id,
-        RevocationSelector::Principal(principal) => principal == auth.principal(),
-        RevocationSelector::Grant(grant) => grant == auth.grant(),
-        RevocationSelector::Membership { space, principal } => {
-            space == &ctx.scope().space_id && principal == auth.principal()
+    let observed = match selector {
+        RevocationSelector::Space(space) if space == &ctx.scope().space_id => {
+            Some(auth.space_admission_epoch(space))
         }
-        RevocationSelector::Session(session) => {
-            matches!(credential, Some(AuthenticatedCredential::Session(id)) if id == session)
+        RevocationSelector::Principal(principal) if principal == auth.principal() => {
+            Some(auth.principal_version())
         }
-        RevocationSelector::Credential(id) => {
-            matches!(credential, Some(AuthenticatedCredential::Pat(token)) if token.as_str() == id.as_str())
+        RevocationSelector::Grant(grant) if grant == auth.grant() => Some(0),
+        RevocationSelector::Membership { space, principal }
+            if space == &ctx.scope().space_id && principal == auth.principal() =>
+        {
+            Some(auth.space_admission_epoch(space))
         }
-        RevocationSelector::OAuthAccess(id) => {
-            matches!(credential, Some(AuthenticatedCredential::OAuth { token, .. }) if token == id)
+        RevocationSelector::Session(session) if matches!(credential, Some(AuthenticatedCredential::Session(id)) if id == session) => {
+            Some(0)
         }
-        RevocationSelector::OAuthGrant(id) => {
-            matches!(credential, Some(AuthenticatedCredential::OAuth { grant, .. }) if grant == id)
+        RevocationSelector::Credential(id) if matches!(credential, Some(AuthenticatedCredential::Pat(token)) if token.as_str() == id.as_str()) => {
+            Some(0)
         }
-        RevocationSelector::OAuthFamily(id) => {
-            matches!(credential, Some(AuthenticatedCredential::OAuth { family: Some(family), .. }) if family == id)
+        RevocationSelector::OAuthAccess(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { token, .. }) if token == id) => {
+            Some(0)
         }
-        _ => false,
-    }
+        RevocationSelector::OAuthGrant(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { grant, .. }) if grant == id) => {
+            Some(0)
+        }
+        RevocationSelector::OAuthFamily(id) if matches!(credential, Some(AuthenticatedCredential::OAuth { family: Some(family), .. }) if family == id) => {
+            Some(0)
+        }
+        _ => None,
+    };
+    observed.is_some_and(|version| version < authority_version)
 }
 
 pub(crate) fn operation_error(operation: &[u8], effect: CommitEffect) -> PortError {
@@ -2021,199 +1832,25 @@ pub(crate) fn unknown(error: &PortError) -> bool {
     }
 }
 
-const MAX_COLLAB_APPLIED_EVENTS: usize = 16_384;
+struct CollabRevocationSubscriber(Weak<HubInner>);
 
-#[derive(Default)]
-struct CollabEventTracker {
-    applied: HashSet<RequestId>,
-    order: std::collections::VecDeque<RequestId>,
-    peers_evicted: HashSet<RequestId>,
-    next_token: u64,
-    in_flight: HashMap<RequestId, (u64, tokio::sync::watch::Receiver<bool>)>,
-}
-
-impl CollabEventTracker {
-    fn mark_applied(&mut self, id: RequestId) {
-        self.peers_evicted.remove(&id);
-        if self.applied.insert(id.clone()) {
-            self.order.push_back(id);
-            while self.order.len() > MAX_COLLAB_APPLIED_EVENTS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.applied.remove(&oldest);
-                }
-            }
-        }
-    }
-
-    fn mark_peers_evicted(&mut self, id: RequestId) {
-        self.peers_evicted.insert(id);
-    }
-}
-
-struct CollabEventGuard<'a> {
-    tracker: &'a std::sync::Mutex<CollabEventTracker>,
-    id: RequestId,
-    token: u64,
-    done: tokio::sync::watch::Sender<bool>,
-    applied: bool,
-}
-
-impl Drop for CollabEventGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.tracker.lock().unwrap_or_else(|err| err.into_inner());
-        if self.applied {
-            state.mark_applied(self.id.clone());
-        }
-        if state
-            .in_flight
-            .get(&self.id)
-            .is_some_and(|(token, _)| *token == self.token)
-        {
-            state.in_flight.remove(&self.id);
-        }
-        drop(state);
-        let _ = self.done.send(true);
-    }
-}
-
-struct CollabRevocations {
-    hub: Weak<HubInner>,
-    registry: Arc<dyn SessionRevocationPort>,
-    events: Arc<std::sync::Mutex<CollabEventTracker>>,
-}
-
-impl SessionRevocationPort for CollabRevocations {
-    fn register_provider(
-        &self,
+impl RevocationSubscriber for CollabRevocationSubscriber {
+    fn on_revocation<'a>(
+        &'a self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.registry
-            .register_provider(ctx, selectors, cancellation)
-    }
-
-    fn register_canonical_effect(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
-        self.registry
-            .register_canonical_effect(ctx, selectors, cancellation)
-    }
-
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.registry.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.registry.fence_inactive_provider(ctx, call)
-    }
-
-    fn revoke(
-        &self,
-        ctx: MaintenanceContext,
-        selector: RevocationSelector,
-        reason: RevocationReason,
-    ) -> PortFuture<'_, ()> {
+        notice: RevocationNotice,
+    ) -> PortFuture<'a, ()> {
         Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let event_id = ctx.budget.request.clone();
-            let deadline = Instant::now()
-                .checked_add(ctx.budget.remaining)
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 3600));
-            let (mut guard, peers_already_evicted) = loop {
-                if ctx.budget.cancellation.is_cancelled() {
-                    return Err(operation_error(
-                        b"collab_revocation_cancelled",
-                        CommitEffect::NotCommitted,
-                    ));
-                }
-                let mut waiter = {
-                    let mut state = self.events.lock().unwrap_or_else(|err| err.into_inner());
-                    if state.applied.contains(&event_id) {
-                        return Ok(());
-                    }
-                    if let Some((_, existing)) = state.in_flight.get(&event_id) {
-                        existing.clone()
-                    } else {
-                        state.next_token = state.next_token.wrapping_add(1);
-                        let token = state.next_token;
-                        let (done, rx) = tokio::sync::watch::channel(false);
-                        state.in_flight.insert(event_id.clone(), (token, rx));
-                        let already_evicted = state.peers_evicted.contains(&event_id);
-                        break (
-                            CollabEventGuard {
-                                tracker: &self.events,
-                                id: event_id.clone(),
-                                token,
-                                done,
-                                applied: false,
-                            },
-                            already_evicted,
-                        );
-                    }
-                };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(deadline_error(b"collab_revocation_wait"));
-                }
-                tokio::select! {
-                    biased;
-                    () = ctx.budget.cancellation.cancelled() => {
-                        return Err(operation_error(
-                            b"collab_revocation_cancelled",
-                            CommitEffect::NotCommitted,
-                        ));
-                    }
-                    () = tokio::time::sleep(remaining) => {
-                        return Err(deadline_error(b"collab_revocation_wait"));
-                    }
-                    _ = waiter.wait_for(|&done| done) => {}
-                }
-            };
-            let remaining_ctx =
-                |base: &MaintenanceContext| -> Result<MaintenanceContext, PortError> {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(deadline_error(b"collab_revocation_wait"));
-                    }
-                    let mut next = base.clone();
-                    next.budget.remaining = remaining;
-                    Ok(next)
-                };
-            if !peers_already_evicted {
-                self.registry
-                    .revoke(remaining_ctx(&ctx)?, selector.clone(), reason)
-                    .await?;
-            }
-            if let Some(hub) = self.hub.upgrade() {
+            if let Some(hub) = self.0.upgrade() {
                 CollabHub(hub)
-                    .revoke_inner(
-                        &remaining_ctx(&ctx)?,
-                        &selector,
-                        reason,
-                        !peers_already_evicted,
-                        Some(&event_id),
-                        deadline,
+                    .revoke(
+                        &ctx,
+                        &notice.selector,
+                        notice.authority_version,
+                        notice.reason,
                     )
                     .await?;
-            } else if !peers_already_evicted {
-                self.events
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .mark_peers_evicted(event_id.clone());
             }
-            guard.applied = true;
             Ok(())
         })
     }
@@ -2233,7 +1870,7 @@ mod tests {
     use crate::session::SessionEvent;
 
     struct NoopLease;
-    impl RevocationLease for NoopLease {
+    impl notarium_core::ports::RevocationLease for NoopLease {
         fn check(&self) -> Result<(), PortError> {
             Ok(())
         }
@@ -2307,8 +1944,7 @@ mod tests {
         let s_a = AuthSessionId::from_bytes([41; 16]);
         let ctx_a = session_ctx(&scope, 1, p_a, s_a.clone());
 
-        // 1. Transient RoomSlot without an active room must NOT record pending
-        //    revoke settlement on peer cancellation (no memory leak).
+        // 1. Transient RoomSlot without an active room unregisters cleanly on peer cancellation.
         let _transient_slot = hub.0.slot(&scope, &note_a);
         let cancel_a = Cancellation::default();
         let guard_a = PeerGuard::new(CollabSessionAuth::new(
@@ -2327,13 +1963,8 @@ mod tests {
         guard_a.attach_hub_registration(Arc::downgrade(&hub.0), 101);
         cancel_a.cancel();
         guard_a.close(SessionClose::POLICY);
-        let (matched, _) = hub
-            .0
-            .matching_pending_revoke_settlement(&RevocationSelector::Session(s_a));
-        assert!(
-            matched.is_empty(),
-            "transient slot without active room must not leak pending_revoke_settlement"
-        );
+        assert!(!hub.0.peers.lock().unwrap().contains_key(&101));
+        let _ = s_a;
         drop(_transient_slot);
 
         // 2. Direct call into HubInner::admit() after `accept_closed` is
@@ -2703,23 +2334,59 @@ mod tests {
     }
 
     #[test]
-    fn collab_event_tracker_preserves_unfinished_peers_evicted_until_applied() {
-        let mut tracker = CollabEventTracker::default();
-        let stuck = RequestId::from_bytes([0xCC; 16]);
-        tracker.mark_peers_evicted(stuck.clone());
-        for i in 0u32..(MAX_COLLAB_APPLIED_EVENTS as u32 + 64) {
-            let mut bytes = [0u8; 16];
-            bytes[..4].copy_from_slice(&i.to_be_bytes());
-            let other = RequestId::from_bytes(bytes);
-            tracker.mark_peers_evicted(other.clone());
-            tracker.mark_applied(other);
-        }
-        assert!(
-            tracker.peers_evicted.contains(&stuck),
-            "unfinished peers_evicted marker must not be evicted before room settlement finishes"
-        );
-        tracker.mark_applied(stuck.clone());
-        assert!(!tracker.peers_evicted.contains(&stuck));
-        assert!(tracker.applied.contains(&stuck));
+    fn stale_version_revocation_does_not_match_newer_peer_context() {
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([11; 16]),
+            incarnation: HistoryIncarnation::from_bytes([12; 16]),
+        };
+        let principal = PrincipalId::from_bytes([31; 16]);
+        let session = AuthSessionId::from_bytes([41; 16]);
+        let grant = SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let verified = VerifiedHuman::attest(
+            principal.clone(),
+            GrantId::from_bytes([51; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(session.clone()))
+        .with_principal_version(2)
+        .with_space_versions(BTreeMap::from([(scope.space_id.clone(), (3, 1))]));
+        let ctx = SpaceContext::new(
+            EngineAuthContext::for_human(verified),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Cancellation::default(),
+                remaining: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let membership = RevocationSelector::Membership {
+            space: scope.space_id.clone(),
+            principal: principal.clone(),
+        };
+        assert!(!matches_selector_versioned(&ctx, &membership, 2));
+        assert!(!matches_selector_versioned(&ctx, &membership, 3));
+        assert!(matches_selector_versioned(&ctx, &membership, 4));
+        assert!(!matches_selector_versioned(
+            &ctx,
+            &RevocationSelector::Principal(principal.clone()),
+            2
+        ));
+        assert!(matches_selector_versioned(
+            &ctx,
+            &RevocationSelector::Principal(principal),
+            3
+        ));
+        assert!(matches_selector_versioned(
+            &ctx,
+            &RevocationSelector::Session(session),
+            1
+        ));
     }
 }

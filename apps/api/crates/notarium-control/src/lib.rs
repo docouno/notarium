@@ -18,5 +18,7 @@ pub mod backup;
 mod error;
 pub mod keyring;
 pub mod outbound;
+pub mod revocation;
 pub mod service;
 pub mod store;
+pub use revocation::{CancellationRegistry, REVOCATION_PG_CHANNEL, spawn_pg_revocation_listener};

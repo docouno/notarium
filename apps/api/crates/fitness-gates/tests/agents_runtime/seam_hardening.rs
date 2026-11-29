@@ -4873,18 +4873,23 @@ async fn rollback_canonical_replay_and_archived_finish(
         ),
         "unfenced read-only bearer rollback must return SpaceReadOnly before active-run check, got {ro_rb_unfenced:?}"
     );
-    let ro_effect = fixture
+    let ro_cancel = Cancellation::default();
+    let ro_lease = fixture
         .revocations
-        .register_canonical_effect(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![RevocationSelector::Space(pscope.space_id.clone())],
-            Cancellation::default(),
+            vec![VersionedSelector::new(
+                RevocationSelector::Space(pscope.space_id.clone()),
+                0,
+            )],
+            ro_cancel.clone(),
         )
         .await
         .unwrap();
+    let ro_effect = AuthorityGuard::new(ro_cancel.clone(), ro_cancel, None, Arc::from(ro_lease));
     let ro_rb_fenced_ctx = ro_rb_ctx
         .with_canonical_effect(&ro_rb_pat, ro_effect)
         .unwrap();

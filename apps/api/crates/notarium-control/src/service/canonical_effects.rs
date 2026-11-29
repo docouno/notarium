@@ -6,10 +6,11 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
     ports::{
-        AccountContext, BearerScope, CanonicalEffect, MaintenanceContext, RevocationSelector,
-        ServiceAuthority, ServicePurpose, SpaceContext,
+        AccountContext, AuthorityGuard, BearerScope, CanonicalEffect, MaintenanceContext,
+        RevocationSelector, ServiceAuthority, ServicePurpose, SpaceContext, VersionedSelector,
     },
 };
+use std::sync::Arc;
 
 impl ControlService {
     pub(super) async fn fence_canonical_effect(
@@ -67,51 +68,67 @@ impl ControlService {
             }
         }
         let target = &ctx.scope().space_id;
-        let spaces = std::iter::once(target).chain(source.map(|scope| &scope.space_id));
-        let mut selectors = authority.selectors_for_revocation(spaces)?;
+        let spaces: Vec<_> = std::iter::once(target)
+            .chain(source.map(|scope| &scope.space_id))
+            .collect();
+        // Verify pre-existing scope before touching Control SQL.
+        let _ = authority.selectors_for_revocation(spaces.iter().copied())?;
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let request = ctx.budget.request.clone();
+        // Revalidate live SQL authority first to capture exact per-selector
+        // monotonic versions, then register with the cancellation registry so
+        // any concurrent or subsequent revocation cancels this guard.
+        let (auth, expires_at) = self
+            .current_auth_with_expiry(&budget, &request, &authority)
+            .await?;
+        if source.is_some_and(|scope| !auth.spaces().contains_key(&scope.space_id)) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let mut selectors = auth.selectors_for_revocation(spaces)?;
         if let PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) = ctx.auth().kind()
             && let Some(space) = ctx.auth().pinned_write_space()
         {
-            selectors.insert(RevocationSelector::AgentRun {
+            selectors.push(VersionedSelector::terminal(RevocationSelector::AgentRun {
                 space: space.clone(),
                 run: run.clone(),
-            });
+            }));
         }
-        let selectors = selectors.into_iter().collect();
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let request = ctx.budget.request.clone();
-        // Register before the live snapshot so any intervening revoke cancels
-        // authorization before it can enter Canonical's SQL boundary.
-        let registration = budget
+        let caller_cancel = budget.cancellation().clone();
+        let lease = budget
             .run(
-                self.revoker.register_canonical_effect(
+                self.revoker.register(
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                         budget: budget.context(request.clone()),
                     },
                     selectors,
-                    budget.cancellation().clone(),
+                    caller_cancel.clone(),
                 ),
                 CommitEffect::NotCommitted,
             )
             .await?;
-        let (auth, expires_at) = self
-            .current_auth_with_expiry(&budget, &request, &authority)
-            .await?;
         let mut remaining = budget.context(request);
+        let budget_deadline = std::time::Instant::now().checked_add(remaining.remaining);
+        let effective_deadline = match (budget_deadline, expires_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if let Some(deadline) = expires_at {
-            registration.restrict_until(deadline)?;
             remaining.remaining = remaining
                 .remaining
                 .min(deadline.saturating_duration_since(std::time::Instant::now()));
-        } else {
-            registration.check()?;
         }
+        let guard = AuthorityGuard::new(
+            caller_cancel.clone(),
+            caller_cancel,
+            effective_deadline,
+            Arc::from(lease),
+        );
+        guard.check()?;
         let current = AccountContext::new(auth, remaining);
-        if source.is_some_and(|scope| !current.auth().spaces().contains_key(&scope.space_id)) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let ctx = ctx.with_canonical_effect(&current, registration)?;
+        let ctx = ctx.with_canonical_effect(&current, guard)?;
         let grant = &ctx.auth().spaces()[&ctx.scope().space_id];
         if (effect != CanonicalEffect::ChatStop && grant.role == SpaceRole::Viewer)
             || (matches!(

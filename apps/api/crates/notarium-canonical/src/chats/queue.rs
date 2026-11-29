@@ -132,7 +132,9 @@ pub(super) async fn claim(
             move |tx, effect| {
                 Box::pin(async move {
                     let space = lock_space(&owned, tx, &ctx).await?;
-                    effect.begin().await?;
+                    if let Some(guard) = &effect {
+                        guard.check()?;
+                    }
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;
@@ -268,7 +270,9 @@ pub(super) async fn finish(
             move |tx, effect| {
                 Box::pin(async move {
                     let space = lock_space(&owned, tx, &ctx).await?;
-                    effect.begin().await?;
+                    if let Some(guard) = &effect {
+                        guard.check()?;
+                    }
                     let closing = !recover && space.space.lifecycle != SpaceLifecycle::Active;
                     if !closing {
                         authorize_chat_write_on_space(ctx.auth(), &space.space)?;
@@ -427,7 +431,9 @@ pub(super) async fn dismiss_pending(
             move |tx, effect| {
                 Box::pin(async move {
                     let space = lock_space(&owned, tx, &ctx).await?;
-                    effect.begin().await?;
+                    if let Some(guard) = &effect {
+                        guard.check()?;
+                    }
                     authorize_chat_write_on_space(ctx.auth(), &space.space)?;
                     let thread =
                         load_thread_head_tx(tx, &space.scope.space_id, &request.thread).await?;

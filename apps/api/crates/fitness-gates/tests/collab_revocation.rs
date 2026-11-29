@@ -29,41 +29,40 @@ use notarium_core::{
     auth::{SecretString, SpaceKind, SpaceLifecycle},
     epoch::DataRoot,
     error::PortError,
-    ids::{AuthSessionId, CommandKey, ControlRevision, InstallationId, SpaceId},
+    ids::{CommandKey, ControlRevision, InstallationId, SpaceId},
     ports::{
         AccountContext, AccountMutation, AuthEvidenceKind, BootstrapAccount, Cancellation,
-        CreateSpace, IssuedSession, MaintenanceContext, PasswordLogin, RevocationSelector,
-        ServiceAuthority, ServicePurpose, SessionRevocationPort, SpaceContext,
-        SpaceLifecycleChange, control::RunLimits,
+        CreateSpace, IssuedSession, MaintenanceContext, PasswordLogin, ServiceAuthority,
+        ServicePurpose, SessionRevocationPort, SpaceContext, SpaceLifecycleChange,
+        control::RunLimits,
     },
 };
 use tokio::time::{Instant, timeout};
 
 async fn session_auth(
     registry: &Arc<dyn SessionRevocationPort>,
-    session: &AuthSessionId,
-    space: &SpaceId,
+    ctx: &SpaceContext,
 ) -> CollabSessionAuth {
-    session_auth_until(registry, session, space, None).await
+    session_auth_until(registry, ctx, None).await
 }
 
 async fn session_auth_until(
     registry: &Arc<dyn SessionRevocationPort>,
-    session: &AuthSessionId,
-    space: &SpaceId,
+    ctx: &SpaceContext,
     expires_at: Option<Instant>,
 ) -> CollabSessionAuth {
     let cancellation = Cancellation::default();
+    let selectors = ctx
+        .auth()
+        .selectors_for_revocation([&ctx.scope().space_id])
+        .unwrap();
     let lease = registry
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![
-                RevocationSelector::Session(session.clone()),
-                RevocationSelector::Space(space.clone()),
-            ],
+            selectors,
             cancellation.clone(),
         )
         .await
@@ -109,7 +108,7 @@ async fn archive_space_with_open_room(
         .await
         .unwrap();
     let seed = create_note(store, &owner, 86, "Open space.\n", None).await;
-    let auth = session_auth(registry, &session.id, &shared.space_id).await;
+    let auth = session_auth(registry, &owner).await;
     let mut writer = Client::new(
         hub.connect(owner.clone(), seed.note.clone(), auth)
             .await
@@ -133,7 +132,7 @@ async fn archive_space_with_open_room(
     departed_cfg.periodic_checkpoint = until_archive;
     departed_cfg.idle_unload = until_archive;
     let departed_hub = CollabHub::new(store.clone(), departed_cfg).unwrap();
-    let auth = session_auth(registry, &session.id, &shared.space_id).await;
+    let auth = session_auth(registry, &owner).await;
     let mut departed_writer = Client::new(
         departed_hub
             .connect(owner.clone(), orphan_seed.note.clone(), auth)
@@ -249,7 +248,8 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     hub_cfg.idle_unload = settle_timer;
     let hub = CollabHub::new(store.clone(), hub_cfg).unwrap();
     hub.register().unwrap();
-    let revocations = hub.revocations(fixture.revoker.clone());
+    hub.subscribe_revocations(fixture.revoker.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = fixture.revoker.clone();
     let control = Arc::new(
         ControlService::open(
             fixture.store.clone(),
@@ -320,7 +320,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         hub.connect(
             writer.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &active.id, &scope.space_id).await,
+            session_auth(&revocations, &writer).await,
         )
         .await
         .unwrap(),
@@ -330,7 +330,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .connect(
             writer.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &active.id, &scope.space_id).await,
+            session_auth(&revocations, &writer).await,
         )
         .await
         .unwrap();
@@ -338,7 +338,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         hub.connect(
             still_allowed.clone(),
             seed.note.clone(),
-            session_auth(&revocations, &other.id, &scope.space_id).await,
+            session_auth(&revocations, &still_allowed).await,
         )
         .await
         .unwrap(),
@@ -391,16 +391,16 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .expect("revocation cannot wait for a database operation under the session lease")
         .unwrap()
         .forget();
-    assert_eq!(close_code(&mut connected.peer).await, 1008);
-    assert_eq!(close_code(&mut awaiting_hello).await, 1008);
     assert!(matches!(
         control
             .resolve(evidence(AuthEvidenceKind::Session, active.token.expose()))
             .await,
         Err(PortError::Domain(DomainError::AuthenticationFailed))
     ));
-    release_wal.send(()).unwrap();
     registry.release.add_permits(1);
+    assert_eq!(close_code(&mut connected.peer).await, 1008);
+    assert_eq!(close_code(&mut awaiting_hello).await, 1008);
+    release_wal.send(()).unwrap();
     timeout(Duration::from_secs(5), logout)
         .await
         .unwrap()
@@ -408,8 +408,8 @@ async fn logout_with_open_collaboration_session(pg: bool) {
         .unwrap();
 
     let expected = format!("Seed.\n{draft}");
-    // Two-phase revocation must settle the room before `logout` returns, even
-    // though phase-1 `fence_provider` already evicted the peer registration.
+    // Post-commit revocation must settle the room before `logout` returns, even
+    // though local cancellation already closed the peer registrations.
     let saved = store
         .read_collab_session(None, &scope, &seed.note)
         .await
@@ -430,7 +430,7 @@ async fn logout_with_open_collaboration_session(pg: bool) {
     // An absolute deadline is enforced at the same queued writer boundary.
     // An unrelated authorization must continue reaching durable ACKs.
     let expires_at = Instant::now() + Duration::from_secs(2);
-    let auth = session_auth_until(&revocations, &other.id, &scope.space_id, Some(expires_at)).await;
+    let auth = session_auth_until(&revocations, &still_allowed, Some(expires_at)).await;
     let mut expiring = Client::new(
         hub.connect(still_allowed.clone(), seed.note.clone(), auth)
             .await

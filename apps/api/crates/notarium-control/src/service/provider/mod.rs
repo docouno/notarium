@@ -164,7 +164,7 @@ impl ProviderService {
                 &'tx mut Transaction,
                 &'tx UsersRow,
                 i64,
-            ) -> PortFuture<'tx, (T, Vec<RevocationSelector>)>
+            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send
             + 'a,
     {
@@ -190,7 +190,7 @@ impl ProviderService {
                 &'tx mut Transaction,
                 &'tx UsersRow,
                 i64,
-            ) -> PortFuture<'tx, (T, Vec<RevocationSelector>)>
+            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send
             + 'a,
     {
@@ -210,7 +210,7 @@ impl ProviderService {
                 &'tx mut Transaction,
                 &'tx UsersRow,
                 i64,
-            ) -> PortFuture<'tx, (T, Vec<RevocationSelector>)>
+            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send
             + 'a,
     {
@@ -234,7 +234,7 @@ impl ProviderService {
                 &'tx mut Transaction,
                 &'tx UsersRow,
                 i64,
-            ) -> PortFuture<'tx, (T, Vec<RevocationSelector>)>
+            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send
             + 'a,
     {
@@ -267,13 +267,13 @@ impl ProviderService {
                     let revision = next(owner.revision)?;
                     execute!(tx.inner_mut(), "UPDATE users SET revision=$1 WHERE user_id=$2", "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
                     let mut events = Vec::new();
-                    for selector in selectors {
+                    for (selector, version) in selectors {
                         events.push(
                             super::outbox::enqueue(
                                 tx.inner_mut(),
                                 selector,
                                 RevocationReason::PermissionChanged,
-                                revision,
+                                version,
                                 now,
                             )
                             .await?,
@@ -314,7 +314,7 @@ impl ProviderService {
                 &'tx mut Transaction,
                 &'tx UsersRow,
                 i64,
-            ) -> PortFuture<'tx, (T, Vec<RevocationSelector>)>
+            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send,
     {
         if ctx.auth().taint().is_tainted() {
@@ -343,8 +343,8 @@ impl ProviderService {
             let revision = next(owner.revision)?;
             execute!(tx.inner_mut(), "UPDATE users SET revision=$1 WHERE user_id=$2", "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
             let mut events = Vec::new();
-            for selector in selectors {
-                events.push(super::outbox::enqueue(tx.inner_mut(), selector, RevocationReason::PermissionChanged, revision, now).await?);
+            for (selector, version) in selectors {
+                events.push(super::outbox::enqueue(tx.inner_mut(), selector, RevocationReason::PermissionChanged, version, now).await?);
             }
             let revision = notarium_core::ids::ControlRevision::new(revision as u64)?;
             let enqueued = events.clone();

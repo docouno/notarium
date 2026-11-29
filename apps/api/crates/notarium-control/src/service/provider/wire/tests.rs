@@ -31,7 +31,10 @@ fn completion_selection(model: &ProviderModelSpec) -> ProviderSelection {
         }),
         revocation_scope: ProviderRevocationScope {
             owner: PrincipalId::from_bytes([1; 16]),
+            owner_version: 0,
+            resource_version: 0,
             credential: None,
+            credential_version: 0,
         },
         runtime_epochs: ProviderRuntimeEpochs {
             resource: std::num::NonZeroU64::MIN,

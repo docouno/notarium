@@ -753,68 +753,6 @@ impl CanonicalStore {
         matches!(self.inner.sql, SqlDriverState::Sqlite { .. })
     }
 
-    /// Waits on PostgreSQL until any in-flight transaction that locked the
-    /// touched `spaces` rows `FOR NO KEY UPDATE` has either committed or aborted.
-    ///
-    /// Called only after an ambiguous `COMMIT` outcome while `RevocationLease`
-    /// guards are still held, and strictly AFTER the ambiguous writer socket
-    /// has been closed and returned to the pool so `pool_size = 1` cannot
-    /// deadlock. Never cancelled by `backup_shutdown`, because `drain_shutdown`
-    /// drains both the writer coordinator and auxiliary workers before closing
-    /// the PostgreSQL pool; releasing `RevocationLease` early would let a
-    /// concurrent revocation settle ahead of a late server-side `COMMIT`.
-    pub(crate) async fn await_pg_unknown_commit_barrier(&self, spaces: &[SpaceId]) {
-        let SqlDriverState::Postgres { pool, .. } = &self.inner.sql else {
-            return;
-        };
-        if spaces.is_empty() {
-            return;
-        }
-        let mut space_ids: Vec<&str> = spaces.iter().map(SpaceId::as_str).collect();
-        space_ids.sort_unstable();
-        space_ids.dedup();
-        let mut backoff = Duration::from_millis(25);
-        let max_backoff = Duration::from_secs(1);
-
-        loop {
-            let attempt = async {
-                let mut pooled = match pool.acquire().await {
-                    Ok(conn) => conn,
-                    Err(sqlx::Error::PoolClosed) => return Ok::<bool, ()>(true),
-                    Err(_) => return Err(()),
-                };
-                let mut lease = PgTransactionLease::new(&mut pooled);
-                sqlx::raw_sql("BEGIN")
-                    .execute(lease.conn())
-                    .await
-                    .map_err(|_| ())?;
-                sqlx::query(
-                    "SELECT 1 FROM spaces WHERE space_id = ANY($1) ORDER BY space_id FOR SHARE",
-                )
-                .bind(&space_ids)
-                .fetch_all(lease.conn())
-                .await
-                .map_err(|_| ())?;
-                sqlx::raw_sql("ROLLBACK")
-                    .execute(lease.conn())
-                    .await
-                    .map_err(|_| ())?;
-                lease.complete();
-                Ok::<bool, ()>(true)
-            };
-            if matches!(attempt.await, Ok(true)) {
-                return;
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(max_backoff);
-        }
-    }
-
-    #[cfg(feature = "test-support")]
-    pub async fn await_pg_unknown_commit_barrier_for_test(&self, spaces: &[SpaceId]) {
-        self.await_pg_unknown_commit_barrier(spaces).await;
-    }
-
     /// Monotonic SQLite writer commit generation, or `None` on multi-writer
     /// backends or while a SQLite `COMMIT` is in flight (odd seqlock parity).
     pub fn sqlite_commit_generation(&self) -> Option<u64> {

@@ -438,9 +438,8 @@ impl AgentRunSupervisor {
             .await?;
         let permit = ctx
             .canonical_effect()
-            .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?
-            .begin()
-            .await?;
+            .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
+        permit.check()?;
         let active = self
             .active(&scope, &thread)
             .filter(|active| {

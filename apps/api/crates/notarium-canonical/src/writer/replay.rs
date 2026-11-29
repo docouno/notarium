@@ -6,7 +6,7 @@ use notarium_core::{
     error::PortError,
     ids::{AgentRunId, ChatThreadId, FolderId, JobId, NoteId, ThreadEntrySeq},
     model::{HistoryScope, NoteRef},
-    ports::{CanonicalEffectAdmission, LinkTarget, ResolvedMemoryTarget},
+    ports::{AuthorityGuard, LinkTarget, ResolvedMemoryTarget},
 };
 
 use super::CommandIdentitySpec;
@@ -48,20 +48,14 @@ pub(crate) enum ReplayPolicy {
 pub(crate) struct ReplayAuthority {
     pub(crate) auth: EngineAuthContext,
     pub(crate) policy: ReplayPolicy,
-    pub(crate) canonical_effect: Option<CanonicalEffectAdmission>,
+    pub(crate) canonical_effect: Option<AuthorityGuard>,
 }
 
 /// A domain fingerprint becomes usable by the writer only after binding a policy.
-pub(crate) struct UnboundCommand(
-    pub(crate) CommandIdentitySpec,
-    Option<CanonicalEffectAdmission>,
-);
+pub(crate) struct UnboundCommand(pub(crate) CommandIdentitySpec, Option<AuthorityGuard>);
 
 impl UnboundCommand {
-    pub(crate) fn new(
-        spec: CommandIdentitySpec,
-        canonical_effect: Option<CanonicalEffectAdmission>,
-    ) -> Self {
+    pub(crate) fn new(spec: CommandIdentitySpec, canonical_effect: Option<AuthorityGuard>) -> Self {
         Self(spec, canonical_effect)
     }
 

@@ -368,36 +368,28 @@ async fn exercise(pg: bool) {
     let cancelled = Cancellation::default();
     let registration = fixture
         .revoker
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![RevocationSelector::Schedule(created.id.clone())],
+            vec![VersionedSelector::new(
+                RevocationSelector::Schedule(created.id.clone()),
+                created.config_revision.get(),
+            )],
             cancelled.clone(),
         )
         .await
         .unwrap();
     fixture.catalog.ability_entries.lock().unwrap()[0].healthy = false;
-    let task = {
-        let service = service.clone();
-        let ctx = ctx.clone();
-        let update = update.clone();
-        tokio::spawn(async move { service.update_schedule(ctx, update).await })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !cancelled.is_cancelled() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        !task.is_finished(),
-        "mutation must wait for registration shutdown acknowledgement"
-    );
+    let paused = service
+        .update_schedule(ctx.clone(), update.clone())
+        .await
+        .unwrap()
+        .value;
+    assert!(cancelled.is_cancelled());
+    assert!(registration.check().is_err());
     drop(registration);
-    let paused = task.await.unwrap().unwrap().value;
     fixture.catalog.ability_entries.lock().unwrap()[0].healthy = true;
     assert_eq!(paused.paused_reason, Some(SchedulePauseReason::Manual));
     assert!(

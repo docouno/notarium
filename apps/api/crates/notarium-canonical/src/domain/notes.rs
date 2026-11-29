@@ -1365,9 +1365,13 @@ pub(crate) async fn edit_note_impl(
                             store_tx
                                 .inner
                                 .check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
-                            if let Some(existing) =
-                                crate::writer::lookup_command_receipt_tx(tx, &scope_p1, &idemp_p1)
-                                    .await?
+                            if let Some(existing) = crate::writer::lookup_command_receipt_tx(
+                                &store_tx.inner,
+                                tx,
+                                &scope_p1,
+                                &idemp_p1,
+                            )
+                            .await?
                             {
                                 if existing.command_hash != idemp_p1.command_hash {
                                     return Err(DomainError::IdempotencyKeyReused.into());
@@ -3861,8 +3865,7 @@ pub(crate) async fn accept_batch_impl(
             return Err(DomainError::SpaceReadOnly.into());
         }
         if let Some(effect) = ctx.canonical_effect() {
-            let lease = effect.begin().await?;
-            lease.check()?;
+            effect.check()?;
         }
         return Ok(BatchResult {
             items: Vec::new(),
@@ -4983,8 +4986,7 @@ pub(crate) async fn link_many_impl(
             return Err(DomainError::SpaceReadOnly.into());
         }
         if let Some(effect) = ctx.canonical_effect() {
-            let lease = effect.begin().await?;
-            lease.check()?;
+            effect.check()?;
         }
         return Ok(BatchResult {
             items: Vec::new(),
@@ -7936,7 +7938,8 @@ pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
                 srec.scope.check(&scope_cl)?;
                 inner.check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
                 let Some(existing) =
-                    crate::writer::lookup_command_receipt_tx(tx, &scope_cl, &idemp_cl).await?
+                    crate::writer::lookup_command_receipt_tx(&inner, tx, &scope_cl, &idemp_cl)
+                        .await?
                 else {
                     return Ok((srec, None));
                 };

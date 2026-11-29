@@ -130,7 +130,7 @@ impl CommandDeadline {
         store: &crate::CanonicalStore,
         budget: &notarium_core::ports::CallBudget,
         intent: crate::writer::PreparedWriteIntent,
-        canonical_effect: Option<notarium_core::ports::CanonicalEffectAdmission>,
+        canonical_effect: Option<notarium_core::ports::AuthorityGuard>,
     ) -> Result<T, PortError> {
         store
             .submit_write_command_until_with_effect(budget, self.at, intent, canonical_effect, None)

@@ -52,7 +52,10 @@ fn request() -> CompletionRequest {
             }),
             revocation_scope: ProviderRevocationScope {
                 owner: PrincipalId::from_bytes([5; 16]),
+                owner_version: 0,
+                resource_version: 0,
                 credential: None,
+                credential_version: 0,
             },
         },
         secondary_projects: Vec::new(),

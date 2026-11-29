@@ -251,14 +251,14 @@ impl RuntimeFixture {
         let owner = PrincipalId::from_bytes([4; 16]);
         let collab = CollabHub::new(canonical.clone(), Default::default()).unwrap();
         collab.register().unwrap();
+        let revoker: Arc<dyn SessionRevocationPort> =
+            Arc::new(engine::TestRevocations(revocations, projections.clone()));
+        collab.subscribe_revocations(revoker.as_ref());
         let control = Arc::new(
             ControlService::open(
                 storage.store.clone(),
                 catalog.clone(),
-                collab.revocations(Arc::new(engine::TestRevocations(
-                    revocations,
-                    projections.clone(),
-                ))),
+                revoker,
                 storage.clock.clone(),
                 ControlConfig {
                     authentication: AuthenticationMode::TrustedNone { owner },

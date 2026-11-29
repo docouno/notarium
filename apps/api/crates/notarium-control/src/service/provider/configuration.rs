@@ -132,7 +132,7 @@ impl ProviderService {
             if let Some(sealed)=sealed {sealed.witness.verify(tx).await?;row.secret=sealed.encrypted;}
             TargetRecord::from(row.clone()).validate()?;
             execute!(tx,"UPDATE credentials SET name=$1,secret=$2,injection=$3,disabled_at=$4,rpm=$5,tpm=$6,consent_epoch=$7,runtime_epoch=$8,revision=$9,updated_at=$10 WHERE id=$11","UPDATE v1_control.credentials SET name=$1,secret=$2,injection=$3,disabled_at=$4,rpm=$5,tpm=$6,consent_epoch=$7,runtime_epoch=$8,revision=$9,updated_at=$10 WHERE id=$11";&row.name,&row.secret,&row.injection,row.disabled_at,row.rpm,row.tpm,row.consent_epoch,row.runtime_epoch,row.revision,row.updated_at,&row.id)?;
-            Ok((credential_info(&row)?,vec![RevocationSelector::Credential(input.id)]))
+            Ok((credential_info(&row)?,vec![(RevocationSelector::Credential(input.id), row.revision)]))
         })).await
     }
     pub async fn delete_credential(
@@ -151,7 +151,7 @@ impl ProviderService {
             let referenced=rows!(tx,(i64,),fetch_one,"SELECT count(*) FROM provider_resources WHERE credential_id=$1","SELECT count(*) FROM v1_control.provider_resources WHERE credential_id=$1";input.credential.as_str())?.0;
             if referenced!=0 {return Err(invalid(ValidationReason::InvalidState));}
             execute!(tx,"DELETE FROM credentials WHERE id=$1","DELETE FROM v1_control.credentials WHERE id=$1";input.credential.as_str())?;
-            Ok(((),vec![RevocationSelector::Credential(input.credential)]))
+            Ok(((),vec![(RevocationSelector::Credential(input.credential), next(row.revision)?)]))
         })).await
     }
     async fn prepare_resource(
@@ -309,7 +309,7 @@ impl ProviderService {
             row.consent_epoch=if disclosure_changed {next(old.consent_epoch)?} else {old.consent_epoch};
             row.runtime_epoch=next(old.runtime_epoch)?;row.revision=next(old.revision)?;row.default_model=old.default_model;row.disabled_at=input.disabled.then_some(now);
             execute!(tx,"UPDATE provider_resources SET name=$1,wire=$2,base_url=$3,headers=$4,credential_id=$5,consent_epoch=$6,runtime_epoch=$7,timeouts=$8,rpm=$9,tpm=$10,disabled_at=$11,revision=$12 WHERE id=$13","UPDATE v1_control.provider_resources SET name=$1,wire=$2,base_url=$3,headers=$4,credential_id=$5,consent_epoch=$6,runtime_epoch=$7,timeouts=$8,rpm=$9,tpm=$10,disabled_at=$11,revision=$12 WHERE id=$13";&row.name,&row.wire,&row.base_url,&row.headers,&row.credential_id,row.consent_epoch,row.runtime_epoch,&row.timeouts,row.rpm,row.tpm,row.disabled_at,row.revision,&row.id)?;
-            Ok((resource_info(&row)?,vec![RevocationSelector::ProviderResource(ProviderResourceId::parse(&row.id)?)]))
+            Ok((resource_info(&row)?,vec![(RevocationSelector::ProviderResource(ProviderResourceId::parse(&row.id)?), row.revision)]))
         })).await?;
         self.outbound.invalidate_provider(&resource_id)?;
         Ok(committed)
@@ -331,7 +331,7 @@ impl ProviderService {
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1";input.resource.as_str())?;
             execute!(tx,"DELETE FROM provider_attachments WHERE resource_id=$1","DELETE FROM v1_control.provider_attachments WHERE resource_id=$1";input.resource.as_str())?;
             execute!(tx,"DELETE FROM provider_resources WHERE id=$1","DELETE FROM v1_control.provider_resources WHERE id=$1";input.resource.as_str())?;
-            Ok(((),vec![RevocationSelector::ProviderResource(input.resource)]))
+            Ok(((),vec![(RevocationSelector::ProviderResource(input.resource), next(row.revision)?)]))
         })).await?;
         self.outbound.invalidate_provider(&resource_id)?;
         Ok(committed)
@@ -360,7 +360,7 @@ impl ProviderService {
             resource.consent_epoch=next(resource.consent_epoch)?;resource.runtime_epoch=next(resource.runtime_epoch)?;resource.revision=next(resource.revision)?;
             if input.default {resource.default_model=Some(row.model_id.clone());}
             execute!(tx,"UPDATE provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5","UPDATE v1_control.provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5";resource.consent_epoch,resource.runtime_epoch,resource.revision,&resource.default_model,&resource.id)?;
-            Ok((model_info(&row)?,vec![RevocationSelector::ProviderResource(input.resource)]))
+            Ok((model_info(&row)?,vec![(RevocationSelector::ProviderResource(input.resource), resource.revision)]))
         })).await
     }
     pub async fn delete_model(
@@ -380,8 +380,9 @@ impl ProviderService {
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1 AND model_id=$2","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1 AND model_id=$2";input.resource.as_str(),input.model.as_str())?;
             execute!(tx,"DELETE FROM provider_models WHERE resource_id=$1 AND model_id=$2","DELETE FROM v1_control.provider_models WHERE resource_id=$1 AND model_id=$2";input.resource.as_str(),input.model.as_str())?;
             let default=resource.default_model.filter(|id| id!=input.model.as_str());
-            execute!(tx,"UPDATE provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5","UPDATE v1_control.provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5";next(resource.consent_epoch)?,next(resource.runtime_epoch)?,next(resource.revision)?,default,input.resource.as_str())?;
-            Ok(((),vec![RevocationSelector::ProviderResource(input.resource)]))
+            let next_rev = next(resource.revision)?;
+            execute!(tx,"UPDATE provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5","UPDATE v1_control.provider_resources SET consent_epoch=$1,runtime_epoch=$2,revision=$3,default_model=$4 WHERE id=$5";next(resource.consent_epoch)?,next(resource.runtime_epoch)?,next_rev,default,input.resource.as_str())?;
+            Ok(((),vec![(RevocationSelector::ProviderResource(input.resource), next_rev)]))
         })).await
     }
 }

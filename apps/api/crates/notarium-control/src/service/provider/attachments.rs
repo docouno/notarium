@@ -162,9 +162,10 @@ pub(super) async fn credential_for_selection(
 pub(super) async fn bump(
     tx: &mut Transaction,
     resource: &ProviderResourcesRow,
-) -> Result<(), PortError> {
-    execute!(tx,"UPDATE provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3","UPDATE v1_control.provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3";next(resource.revision)?,next(resource.runtime_epoch)?,&resource.id)?;
-    Ok(())
+) -> Result<i64, PortError> {
+    let revision = next(resource.revision)?;
+    execute!(tx,"UPDATE provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3","UPDATE v1_control.provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3";revision,next(resource.runtime_epoch)?,&resource.id)?;
+    Ok(revision)
 }
 impl ProviderService {
     pub(super) async fn target_catalog(
@@ -400,8 +401,8 @@ impl ProviderService {
             if old.is_some() {
                 execute!(tx,"UPDATE provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7","UPDATE v1_control.provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7";row.resource_epoch,row.credential_epoch,&row.state,&row.disclosure,row.expires_at,row.revision,&row.id)?;
             } else {TargetRecord::from(row.clone()).insert_or_conflict(tx).await?;}
-            bump(tx,&resource).await?;
-            let mut selectors = vec![RevocationSelector::ProviderResource(input.resource)];
+            let resource_rev = bump(tx,&resource).await?;
+            let mut selectors = vec![(RevocationSelector::ProviderResource(input.resource), resource_rev)];
             if let Some(previous) = previous { selectors.extend(previous.changed(tx, clock.now_ms()?).await?); }
             Ok((attachment_info(&row)?,selectors))
         })).await
@@ -532,9 +533,12 @@ impl ProviderService {
                     row.state = "approved".into();
                     row.revision = next(row.revision)?;
                     execute!(tx,"UPDATE provider_attachments SET state='approved',revision=$1 WHERE id=$2","UPDATE v1_control.provider_attachments SET state='approved',revision=$1 WHERE id=$2";row.revision,&row.id)?;
-                    bump(tx, &resource).await?;
-                    let mut selectors = vec![RevocationSelector::ProviderResource(
-                        ProviderResourceId::parse(&resource.id)?,
+                    let resource_rev = bump(tx, &resource).await?;
+                    let mut selectors = vec![(
+                        RevocationSelector::ProviderResource(ProviderResourceId::parse(
+                            &resource.id,
+                        )?),
+                        resource_rev,
                     )];
                     if let Some(previous) = previous {
                         selectors.extend(previous.changed(tx, clock.now_ms()?).await?);
@@ -649,15 +653,18 @@ impl ProviderService {
                             return Err(DomainError::AccessDenied.into());
                         }
                         execute!(tx,"UPDATE provider_attachments SET state='revoked',revision=$1 WHERE id=$2","UPDATE v1_control.provider_attachments SET state='revoked',revision=$1 WHERE id=$2";next(row.revision)?,&row.id)?;
-                        bump(tx, &resource).await?;
+                        let resource_rev = bump(tx, &resource).await?;
                         let replay = RevokedAttachmentReplay {
                             target,
                             resource_owner: PrincipalId::parse(&resource.owner_id)?,
                         };
                         Ok((
                             replay,
-                            vec![RevocationSelector::ProviderResource(
-                                ProviderResourceId::parse(&resource.id)?,
+                            vec![(
+                                RevocationSelector::ProviderResource(ProviderResourceId::parse(
+                                    &resource.id,
+                                )?),
+                                resource_rev,
                             )],
                         ))
                     })

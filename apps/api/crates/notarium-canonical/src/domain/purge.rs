@@ -705,12 +705,14 @@ pub(crate) async fn mint_and_purge_impl(
     let expected_rev = request.input.expected_revision.clone();
     let check_id = idemp.clone();
     let read_existing = || {
+        let inner = std::sync::Arc::clone(&store.inner);
         store.with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &preflight.scope().space_id).await?;
                 space.scope.check(preflight.scope())?;
                 if let Some(receipt) =
-                    crate::writer::lookup_command_receipt_tx(tx, &space.scope, &check_id).await?
+                    crate::writer::lookup_command_receipt_tx(&inner, tx, &space.scope, &check_id)
+                        .await?
                 {
                     if receipt.command_hash != check_id.command_hash {
                         return Err(DomainError::IdempotencyKeyReused.into());
@@ -2040,11 +2042,13 @@ async fn load_completed_receipt_for_idempotency(
     let idemp_cl = idemp.clone();
     let space_rec = store.read_space(&scope.space_id).await?;
     space_rec.scope.check(scope)?;
+    let inner = std::sync::Arc::clone(&store.inner);
     store
         .with_read_tx(|tx| {
             Box::pin(async move {
                 let Some(receipt) =
-                    crate::writer::lookup_command_receipt_tx(tx, &scope_cl, &idemp_cl).await?
+                    crate::writer::lookup_command_receipt_tx(&inner, tx, &scope_cl, &idemp_cl)
+                        .await?
                 else {
                     return Ok(None);
                 };

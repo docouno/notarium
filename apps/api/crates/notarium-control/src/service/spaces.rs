@@ -212,7 +212,14 @@ impl ControlService {
                             ctx.auth().has_cap(Cap::AbilityWrite),
                         )
                         .with_human_management(ctx.auth().human_management())
-                        .with_credential(credential),
+                        .with_credential(credential)
+                        .with_principal_version(current.auth_version as u64)
+                        .with_space_versions(
+                            std::collections::BTreeMap::from([(
+                                scope.space_id.clone(),
+                                (space.admission_epoch as u64, space.revision as u64),
+                            )]),
+                        ),
                     )
                     .mark_spaces_narrowed())
                 },

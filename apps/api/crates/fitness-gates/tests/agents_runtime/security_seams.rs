@@ -979,6 +979,7 @@ async fn stalled_provider_ttfb_does_not_block_same_space_writes(
         )
         .await
         .unwrap();
+    let resource_version = selection.revocation_scope.resource_version;
     let request = CompletionRequest {
         intent: CommandKey::from_bytes([88; 16]),
         selection,
@@ -1044,6 +1045,7 @@ async fn stalled_provider_ttfb_does_not_block_same_space_writes(
                 budget: budget(),
             },
             RevocationSelector::ProviderResource(local.resource.id.clone()),
+            resource_version.saturating_add(1),
             RevocationReason::PermissionChanged,
         ),
     )
@@ -1810,33 +1812,18 @@ async fn exact_causal_graph_and_control_replay_seams(
 
     // set_folder_write_lock must honor SpaceContext::canonical_effect inside
     // the canonical writer savepoint on both SQLite and PostgreSQL.
-    struct CountingEffect {
-        begins: Arc<std::sync::atomic::AtomicUsize>,
-        reject_on_begin: bool,
+    struct CountingLease {
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+        reject: bool,
     }
-    struct NoopLease;
-    impl RevocationLease for NoopLease {
+    impl RevocationLease for CountingLease {
         fn check(&self) -> Result<(), PortError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.reject {
+                return Err(DomainError::AccessDenied.into());
+            }
             Ok(())
-        }
-    }
-    impl CanonicalEffectRegistration for CountingEffect {
-        fn restrict_until(&self, _deadline: std::time::Instant) -> Result<(), PortError> {
-            Ok(())
-        }
-        fn check(&self) -> Result<(), PortError> {
-            Ok(())
-        }
-        fn begin(self: Arc<Self>) -> PortFuture<'static, Box<dyn RevocationLease>> {
-            let begins = self.begins.clone();
-            let reject = self.reject_on_begin;
-            Box::pin(async move {
-                begins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if reject {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                Ok(Box::new(NoopLease) as Box<dyn RevocationLease>)
-            })
         }
     }
     let personal_scope = fixture.personal_scope().await;
@@ -1861,16 +1848,19 @@ async fn exact_causal_graph_and_control_replay_seams(
         .await
         .unwrap();
 
-    let reject_begins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reject_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rejected_guard = AuthorityGuard::new(
+        Cancellation::default(),
+        Cancellation::default(),
+        None,
+        Arc::new(CountingLease {
+            checks: reject_checks.clone(),
+            reject: true,
+        }),
+    );
     let rejected_ctx = fresh_personal
         .clone()
-        .with_canonical_effect(
-            owner,
-            Arc::new(CountingEffect {
-                begins: reject_begins.clone(),
-                reject_on_begin: true,
-            }),
-        )
+        .with_canonical_effect(owner, rejected_guard)
         .unwrap();
     let denied = fixture
         .canonical
@@ -1880,10 +1870,9 @@ async fn exact_causal_graph_and_control_replay_seams(
         matches!(denied, Err(PortError::Domain(DomainError::AccessDenied))),
         "revoked canonical_effect must abort set_folder_write_lock: {denied:?}"
     );
-    assert_eq!(
-        reject_begins.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "set_folder_write_lock must invoke canonical_effect.begin()"
+    assert!(
+        reject_checks.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "set_folder_write_lock must invoke canonical_effect.check()"
     );
     // Folder must remain unlocked after the aborted write-lock mutation.
     fixture
@@ -1911,26 +1900,28 @@ async fn exact_causal_graph_and_control_replay_seams(
         .await
         .unwrap();
 
-    let allow_begins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let allow_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let allowed_guard = AuthorityGuard::new(
+        Cancellation::default(),
+        Cancellation::default(),
+        None,
+        Arc::new(CountingLease {
+            checks: allow_checks.clone(),
+            reject: false,
+        }),
+    );
     let allowed_ctx = fresh_personal
         .clone()
-        .with_canonical_effect(
-            owner,
-            Arc::new(CountingEffect {
-                begins: allow_begins.clone(),
-                reject_on_begin: false,
-            }),
-        )
+        .with_canonical_effect(owner, allowed_guard)
         .unwrap();
     fixture
         .canonical
         .set_folder_write_lock(allowed_ctx, lock_folder.clone(), true)
         .await
         .unwrap();
-    assert_eq!(
-        allow_begins.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "admitted set_folder_write_lock must still enter canonical_effect.begin()"
+    assert!(
+        allow_checks.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "admitted set_folder_write_lock must still check canonical_effect"
     );
     let blocked = fixture
         .canonical

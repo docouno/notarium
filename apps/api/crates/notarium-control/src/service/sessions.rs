@@ -294,17 +294,18 @@ impl ControlService {
                     else {
                         return Err(denied());
                     };
-                    let (spaces, instance_space) =
-                        self.active_space_grants(tx, &user, false).await?;
+                    let grants = self.active_space_grants(tx, &user, false).await?;
                     let live = VerifiedHuman::attest(
                         PrincipalId::parse(&user.user_id)?,
                         source,
-                        spaces,
+                        grants.spaces,
                         false,
                     )
                     .with_human_management(true)
                     .with_credential(credential)
-                    .with_instance_space(instance_space);
+                    .with_instance_space(grants.instance_space)
+                    .with_principal_version(user.auth_version as u64)
+                    .with_space_versions(grants.space_versions);
                     Ok(EngineAuthContext::for_proposal_human(prior, live, access)?)
                 },
                 CommitEffect::NotCommitted,
@@ -335,29 +336,29 @@ impl ControlService {
             if current_user.disabled_at.is_some() {
                 return Err(denied());
             }
-            let member = if lock {
+            let (role, admission_epoch, space_rev) = if lock {
                 rows!(
                     tx,
-                    SpaceMembersRow,
+                    (String, i64, i64),
                     fetch_optional,
-                    "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                    "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active' FOR SHARE OF m,s";
+                    "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
+                    "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active' FOR SHARE OF m,s";
                     &current_user.user_id,
                     space.as_str()
                 )?
             } else {
                 rows!(
                     tx,
-                    SpaceMembersRow,
+                    (String, i64, i64),
                     fetch_optional,
-                    "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                    "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'";
+                    "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
+                    "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'";
                     &current_user.user_id,
                     space.as_str()
                 )?
             }
             .ok_or_else(denied)?;
-            if !matches!(member.role.as_str(), "owner" | "editor" | "viewer") {
+            if !matches!(role.as_str(), "owner" | "editor" | "viewer") {
                 return Err(denied());
             }
             let source = grant("search-indexing", &current_user.user_id);
@@ -366,7 +367,12 @@ impl ControlService {
                 source,
                 space.clone(),
                 provider.clone(),
-            ));
+            )
+            .with_principal_version(current_user.auth_version as u64)
+            .with_space_versions(std::collections::BTreeMap::from([(
+                space.clone(),
+                (admission_epoch as u64, space_rev as u64),
+            )])));
         }
         if matches!(credential, AuthenticatedCredential::ScheduledRun { .. }) {
             return self
@@ -396,8 +402,9 @@ impl ControlService {
                 ability_write,
                 selected_spaces,
             } => {
-                let (mut spaces, instance_space) =
-                    self.active_space_grants(tx, current_user, lock).await?;
+                let grants = self.active_space_grants(tx, current_user, lock).await?;
+                let mut spaces = grants.spaces;
+                let instance_space = grants.instance_space;
                 let narrowed = selected_spaces.is_some();
                 if let Some(selected) = selected_spaces {
                     spaces.retain(|id, _| selected.contains(id));
@@ -427,7 +434,9 @@ impl ControlService {
                         scope,
                         ability_write,
                     )
-                    .with_instance_space(instance_space),
+                    .with_instance_space(instance_space)
+                    .with_principal_version(current_user.auth_version as u64)
+                    .with_space_versions(grants.space_versions),
                 );
                 Ok(if narrowed {
                     auth.mark_spaces_narrowed()
@@ -905,7 +914,7 @@ impl ControlService {
                 let now=self.clock.now_ms()?;
                 live_session(&current,&current_user,now)?;
                 execute!(tx.inner_mut(),"UPDATE sessions SET revoked_at=$1 WHERE session_id=$2","UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";now,&current.session_id)?;
-                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,current.auth_version,now).await?;
+                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,next(current.auth_version)?.max(1),now).await?;
                 Ok(vec![event.clone()])
             } else {
                 // A revoked credential can resume only its own exact logout.

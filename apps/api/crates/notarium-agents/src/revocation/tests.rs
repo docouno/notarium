@@ -2,7 +2,7 @@ use super::*;
 use notarium_core::{
     auth::{AuthenticatedCredential, ChatAudience, SpaceGrant, SpaceRole, VerifiedHuman},
     classes::DocClass,
-    ports::CallBudget,
+    ports::{AuthorityGuard, CallBudget},
 };
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ fn caller(
 }
 
 #[tokio::test]
-async fn intersecting_fences_drain_sockets_without_waiting_for_runs() {
+async fn revoke_cancels_matching_registrations_and_runs_without_blocking() {
     let hub = RevocationHub::new_local();
     let space = SpaceId::from_bytes([1; 16]);
     let auth = caller(2, &space, AuthenticatedCredential::TrustedNone);
@@ -62,108 +62,106 @@ async fn intersecting_fences_drain_sockets_without_waiting_for_runs() {
         space: space.clone(),
         principal: auth.principal().clone(),
     };
-    let selectors = vec![member, RevocationSelector::Space(space)];
+    let selectors = vec![
+        VersionedSelector::new(member.clone(), 0),
+        VersionedSelector::new(RevocationSelector::Space(space.clone()), 0),
+    ];
     let token = Cancellation::default();
     let socket = hub
-        .register_provider(context(5), selectors.clone(), token.clone())
+        .register(context(5), selectors.clone(), token.clone())
         .await
         .unwrap();
     let unrelated = hub
-        .register_provider(
+        .register(
             context(6),
-            vec![RevocationSelector::Principal(PrincipalId::from_bytes(
-                [9; 16],
-            ))],
+            vec![VersionedSelector::new(
+                RevocationSelector::Principal(PrincipalId::from_bytes([9; 16])),
+                0,
+            )],
             Cancellation::default(),
         )
         .await
         .unwrap();
-    let mut first = hub.fence_provider(context(7), selectors.clone());
-    let mut second = hub.fence_provider(context(8), selectors.clone());
 
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx).is_pending()))
-            .await
-    );
+    // Non-blocking revocation cancels matching socket & run immediately while
+    // leaving unrelated leases intact.
+    hub.revoke(
+        context(7),
+        member.clone(),
+        1,
+        RevocationReason::PermissionChanged,
+    )
+    .await
+    .unwrap();
     assert!(token.is_cancelled());
     assert!(running.cancellation().is_cancelled());
+    assert!(running.check().is_err());
+    assert!(socket.check().is_err());
     assert!(unrelated.check().is_ok());
     drop(socket);
 
-    let first = first.await.unwrap();
-    let second = second.await.unwrap();
-    let mut register = hub.register_provider(context(10), selectors, Cancellation::default());
-    drop(first);
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(register.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    drop(second);
-    assert!(register.await.unwrap().check().is_ok());
-    // Both fences resolved while an affected task still held its run lease.
-    assert!(running.check().is_err());
-}
-
-#[tokio::test]
-async fn canonical_fence_cancels_queued_effects_and_drains_active_sql() {
-    let hub = RevocationHub::new_local();
-    let selectors = vec![RevocationSelector::Space(SpaceId::from_bytes([1; 16]))];
-    let queued_cancel = Cancellation::default();
-    let queued = hub
-        .register_canonical_effect(context(1), selectors.clone(), queued_cancel.clone())
-        .await
-        .unwrap();
-    let registration = hub
-        .register_canonical_effect(context(2), selectors.clone(), Cancellation::default())
-        .await
-        .unwrap();
-    let active = registration.begin().await.unwrap();
-    let mut fence = hub.fence_provider(context(3), selectors.clone());
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(fence.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    assert!(queued_cancel.is_cancelled());
-    assert!(queued.clone().begin().await.is_err());
-    assert!(active.check().is_err());
-    drop(active);
-    drop(fence.await.unwrap());
-    assert!(queued.begin().await.is_err());
+    // Stale observed_version=0 is rejected; fresh observed_version=1 is admitted.
+    assert!(matches!(
+        hub.register(context(9), selectors, Cancellation::default())
+            .await,
+        Err(PortError::Cancelled(_))
+    ));
     let fresh = hub
-        .register_canonical_effect(context(4), selectors, Cancellation::default())
-        .await
-        .unwrap();
-    assert!(fresh.begin().await.unwrap().check().is_ok());
-}
-
-#[tokio::test]
-async fn credential_deadline_bounds_queued_and_active_effects() {
-    let hub = RevocationHub::new_local();
-    let registration = hub
-        .register_canonical_effect(
-            context(1),
-            vec![RevocationSelector::Principal(PrincipalId::from_bytes(
-                [1; 16],
-            ))],
+        .register(
+            context(10),
+            vec![
+                VersionedSelector::new(member, 1),
+                VersionedSelector::new(RevocationSelector::Space(space), 0),
+            ],
             Cancellation::default(),
         )
         .await
         .unwrap();
-    let active = registration.clone().begin().await.unwrap();
+    assert!(fresh.check().is_ok());
+}
+
+#[tokio::test]
+async fn authority_guard_enforces_revocation_and_credential_deadline() {
+    let hub = RevocationHub::new_local();
+    let selector = RevocationSelector::Principal(PrincipalId::from_bytes([1; 16]));
+    let cancel = Cancellation::default();
+    let lease = hub
+        .register(
+            context(1),
+            vec![VersionedSelector::new(selector.clone(), 0)],
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
     let now = std::time::Instant::now();
-    assert!(registration.restrict_until(now).is_err());
-    assert!(
-        registration
-            .restrict_until(now + std::time::Duration::from_secs(10))
-            .is_err()
+    let expired_guard =
+        AuthorityGuard::new(cancel.clone(), cancel.clone(), Some(now), Arc::from(lease));
+    assert!(matches!(
+        expired_guard.check(),
+        Err(PortError::DeadlineExceeded(_))
+    ));
+
+    let live_cancel = Cancellation::default();
+    let live_lease = hub
+        .register(
+            context(2),
+            vec![VersionedSelector::new(selector.clone(), 0)],
+            live_cancel.clone(),
+        )
+        .await
+        .unwrap();
+    let live_guard = AuthorityGuard::new(
+        live_cancel.clone(),
+        live_cancel.clone(),
+        Some(now + Duration::from_secs(10)),
+        Arc::from(live_lease),
     );
-    assert!(registration.check().is_err());
-    assert!(registration.begin().await.is_err());
-    assert!(active.check().is_err());
+    assert!(live_guard.check().is_ok());
+    hub.revoke(context(3), selector, 1, RevocationReason::PermissionChanged)
+        .await
+        .unwrap();
+    assert!(live_cancel.is_cancelled());
+    assert!(matches!(live_guard.check(), Err(PortError::Cancelled(_))));
 }
 
 #[tokio::test]
@@ -192,23 +190,29 @@ async fn viewer_revocation_closes_only_that_viewer_without_draining_the_stream()
         space: space.clone(),
         principal: reader.principal().clone(),
     };
-    let fence = hub
-        .fence_provider(context(8), vec![membership])
-        .await
-        .unwrap();
+    hub.revoke(
+        context(8),
+        membership.clone(),
+        1,
+        RevocationReason::PermissionChanged,
+    )
+    .await
+    .unwrap();
     assert!(token.is_cancelled());
     assert!(viewer.check().is_err());
     assert!(running.check().is_ok());
-    drop(fence);
     drop(viewer);
-    assert!(hub.inner.lock().viewers.is_empty());
+    assert!(!hub.is_active(&membership));
 
+    // A re-granted reader observes the post-revocation admission epoch = 1.
+    let regranted = reader.with_space_versions(BTreeMap::from([(space.clone(), (1, 0))]));
     let viewer = hub
-        .register_viewer(context(9), &reader, &space, Cancellation::default())
+        .register_viewer(context(9), &regranted, &space, Cancellation::default())
         .unwrap();
     hub.revoke(
         context(10),
         RevocationSelector::Session(session),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -218,54 +222,26 @@ async fn viewer_revocation_closes_only_that_viewer_without_draining_the_stream()
 }
 
 #[tokio::test]
-async fn cancelled_fence_wait_keeps_the_independent_fence() {
+async fn is_active_tracks_provider_call_lifetime() {
     let hub = RevocationHub::new_local();
     let call = RequestId::from_bytes([1; 16]);
-    let selectors = vec![RevocationSelector::ProviderCall(call.clone())];
-    let socket = hub
-        .register_provider(context(2), selectors.clone(), Cancellation::default())
+    let selector = RevocationSelector::ProviderCall(call);
+    assert!(!hub.is_active(&selector));
+    let lease = hub
+        .register(
+            context(2),
+            vec![VersionedSelector::terminal(selector.clone())],
+            Cancellation::default(),
+        )
         .await
         .unwrap();
-    assert!(
-        hub.fence_inactive_provider(context(3), call.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let ctx = context(4);
-    let cancel = ctx.budget.cancellation.clone();
-    let mut first = hub.fence_provider(ctx, selectors.clone());
-    let mut second = hub.fence_provider(context(5), selectors);
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    cancel.cancel();
-    assert!(matches!(first.await, Err(PortError::Cancelled(_))));
-    drop(socket);
-
-    let second = second.await.unwrap();
-    assert!(
-        hub.fence_inactive_provider(context(6), call.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    drop(second);
-    assert!(
-        hub.fence_inactive_provider(context(7), call)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(hub.is_active(&selector));
+    drop(lease);
+    assert!(!hub.is_active(&selector));
 }
 
 #[tokio::test]
-async fn revoke_clears_sender_and_stable_event_replay_does_not_revoke_a_new_run() {
+async fn revoke_clears_sender_and_stale_version_replay_does_not_revoke_newer_work() {
     let hub = RevocationHub::new_local();
     let space = SpaceId::from_bytes([1; 16]);
     let family = OAuthFamilyId::from_bytes([2; 16]);
@@ -313,17 +289,22 @@ async fn revoke_clears_sender_and_stable_event_replay_does_not_revoke_a_new_run(
     ));
 
     let selector = RevocationSelector::OAuthFamily(family);
-    hub.revoke(context(12), selector.clone(), RevocationReason::Logout)
+    hub.revoke(context(12), selector.clone(), 1, RevocationReason::Logout)
         .await
         .unwrap();
     assert!(hub.pending(&key).is_none());
     assert!(snapshot.cancellation().is_cancelled());
 
+    // Newer work with observed_version == 1 is NOT cancelled by a replay at version 1.
     let newer = hub
-        .register_provider(context(13), vec![selector.clone()], Cancellation::default())
+        .register(
+            context(13),
+            vec![VersionedSelector::new(selector.clone(), 1)],
+            Cancellation::default(),
+        )
         .await
         .unwrap();
-    hub.revoke(context(12), selector, RevocationReason::Logout)
+    hub.revoke(context(12), selector, 1, RevocationReason::Logout)
         .await
         .unwrap();
     assert!(newer.check().is_ok());
@@ -340,6 +321,7 @@ async fn every_selector_participates_in_exact_matching() {
         RevocationSelector::Session(AuthSessionId::from_bytes([1; 16])),
         RevocationSelector::Credential(CredentialId::from_bytes([1; 16])),
         RevocationSelector::ProviderResource(ProviderResourceId::from_bytes([1; 16])),
+        RevocationSelector::SearchEmbeddingDefault(space.clone()),
         RevocationSelector::ProviderCall(RequestId::from_bytes([1; 16])),
         RevocationSelector::Schedule(ScheduleId::from_bytes([1; 16])),
         RevocationSelector::ScheduledRun(AgentRunId::from_bytes([1; 16])),
@@ -363,7 +345,11 @@ async fn every_selector_participates_in_exact_matching() {
         for socket in &selectors {
             let token = Cancellation::default();
             let proof = hub
-                .register_provider(context(1), vec![socket.clone()], token.clone())
+                .register(
+                    context(1),
+                    vec![VersionedSelector::new(socket.clone(), 0)],
+                    token.clone(),
+                )
                 .await
                 .unwrap();
             sockets.push((proof, token));
@@ -371,6 +357,7 @@ async fn every_selector_participates_in_exact_matching() {
         hub.revoke(
             context(2),
             selector.clone(),
+            1,
             RevocationReason::PermissionChanged,
         )
         .await
@@ -379,52 +366,6 @@ async fn every_selector_participates_in_exact_matching() {
             assert_eq!(token.is_cancelled(), index == socket_index);
         }
     }
-}
-
-#[tokio::test]
-async fn cancelled_revoke_cleans_applying_entry_for_clean_retry() {
-    let hub = RevocationHub::new_local();
-    let space = SpaceId::from_bytes([7; 16]);
-    let selector = RevocationSelector::Space(space);
-    let token = Cancellation::default();
-    let effect = hub
-        .register_canonical_effect(context(1), vec![selector.clone()], token.clone())
-        .await
-        .unwrap();
-    let active = effect.begin().await.unwrap();
-
-    // Start a revoke that blocks on the active canonical effect, then drop/cancel it.
-    let mut stalled_revoke = Box::pin(hub.revoke(
-        context(2),
-        selector.clone(),
-        RevocationReason::PermissionChanged,
-    ));
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(
-            stalled_revoke.as_mut().poll(cx).is_pending()
-        ))
-        .await
-    );
-    assert!(token.is_cancelled());
-    assert!(active.check().is_err());
-    drop(stalled_revoke);
-    assert!(
-        !hub.inner
-            .lock()
-            .events
-            .contains_key(&RequestId::from_bytes([2; 16])),
-        "dropping a stalled revoke must release its EventDelivery::Applying entry"
-    );
-
-    // Release the active effect and retry the exact same event RequestId.
-    drop(active);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        hub.revoke(context(2), selector, RevocationReason::PermissionChanged),
-    )
-    .await
-    .expect("retry after cancelled revoke must complete promptly")
-    .unwrap();
 }
 
 #[tokio::test]

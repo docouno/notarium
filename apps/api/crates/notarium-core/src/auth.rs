@@ -6,7 +6,7 @@ use crate::{
     error::ValidationReason,
     ids::*,
     model::{FolderRef, NoteRef},
-    ports::{BearerScope, RevocationSelector},
+    ports::{AuthorityVersion, BearerScope, RevocationSelector, VersionedSelector},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -117,6 +117,14 @@ pub struct SpaceGrant {
     pub project_root: Option<FolderId>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ObservedVersions {
+    principal: AuthorityVersion,
+    schedule: AuthorityVersion,
+    /// Per-Space `(admission_epoch, revision)` observed from `space_admission`.
+    spaces: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+}
+
 /// Authentication owner assertion; never construct from request JSON.
 #[derive(Clone, Debug)]
 pub struct VerifiedHuman {
@@ -127,6 +135,7 @@ pub struct VerifiedHuman {
     human_management: bool,
     ability_write: bool,
     credential: Option<AuthenticatedCredential>,
+    observed_versions: ObservedVersions,
 }
 impl VerifiedHuman {
     pub fn attest(
@@ -143,6 +152,7 @@ impl VerifiedHuman {
             human_management: false,
             ability_write: explicitly_authorized_ability_write,
             credential: None,
+            observed_versions: ObservedVersions::default(),
         }
     }
     pub fn with_instance_space(mut self, instance_space: Option<SpaceId>) -> Self {
@@ -155,6 +165,17 @@ impl VerifiedHuman {
     }
     pub fn with_credential(mut self, credential: AuthenticatedCredential) -> Self {
         self.credential = Some(credential);
+        self
+    }
+    pub fn with_principal_version(mut self, version: AuthorityVersion) -> Self {
+        self.observed_versions.principal = version;
+        self
+    }
+    pub fn with_space_versions(
+        mut self,
+        versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+    ) -> Self {
+        self.observed_versions.spaces = versions;
         self
     }
 }
@@ -179,6 +200,7 @@ pub struct VerifiedBearer {
     instance_space: Option<SpaceId>,
     scope: BearerScope,
     ability_write: bool,
+    observed_versions: ObservedVersions,
 }
 
 impl VerifiedBearer {
@@ -198,10 +220,22 @@ impl VerifiedBearer {
             instance_space: None,
             scope,
             ability_write: approved_ability_write,
+            observed_versions: ObservedVersions::default(),
         }
     }
     pub fn with_instance_space(mut self, instance_space: Option<SpaceId>) -> Self {
         self.instance_space = instance_space;
+        self
+    }
+    pub fn with_principal_version(mut self, version: AuthorityVersion) -> Self {
+        self.observed_versions.principal = version;
+        self
+    }
+    pub fn with_space_versions(
+        mut self,
+        versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+    ) -> Self {
+        self.observed_versions.spaces = versions;
         self
     }
 }
@@ -450,6 +484,7 @@ pub struct EngineAuthContext {
     provider_derived_project_spaces: BTreeSet<SpaceId>,
     credential: Option<AuthenticatedCredential>,
     bearer_scope: Option<BearerScope>,
+    observed_versions: ObservedVersions,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -495,6 +530,7 @@ impl EngineAuthContext {
             provider_derived_project_spaces: BTreeSet::new(),
             credential: verified.credential,
             bearer_scope: None,
+            observed_versions: verified.observed_versions,
         }
     }
     pub fn for_bearer(verified: VerifiedBearer) -> Self {
@@ -543,6 +579,7 @@ impl EngineAuthContext {
             provider_derived_project_spaces: BTreeSet::new(),
             credential: Some(credential),
             bearer_scope: Some(verified.scope),
+            observed_versions: verified.observed_versions,
         }
     }
     fn has_writable_space(spaces: &BTreeMap<SpaceId, SpaceGrant>) -> bool {
@@ -603,7 +640,42 @@ impl EngineAuthContext {
             provider_derived_project_spaces: BTreeSet::new(),
             bearer_scope: None,
             credential: Some(AuthenticatedCredential::SearchIndexing { space, provider }),
+            observed_versions: ObservedVersions::default(),
         }
+    }
+    pub fn with_principal_version(mut self, version: AuthorityVersion) -> Self {
+        self.observed_versions.principal = self.observed_versions.principal.max(version);
+        self
+    }
+    pub fn with_schedule_version(mut self, version: AuthorityVersion) -> Self {
+        self.observed_versions.schedule = self.observed_versions.schedule.max(version);
+        self
+    }
+    pub fn with_space_versions(
+        mut self,
+        versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+    ) -> Self {
+        for (space, (epoch, revision)) in versions {
+            let entry = self.observed_versions.spaces.entry(space).or_default();
+            entry.0 = entry.0.max(epoch);
+            entry.1 = entry.1.max(revision);
+        }
+        self
+    }
+    pub fn principal_version(&self) -> AuthorityVersion {
+        self.observed_versions.principal
+    }
+    pub fn space_admission_epoch(&self, space: &SpaceId) -> AuthorityVersion {
+        self.observed_versions
+            .spaces
+            .get(space)
+            .map_or(0, |&(epoch, _)| epoch)
+    }
+    pub fn space_revision(&self, space: &SpaceId) -> AuthorityVersion {
+        self.observed_versions
+            .spaces
+            .get(space)
+            .map_or(0, |&(_, revision)| revision)
     }
     fn is_search_indexing(&self) -> bool {
         self.kind == PrincipalKind::SearchIndexing
@@ -1201,6 +1273,31 @@ impl EngineAuthContext {
                 grant.write_classes.remove(&DocClass::Profile);
             }
         }
+        result.observed_versions.principal = self
+            .observed_versions
+            .principal
+            .max(current.observed_versions.principal);
+        result.observed_versions.schedule = self
+            .observed_versions
+            .schedule
+            .max(current.observed_versions.schedule);
+        let mut merged_spaces = BTreeMap::new();
+        for space_id in result.spaces.keys() {
+            let old = self
+                .observed_versions
+                .spaces
+                .get(space_id)
+                .copied()
+                .unwrap_or_default();
+            let fresh = current
+                .observed_versions
+                .spaces
+                .get(space_id)
+                .copied()
+                .unwrap_or_default();
+            merged_spaces.insert(space_id.clone(), (old.0.max(fresh.0), old.1.max(fresh.1)));
+        }
+        result.observed_versions.spaces = merged_spaces;
         Ok(result)
     }
     pub fn chat_audience(&self) -> Option<ChatAudience> {
@@ -1282,33 +1379,40 @@ impl EngineAuthContext {
     pub fn spaces(&self) -> &BTreeMap<SpaceId, SpaceGrant> {
         &self.spaces
     }
-    /// Scope a live actor's revocation identity to these admitted Spaces.
+    /// Scope a live actor's revocation identity to these admitted Spaces,
+    /// carrying each selector's observed monotonic authority version.
     pub fn selectors_for_revocation<'a>(
         &self,
         spaces: impl IntoIterator<Item = &'a SpaceId>,
-    ) -> DomainResult<BTreeSet<RevocationSelector>> {
-        let mut selectors = BTreeSet::from([
-            RevocationSelector::Principal(self.principal.clone()),
-            RevocationSelector::Grant(self.grant.clone()),
+    ) -> DomainResult<Vec<VersionedSelector>> {
+        let mut selectors = BTreeMap::from([
+            (
+                RevocationSelector::Principal(self.principal.clone()),
+                self.observed_versions.principal,
+            ),
+            (RevocationSelector::Grant(self.grant.clone()), 0),
         ]);
         match self.credential().ok_or(DomainError::AuthenticationFailed)? {
             AuthenticatedCredential::Session(id) => {
-                selectors.insert(RevocationSelector::Session(id.clone()));
+                selectors.insert(RevocationSelector::Session(id.clone()), 0);
             }
             AuthenticatedCredential::OAuth {
                 token,
                 grant,
                 family,
             } => {
-                selectors.insert(RevocationSelector::OAuthAccess(token.clone()));
-                selectors.insert(RevocationSelector::OAuthGrant(grant.clone()));
+                selectors.insert(RevocationSelector::OAuthAccess(token.clone()), 0);
+                selectors.insert(RevocationSelector::OAuthGrant(grant.clone()), 0);
                 if let Some(family) = family {
-                    selectors.insert(RevocationSelector::OAuthFamily(family.clone()));
+                    selectors.insert(RevocationSelector::OAuthFamily(family.clone()), 0);
                 }
             }
             AuthenticatedCredential::ScheduledRun { schedule, run, .. } => {
-                selectors.insert(RevocationSelector::Schedule(schedule.clone()));
-                selectors.insert(RevocationSelector::ScheduledRun(run.clone()));
+                selectors.insert(
+                    RevocationSelector::Schedule(schedule.clone()),
+                    self.observed_versions.schedule,
+                );
+                selectors.insert(RevocationSelector::ScheduledRun(run.clone()), 0);
             }
             AuthenticatedCredential::Pat(_)
             | AuthenticatedCredential::SearchIndexing { .. }
@@ -1317,22 +1421,32 @@ impl EngineAuthContext {
         if let (PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run), Some(space)) =
             (self.kind(), self.pinned_write_space())
         {
-            selectors.insert(RevocationSelector::AgentRun {
-                space: space.clone(),
-                run: run.clone(),
-            });
+            selectors.insert(
+                RevocationSelector::AgentRun {
+                    space: space.clone(),
+                    run: run.clone(),
+                },
+                0,
+            );
         }
         for space in spaces {
             if !self.spaces.contains_key(space) {
                 return Err(DomainError::ResourceNotFound);
             }
-            selectors.insert(RevocationSelector::Space(space.clone()));
-            selectors.insert(RevocationSelector::Membership {
-                space: space.clone(),
-                principal: self.principal.clone(),
-            });
+            let epoch = self.space_admission_epoch(space);
+            selectors.insert(RevocationSelector::Space(space.clone()), epoch);
+            selectors.insert(
+                RevocationSelector::Membership {
+                    space: space.clone(),
+                    principal: self.principal.clone(),
+                },
+                epoch,
+            );
         }
-        Ok(selectors)
+        Ok(selectors
+            .into_iter()
+            .map(|(selector, observed_version)| VersionedSelector::new(selector, observed_version))
+            .collect())
     }
     pub fn pinned_write_space(&self) -> Option<&SpaceId> {
         self.write_space.as_ref()
@@ -1396,6 +1510,7 @@ impl EngineAuthContext {
         fresh.instance_space = narrowed.instance_space;
         fresh.spaces_narrowed = narrowed.spaces_narrowed;
         fresh.write_space = narrowed.write_space;
+        fresh.observed_versions = narrowed.observed_versions;
         fresh.ability_write = false;
         fresh.in_app_provider = None;
         if access == ProposalHumanAccess::ReadOnly {

@@ -560,7 +560,7 @@ impl ControlCatalogPort for Catalog {
     }
 }
 pub struct Revoker {
-    provider_registry: Arc<Mutex<ProviderRegistry>>,
+    registry: notarium_control::CancellationRegistry,
     pub fail: AtomicBool,
     pub gate: AtomicBool,
     pub entered: tokio::sync::Semaphore,
@@ -570,7 +570,7 @@ pub struct Revoker {
 impl Default for Revoker {
     fn default() -> Self {
         Self {
-            provider_registry: Arc::new(Mutex::new(ProviderRegistry::default())),
+            registry: notarium_control::CancellationRegistry::new(),
             fail: AtomicBool::new(false),
             gate: AtomicBool::new(false),
             entered: tokio::sync::Semaphore::new(0),
@@ -580,145 +580,27 @@ impl Default for Revoker {
     }
 }
 impl SessionRevocationPort for Revoker {
-    fn fence_inactive_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(vec![RevocationSelector::ProviderCall(call)]);
-            let mut registry = self.provider_registry.lock().unwrap();
-            if registry
-                .calls
-                .values()
-                .any(|(other, _)| overlaps(&keys, other))
-                || registry.fences.values().any(|other| overlaps(&keys, other))
-            {
-                return Ok(None);
-            }
-            let id = registry.next;
-            registry.next += 1;
-            registry.fences.insert(id, keys);
-            Ok(Some(Box::new(ProviderRegistryLease {
-                registry: self.provider_registry.clone(),
-                id,
-                fence: true,
-                cancellation: Cancellation::default(),
-            }) as Box<dyn RevocationLease>))
-        })
-    }
-    fn register_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(selectors);
-            loop {
-                {
-                    let mut registry = self.provider_registry.lock().unwrap();
-                    if !registry.fences.values().any(|other| overlaps(&keys, other)) {
-                        let id = registry.next;
-                        registry.next += 1;
-                        registry.calls.insert(id, (keys, cancellation.clone()));
-                        return Ok(Box::new(ProviderRegistryLease {
-                            registry: self.provider_registry.clone(),
-                            id,
-                            fence: false,
-                            cancellation,
-                        }) as Box<dyn RevocationLease>);
-                    }
-                }
-                if ctx.budget.cancellation.is_cancelled() || cancellation.is_cancelled() {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
+        self.registry.register(ctx, selectors, cancellation)
     }
-    fn register_canonical_effect(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-        cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn CanonicalEffectRegistration>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(selectors);
-            {
-                let registry = self.provider_registry.lock().unwrap();
-                if registry.fences.values().any(|other| overlaps(&keys, other)) {
-                    return Err(DomainError::AccessDenied.into());
-                }
-            }
-            Ok(Arc::new(TestCanonicalEffectRegistration {
-                registry: self.provider_registry.clone(),
-                keys,
-                cancellation,
-                deadline: Mutex::new(None),
-            }) as Arc<dyn CanonicalEffectRegistration>)
-        })
-    }
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            ctx.authority.require(ServicePurpose::Revocation)?;
-            let keys = selector_keys(selectors);
-            let lease = {
-                let mut registry = self.provider_registry.lock().unwrap();
-                let id = registry.next;
-                registry.next += 1;
-                registry.fences.insert(id, keys.clone());
-                for (other, cancellation) in registry.calls.values() {
-                    if overlaps(&keys, other) {
-                        cancellation.cancel();
-                    }
-                }
-                ProviderRegistryLease {
-                    registry: self.provider_registry.clone(),
-                    id,
-                    fence: true,
-                    cancellation: Cancellation::default(),
-                }
-            };
-            loop {
-                {
-                    let registry = self.provider_registry.lock().unwrap();
-                    let older = registry
-                        .fences
-                        .iter()
-                        .any(|(id, other)| *id < lease.id && overlaps(&keys, other));
-                    if !older
-                        && !registry
-                            .calls
-                            .values()
-                            .any(|(other, _)| overlaps(&keys, other))
-                    {
-                        return Ok(Box::new(lease) as Box<dyn RevocationLease>);
-                    }
-                }
-                if ctx.budget.cancellation.is_cancelled() {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.registry.is_active(selector)
     }
     fn revoke(
         &self,
         ctx: MaintenanceContext,
-        _: RevocationSelector,
-        _: RevocationReason,
+        selector: RevocationSelector,
+        authority_version: AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             ctx.authority.require(ServicePurpose::Revocation)?;
-            self.calls.lock().unwrap().push(ctx.budget.request);
+            self.calls.lock().unwrap().push(ctx.budget.request.clone());
             self.entered.add_permits(1);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(DomainError::AccessDenied.into());
@@ -726,100 +608,13 @@ impl SessionRevocationPort for Revoker {
             if self.gate.load(Ordering::SeqCst) {
                 self.release.acquire().await.unwrap().forget();
             }
-            Ok(())
+            self.registry
+                .revoke(ctx, selector, authority_version, reason)
+                .await
         })
     }
-}
-#[derive(Default)]
-struct ProviderRegistry {
-    next: u64,
-    calls: std::collections::BTreeMap<u64, (Vec<String>, Cancellation)>,
-    fences: std::collections::BTreeMap<u64, Vec<String>>,
-}
-fn selector_keys(selectors: Vec<RevocationSelector>) -> Vec<String> {
-    selectors
-        .into_iter()
-        .map(|selector| serde_json::to_string(&selector).unwrap())
-        .collect()
-}
-fn overlaps(left: &[String], right: &[String]) -> bool {
-    left.iter().any(|key| right.contains(key))
-}
-struct ProviderRegistryLease {
-    registry: Arc<Mutex<ProviderRegistry>>,
-    id: u64,
-    fence: bool,
-    cancellation: Cancellation,
-}
-impl RevocationLease for ProviderRegistryLease {
-    fn check(&self) -> Result<(), PortError> {
-        if self.cancellation.is_cancelled() {
-            Err(DomainError::AccessDenied.into())
-        } else {
-            Ok(())
-        }
-    }
-}
-struct TestCanonicalEffectRegistration {
-    registry: Arc<Mutex<ProviderRegistry>>,
-    keys: Vec<String>,
-    cancellation: Cancellation,
-    deadline: Mutex<Option<std::time::Instant>>,
-}
-impl CanonicalEffectRegistration for TestCanonicalEffectRegistration {
-    fn restrict_until(&self, deadline: std::time::Instant) -> Result<(), PortError> {
-        let mut slot = self.deadline.lock().unwrap();
-        *slot = Some(match *slot {
-            Some(existing) => existing.min(deadline),
-            None => deadline,
-        });
-        self.check()
-    }
-    fn check(&self) -> Result<(), PortError> {
-        if self.cancellation.is_cancelled()
-            || self
-                .deadline
-                .lock()
-                .unwrap()
-                .is_some_and(|d| std::time::Instant::now() >= d)
-        {
-            return Err(DomainError::AccessDenied.into());
-        }
-        Ok(())
-    }
-    fn begin(self: Arc<Self>) -> PortFuture<'static, Box<dyn RevocationLease>> {
-        Box::pin(async move {
-            self.check()?;
-            let mut registry = self.registry.lock().unwrap();
-            if registry
-                .fences
-                .values()
-                .any(|other| overlaps(&self.keys, other))
-            {
-                return Err(DomainError::AccessDenied.into());
-            }
-            let id = registry.next;
-            registry.next += 1;
-            registry
-                .calls
-                .insert(id, (self.keys.clone(), self.cancellation.clone()));
-            Ok(Box::new(ProviderRegistryLease {
-                registry: self.registry.clone(),
-                id,
-                fence: false,
-                cancellation: self.cancellation.clone(),
-            }) as Box<dyn RevocationLease>)
-        })
-    }
-}
-impl Drop for ProviderRegistryLease {
-    fn drop(&mut self) {
-        let mut registry = self.registry.lock().unwrap();
-        if self.fence {
-            registry.fences.remove(&self.id);
-        } else {
-            registry.calls.remove(&self.id);
-        }
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.registry.subscribe(subscriber);
     }
 }
 pub enum Observer {

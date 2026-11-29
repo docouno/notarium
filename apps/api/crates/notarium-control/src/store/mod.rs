@@ -518,7 +518,6 @@ impl ControlStore {
                         resources: Some(WriteResources {
                             inner,
                             file_fence,
-                            revocation_fences: Vec::new(),
                             schedule_pin: None,
                             _guard: guard,
                             _admission: admission,
@@ -738,7 +737,6 @@ impl ReadTransaction {
 struct WriteResources {
     inner: Transaction,
     file_fence: Option<fence::FileFence>,
-    revocation_fences: Vec<Box<dyn notarium_core::ports::RevocationLease>>,
     schedule_pin: Option<Box<dyn notarium_core::ports::ScheduleAbilityLease>>,
     _guard: OwnedRwLockReadGuard<()>,
     _admission: OwnedSemaphorePermit,
@@ -747,7 +745,6 @@ impl WriteResources {
     async fn rollback(self) -> Result<(), PortError> {
         let Self {
             inner,
-            revocation_fences,
             schedule_pin,
             _guard,
             _admission,
@@ -762,7 +759,6 @@ impl WriteResources {
         } else {
             Ok(())
         };
-        drop(revocation_fences);
         if let Some(mut pin) = schedule_pin {
             let _ = pin.close().await;
         }
@@ -772,24 +768,8 @@ impl WriteResources {
         fence_result
     }
     async fn commit(self) -> Result<(), PortError> {
-        let fences = self.commit_keeping_fences().await?;
-        drop(fences);
-        Ok(())
-    }
-    async fn commit_keeping_fences(
-        self,
-    ) -> Result<Vec<Box<dyn notarium_core::ports::RevocationLease>>, PortError> {
-        let checked = self
-            .revocation_fences
-            .iter()
-            .try_for_each(|fence| fence.check());
-        if let Err(error) = checked {
-            self.rollback().await?;
-            return Err(error);
-        }
         let Self {
             inner,
-            revocation_fences,
             schedule_pin,
             _guard,
             _admission,
@@ -809,15 +789,12 @@ impl WriteResources {
         }
         drop(_guard);
         drop(_admission);
-        if let Err(error) = result {
-            drop(revocation_fences);
-            return Err(error);
-        }
+        result?;
         // `tx.commit()` is already durable and `fence.release(self)` closed the
         // file descriptor on return, releasing the OS lock; do not misreport
         // `CommitEffect::NotCommitted` after a committed write.
         let _ = fence_result;
-        Ok(revocation_fences)
+        Ok(())
     }
 }
 pub(crate) struct WriteTransaction {
@@ -835,16 +812,6 @@ impl WriteTransaction {
             .expect("live write transaction")
             .schedule_pin = Some(pin);
     }
-    pub(crate) fn hold_revocation_fence(
-        &mut self,
-        fence: Box<dyn notarium_core::ports::RevocationLease>,
-    ) {
-        self.resources
-            .as_mut()
-            .expect("live write transaction")
-            .revocation_fences
-            .push(fence);
-    }
     pub(crate) fn inner_mut(&mut self) -> &mut Transaction {
         &mut self
             .resources
@@ -853,9 +820,9 @@ impl WriteTransaction {
             .inner
     }
     pub(crate) fn has_attached_leases(&self) -> bool {
-        self.resources.as_ref().is_some_and(|resources| {
-            !resources.revocation_fences.is_empty() || resources.schedule_pin.is_some()
-        })
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.schedule_pin.is_some())
     }
     pub(crate) async fn rollback(mut self) -> Result<(), PortError> {
         let resources = self.resources.take().expect("live write transaction");
@@ -864,12 +831,6 @@ impl WriteTransaction {
     pub(crate) fn spawn_commit(mut self) -> tokio::task::JoinHandle<Result<(), PortError>> {
         let resources = self.resources.take().expect("live write transaction");
         tokio::spawn(resources.commit())
-    }
-    pub(crate) async fn commit_keeping_fences(
-        mut self,
-    ) -> Result<Vec<Box<dyn notarium_core::ports::RevocationLease>>, PortError> {
-        let resources = self.resources.take().expect("live write transaction");
-        Box::pin(resources.commit_keeping_fences()).await
     }
     pub(crate) async fn commit(mut self) -> Result<(), PortError> {
         let resources = self.resources.take().expect("live write transaction");

@@ -804,24 +804,21 @@ impl RevocationLease for MiniLease {
 
 #[derive(Default)]
 struct MiniRevocationRegistry {
-    providers: Mutex<Vec<(Vec<RevocationSelector>, Cancellation)>>,
-}
-
-fn selector_matches(a: &RevocationSelector, b: &RevocationSelector) -> bool {
-    match (a, b) {
-        (RevocationSelector::Principal(x), RevocationSelector::Principal(y)) => x == y,
-        (RevocationSelector::Session(x), RevocationSelector::Session(y)) => x == y,
-        _ => false,
-    }
+    providers: Mutex<Vec<(Vec<notarium_core::ports::VersionedSelector>, Cancellation)>>,
+    subscribers: Mutex<Vec<Arc<dyn notarium_core::ports::RevocationSubscriber>>>,
 }
 
 impl MiniRevocationRegistry {
-    fn cancel_matching(&self, selectors: &[RevocationSelector]) {
+    fn cancel_matching(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: notarium_core::ports::AuthorityVersion,
+    ) {
         let providers = self.providers.lock().expect("providers");
         for (registered, cancellation) in providers.iter() {
             if registered
                 .iter()
-                .any(|r| selectors.iter().any(|s| selector_matches(r, s)))
+                .any(|r| &r.selector == selector && r.observed_version < authority_version)
             {
                 cancellation.cancel();
             }
@@ -830,10 +827,10 @@ impl MiniRevocationRegistry {
 }
 
 impl SessionRevocationPort for MiniRevocationRegistry {
-    fn register_provider(
+    fn register(
         &self,
         _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<notarium_core::ports::VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         self.providers
@@ -843,42 +840,43 @@ impl SessionRevocationPort for MiniRevocationRegistry {
         Box::pin(async move { Ok(Box::new(MiniLease(cancellation)) as Box<dyn RevocationLease>) })
     }
 
-    fn register_canonical_effect(
-        &self,
-        _ctx: MaintenanceContext,
-        _selectors: Vec<RevocationSelector>,
-        _cancellation: Cancellation,
-    ) -> PortFuture<'_, Arc<dyn notarium_core::ports::CanonicalEffectRegistration>> {
-        Box::pin(async { Err(DomainError::AccessDenied.into()) })
-    }
-
-    fn fence_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.cancel_matching(&selectors);
-        Box::pin(async move {
-            Ok(Box::new(MiniLease(Cancellation::default())) as Box<dyn RevocationLease>)
-        })
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        _call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async { Ok(None) })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.providers
+            .lock()
+            .expect("providers")
+            .iter()
+            .any(|(registered, c)| {
+                !c.is_cancelled() && registered.iter().any(|r| &r.selector == selector)
+            })
     }
 
     fn revoke(
         &self,
-        _ctx: MaintenanceContext,
+        ctx: MaintenanceContext,
         selector: RevocationSelector,
-        _reason: RevocationReason,
+        authority_version: notarium_core::ports::AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.cancel_matching(std::slice::from_ref(&selector));
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.cancel_matching(&selector, authority_version);
+            let subs = self.subscribers.lock().expect("subscribers").clone();
+            let notice = notarium_core::ports::RevocationNotice {
+                selector,
+                authority_version,
+                reason,
+            };
+            for sub in subs {
+                sub.on_revocation(ctx.clone(), notice.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn notarium_core::ports::RevocationSubscriber>) {
+        self.subscribers
+            .lock()
+            .expect("subscribers")
+            .push(subscriber);
     }
 }
 
@@ -973,7 +971,8 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     //    Revoking `s_a` must settle ONLY room A and leave B/C unsettled until
     //    their own revocations run (catching any premature `std::mem::take` theft).
     let registry = Arc::new(MiniRevocationRegistry::default());
-    let revocations = hub.revocations(registry.clone());
+    hub.subscribe_revocations(registry.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = registry;
 
     let n_a = create_note(&store, &owner, 32, "Room A.\n", None).await;
     let n_b = create_note(&store, &owner, 33, "Room B.\n", None).await;
@@ -1019,11 +1018,15 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
             async move {
                 let cancel = Cancellation::default();
                 let lease = rev
-                    .register_provider(
+                    .register(
                         maintenance_ctx(ServicePurpose::Revocation),
                         vec![
-                            RevocationSelector::Principal(p),
-                            RevocationSelector::Session(s),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Principal(p),
+                            ),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Session(s),
+                            ),
                         ],
                         cancel.clone(),
                     )
@@ -1049,48 +1052,18 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     ed_c.send_update(&ed_c.append("Edit C.\n")).await;
     ed_c.ack().await;
 
-    // Phase 1 fence all three sessions and wait for their PeerGuards to close
-    // (guaranteed removed from `hub.peers` and recorded in `pending_revoke_settlement`).
-    let _fence_a = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_a.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_b = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_b.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_c = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_c.clone())],
-        )
-        .await
-        .unwrap();
-    assert_eq!(close_code(&mut c_a.peer).await, 1008);
-    assert_eq!(close_code(&mut c_b.peer).await, 1008);
-    assert_eq!(close_code(&mut c_c.peer).await, 1008);
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // None of A/B/C auto-checkpointed on viewer disconnect.
-    assert_eq!(note_head(&store, &owner, &n_a.note).await.1, "Room A.\n");
-    assert_eq!(note_head(&store, &owner, &n_b.note).await.1, "Room B.\n");
-    assert_eq!(note_head(&store, &owner, &n_c.note).await.1, "Room C.\n");
-
-    // Step 1: Revoking ONLY `s_a` settles room A and MUST NOT steal or touch B/C.
+    // Step 1: Revoking ONLY `s_a` closes peer A (`1008`) and settles room A
+    // without touching B/C.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_a),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_a.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_a.note).await.1,
         "Room A.\nEdit A.\n"
@@ -1106,15 +1079,17 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         "revoke(s_a) must not steal room C"
     );
 
-    // Step 2: Revoking `s_b` still finds its own preserved pending marker and settles B.
+    // Step 2: Revoking `s_b` closes peer B (`1008`) and settles B while leaving C untouched.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_b),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_b.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_b.note).await.1,
         "Room B.\nEdit B.\n"
@@ -1126,16 +1101,19 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_c),
+            1,
             RevocationReason::Logout,
         ),
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Principal(p_c),
+            1,
             RevocationReason::PermissionChanged,
         ),
     );
     r_c1.unwrap();
     r_c2.unwrap();
+    assert_eq!(close_code(&mut c_c.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_c.note).await.1,
         "Room C.\nEdit C.\n"
@@ -2033,6 +2011,7 @@ async fn revoke_recovers_unsettled_room_and_invalid_shutdown_budget_keeps_hub_op
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_id),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -2909,6 +2888,7 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_a),
+        1,
         RevocationReason::Logout,
     )
     .await

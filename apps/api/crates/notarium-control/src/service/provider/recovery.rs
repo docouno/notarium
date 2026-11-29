@@ -84,26 +84,16 @@ impl ProviderService {
                         .await?;
                     return Ok(false);
                 }
-                let fence = budget
-                    .run(
-                        self.control.revoker.fence_inactive_provider(
-                            MaintenanceContext {
-                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                                budget: budget.context(id.clone()),
-                            },
-                            id,
-                        ),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?;
-                let Some(fence) = fence else {
+                if self
+                    .control
+                    .revoker
+                    .is_active(&RevocationSelector::ProviderCall(id))
+                {
                     budget
                         .run(tx.rollback(), CommitEffect::NotCommitted)
                         .await?;
                     return Ok(false);
-                };
-                fence.check()?;
-                tx.hold_revocation_fence(fence);
+                }
                 budget
                     .run(
                         accounting::settle(

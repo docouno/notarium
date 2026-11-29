@@ -1,5 +1,10 @@
 //! Provider configuration and wire-independent conversation contracts.
-use super::{PortFuture, context::*, control::*, infrastructure::RevocationSelector};
+use super::{
+    PortFuture,
+    context::*,
+    control::*,
+    infrastructure::{AuthorityVersion, RevocationSelector, VersionedSelector},
+};
 use crate::{
     DomainError, DomainResult,
     auth::SecretString,
@@ -600,16 +605,28 @@ pub struct CompletionModelLimits {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderRevocationScope {
     pub owner: PrincipalId,
+    pub owner_version: AuthorityVersion,
+    pub resource_version: AuthorityVersion,
     pub credential: Option<CredentialId>,
+    pub credential_version: AuthorityVersion,
 }
 impl ProviderRevocationScope {
-    pub fn selectors(&self, resource: &ProviderResourceId) -> BTreeSet<RevocationSelector> {
-        let mut selectors = BTreeSet::from([
-            RevocationSelector::ProviderResource(resource.clone()),
-            RevocationSelector::Principal(self.owner.clone()),
-        ]);
+    pub fn selectors(&self, resource: &ProviderResourceId) -> Vec<VersionedSelector> {
+        let mut selectors = vec![
+            VersionedSelector::new(
+                RevocationSelector::ProviderResource(resource.clone()),
+                self.resource_version,
+            ),
+            VersionedSelector::new(
+                RevocationSelector::Principal(self.owner.clone()),
+                self.owner_version,
+            ),
+        ];
         if let Some(credential) = &self.credential {
-            selectors.insert(RevocationSelector::Credential(credential.clone()));
+            selectors.push(VersionedSelector::new(
+                RevocationSelector::Credential(credential.clone()),
+                self.credential_version,
+            ));
         }
         selectors
     }
@@ -621,8 +638,8 @@ impl ProviderRevocationScope {
 /// excludes local canonical mutations until `mark_dispatched()` / `close()`.
 /// On Cloud PostgreSQL, the read-only snapshot returns to the pool immediately
 /// after verification so upstream network I/O never holds PG connections or row
-/// locks, while Control revocations cancel in-flight calls synchronously through
-/// `RevocationHub`. No body crosses this port.
+/// locks, while Control revocations cancel in-flight calls through the
+/// `SessionRevocationPort` cancellation registry. No body crosses this port.
 pub trait ProviderEgressLease: Send {
     /// Exactly one result per requested origin, in the original request order.
     fn current(&self) -> &[ProviderCurrentContent];

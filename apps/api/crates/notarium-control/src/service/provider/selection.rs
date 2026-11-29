@@ -254,13 +254,27 @@ impl SearchDefaultWitness {
         self,
         tx: &mut Transaction,
         now: i64,
-    ) -> Result<Option<RevocationSelector>, PortError> {
+    ) -> Result<Option<(RevocationSelector, i64)>, PortError> {
         let current = search_default(tx, &self.space, self.personal_owner.as_deref(), now).await?;
-        Ok(current
-            .is_none_or(|current| {
-                current.provider != self.provider || current.project != self.project
-            })
-            .then_some(RevocationSelector::SearchEmbeddingDefault(self.space.id)))
+        let changed = current.is_none_or(|current| {
+            current.provider != self.provider || current.project != self.project
+        });
+        if !changed {
+            return Ok(None);
+        }
+        let row = super::super::spaces::admission(tx, &self.space.id, true).await?;
+        let revision = super::super::authority::next(row.revision)?;
+        execute!(
+            tx,
+            "UPDATE space_admission SET revision=$1 WHERE space_id=$2",
+            "UPDATE v1_control.space_admission SET revision=$1 WHERE space_id=$2";
+            revision,
+            self.space.id.as_str()
+        )?;
+        Ok(Some((
+            RevocationSelector::SearchEmbeddingDefault(self.space.id),
+            revision,
+        )))
     }
 
     /// A disabled owner cannot introduce their resource into a new Space.
@@ -1057,10 +1071,7 @@ impl ProviderService {
                 (ProviderResourceId::parse(&preferred.resource_id)?,Some(ModelProfileId::parse(&preferred.model_id)?))
             };
             let resource=resource_read(tx.inner_mut(),id.as_str()).await.map_err(|_| unavailable())?;
-            let owner_active = rows!(tx.inner_mut(),(i64,),fetch_one,"SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.0;
-            if owner_active != 1 {
-                return Err(unavailable());
-            }
+            let owner_auth_version = rows!(tx.inner_mut(),(i64,),fetch_optional,"SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.ok_or_else(unavailable)?.0;
             let credential=credential_for_selection(tx.inner_mut(),&resource).await.map_err(|_| unavailable())?;
             let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
             let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
@@ -1076,7 +1087,10 @@ impl ProviderService {
             });
             let revocation_scope = ProviderRevocationScope {
                 owner: PrincipalId::parse(&resource.owner_id)?,
+                owner_version: owner_auth_version as u64,
+                resource_version: resource.revision as u64,
                 credential: resource.credential_id.as_deref().map(CredentialId::parse).transpose()?,
+                credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
             };
             Ok(ProviderSelection{
                 provider:id,

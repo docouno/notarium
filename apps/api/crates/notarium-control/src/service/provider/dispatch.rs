@@ -656,13 +656,13 @@ impl ProviderService {
                         witness.verify(tx.inner_mut()).await?;
                     }
                     accounting::sending(tx.inner_mut(), &progress.call, &self.dispatcher).await?;
-                    validated
-                        .selectors
-                        .push(RevocationSelector::ProviderCall(progress.call.clone()));
+                    validated.selectors.push(VersionedSelector::terminal(
+                        RevocationSelector::ProviderCall(progress.call.clone()),
+                    ));
                     progress.leases.registration = Some(
                         self.control
                             .revoker
-                            .register_provider(
+                            .register(
                                 MaintenanceContext {
                                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                                     budget: runtime.context(),

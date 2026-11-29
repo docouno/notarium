@@ -46,8 +46,17 @@ impl ControlService {
                 target.auth_version=next(target.auth_version)?;
                 execute!(tx.inner_mut(),"UPDATE users SET disabled_at=$1,revision=$2,auth_version=$3 WHERE user_id=$4","UPDATE v1_control.users SET disabled_at=$1,revision=$2,auth_version=$3 WHERE user_id=$4";target.disabled_at,target.revision,target.auth_version,&target.user_id)?;
                 for previous in defaults {
-                    if let Some(selector) = previous.changed(tx.inner_mut(), self.clock.now_ms()?).await? {
-                        let event = super::outbox::enqueue(tx.inner_mut(), selector, RevocationReason::PermissionChanged, target.auth_version, now).await?;
+                    if let Some((selector, version)) =
+                        previous.changed(tx.inner_mut(), self.clock.now_ms()?).await?
+                    {
+                        let event = super::outbox::enqueue(
+                            tx.inner_mut(),
+                            selector,
+                            RevocationReason::PermissionChanged,
+                            version,
+                            now,
+                        )
+                        .await?;
                         enqueued.push(event.clone());
                         events.push(event);
                     }
