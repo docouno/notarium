@@ -24,9 +24,10 @@ arguments. Compound actions reserve a content-free plan and use canonical
 receipts for individual effects. Each external corpus mutation registers its
 credential and target Space with Control, including intermediate folder creation
 inside atomic `create_note_at` and `move_note_to` commands.
-The canonical writer acquires the registration under its storage locks,
-checks the earlier of the call deadline and credential expiry before commit,
-and holds the registration through transaction settlement. Tool
+The canonical writer checks the synchronous `AuthorityGuard` (covering live
+cancellation and the earlier of the call deadline and credential expiry) at
+mailbox admission, receipt replay and pre-commit savepoints without holding
+cross-service revocation locks. Tool
 telemetry records typed operations, references and counters. Each result
 includes self-contained Markdown in `content[0].text` and machine-readable
 fields in `structuredContent`. The text contains the revision and cursor
@@ -131,8 +132,11 @@ emits an approval event without applying the action.
 
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
+Proposal payloads live in the typed `chat_proposals` SQL table and are returned
+alongside entries through the unified `ChatPort::read_chat` reader without
+sentinel framing inside message text.
 Confirmation identifies its thread, entry and digest, and enforces the typed
-canonical effect kind recorded on the tool entry. Control revalidates
+canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
 branch cannot taint the write context. Under `InAppProvider`, proposal
 preparation verifies live provider consent before reading target bodies or
@@ -140,9 +144,9 @@ titles and marks external taint prior to planning. Canonical storage checks the 
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the
-credential and both the proposal source and destination Spaces. A queued
-operation can be cancelled before it acquires the canonical writer. Once its
-effect enters the transaction, it holds the authority lease through settlement.
+credential and both the proposal source and destination Spaces through a
+synchronous `AuthorityGuard` checked at mailbox admission, receipt replay and
+pre-commit savepoints.
 
 A SpaceGroup run is confined to its shared Space. The queue admits up to 16
 pending inputs per thread. Enqueue and run completion serialize on the current
@@ -158,32 +162,31 @@ classification needed for this rule. Repeating a committed redaction preserves
 streams opened against the updated history. Peer messages reach the model with their
 canonical author and an untrusted-content marker. The initiating principal
 can stop its run. Stopping another participant's run requires current Owner
-or Editor access to the Space. The supervisor holds the authority lease through
-cancellation of that specific run.
+or Editor access to the Space. The supervisor checks the caller's `AuthorityGuard`
+before cancelling and draining that specific run.
 
-Provider dispatch rechecks every canonical source used by the prompt, including
-the dependencies of prior Tool, Model and Compaction entries. Admission uses
-current membership, document classes, source projects and the selected
-provider's consent. A note disclosure binds the note class and nearest project
-at disclosure. Moving a note can invalidate its prior disclosures even when its
-revision and bytes stay the same. If admission fails, choose an authorized
-provider or an earlier clean branch. Canonical storage folds verified entries
-from the same thread into a derived entry's source proof. External dependencies
-keep their individual digests and current disclosure checks. Redaction invalidates
-later folded proofs in the thread and dependent summaries. The original source
-edges remain available to recompute the proof on surviving branches. Legacy
-proofs are traversed in bounded read snapshots, each tied to the original
-thread revision and Space incarnation within the caller's deadline.
-Automatic compaction records the covered prefix and keeps newer turns in the
-next prompt. When a group accumulates more than 200 entries between AI
-activations, the supervisor summarizes the oldest remaining prefix in bounded
-windows before answering the latest message. Each window uses the selected
-branch and retains its source proofs. Tombstones contribute no content to a summary. Surviving entries
-retain their source proofs and may block a request when a source was redacted.
+Provider dispatch rechecks every canonical source referenced by the prompt
+alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
+document classes, project confinement and bounded note/folder egress witnesses).
+Admission uses current membership, document classes, source projects and the
+selected provider's consent. A note disclosure binds the note class and nearest
+project at disclosure; moving a note can invalidate its prior disclosures even
+when its revision and bytes stay the same. If admission fails, choose an
+authorized provider or an earlier clean branch. Redaction advances the thread's
+`redaction_epoch`, invalidating any later `Compaction` summary whose
+`compacts_through` cut covers the redacted ancestor through a temporal
+redaction check rather than per-edge provenance traversal.
+Automatic compaction records `compacts_through` on the `Compaction` entry and
+keeps newer turns in the next prompt using a pure `select_compaction_cut`
+selector that preserves tool-call/result groups and skips prior checkpoints.
+When a group accumulates more than 200 entries between AI activations, the
+supervisor summarizes the oldest remaining prefix in bounded windows before
+answering the latest message. Tombstones contribute no content to a summary,
+and retained entries keep their canonical `BranchEgressScope` and
+`chat_entry_note_refs` witnesses across compaction.
 If a run stops between tool results, the next prompt replays only calls with
-recorded responses. It includes unpaired tool output as labelled historical
-data. Each retained part keeps its canonical source through compaction.
-The full parent chain remains available through `read_chat`.
+recorded responses and includes unpaired tool output as labelled historical
+data. The full parent chain remains available through `read_chat`.
 Run rollback uses canonical mutation provenance to undo eligible note effects
 while preserving later manual edits. Retrying the same run and command key
 returns the original rollback receipt under current authorization. The writer checks every
@@ -194,27 +197,32 @@ token and empty result lists.
 
 ## Stream replay and runtime ownership
 
-Each run retains a 64 KiB ring of complete JSON frames with monotonic byte
-offsets. Each frame is at most 16 KiB before SSE framing. Resume only at a frame
-boundary for the same run. Use the frame end offset as the event ID. If the
-cursor has fallen behind or cannot be resumed, `CatchUpRequired` supplies the
-committed leaf and a matching stream cursor. Read that canonical snapshot,
-discard partial step output identified in the checkpoint and then consume live
-frames. Use canonical entry sequence numbers to reconcile committed events.
+Each active run publishes canonical progress through a `tokio::sync::watch`
+channel backed by `StreamSnapshot` (`run`, `committed_leaf`, `revision`,
+`redacted`, `incomplete_step`, `terminal`) and a bounded `EphemeralStep` buffer
+(`256 KiB` per step, chunked into `16 KiB` `EphemeralStepEvent` deltas).
+Viewers resume with `StreamCursor { run, committed_leaf, revision }`. When a
+viewer lags behind, reconnects, or observes a thread redaction via the
+`ThreadRedactionState` watch channel, the stream emits a `StreamRead::Snapshot`
+carrying the latest committed leaf, `redacted` flag and any `incomplete_step`
+to discard before consuming subsequent live deltas or terminal status. Use
+canonical entry sequence numbers to reconcile committed events.
 Disconnecting a viewer releases its subscription while the admitted run
-continues. A viewer's own credential expiry closes both replay and live
-delivery, including while the viewer is waiting for the next frame. A provider
+continues. A viewer's own credential expiry or revocation closes both catch-up
+and live delivery, including while waiting for the next update. A provider
 token limit or content filter preserves the partial model text and the
 interruption reason in the model entry and ends the run with a failure event.
 
 Local composition supplies an exclusive open data-root writer and shares a
-`RevocationHub` across the supervisor and control/provider services.
-Revocation fences close matching admissions and cancel active calls and
-viewers.
+`RevocationHub` (backed by `CancellationRegistry`) across the supervisor and
+control/provider services. Post-commit revocations cancel matching admissions,
+active provider calls and viewer subscriptions immediately without blocking
+cross-service fences.
 
 Clustered composition supplies `ClusterRunAuthority` tied to the active
 Space writer. Enroll each serving instance's local hub in the shared
-revocation authority, and use that authority for control's provider fences.
+`SessionRevocationPort` (`CancellationRegistry`), and use that same registry
+for control's post-commit revocations.
 `RunOwnershipRequest.transition` distinguishes `Vacant` admission from
 `Handoff` to a successor under the current writer and `Recover` after
 `LiveRunOwner::prior_owner_fenced` confirms the predecessor is fenced during

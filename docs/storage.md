@@ -32,12 +32,9 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   roots and match its identity to the configured host, including loopback.
   Set the TCP transport's `root_cert` field to a PEM CA file to trust a private
   issuer. Local PostgreSQL fixtures connect through a Unix socket.
-  When a PostgreSQL writer batch or guarded auxiliary commit returns an
-  ambiguous outcome while revocation leases are held, the store closes the
-  ambiguous connection and waits (including across runtime shutdown drain) for a
-  short `FOR SHARE` barrier on the touched `spaces` rows before releasing those
-  revocation leases so concurrent revocation cannot settle ahead of a late
-  server-side commit.
+  Guarded writes check their synchronous `AuthorityGuard` at mailbox admission,
+  receipt replay and pre-commit savepoints without holding cross-service
+  revocation barriers across PostgreSQL connections.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
 local storage is used, verifies or bootstraps the schema transactionally and
@@ -45,9 +42,10 @@ reconciles interrupted collaboration room fences. SQLite resumes pending blob
 retirements and sweeps uncommitted local CAS orphan files on open. Shutdown
 drains in three phases (stop writers, drain active backup/retirement cleanups,
 stop WAL background checkpoints, close SQL pools and release `DataRootOwnerLock`),
-so retained staging tickets never deadlock shutdown. If the installation
-has used projections, a purge that still requires derived cleanup stays pending
-until its handler is available. In the Cloud profile, lease takeover reclaims
+so retained staging tickets never deadlock shutdown. Erasure visibility in
+projections is gated through `LiveLifecycleFence`'s O(1) `required_erasure_seq`
+rather than blocking canonical purge on synchronous derived cleanup callbacks.
+In the Cloud profile, lease takeover reclaims
 unbound S3 uploads left by a previous process. Online recovery protects uploads
 owned by a live writer.
 If recovery fails, opening cancels its workers and releases local ownership
@@ -149,11 +147,13 @@ Key schema invariants enforced directly in the v1 baseline:
   `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
   job-to-note lookups.
 - `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
-  and enforce the `64 MiB` verified CAS decode cap; `chat_threads` records
-  `active_run_epoch`, `active_run_generation`, and `redaction_epoch`;
-  `chat_entry_references` indexes each reference's source creation sequence for
-  fixed-cut scans; `COLLATE "C"` aligns keyset pagination across SQLite and
-  PostgreSQL.
+  and enforce the `64 MiB` verified CAS decode cap; `chat_entries` also stores
+  `compacts_through` for compaction cuts and `egress_scope_json` for branch
+  disclosure proofs; `chat_proposals` stores typed tool proposals in SQL rather
+  than sentinel-framed message text; `chat_threads` records `active_run_epoch`,
+  `active_run_generation`, and `redaction_epoch`; `chat_entry_note_refs`
+  indexes each note reference's source creation sequence for fixed-cut scans;
+  `COLLATE "C"` aligns keyset pagination across SQLite and PostgreSQL.
 - `collab_checkpoints` tracks per-note collaboration watermarks alongside
   `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
 - Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
@@ -226,10 +226,11 @@ rule under their writer savepoints.
   headers without traversing overflow pages.
 
 Projection readers use purpose-scoped canonical pagination and the current
-Space owner's lifecycle fence. PostgreSQL installations additionally maintain
-two non-portable runtime coordination tables excluded from backups
-(`projection_space_owners` for single-Space writer ownership/draining and
-`projection_cleanup_registration` for persistent derived cleanup binding). Chat
+Space owner's `LiveLifecycleFence` (which enforces an O(1)
+`required_erasure_seq <= projected_seq` visibility gate after any `Purge` or
+`RedactChatEntry`). PostgreSQL installations additionally maintain a
+non-portable `projection_space_owners` runtime coordination table excluded from
+backups for single-Space writer ownership and draining. Chat
 thread reads enforce a single unified `Personal`-thread owner and
 `ChatAudience::Shared` policy across `ChatPort::read_chat`, change visibility,
 and projection backlinks. They maintain a separate derived database and
@@ -334,11 +335,12 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
    continuity), sanitize `command_receipts`, and complete local unlink +
    `secure_delete = ON` overwrite or S3 retirement fencing.
 3. Mark `pending_purges` completed (`revision_purge_fences` remain permanently
-   enforced ahead of historical reads, cold seeds and card hydration). SQLite
-   startup resumes pending purges and standalone blob retirements. For an
+   enforced ahead of historical reads, cold seeds and card hydration) and
+   advance `LiveLifecycleFence`'s `required_erasure_seq` so derived projection
+   readers fail closed until asynchronous catch-up passes the erasure cut.
+   SQLite startup resumes pending purges and standalone blob retirements. For an
    existing PostgreSQL Space, the incoming writer must acquire a higher epoch
-   with `advance_space_lease`. An installation with projections completes a
-   pending purge after its registered handler has erased the derived data.
+   with `advance_space_lease`.
    Recovery reads pending commands in bounded batches and checks out a new
    read transaction for each batch. A caller that loses the acknowledgement
    can retry with the original key.
@@ -509,15 +511,18 @@ same example against an isolated prefix.
   uploads even when a caller closes its executor. A lease takeover adopts
   older private uploads. Retrying the same lease leaves that generation's
   active uploads with their owners.
-  Tool proposals and model calls are stored as typed chat bodies. Proposal
-  application rechecks the matching model/tool records in the target writer
-  transaction. A queued input keeps its original author. If a peer intervened
+  Tool proposals are stored in the typed `chat_proposals` SQL table and read
+  alongside entries through the unified `ChatPort::read_chat` reader. Proposal
+  application rechecks the matching model/tool records and proposal row in the
+  target writer transaction. A queued input keeps its original author. If a peer intervened
   on the selected branch, the transaction records that fact along with the
   consumed entry. Log and seed listings apply live and historical thread
   visibility, including owner and Keeper log checks.
   `redact_chat_entry` applies the same thread and taint checks on first execution
-  and replay. It erases target entry content, preserves DAG ancestry and
-  clears the stored bodies and CAS references of dependent `Compaction` entries.
+  and replay. It erases target entry content, preserves DAG ancestry, advances
+  `redaction_epoch`, and clears the stored bodies and CAS references of
+  dependent `Compaction` entries whose `compacts_through` cut covers the
+  redacted entry.
   Direct reads, history windows and command replay suppress stale summaries.
   An independent entry that owns the same digest keeps its content. Removing the
   last owner closes peer reads and records retirement in the redaction transaction.

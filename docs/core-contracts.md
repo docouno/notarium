@@ -71,14 +71,17 @@ participating Spaces until `mark_dispatched` / release; on Cloud PostgreSQL, the
 read-only snapshot returns its connection immediately after verification so
 upstream network I/O never holds database locks or exhausts the pool, while
 Control authority, consent, membership, credential and run revocations cancel
-in-flight calls synchronously through `RevocationHub`. Chat origins include their
-canonical digest and optional project;
-current taint remains authoritative. Folder and Space metadata carry their
-own canonical revision or digest. A derived chat entry retains the transitive
-origins of each source used to produce it, including earlier tool results and
-summaries. `ClassEgressFence::revalidate` checks the exact source and current
-provider disclosure before dispatch. The metadata port carries identities,
-placement, lifecycle and proofs.
+in-flight calls immediately through `SessionRevocationPort`
+(`CancellationRegistry` with per-selector monotonic `authority_version`). Chat
+origins include their canonical digest and optional project; current taint
+remains authoritative. Folder and Space metadata carry their own canonical
+revision or digest. Each derived chat entry records its branch's monotonic
+`BranchEgressScope` (disclosed classes, project confinement and bounded
+note/folder egress witnesses) alongside `compacts_through` on compaction
+summaries and temporal checks against the thread's `redaction_epoch`.
+`ClassEgressFence::revalidate` checks the exact source and current provider
+disclosure before dispatch. The metadata port carries identities, placement,
+lifecycle and proofs.
 
 Completion messages retain roles, classified parts and ordered tool-call/result
 associations. `ProviderInstruction` carries trusted orchestration text on `System`,

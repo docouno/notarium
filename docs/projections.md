@@ -202,19 +202,17 @@ release the Space read lock between them. A change to the canonical head
 invalidates that scan. For chat backlinks across owners,
 applications can register a `BacklinkOwnerResolver` with in-process owner
 endpoints. The read holds the source and target owner permits through
-verification and response assembly. Redaction removes source references and
-invalidated context entries from eligible results. Both SQLite and PostgreSQL
-erasure hooks remain active on the canonical writer after the local projector
-stops so offline purges and redactions still clean derived databases and local
-checkpoint files. After a full process restart, start the projector with its
-existing cache. The canonical writer remembers that this installation uses
-projections and requires the cleanup handler before acknowledging a purge or
-chat redaction, including retries with the original command key. A SQLite
-installation binds the cache identity even when the projection cache and
-canonical database use different directories. PostgreSQL binds the identity
-of the shared generation control schema, so each serving node can keep its own
-local cache. Portable backups carry canonical data and exclude these
-installation bindings.
+verification and response assembly. Redaction removes source references and invalidated context entries from
+eligible results. Erasure visibility across both SQLite and PostgreSQL is gated
+through `LiveLifecycleFence`'s O(1) `required_erasure_seq`: when canonical
+storage commits a `Purge`, `MintAndPurge`, or `RedactChatEntry`, it advances
+`required_erasure_seq` for that history scope without blocking on synchronous
+derived cleanup callbacks. Projection reads, continuations, causal waits and
+backlink checks refuse any derived cut with `projected_seq < required_erasure_seq`
+until asynchronous catch-up applies the erasure, scrubs derived rows and
+unlinks obsolete local `.mmap` checkpoints (both online and across restarts
+after offline erasures). Portable backups carry canonical data and exclude
+installation-local projection cache bindings.
 
 For each new PostgreSQL node using a persistent local mmap volume, call
 `PostgresProjectionCache::provision(root)` once on its intended cache volume.
@@ -226,36 +224,25 @@ path-only configuration, record the 32-character ID from
 `ProjectorRuntime::start_postgres` on every start. Stateless nodes backed by an
 ephemeral local cache directory (such as a pod `emptyDir`) can instead call
 `ProjectorRuntime::start_postgres_ephemeral`, which clears leftover local files
-under the exclusive directory lock on boot and binds cleanup to the shared
-PostgreSQL control schema. Only one active `ProjectorRuntime` may serve a given
-PostgreSQL cache root at a time, while sequential restarts in the same process
-remain allowed even while retained snapshots hold the prior owner lease. If a
-persistent cache volume is permanently destroyed out of band after stopping its
-projector and draining all pending purges, an operator can explicitly clear the
-stale cleanup registration via
-`CanonicalStore::confirm_projection_cleanup_decommissioned` (which refuses while
-a live cleanup handler is attached or any purge remains incomplete). Each peer
-keeps its own configured ID. If a persistent mount is missing, empty or belongs
-to another peer, restore the intended volume and retry startup.
+under the exclusive directory lock on boot. Only one active `ProjectorRuntime`
+may serve a given PostgreSQL cache root at a time, while sequential restarts in
+the same process remain allowed even while retained snapshots hold the prior
+owner lease. Each peer keeps its own configured ID. If a persistent mount is
+missing, empty or belongs to another peer, restore the intended volume and
+retry startup.
 
-The cleanup handler verifies its own cache volume when
-it erases data. If that volume is offline or the shared PostgreSQL control
-schema has changed identity, restore the original target and retry the command.
-
-A purge verifies the current canonical history while holding
-the same cache lock used for checkpoint publication. For that Space it removes
-checkpoints below the purge sequence in the current history and checkpoints
-from previous histories at any sequence. When an active or reserved generation
-has no SQL floor, its matching files keep the purge pending. A retired SQLite
-generation containing only checkpoints can release matching files while readers
-of other Spaces keep their shared leases. If `derived.sqlite` is missing or empty
-and its WAL or rollback journal remains, purges and chat redactions stay pending.
-Startup also preserves these files. Stop all users of that derived cache, then
-restore the matching SQLite database and journal set or discard the affected
-disposable projection generation offline. Restart and retry the original command.
-Canonical databases and blob storage are outside this recovery operation.
-SQLite checkpoint writers verify the generation descriptor and the floor in
-the current database before publication.
+When the projector catches up past a purge or redaction, it verifies the
+current canonical history while holding the same cache lock used for checkpoint
+publication, removes obsolete checkpoints below the erasure cut in the current
+history (and checkpoints from previous histories at any sequence), and
+publishes the replacement cut once derived state reaches or passes
+`required_erasure_seq`. If `derived.sqlite` is missing or empty while its WAL
+or rollback journal remains, startup preserves those files rather than
+silently reinitializing; stop all users of that derived cache, then restore the
+matching SQLite database and journal set or discard the affected disposable
+projection generation offline. Canonical databases and blob storage are outside
+this recovery operation. SQLite checkpoint writers verify the generation
+descriptor and the floor in the current database before publication.
 Worker recovery uses only the exact history being built.
 
 ## Verification

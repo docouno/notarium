@@ -49,9 +49,8 @@ uncommitted transaction drops run inline without per-operation spawned worker
 tasks; PostgreSQL transactions wrap pooled connections in a close-on-abort guard
 so cancelling mid-`BEGIN`, mid-query, or mid-`COMMIT`/`ROLLBACK` closes the socket
 instead of returning an open transaction to the pool. Startup bootstrap tasks and
-commits carrying active revocation fences or canonical schedule pins remain owned
-through database completion so fences and single-connection canonical pins settle
-cleanly. SQLite bootstrap initializes WAL under an exclusive file fence before
+commits carrying canonical schedule pins remain owned through database
+completion so single-connection canonical pins settle cleanly. SQLite bootstrap initializes WAL under an exclusive file fence before
 opening its request pool; PostgreSQL bootstrap holds a separate shared session
 fence through migration connection close. Arbitrary external SQL does not
 participate in these fences.
@@ -213,25 +212,29 @@ final admission state. Failures retain the fence. Explicit owner management
 admission can inspect the history of an archived Space and request reactivation;
 its context has no content read/write classes while the Space is inactive.
 
-Authority mutations acquire SQL locks, then an exclusive registration fence
-before committing their revocation events. The fence cancels matching provider
-calls and guarded canonical operations. It waits for socket shutdown and
-active canonical command settlement, including when a caller disconnects. The SQL
-owner retains the fence until COMMIT or ROLLBACK acknowledgement. Dispatch uses
-the same SQL-then-registry order and releases registrations before settling its
-audit. A guarded canonical operation registers before a read-only authority
-check and becomes active after obtaining its storage locks. Revocation
-cancels queued registrations immediately. The storage owner holds the active
-guard through settlement and releases it before any
-subsequent Control mutation. The registry coordinates every serving instance
-and fails closed when a lease is lost. A public mutation returns success
-after the injected `SessionRevocationPort` confirms
-that admitted registrations and run callbacks have been invalidated. Delivery
-uses a stable event request ID across retries. Failed delivery returns an unknown
-commit outcome while fresh admissions already see the durable denial. Logout
-evidence may resume only its own exact committed logout. Local composition can share the agent `RevocationHub` with Control.
-Clustered composition supplies the shared writer and revocation authority.
-WebSocket/SSE disconnect delivery belongs to the transport adapter.
+Authority mutations commit their durable SQL state and `revocation_events`
+outbox row atomically (issuing `pg_notify('notarium_revocations', ...)` inside
+the same PostgreSQL transaction), then deliver post-commit
+`(selector, authority_version, reason)` notifications through the injected
+`SessionRevocationPort` (`CancellationRegistry`). `CancellationRegistry` tracks
+a bounded 65,536-entry per-selector monotonic `authority_version` high-water
+map, cancels matching live registrations (`observed_version < authority_version`)
+immediately without blocking cross-service locks, and fans out notices to
+registered subscribers (such as `CollabHub` for versioned room settlement and
+`RevocationHub` for pending sender cleanup). Multi-instance PostgreSQL
+deployments also run `spawn_pg_revocation_listener` (`LISTEN notarium_revocations`
+with a 2 s fallback poll on `v1_control.revocation_events`). Guarded canonical
+operations revalidate live SQL authority to capture per-selector versions,
+register with `CancellationRegistry`, and carry a synchronous `AuthorityGuard`
+checked at mailbox admission, receipt replay and pre-commit savepoints. A
+public mutation returns success after `SessionRevocationPort::revoke` confirms
+delivery; delivery uses a stable event request ID across retries, and failed
+delivery returns an unknown commit outcome while fresh admissions already see
+the durable denial. Logout evidence may resume only its own exact committed
+logout. Local composition can share the agent `RevocationHub` (backed by
+`CancellationRegistry`) with Control. Clustered composition supplies the shared
+writer and revocation authority. WebSocket/SSE disconnect delivery belongs to
+the transport adapter.
 
 Writers have one active slot on SQLite (four on PostgreSQL) and a bounded
 64-waiter queue per store owner; read transactions use an isolated read pool with
@@ -239,9 +242,9 @@ Writers have one active slot on SQLite (four on PostgreSQL) and a bounded
 run inline under SQLite's `FileFence` and PostgreSQL's shared transaction advisory
 lock, while backup pauses drain in-flight writers through the exclusive file lock
 and native SQLite barrier or PostgreSQL's exclusive advisory lock. Transactions
-carrying revocation fences or canonical schedule pins retain ownership through
-database commit completion so fences and pinned canonical connections settle
-cleanly even if the caller stops waiting.
+carrying canonical schedule pins retain ownership through database commit
+completion so pinned canonical connections settle cleanly even if the caller
+stops waiting.
 
 ## OAuth authorization server
 
@@ -442,8 +445,9 @@ origin and operator policy epoch. They retain at most two idle connections per
 client, with an LRU limit of 128 clients and eviction restricted to idle clients.
 A newer resource epoch or credential epoch replaces older pools. Credential
 rotation can advance independently while resource identity remains unchanged;
-older credential versions cannot reuse the new pool. The provider registration
-fence drains active calls before the mutation commits. Resource update/delete
+older credential versions cannot reuse the new pool. Post-commit revocations
+keyed by the monotonic `ProviderResource` or `ProviderCredential` revision
+cancel active calls through `CancellationRegistry`. Resource update/delete
 calls `invalidate_provider` to discard an owner's pools, and operator policy replacement
 cancels all old pools. Fresh DB checks remain mandatory after idle
 pool eviction, because the bounded cache is not an authority ledger.
@@ -509,7 +513,7 @@ admission locks. Confirmation still validates the displayed configuration epochs
 in its own transaction.
 
 Provider transactions acquire user authority, then Space admission, then resource
-and credential locks before registering calls or revocations. Current membership
+and credential locks before committing revocations or registering calls. Current membership
 checks do not upgrade a shared Space lock after acquiring a resource. Attachment
 inspection and pending offers take a shared Space lock. Embedding preference
 changes and attachment grants that can activate a search candidate take an
@@ -536,10 +540,11 @@ unparseable, legacy v1, or overflow (>64 rows) call-log entries fail closed.
 For a folder-scoped query with project consent, the canonical egress lease
 verifies the requested folder's current membership in that project (and pins
 it against local canonical mutations on SQLite until dispatch).
-An implicit call registers for changes to the Space's effective search recipient.
-If another project preference becomes eligible and the choice becomes
-ambiguous, Control cancels and drains the old implicit calls before the
-catalog change commits. Explicit calls keep their own recipient and consent
+An implicit call registers `SearchEmbeddingDefault(space)` at the observed
+Space revision. If another project preference becomes eligible and the choice
+changes or becomes ambiguous, Control advances the Space revision and delivers
+a post-commit `SearchEmbeddingDefault(space)` revocation that cancels matching
+in-flight implicit calls without blocking the catalog commit. Explicit calls keep their own recipient and consent
 checks. Expiry of the selected attachment bounds the active network deadline.
 Background search indexing supports a narrowly scoped `SearchIndexing`
 credential for the revision actor under current disclosure consent. An
@@ -735,8 +740,9 @@ old log through a run receipt. Provider deadlines also respect run expiry. Advan
 the next slot changes the ordinary schedule revision. Interactive edits also change
 `config_revision`.
 Thus a later slot does not revoke an earlier active run. Configuration edits,
-pause/delete and terminal results use the durable SQL-to-registry revocation fence
-and wait for shutdown acknowledgement. Deletion retains audit rows and the ID.
+pause/delete and terminal results record durable `revocation_events` keyed by
+`config_revision` (or `lease_epoch` for run outcomes) and deliver post-commit
+cancellation through `CancellationRegistry`. Deletion retains audit rows and the ID.
 Current approved ability note revisions are checked on claims and credential
 revalidation. Provider dispatch also verifies the exact role and skill content
 under its canonical egress lease.
