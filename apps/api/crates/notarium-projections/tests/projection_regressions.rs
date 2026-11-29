@@ -288,9 +288,12 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         .unwrap();
     assert!(checkpoint.is_file());
 
-    // Stop the projector while leaving canonical running with its registered eraser.
+    // Stop the projector while canonical commits an offline Purge. Canonical
+    // advances required_erasure_seq immediately without synchronous derived
+    // cleanup hooks; restarting the projector must gate stale visibility and
+    // scrub both the derived SQLite table and the stale mmap checkpoint.
     runtime.shutdown().await.unwrap();
-    store
+    let purged = store
         .delete_note(
             owner.clone(),
             mutation(
@@ -303,6 +306,21 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         )
         .await
         .unwrap();
+    assert!(
+        store.live_visibility_fence().required_erasure_seq(&scope) >= purged.receipt.seq(),
+        "offline SQLite purge must advance required_erasure_seq immediately"
+    );
+
+    let reopened = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &reopened, &scope).await;
 
     // Both the SQLite derived table and the local mmap checkpoint must be erased.
     let db = rusqlite::Connection::open(root.derived(gen1)).unwrap();
@@ -316,8 +334,9 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
     assert_eq!(remaining, 0);
     assert!(
         !checkpoint.exists(),
-        "offline SQLite purge must remove stale mmap checkpoints"
+        "offline SQLite purge must remove stale mmap checkpoints on restart"
     );
+    reopened.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }
 
