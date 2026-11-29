@@ -118,6 +118,19 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
         )
         .await
         .unwrap();
+    // Retain a snapshot before redaction and verify it fails closed once
+    // RedactChatEntry advances required_erasure_seq (even after catch-up).
+    let pre_redact_snap = engine
+        .acquire_snapshot(ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        pre_redact_snap
+            .lookup(&survivor.value.note)
+            .unwrap()
+            .is_some()
+    );
+
     let redacted = canonical
         .redact_chat_entry(
             ctx.clone(),
@@ -146,11 +159,30 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
             .try_read(ctx.scope())
             .is_ok()
     );
+    assert!(matches!(
+        pre_redact_snap.lookup(&survivor.value.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
     let cut_after_redact = engine
         .wait_for_projected(ctx.scope(), SpaceSeq::ZERO, &budget())
         .await
         .unwrap();
     assert!(cut_after_redact.projected_seq >= redacted.receipt.seq());
+    assert!(matches!(
+        pre_redact_snap.lookup(&survivor.value.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    drop(pre_redact_snap);
+
+    // Retain a pre-purge snapshot and verify it stays CursorStale even AFTER
+    // the async projector catches up and re-admits the Space onto the same gate.
+    let pre_purge_snap = engine
+        .acquire_snapshot(ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(pre_purge_snap.lookup(&victim.value.note).unwrap().is_some());
 
     // Now purge victim note: required_erasure_seq advances immediately, async projector
     // physically deletes derived rows and supersedes pre-purge mmap checkpoints.
@@ -180,6 +212,15 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
         .await
         .unwrap();
     assert!(cut_after_purge.projected_seq >= purged.receipt.seq());
+    assert!(
+        matches!(
+            pre_purge_snap.lookup(&victim.value.note),
+            Err(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "retained pre-purge snapshot must never resurrect after post-purge re-admission"
+    );
+    drop(pre_purge_snap);
     assert!(
         derived
             .note_by_id(

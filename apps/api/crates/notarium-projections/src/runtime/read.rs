@@ -2199,7 +2199,11 @@ impl Snapshot {
     }
 
     async fn read_live(&self) -> Result<LiveReadPermit, PortError> {
-        self.live.read(&self.budget()?).await
+        let permit = self.live.read(&self.budget()?).await?;
+        if self.cut.projected_seq < permit.required_erasure_seq() {
+            return Err(stale());
+        }
+        Ok(permit)
     }
 
     fn maintenance(&self) -> Result<MaintenanceContext, PortError> {
@@ -2365,10 +2369,14 @@ impl Snapshot {
     }
 
     fn live_permit(&self) -> DomainResult<LiveReadPermit> {
-        self.live.try_read().map_err(|error| match error {
+        let permit = self.live.try_read().map_err(|error| match error {
             PortError::Domain(domain) => domain,
             _ => DomainError::validation(ValidationReason::NotReady),
-        })
+        })?;
+        if self.cut.projected_seq < permit.required_erasure_seq() {
+            return Err(DomainError::validation(ValidationReason::CursorStale));
+        }
+        Ok(permit)
     }
 
     fn live_node(&self, id: u32) -> DomainResult<bool> {
@@ -2445,6 +2453,7 @@ impl Snapshot {
         }
         self.live.try_read().is_ok_and(|permit| {
             permit.space().lifecycle == SpaceLifecycle::Active
+                && self.cut.projected_seq >= permit.required_erasure_seq()
                 && (permit.head() == verified_head
                     || (self.visible_under(&permit, focal)
                         && self.visible_under(&permit, adjacent)))

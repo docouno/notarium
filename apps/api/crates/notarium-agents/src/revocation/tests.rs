@@ -408,6 +408,25 @@ async fn stop_and_drain_run_respects_caller_cancellation_and_zero_budget_without
     );
     assert!(running.check().is_ok());
 
+    // Unknown / absent run IDs must return Ok(None) WITHOUT poisoning
+    // CancellationRegistry high-water marks for fabricated or remote runs.
+    let unknown_run = AgentRunId::from_bytes([0xEE; 16]);
+    let unknown_res = hub
+        .stop_and_drain_run(&space, &unknown_run, &foreign, &foreign_budget)
+        .await
+        .unwrap();
+    assert!(unknown_res.is_none());
+    assert!(
+        !hub.registry().is_revoked(
+            &RevocationSelector::AgentRun {
+                space: space.clone(),
+                run: unknown_run,
+            },
+            0,
+        ),
+        "unknown run must not pollute CancellationRegistry high-water marks"
+    );
+
     // Pre-cancelled caller must fail with Cancelled without touching the active run.
     let cancelled_token = Cancellation::default();
     cancelled_token.cancel();

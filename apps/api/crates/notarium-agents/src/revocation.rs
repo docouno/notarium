@@ -629,21 +629,19 @@ impl RevocationHub {
         let (guard, run_cancellation) = {
             let mut state = self.inner.lock();
             state.ensure_open()?;
-            if let Some(entry) = state.runs.get(run)
-                && &entry.space == space
-            {
-                let (owner, shared_group) = &entry.run_owner;
-                if !*shared_group && owner != caller {
-                    return Ok(None);
-                }
+            let Some(entry) = state.runs.get(run).filter(|entry| &entry.space == space) else {
+                // Only locally tracked runs authorized for `caller` may be
+                // cancelled or added to `stopping_runs`; never poison
+                // `CancellationRegistry` high-water marks for absent/foreign runs.
+                return Ok(None);
+            };
+            let (owner, shared_group) = &entry.run_owner;
+            if !*shared_group && owner != caller {
+                return Ok(None);
             }
+            let cancel = entry.cancellation.clone();
             let key = (space.clone(), run.clone());
             *state.stopping_runs.entry(key.clone()).or_insert(0) += 1;
-            let cancel = state
-                .runs
-                .get(run)
-                .filter(|entry| &entry.space == space)
-                .map(|entry| entry.cancellation.clone());
             (
                 RollbackRunGuard {
                     hub: self.clone(),
@@ -652,28 +650,26 @@ impl RevocationHub {
                 cancel,
             )
         };
-        if let Some(c) = run_cancellation {
-            c.cancel();
-        }
+        run_cancellation.cancel();
         let rem = deadline.saturating_duration_since(Instant::now());
-        if !rem.is_zero() {
-            let _ = self
-                .registry
-                .revoke(
-                    MaintenanceContext {
-                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                        budget: CallBudget {
-                            request: budget.request.clone(),
-                            remaining: rem,
-                            cancellation: budget.cancellation.clone(),
-                        },
-                    },
-                    selector.clone(),
-                    1,
-                    RevocationReason::PermissionChanged,
-                )
-                .await;
+        if rem.is_zero() {
+            return Err(rollback_drain_deadline());
         }
+        self.registry
+            .revoke(
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                    budget: CallBudget {
+                        request: budget.request.clone(),
+                        remaining: rem,
+                        cancellation: budget.cancellation.clone(),
+                    },
+                },
+                selector.clone(),
+                1,
+                RevocationReason::PermissionChanged,
+            )
+            .await?;
         let mut updates = self.inner.changed.subscribe();
         loop {
             let drained = {

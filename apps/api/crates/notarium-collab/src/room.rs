@@ -16,7 +16,10 @@ use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ids::{LeaseEpoch, LineageEpoch, NoteId},
     model::HistoryScope,
-    ports::{CallBudget, Cancellation, InterceptedMutation, InterceptionResult, SpaceContext},
+    ports::{
+        AuthorityVersion, CallBudget, Cancellation, InterceptedMutation, InterceptionResult,
+        SpaceContext,
+    },
 };
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
@@ -101,9 +104,14 @@ pub(crate) struct RoomHandle {
     pending_note_seq: Arc<AtomicU64>,
     pending_broad_change: Arc<AtomicBool>,
     policy_eviction_pending: Arc<AtomicU64>,
+    opening_space_epoch: AuthorityVersion,
 }
 
 impl RoomHandle {
+    pub fn opening_space_epoch(&self) -> AuthorityVersion {
+        self.opening_space_epoch
+    }
+
     pub fn mark_policy_eviction_pending(&self) {
         self.policy_eviction_pending.fetch_add(1, Ordering::AcqRel);
     }
@@ -273,6 +281,7 @@ impl RoomHandle {
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_pending: Arc::new(AtomicU64::new(0)),
+            opening_space_epoch: 0,
         }
     }
 }
@@ -332,6 +341,7 @@ impl Room {
         slug: String,
         record: CollabSessionRecord,
         prepared: PreparedRoom,
+        opening_space_epoch: AuthorityVersion,
         capacity: tokio::sync::OwnedSemaphorePermit,
         space_capacity: crate::hub::SpaceRoomPermit,
     ) -> RoomHandle {
@@ -358,6 +368,7 @@ impl Room {
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_pending: Arc::clone(&policy_eviction_pending),
+            opening_space_epoch,
         };
         let dirty = record.carrier_dirty.then(Instant::now);
         let room = Self {
@@ -1348,6 +1359,7 @@ mod tests {
             pending_note_seq: Arc::new(AtomicU64::new(0)),
             pending_broad_change: Arc::new(AtomicBool::new(false)),
             policy_eviction_pending: Arc::new(AtomicU64::new(0)),
+            opening_space_epoch: 0,
         }
     }
 

@@ -311,7 +311,9 @@ pub(crate) fn prompt_egress_delta(
             request
                 .secondary_projects
                 .iter()
-                .find(|project| part.in_project(project))
+                .find(|project| {
+                    part.origin().space_id() == Some(&project.space_id) && part.in_project(project)
+                })
                 .cloned()
         };
         delta.record_provider_message(part, project_only);

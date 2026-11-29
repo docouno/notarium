@@ -471,6 +471,31 @@ async fn failure_before_redaction_and_late_model_ack_track_incomplete_step() {
     assert_eq!(cp_after_ack.incomplete_step, None);
 }
 
+#[tokio::test]
+async fn redaction_observed_under_state_lock_blocks_stale_ephemeral_deltas() {
+    let (buffer, redaction) = stream_with_redaction();
+    let mut sub = buffer.subscribe(None);
+    let _ = snapshot(&mut sub).await;
+
+    buffer.begin_step(0).unwrap();
+    buffer
+        .text_delta(0, "sensitive pre-redaction draft")
+        .unwrap();
+
+    // Redaction starts and finishes WITHOUT touching the producer (`buffer`).
+    // `sub.next()` must observe the updated redaction generation under the
+    // state mutex and return a redacted Snapshot rather than the stale delta.
+    trigger_redaction(&redaction, true);
+    let event = sub.next().await;
+    match event {
+        StreamRead::Snapshot(snap) => {
+            assert!(snap.redacted);
+            assert_eq!(snap.incomplete_step, Some(0));
+        }
+        other => panic!("expected redacted snapshot, got {other:?}"),
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

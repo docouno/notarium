@@ -1147,7 +1147,8 @@ pub(super) async fn command_with_folders(
                 Some(index),
             )
         };
-    let chat_changes = delta_chats(engine, scope, after_seq, cutoff, &mut sink, stop).await?;
+    let (chat_changes, chat_redacted) =
+        delta_chats(engine, scope, after_seq, cutoff, &mut sink, stop).await?;
     let has_chat = thread_changed || chat_changes;
     check_stop(stop)?;
     // Large bitmap-wide moves and erasures rebuild from current derived rows.
@@ -1227,6 +1228,8 @@ pub(super) async fn command_with_folders(
         engine
             .erase_purged_checkpoints(store, scope, cutoff)
             .await?;
+    }
+    if !purged.is_empty() || chat_redacted {
         engine.scrub_space_events(scope, cutoff);
     }
     let mut events = Vec::new();
@@ -1556,10 +1559,11 @@ async fn delta_chats(
     cutoff: SpaceSeq,
     sink: &mut CommandSink<'_>,
     stop: &Cancellation,
-) -> Result<bool, PortError> {
+) -> Result<(bool, bool), PortError> {
     let ctx = engine.projection_context();
     let mut position = None;
     let mut changed = false;
+    let mut redacted = false;
     loop {
         check_stop(stop)?;
         let page = engine
@@ -1576,6 +1580,7 @@ async fn delta_chats(
         for change in page.changes {
             changed = true;
             if change.removed {
+                redacted = true;
                 sink.push(vec![DerivedMutation::RedactChatEntry(
                     change.entry.thread,
                     change.entry.seq,
@@ -1610,7 +1615,7 @@ async fn delta_chats(
             break;
         }
     }
-    Ok(changed)
+    Ok((changed, redacted))
 }
 
 fn thread_mutation(head: ProjectionChatHead, cutoff: SpaceSeq) -> DerivedMutation {

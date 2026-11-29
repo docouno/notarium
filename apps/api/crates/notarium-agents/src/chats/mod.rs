@@ -377,13 +377,6 @@ impl AgentRunSupervisor {
         thread: ChatThreadId,
         cursor: Option<&StreamCursor>,
     ) -> Result<Option<ChatSubscription>, PortError> {
-        let cancellation = Cancellation::default();
-        let revocation = self.inner.revocations.register_viewer(
-            maintenance(account.budget.clone()),
-            account.auth(),
-            &scope.space_id,
-            cancellation.clone(),
-        )?;
         let viewer_taint = account.auth().taint().clone();
         let (auth, expires_at) = self
             .inner
@@ -391,6 +384,13 @@ impl AgentRunSupervisor {
             .control()
             .revalidate_chat_viewer(account.clone())
             .await?;
+        let cancellation = Cancellation::default();
+        let revocation = self.inner.revocations.register_viewer(
+            maintenance(account.budget.clone()),
+            &auth,
+            &scope.space_id,
+            cancellation.clone(),
+        )?;
         let ctx = SpaceContext::new(auth, scope.clone(), account.budget)?;
         let branch = self
             .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
@@ -401,6 +401,7 @@ impl AgentRunSupervisor {
         {
             self.refresh_peer_head(&run, ctx, branch.thread.head)
                 .await?;
+            revocation.check()?;
             Ok(Some(ChatSubscription {
                 stream: run.stream.subscribe(cursor),
                 cancellation,

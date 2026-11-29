@@ -534,71 +534,76 @@ impl StepSubscription {
             return StreamRead::Closed;
         }
         loop {
-            let redaction = *self.redaction_rx.borrow_and_update();
-            if redaction.pending > 0 {
+            let mut paused = false;
+            {
+                let mut state = lock(&self.state);
+                let redaction = *self.redaction_rx.borrow_and_update();
+                if redaction.pending > 0 {
+                    paused = true;
+                } else {
+                    if redaction.generation > state.observed_redaction_gen {
+                        state.apply_redaction(redaction.generation);
+                    }
+                    if self.seen_sync != Some(state.sync_seq) {
+                        self.seen_sync = Some(state.sync_seq);
+                        self.ephemeral_step = None;
+                        self.text_pos = 0;
+                        self.tool_call_pos = 0;
+                        let snapshot = state.snapshot(&self.run);
+                        if snapshot.terminal.is_some() {
+                            self.delivered_terminal = true;
+                        }
+                        return StreamRead::Snapshot(snapshot);
+                    }
+                    if !state.redacted
+                        && state.terminal.is_none()
+                        && let Some(ephemeral) = &state.ephemeral
+                    {
+                        if self.ephemeral_step != Some(ephemeral.step) {
+                            self.ephemeral_step = Some(ephemeral.step);
+                            self.text_pos = 0;
+                            self.tool_call_pos = 0;
+                        }
+                        if self.text_pos < ephemeral.text.len() {
+                            let remaining = &ephemeral.text[self.text_pos..];
+                            let chunk_len = if remaining.len() <= STREAM_CHUNK_BYTES {
+                                remaining.len()
+                            } else {
+                                remaining.floor_char_boundary(STREAM_CHUNK_BYTES)
+                            };
+                            let chunk = remaining[..chunk_len].to_owned();
+                            self.text_pos += chunk_len;
+                            return StreamRead::Delta(EphemeralStepEvent::TextDelta {
+                                step: ephemeral.step,
+                                text: chunk,
+                            });
+                        }
+                        if self.tool_call_pos < ephemeral.tool_calls.len() {
+                            let call = &ephemeral.tool_calls[self.tool_call_pos];
+                            self.tool_call_pos += 1;
+                            return StreamRead::Delta(EphemeralStepEvent::ToolCall {
+                                step: ephemeral.step,
+                                call_id: call.call_id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            });
+                        }
+                    }
+                    if state.terminal.is_some() {
+                        self.delivered_terminal = true;
+                        return StreamRead::Closed;
+                    }
+                    // Snapshot the watch value under `state` lock so no concurrent
+                    // producer update can slip between unlock and `changed().await`.
+                    drop(self.watch_rx.borrow_and_update());
+                }
+            }
+            if paused {
                 if self.redaction_rx.changed().await.is_err() {
                     self.delivered_terminal = true;
                     return StreamRead::Closed;
                 }
                 continue;
-            }
-            {
-                let mut state = lock(&self.state);
-                if redaction.generation > state.observed_redaction_gen {
-                    state.apply_redaction(redaction.generation);
-                }
-                if self.seen_sync != Some(state.sync_seq) {
-                    self.seen_sync = Some(state.sync_seq);
-                    self.ephemeral_step = None;
-                    self.text_pos = 0;
-                    self.tool_call_pos = 0;
-                    let snapshot = state.snapshot(&self.run);
-                    if snapshot.terminal.is_some() {
-                        self.delivered_terminal = true;
-                    }
-                    return StreamRead::Snapshot(snapshot);
-                }
-                if !state.redacted
-                    && state.terminal.is_none()
-                    && let Some(ephemeral) = &state.ephemeral
-                {
-                    if self.ephemeral_step != Some(ephemeral.step) {
-                        self.ephemeral_step = Some(ephemeral.step);
-                        self.text_pos = 0;
-                        self.tool_call_pos = 0;
-                    }
-                    if self.text_pos < ephemeral.text.len() {
-                        let remaining = &ephemeral.text[self.text_pos..];
-                        let chunk_len = if remaining.len() <= STREAM_CHUNK_BYTES {
-                            remaining.len()
-                        } else {
-                            remaining.floor_char_boundary(STREAM_CHUNK_BYTES)
-                        };
-                        let chunk = remaining[..chunk_len].to_owned();
-                        self.text_pos += chunk_len;
-                        return StreamRead::Delta(EphemeralStepEvent::TextDelta {
-                            step: ephemeral.step,
-                            text: chunk,
-                        });
-                    }
-                    if self.tool_call_pos < ephemeral.tool_calls.len() {
-                        let call = &ephemeral.tool_calls[self.tool_call_pos];
-                        self.tool_call_pos += 1;
-                        return StreamRead::Delta(EphemeralStepEvent::ToolCall {
-                            step: ephemeral.step,
-                            call_id: call.call_id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                        });
-                    }
-                }
-                if state.terminal.is_some() {
-                    self.delivered_terminal = true;
-                    return StreamRead::Closed;
-                }
-                // Snapshot the watch value under `state` lock so no concurrent
-                // producer update can slip between unlock and `changed().await`.
-                drop(self.watch_rx.borrow_and_update());
             }
             tokio::select! {
                 changed = self.redaction_rx.changed() => {
@@ -609,11 +614,11 @@ impl StepSubscription {
                 }
                 changed = self.watch_rx.changed() => {
                     if changed.is_err() {
+                        let mut state = lock(&self.state);
                         let redaction = *self.redaction_rx.borrow_and_update();
                         if redaction.pending > 0 {
                             continue;
                         }
-                        let mut state = lock(&self.state);
                         if redaction.generation > state.observed_redaction_gen {
                             state.apply_redaction(redaction.generation);
                         }

@@ -491,13 +491,20 @@ impl CollabHub {
                 drop(lock_slot(&slot, &budget).await?);
             }
         }
+        let mut stale_space_close = false;
         let targeted_rooms: Vec<(RoomHandle, bool, u64)> = self
             .0
             .active_rooms()
             .into_iter()
             .filter_map(|room| {
                 let key = (room.scope().space_id.clone(), room.note().clone());
-                let close = close_space == Some(&room.scope().space_id);
+                let is_target_space = close_space == Some(&room.scope().space_id);
+                if is_target_space && room.opening_space_epoch() >= authority_version {
+                    // Delayed/replayed SpaceClosed from an earlier archive
+                    // epoch must not tear down rooms opened after reactivation.
+                    stale_space_close = true;
+                }
+                let close = is_target_space && room.opening_space_epoch() < authority_version;
                 let eviction_gen = room.policy_eviction_gen();
                 let targeted = close || affected.remove(&key) || eviction_gen != 0;
                 targeted.then_some((room, close, eviction_gen))
@@ -647,7 +654,9 @@ impl CollabHub {
                 }
             }
         }
-        if let Some(space) = close_space {
+        if let Some(space) = close_space
+            && !stale_space_close
+        {
             self.settle_unhosted_before_archive(space, ctx.budget.clone(), deadline)
                 .await?;
         }
@@ -1367,6 +1376,8 @@ impl HubInner {
             open_budget.cancellation = outbound.guard.stopped().clone();
             match self.store.open_collab_session(&open_budget, open).await {
                 Ok(record) => {
+                    let opening_space_epoch =
+                        ctx.auth().space_admission_epoch(&admission.scope.space_id);
                     let handle = Room::spawn(
                         self,
                         slot.clone(),
@@ -1374,6 +1385,7 @@ impl HubInner {
                         admission.slug,
                         record,
                         prepared,
+                        opening_space_epoch,
                         capacity.expect("a cold open reserves room capacity"),
                         space_capacity.expect("a cold open reserves per-Space room capacity"),
                     );

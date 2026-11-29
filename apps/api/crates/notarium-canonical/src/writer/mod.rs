@@ -907,6 +907,13 @@ impl WriteCoordinator {
         let wait = WriterWait::from_budget(budget);
         for intent in &intents {
             inner.check_writer_epoch(&intent.scope.space_id, intent.active_epoch)?;
+            if let Some(guard) = intent
+                .idempotency
+                .as_ref()
+                .and_then(CommandIdentitySpec::canonical_effect)
+            {
+                guard.check()?;
+            }
         }
         let _active_guard = self.enter_write_op(space_id, intents.len().max(1));
         let total_staged = intents
@@ -915,6 +922,15 @@ impl WriteCoordinator {
         let (permit, reserved_bytes) = self
             .reserve_entry(inner, space_id, budget, wait.deadline, total_staged)
             .await?;
+        for intent in &intents {
+            if let Some(guard) = intent
+                .idempotency
+                .as_ref()
+                .and_then(CommandIdentitySpec::canonical_effect)
+            {
+                guard.check()?;
+            }
+        }
         let all_idempotent = intents.iter().all(|i| i.idempotency.is_some());
         let (reply_tx, reply_rx) = oneshot::channel();
         permit.send(QueuedWriteEntry::Group {
@@ -2571,6 +2587,7 @@ async fn execute_batch_on_conn(
     // Retain all StagedBlobTickets and runtime lock guards until AFTER outer COMMIT/ROLLBACK!
     let mut batch_retained_tickets: Vec<StagedBlobTicket> = Vec::new();
     let mut batch_retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
     let committed_at_ms = match now_unix_ms() {
@@ -2671,6 +2688,7 @@ async fn execute_batch_on_conn(
                 dir_syncs,
                 retained_tickets,
                 retained_guards,
+                authority_guard,
                 after_commit: item_after_commit,
             }) => {
                 if use_savepoints && let Err(err) = tx.release_savepoint(idx).await {
@@ -2696,6 +2714,10 @@ async fn execute_batch_on_conn(
                 batch_retained_tickets.extend(retained_tickets);
                 batch_retained_guards.extend(retained_guards);
                 after_commit.extend(item_after_commit);
+                let slot_idx = slots.len();
+                if let Some(guard) = authority_guard {
+                    batch_authority_guards.push((slot_idx, guard));
+                }
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
                     has_idempotency: has_idemp,
@@ -2817,7 +2839,60 @@ async fn execute_batch_on_conn(
             .await;
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
+        drop(batch_authority_guards);
         return BatchExecOutcome::AbortedBeforeCommit(sync_err);
+    }
+
+    // Re-check every retained AuthorityGuard right before the outer SQL COMMIT
+    // so a revocation arriving during later batch slots or local CAS fsync
+    // never commits a revoked item.
+    if !batch_authority_guards.is_empty() {
+        let mut revoked_map: std::collections::HashMap<usize, PortError> =
+            std::collections::HashMap::new();
+        for &(slot_idx, ref guard) in &batch_authority_guards {
+            if let Err(err) = guard.check() {
+                revoked_map.insert(slot_idx, err);
+            }
+        }
+        if !revoked_map.is_empty() {
+            let conn_clean = transaction.rollback().await;
+            for action in after_commit {
+                action.settle(false);
+            }
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+            drop(batch_retained_tickets);
+            drop(batch_retained_guards);
+            drop(batch_authority_guards);
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if let Some(err) = revoked_map.remove(&idx) {
+                    *slot = ItemOutcomeSlot::Failed(err);
+                } else if matches!(slot, ItemOutcomeSlot::Succeeded { .. }) {
+                    *slot = ItemOutcomeSlot::Failed(unavailable_retryable(
+                        "batch_aborted_peer_revoked",
+                        "coalesced batch rolled back before commit because a peer slot lost authority",
+                        Duration::from_millis(5),
+                    ));
+                }
+            }
+            let mut space_effective_cuts = BTreeMap::new();
+            for (sid, entry) in &space_states {
+                if let SpaceBatchEntry::Loaded {
+                    persisted_initial_seq,
+                    ..
+                } = entry
+                {
+                    space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
+                }
+            }
+            return BatchExecOutcome::Committed {
+                slots,
+                space_effective_cuts,
+                conn_clean,
+                visibility_windows: Vec::new(),
+            };
+        }
     }
 
     // Commit outer SQL transaction bracketed by SQLite's seqlock commit
@@ -2845,6 +2920,7 @@ async fn execute_batch_on_conn(
             }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
+            drop(batch_authority_guards);
             let mut space_effective_cuts = BTreeMap::new();
             // Publish broadcast hints strictly AFTER confirmed SQL durability!
             for (sid, entry) in &space_states {
@@ -2900,6 +2976,7 @@ async fn execute_batch_on_conn(
             }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
+            drop(batch_authority_guards);
             BatchExecOutcome::UnknownCommit {
                 slots,
                 diag_reason: format!("{commit_err:?}"),
@@ -2917,6 +2994,7 @@ struct SingleItemSuccess {
     dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
+    authority_guard: Option<AuthorityGuard>,
     after_commit: Option<CommitAction>,
 }
 
@@ -2988,6 +3066,7 @@ async fn execute_single_item_in_savepoint(
                 dir_syncs: PendingDirSyncs::default(),
                 retained_tickets: Vec::new(),
                 retained_guards: Vec::new(),
+                authority_guard: item_guard,
                 after_commit: None,
                 item_changes: crate::projection_fence::VisibilityChanges::default(),
             }),
@@ -3056,6 +3135,7 @@ async fn execute_single_item_in_savepoint(
             dir_syncs: item_ctx.pending_dir_syncs,
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
+            authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
         });
     }
@@ -3142,6 +3222,7 @@ async fn execute_single_item_in_savepoint(
         dir_syncs: item_ctx.pending_dir_syncs,
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
+        authority_guard: item_guard,
         after_commit: item_ctx.after_commit,
     })
 }
@@ -4276,6 +4357,151 @@ mod tests {
             orphan_blob_path.display()
         );
         drop(orphan_ticket);
+
+        // Late revocation arriving AFTER slot 0 completes its savepoint (during
+        // a peer slot before outer COMMIT) must roll back the entire batch and
+        // never commit the revoked slot.
+        let late_revoked = Arc::new(AtomicBool::new(false));
+        let late_guard = AuthorityGuard::new(
+            Cancellation::default(),
+            Cancellation::default(),
+            None,
+            Arc::new(ToggleLease(Arc::clone(&late_revoked))),
+        );
+        let late_slot0 = BatchWriteIntent {
+            prepared: PreparedWriteIntent {
+                scope: rec.scope.clone(),
+                active_epoch: epoch,
+                idempotency: None,
+                source_note_ids: Vec::new(),
+                staged_bytes: 0,
+                required_semantic_cut: None,
+                execute: Box::new(|tx, item_ctx| {
+                    Box::pin(async move {
+                        let BackendConn::Sqlite(conn) = tx else {
+                            unreachable!()
+                        };
+                        sqlx::query("INSERT INTO batch_probe(v) VALUES (30)")
+                            .execute(&mut **conn)
+                            .await
+                            .unwrap();
+                        let seq = item_ctx.alloc_next_seq()?;
+                        Ok(ItemCommitArtifacts {
+                            command_id: "cmd_late_revoked_0".into(),
+                            command_kind: "test_late_revoked".into(),
+                            events: vec![BatchEventDraft {
+                                space_seq: seq,
+                                entity_type: "note".into(),
+                                entity_id: NoteId::from_bytes([0xEB; 16]).to_string(),
+                                op_kind: "edit".into(),
+                                rev_id: RevisionId::from_bytes([0xEB; 16]),
+                                lifecycle: Lifecycle::Active,
+                                doc_class: Some(DocClass::UserDoc),
+                            }],
+                            change_payload: None,
+                            receipt_detail_blob: None,
+                            receipt_sanitized_blob: Vec::new(),
+                            receipt_owner_note_ids: Vec::new(),
+                            response_bytes: vec![30],
+                        })
+                    })
+                }),
+            },
+            room_wal: None,
+            canonical_effect: Some(late_guard),
+        };
+        let late_revoked_trigger = Arc::clone(&late_revoked);
+        let late_slot1 = BatchWriteIntent::from(PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(move |tx, item_ctx| {
+                Box::pin(async move {
+                    // Simulate slot 0 losing authority while slot 1 runs.
+                    late_revoked_trigger.store(true, Ordering::SeqCst);
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    sqlx::query("INSERT INTO batch_probe(v) VALUES (40)")
+                        .execute(&mut **conn)
+                        .await
+                        .unwrap();
+                    let seq = item_ctx.alloc_next_seq()?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: "cmd_late_peer_1".into(),
+                        command_kind: "test_late_peer".into(),
+                        events: vec![BatchEventDraft {
+                            space_seq: seq,
+                            entity_type: "note".into(),
+                            entity_id: NoteId::from_bytes([0xEC; 16]).to_string(),
+                            op_kind: "edit".into(),
+                            rev_id: RevisionId::from_bytes([0xEC; 16]),
+                            lifecycle: Lifecycle::Active,
+                            doc_class: Some(DocClass::UserDoc),
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: Vec::new(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes: vec![40],
+                    })
+                })
+            }),
+        });
+        let late_outcome = {
+            let mut guard = match &store.inner.sql {
+                SqlDriverState::Sqlite { writer, .. } => writer.lock().await,
+                SqlDriverState::Postgres { .. } => unreachable!(),
+            };
+            let conn = guard.as_mut().expect("open sqlite writer");
+            let mut backend = BackendConn::Sqlite(conn);
+            execute_batch_on_conn(
+                &store,
+                &mut backend,
+                vec![late_slot0, late_slot1],
+                &[],
+                WriterConfig::default(),
+                &WriterFaultState::default(),
+            )
+            .await
+        };
+        let BatchExecOutcome::Committed {
+            slots: late_slots, ..
+        } = late_outcome
+        else {
+            panic!("expected pre-commit rollback returning per-slot outcomes");
+        };
+        assert!(matches!(
+            &late_slots[0],
+            ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            &late_slots[1],
+            ItemOutcomeSlot::Failed(PortError::Unavailable(failure))
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ));
+        let values_after_late: Vec<i64> = store
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    Ok(sqlx::query_scalar("SELECT v FROM batch_probe ORDER BY v")
+                        .fetch_all(&mut **conn)
+                        .await
+                        .unwrap())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            values_after_late,
+            vec![10, 20],
+            "late pre-commit revocation must roll back both slot 0 and slot 1"
+        );
 
         drop(store);
         runtime.shutdown().await.unwrap();

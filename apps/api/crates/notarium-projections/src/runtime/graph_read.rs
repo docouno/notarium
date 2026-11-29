@@ -171,6 +171,9 @@ impl ProjectionEngine {
         let index = self.open_index_async(&cut).await?;
         let (head, authorized, lens, lens_tags_need_exact) = {
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
             if matches!(
                 query.tier,
@@ -324,6 +327,9 @@ impl ProjectionEngine {
         // probing triggers BranchTaint even when the note ID is absent.
         let (head, dense, recorded_visible) = {
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
             let recorded_visible = structural_universe(
@@ -371,6 +377,9 @@ impl ProjectionEngine {
             let last_scanned = rows.last().map(LinkPosition::from);
 
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
             authorize_plain_note(&permit, ctx, note)?;
             if permit.head() != head {
