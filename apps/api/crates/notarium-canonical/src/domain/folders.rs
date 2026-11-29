@@ -21,10 +21,10 @@ use crate::{
         normalize_slug_key, normalize_title_key, now_utc_timestamp,
     },
     domain::common::{
-        FolderAncestryCache, MAX_FOLDER_DEPTH, StoredCommittedFolderRefV1,
-        active_note_sibling_exists_tx, build_resource_facts_tx, derive_command_identity_spec,
-        extract_agent_run_from_auth, insert_folder_alias_tx, load_folder_ancestry_tx,
-        load_note_head_row_opt_tx, upsert_agent_run_head_tx, validate_mutation_identity,
+        FolderAncestryCache, MAX_FOLDER_DEPTH, active_note_sibling_exists_tx,
+        build_resource_facts_tx, derive_command_identity_spec, extract_agent_run_from_auth,
+        insert_folder_alias_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
+        upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
         active_folder_sibling_exists, active_project_slug_exists, insert_revision_row,
@@ -38,7 +38,7 @@ pub(crate) async fn move_folder_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<MoveFolder>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "move_folder");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
@@ -366,10 +366,13 @@ pub(crate) async fn move_folder_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = crate::domain::common::StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -397,7 +400,8 @@ pub(crate) async fn move_folder_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
+    let stored: crate::domain::common::StoredCommittedFolderRevV1 =
+        deadline.submit(store, &ctx.budget, intent).await?;
     Ok(stored.into_committed())
 }
 
@@ -405,7 +409,7 @@ pub(crate) async fn rename_folder_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameFolder>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "rename_folder");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
@@ -654,10 +658,13 @@ pub(crate) async fn rename_folder_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = crate::domain::common::StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -685,7 +692,8 @@ pub(crate) async fn rename_folder_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
+    let stored: crate::domain::common::StoredCommittedFolderRevV1 =
+        deadline.submit(store, &ctx.budget, intent).await?;
     Ok(stored.into_committed())
 }
 
@@ -693,7 +701,7 @@ pub(crate) async fn rename_project_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameProject>,
-) -> Result<Committed<FolderRef>, PortError> {
+) -> Result<Committed<notarium_core::ports::FolderRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "rename_project");
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
@@ -991,10 +999,13 @@ pub(crate) async fn rename_project_impl(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
-                let stored_resp = StoredCommittedFolderRefV1 {
-                    value: FolderRef {
-                        space_id: scope.space_id.clone(),
-                        folder_id: input.folder.clone(),
+                let stored_resp = crate::domain::common::StoredCommittedFolderRevV1 {
+                    value: notarium_core::ports::FolderRevision {
+                        folder: FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: input.folder.clone(),
+                        },
+                        revision: new_rev.clone(),
                     },
                     receipt,
                 };
@@ -1022,7 +1033,8 @@ pub(crate) async fn rename_project_impl(
         }),
     };
 
-    let stored: StoredCommittedFolderRefV1 = deadline.submit(store, &ctx.budget, intent).await?;
+    let stored: crate::domain::common::StoredCommittedFolderRevV1 =
+        deadline.submit(store, &ctx.budget, intent).await?;
     Ok(stored.into_committed())
 }
 

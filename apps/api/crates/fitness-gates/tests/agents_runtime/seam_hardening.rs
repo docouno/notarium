@@ -3411,8 +3411,10 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     .await;
     let project_handle = format!("{personal_slug}/comp-writes");
 
-    // 1a. create_note into a NEW subfolder fails operationally after ensure_folder_path
-    //     durably creates the subfolder -> must return Unknown + RetrySameCommand.
+    // 1a. create_note into a NEW subfolder is atomic: an operational NotCommitted
+    //     failure preserves CommitEffect::NotCommitted and leaves zero orphan folders.
+    let personal_sc =
+        SpaceContext::new(owner.auth().clone(), personal_scope.clone(), budget()).unwrap();
     fixture.projections.fail_next_create_note_not_committed();
     let err = call_mcp(
         &fixture.registry,
@@ -3428,16 +3430,28 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     )
     .await
     .err()
-    .expect("create_note after subfolder creation must return injected deadline error");
+    .expect("create_note into new subfolder must return injected deadline error");
     assert!(
         matches!(
             err,
-            PortError::DeadlineExceeded(ref f)
-                if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
+            PortError::DeadlineExceeded(ref f) if f.effect() == CommitEffect::NotCommitted
         ),
-        "create_note failing after creating subfolder must return Unknown+RetrySameCommand, got {err:?}"
+        "atomic create_note failing NotCommitted must preserve NotCommitted, got {err:?}"
     );
-    // Retrying with the exact same request key succeeds cleanly.
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(
+                personal_sc.clone(),
+                None,
+                "comp-writes/brand-new-sub".into()
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "failed atomic create_note must not leave orphan brand-new-sub folder"
+    );
+    // Retrying with the exact same request key succeeds cleanly and creates the subfolder.
     let created = call_mcp(
         &fixture.registry,
         &owner,
@@ -3599,8 +3613,8 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     assert_eq!(items[0]["ok"], true);
     assert_eq!(items[1]["ok"], true);
 
-    // 3a. move_note into a NEW subfolder failing operationally after folder creation
-    //     must return DeadlineExceeded(Unknown, RetrySameCommand), and retry succeeds.
+    // 3a. move_note into a NEW subfolder is atomic: a NotCommitted failure
+    //     preserves CommitEffect::NotCommitted, leaves zero orphan folders, and retry succeeds.
     fixture.projections.fail_next_move_note_not_committed();
     let move_err = call_mcp(
         &fixture.registry,
@@ -3611,14 +3625,26 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     )
     .await
     .err()
-    .expect("move_note after new subfolder creation must return injected deadline error");
+    .expect("move_note into new subfolder must return injected deadline error");
     assert!(
         matches!(
             move_err,
-            PortError::DeadlineExceeded(ref f)
-                if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
+            PortError::DeadlineExceeded(ref f) if f.effect() == CommitEffect::NotCommitted
         ),
-        "move_note failing after creating subfolder must return Unknown+RetrySameCommand, got {move_err:?}"
+        "atomic move_note failing NotCommitted must preserve NotCommitted, got {move_err:?}"
+    );
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(
+                personal_sc.clone(),
+                None,
+                "comp-writes/moved-new-sub".into()
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "failed atomic move_note must not leave orphan moved-new-sub folder"
     );
     let moved = call_mcp(
         &fixture.registry,
@@ -3632,7 +3658,7 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     assert_eq!(moved.structured_content["noteId"], json!(n1));
 
     // 3b. move_note into a NEW subfolder hitting a concurrent DomainError::RevisionConflict
-    //     must preserve PortError::Domain(RevisionConflict) instead of wrapping it as Unavailable.
+    //     must preserve PortError::Domain(RevisionConflict) and leave zero orphan folders.
     let n2_read = call_mcp(
         &fixture.registry,
         &owner,
@@ -3664,7 +3690,7 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
     });
     let _cancel = timeout(Duration::from_secs(10), entered_move)
         .await
-        .expect("move_note must reach canonical move_note pause after folder creation")
+        .expect("move_note must reach canonical move_note_to pause")
         .unwrap();
     call_mcp(
         &fixture.registry,
@@ -3692,7 +3718,16 @@ async fn composite_writes_upgrade_post_partial_commit_errors(
             conflict_err,
             PortError::Domain(DomainError::RevisionConflict { .. })
         ),
-        "move_note domain conflict after folder creation must preserve RevisionConflict, got {conflict_err:?}"
+        "move_note domain conflict must preserve RevisionConflict, got {conflict_err:?}"
+    );
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(personal_sc, None, "comp-writes/moved-conflict-sub".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "conflicting atomic move_note must not leave orphan moved-conflict-sub folder"
     );
 
     // 4. create_notes failing operationally on the 2nd note after the 1st note committed
@@ -23520,8 +23555,8 @@ async fn folder_move_large_view_and_session_rotation_seams(
         "create_ability",
         json!({
             "kind": "role",
-            "name": "fresh-abilities-escalates-unknown",
-            "description": "Operational failure after creating fresh .abilities.",
+            "name": "fresh-abilities-atomic-not-committed",
+            "description": "Operational failure before atomic .abilities + entrypoint commit.",
             "instructions": "Body.\n",
             "placement": { "home": "project", "project": s2_p3_handle },
         }),
@@ -23531,10 +23566,21 @@ async fn folder_move_large_view_and_session_rotation_seams(
         matches!(
             fresh_dir_err,
             Err(PortError::DeadlineExceeded(ref f))
-                if f.effect() == CommitEffect::Unknown
+                if f.effect() == CommitEffect::NotCommitted
         ),
-        "operational create_note failure after newly creating .abilities must escalate to CommitEffect::Unknown, got {:?}",
+        "atomic create_ability failure before commit must preserve CommitEffect::NotCommitted, got {:?}",
         fresh_dir_err.err()
+    );
+    let s2_sc_check =
+        SpaceContext::new(owner.auth().clone(), s2.history.clone(), budget()).unwrap();
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(s2_sc_check, None, "h-s2-p3/.abilities".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "failed atomic create_ability must not leave an orphan .abilities folder"
     );
 }
 
@@ -24425,13 +24471,15 @@ async fn hardened_prefix_strip_crash_replay_seams(
     .await
     .unwrap()
     .structured_content;
-    // Simulate crash right before `record_journal_with_key("create_destination")`:
-    // delete ONLY `create_destination`, keeping `create_destination_existed` and `create_project`.
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='create_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
+    // Atomic create_note_at uses no destination folder journals in `mcp_dedup`.
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT count(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result LIKE '%\"folder\":%'")
+            .await,
+        0
+    );
     // Rename project `h6a-alpha` -> `h6a-beta`.
     let _ = call_mcp(
         &fixture.registry,
@@ -24447,11 +24495,11 @@ async fn hardened_prefix_strip_crash_replay_seams(
     .unwrap();
     let cn_2 = call_mcp(&fixture.registry, owner, cn_key, "create_note", cn_args)
         .await
-        .expect("create_note must replay cleanly after create_destination loss and project rename")
+        .expect("create_note must replay cleanly after project rename")
         .structured_content;
     assert_eq!(cn_2["noteId"], cn_1["noteId"]);
 
-    // Project-pinned `move_note` with the exact same crash + rename window.
+    // Project-pinned `move_note` with the exact same project rename window.
     let pinned_acc = AccountContext::new(
         owner
             .auth()
@@ -24476,11 +24524,14 @@ async fn hardened_prefix_strip_crash_replay_seams(
     .await
     .unwrap()
     .structured_content;
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='move_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT count(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result LIKE '%\"folder\":%'")
+            .await,
+        0
+    );
     let beta_handle = format!("{}/h6a-beta", s2.slug);
     let _ = call_mcp(
         &fixture.registry,
@@ -25142,19 +25193,9 @@ async fn hardened_legacy_precheck_and_trail_write_seams(
     .await
     .unwrap()
     .structured_content;
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='create_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
-    fixture
-        .storage
-        .observer
-        .execute("UPDATE mcp_dedup SET safe_result='false' WHERE operation='create_note' AND safe_result LIKE '%\"stripped_segments\":%'")
-        .await;
     let cn_2 = call_mcp(&fixture.registry, &owner, cn_key, "create_note", cn_args)
         .await
-        .expect("legacy bare-bool create_destination_existed must replay create_note cleanly")
+        .expect("create_note with project prefix must replay cleanly")
         .structured_content;
     assert_eq!(cn_2["noteId"], cn_1["noteId"]);
     assert!(
@@ -25168,7 +25209,7 @@ async fn hardened_legacy_precheck_and_trail_write_seams(
             .await
             .unwrap()
             .is_none(),
-        "legacy precheck replay must not create duplicated h6b-legacy-alpha/h6b-legacy-alpha/leg-sub"
+        "prefix-stripped replay must not create duplicated h6b-legacy-alpha/h6b-legacy-alpha/leg-sub"
     );
 
     let pinned_acc = AccountContext::new(
@@ -25195,19 +25236,9 @@ async fn hardened_legacy_precheck_and_trail_write_seams(
     .await
     .unwrap()
     .structured_content;
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='move_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
-    fixture
-        .storage
-        .observer
-        .execute("UPDATE mcp_dedup SET safe_result='false' WHERE operation='move_note' AND safe_result LIKE '%\"stripped_segments\":%'")
-        .await;
     let mv_2 = call_mcp(&fixture.registry, &pinned_acc, mv_key, "move_note", mv_args)
         .await
-        .expect("legacy bare-bool move_destination_existed must replay project-pinned move_note cleanly")
+        .expect("project-pinned move_note must replay cleanly")
         .structured_content;
     assert_eq!(mv_2["versionToken"], mv_1["versionToken"]);
 
@@ -25795,8 +25826,7 @@ async fn hardened_ability_dispatch_shadow_and_replay_seams(
     .await
     .unwrap()
     .structured_content;
-    // Rename the project slug from `leg-rename-orig` -> `leg-rename-new` and rewrite
-    // `mcp_dedup` rows to Legacy(false).
+    // Rename the project slug from `leg-rename-orig` -> `leg-rename-new` and verify replay.
     let _ = call_mcp(
         &fixture.registry,
         &owner,
@@ -25809,16 +25839,6 @@ async fn hardened_ability_dispatch_shadow_and_replay_seams(
     )
     .await
     .unwrap();
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation IN ('create_note','move_note') AND safe_result LIKE '%\"folder\":%'")
-        .await;
-    fixture
-        .storage
-        .observer
-        .execute("UPDATE mcp_dedup SET safe_result='false' WHERE operation IN ('create_note','move_note') AND safe_result LIKE '%\"stripped_segments\":%'")
-        .await;
     let r_cn_2 = call_mcp(
         &fixture.registry,
         &owner,
@@ -25827,7 +25847,7 @@ async fn hardened_ability_dispatch_shadow_and_replay_seams(
         r_cn_args,
     )
     .await
-    .expect("legacy precheck replay of create_note must survive project rename")
+    .expect("atomic create_note replay must survive project rename")
     .structured_content;
     assert_eq!(r_cn_2["noteId"], r_cn_1["noteId"]);
     let r_mv_2 = call_mcp(
@@ -25954,19 +25974,15 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
 ) {
     let owner = fresh_owner(fixture).await;
 
-    // Part D: Non-vacuous retry escalation across `existed_replayed && !existed` for BOTH
-    // `ensure_ability_folder_journaled` (`create_ability`) and `ensure_destination` (`create_note`):
-    // attempt #1 creates the folder and records `*-existed = false`; we then delete ONLY the
-    // saved folder-plan row (simulating crash between folder commit and plan journaling) and
-    // arm `fail_next_ensure_folder_path_not_committed()` so attempt #2 genuinely traverses
-    // `existed_replayed && !existed` and escalates `NotCommitted` -> `CommitEffect::Unknown`.
+    // Part D: Atomic `create_ability` and `create_note` leave zero orphan folders on
+    // `NotCommitted` failure and succeed cleanly on same-key retry.
     let p_unk_id = FolderId::from_bytes([0xF0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     fixture
         .canonical
         .create_folder(CreateFolderSpec {
             scope: s2.history.clone(),
             active_epoch: s2_epoch,
-            folder_id: p_unk_id,
+            folder_id: p_unk_id.clone(),
             parent: None,
             slug: "retry-unknown-proj".into(),
             display_name: "Retry Unknown Proj".into(),
@@ -25982,7 +25998,7 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     let unk_args = json!({
         "kind": "role",
         "name": "retry-unknown-role",
-        "description": "Retry after folder creation.",
+        "description": "Retry after atomic failure.",
         "instructions": "Body.\n",
         "placement": { "home": "project", "project": unk_handle },
     });
@@ -25999,36 +26015,30 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
         matches!(
             err1,
             Err(PortError::DeadlineExceeded(ref f))
-                if f.effect() == CommitEffect::Unknown
+                if f.effect() == CommitEffect::NotCommitted
         ),
-        "create_ability attempt #1 after folder creation must return CommitEffect::Unknown, got {:?}",
+        "atomic create_ability attempt #1 failing before commit must return NotCommitted, got {:?}",
         err1.err()
     );
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='create_ability' AND safe_result LIKE '%\"created\":true%'")
-        .await;
-    fixture
-        .projections
-        .fail_next_ensure_folder_path_not_committed();
-    let err2 = call_mcp(
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(s2_sc.clone(), Some(p_unk_id.clone()), ".abilities".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "failed atomic create_ability must not leave orphan .abilities folder"
+    );
+    let created_ab = call_mcp(
         &fixture.registry,
         &owner,
         unk_key,
         "create_ability",
         unk_args,
     )
-    .await;
-    assert!(
-        matches!(
-            err2,
-            Err(PortError::DeadlineExceeded(ref f))
-                if f.effect() == CommitEffect::Unknown
-        ),
-        "create_ability attempt #2 traversing existed_replayed && !existed must escalate ensure_folder_path NotCommitted to CommitEffect::Unknown, got {:?}",
-        err2.err()
-    );
+    .await
+    .expect("retrying atomic create_ability after NotCommitted must succeed");
+    assert!(created_ab.structured_content["ref"].is_string());
 
     let cn_unk_key = [0xF0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     let cn_unk_args = json!({
@@ -26048,33 +26058,27 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     .await;
     assert!(matches!(
         cn_err1,
-        Err(PortError::DeadlineExceeded(ref f)) if f.effect() == CommitEffect::Unknown
+        Err(PortError::DeadlineExceeded(ref f)) if f.effect() == CommitEffect::NotCommitted
     ));
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='create_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
-    fixture
-        .projections
-        .fail_next_ensure_folder_path_not_committed();
-    let cn_err2 = call_mcp(
+    assert!(
+        fixture
+            .canonical
+            .resolve_folder_path(s2_sc.clone(), Some(p_unk_id), "fresh-retry-sub".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "failed atomic create_note must not leave orphan fresh-retry-sub folder"
+    );
+    let cn_retry = call_mcp(
         &fixture.registry,
         &owner,
         cn_unk_key,
         "create_note",
         cn_unk_args,
     )
-    .await;
-    assert!(
-        matches!(
-            cn_err2,
-            Err(PortError::DeadlineExceeded(ref f))
-                if f.effect() == CommitEffect::Unknown
-        ),
-        "create_note attempt #2 traversing existed_replayed && !existed must escalate ensure_folder_path NotCommitted to CommitEffect::Unknown, got {:?}",
-        cn_err2.err()
-    );
+    .await
+    .expect("retrying atomic create_note after NotCommitted must succeed");
+    assert!(cn_retry.structured_content["noteId"].is_string());
 
     // Part F: `DestinationPrecheck::Legacy(true)` replay on an existing subfolder after
     // `rename_project` must strip the old project slug via `folder_aliases` instead of
@@ -26135,19 +26139,9 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     .await;
     assert!(
         matches!(attempt1, Err(PortError::DeadlineExceeded(_))),
-        "Legacy(true) attempt #1 must fail with DeadlineExceeded, got {:?}",
+        "attempt #1 must fail with DeadlineExceeded, got {:?}",
         attempt1.err()
     );
-    fixture
-        .storage
-        .observer
-        .execute("DELETE FROM mcp_dedup WHERE operation='create_note' AND safe_result LIKE '%\"folder\":%'")
-        .await;
-    fixture
-        .storage
-        .observer
-        .execute("UPDATE mcp_dedup SET safe_result='true' WHERE operation='create_note' AND safe_result LIKE '%\"existed\":true%'")
-        .await;
     let _ = call_mcp(
         &fixture.registry,
         &owner,
@@ -26159,7 +26153,7 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
     .unwrap();
     let ex_res = call_mcp(&fixture.registry, &owner, ex_key, "create_note", ex_args)
         .await
-        .expect("Legacy(true) replay after project rename must succeed")
+        .expect("atomic create_note retry after project rename must succeed")
         .structured_content;
     let ex_note_id = NoteId::parse(ex_res["noteId"].as_str().expect("noteId")).unwrap();
     let ex_meta = fixture

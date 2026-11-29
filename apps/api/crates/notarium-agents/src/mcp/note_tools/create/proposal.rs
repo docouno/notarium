@@ -3,7 +3,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, NoteId},
     model::HistoryScope,
-    ports::{CreateNote, Mutation, Preconditions},
+    ports::{Mutation, Preconditions},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -294,20 +294,6 @@ async fn apply_one(
     committed_any: &mut bool,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
-    let creates_folder = draft.destination.exact().is_none();
-    let (folder_ctx, folder_identity) = step(&project.scope, "create_destination", index)
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    let folder_scope = folder_ctx
-        .restrict_to_project(&project.reference)
-        .map_err(|error| batch_operational_error(LABEL, error.into(), *committed_any))?;
-    let parent = draft
-        .destination
-        .apply(owner, folder_scope, folder_identity, None)
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    if creates_folder {
-        *committed_any = true;
-    }
     let (write_ctx, identity) = step(&project.scope, "create_note", index)
         .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
     let scope = write_ctx
@@ -324,14 +310,14 @@ async fn apply_one(
     let committed = owner
         .registry
         .engine
-        .create_note(
+        .create_note_at(
             leased,
             Mutation {
                 identity,
                 preconditions: Preconditions::default(),
-                input: CreateNote {
+                input: notarium_core::ports::CreateNoteAt {
                     note: draft.note.clone(),
-                    parent: Some(parent.folder_id.clone()),
+                    destination: draft.destination.to_port(),
                     slug: draft.slug,
                     class: DocClass::UserDoc,
                     carrier: draft.carrier,
@@ -342,6 +328,11 @@ async fn apply_one(
         .await
         .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
     *committed_any = true;
+    let parent = committed.value.parent.clone();
+    let committed = notarium_core::ports::Committed {
+        value: committed.value.note_revision(),
+        receipt: committed.receipt,
+    };
     let mut result = receipt_result(owner, scope, &draft.note, committed, "created")
         .await
         .map_err(|error| super::super::post_commit_error(LABEL, error))?;
@@ -350,7 +341,7 @@ async fn apply_one(
         result["bodyHash"] = json!(draft.body_hash);
         if draft.folder_page {
             result["folderPage"] =
-                json!({"status":"present", "folderId":parent.folder_id, "noteId":draft.note});
+                json!({"status":"present", "folderId":parent, "noteId":draft.note});
         }
     }
     Ok(result)

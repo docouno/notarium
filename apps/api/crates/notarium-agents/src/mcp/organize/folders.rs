@@ -2,13 +2,12 @@ use notarium_core::{
     DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, FolderId, RevisionId, SpaceSeq},
-    model::{FolderRef, HistoryScope, Lifecycle},
+    ids::{EpisodeId, FolderId, RevisionId},
+    model::{FolderRef, HistoryScope},
     ports::{
-        ChangeKind, ChangeRead, ChangeReadResult, EntityId, FolderSnapshot, MoveFolder, Mutation,
-        PageLimit, Preconditions, RenameFolder, RenameProject, SpaceContext,
+        FolderSnapshot, MoveFolder, Mutation, Preconditions, RenameFolder, RenameProject,
+        SpaceContext,
     },
-    receipt::{ChangeCursor, MutationReceiptToken},
 };
 use notarium_syntax::unicode::validate_component;
 use serde::{Deserialize, Serialize};
@@ -507,51 +506,6 @@ fn same_name(source: &FolderSnapshot, leaf: &str, display_name: &str) -> bool {
     source.path.rsplit('/').next() == Some(leaf) && source.name == display_name
 }
 
-async fn exact_folder_revision(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    folder: &FolderId,
-    receipt: &MutationReceiptToken,
-    expected_kind: ChangeKind,
-) -> Result<RevisionId, PortError> {
-    scope.scope().check(receipt.scope())?;
-    let seq = receipt.seq();
-    let after = ChangeCursor {
-        scope: receipt.scope().clone(),
-        after: SpaceSeq::new(seq.get() - 1)?,
-    };
-    let result = call
-        .registry
-        .engine
-        .read_changes(
-            scope.with_preflight_taint(),
-            ChangeRead::Log {
-                after,
-                through: seq,
-                limit: PageLimit::new(1)?,
-            },
-        )
-        .await?;
-    let ChangeReadResult::Log(page) = result else {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    };
-    if page.cutoff != seq || page.changes.len() != 1 || page.next.scope != *receipt.scope() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    let change = page.changes.into_iter().next().expect("one result");
-    if change.cursor.scope != *receipt.scope()
-        || change.cursor.after != seq
-        || change.command_range.first_seq != seq
-        || change.command_range.last_seq != seq
-        || change.entity != EntityId::Folder(folder.clone())
-        || change.kind != expected_kind
-        || change.lifecycle != Lifecycle::Active
-    {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(change.revision)
-}
-
 async fn admit_trashed_replay_folder(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -697,11 +651,6 @@ pub(super) async fn handle(
         ..Preconditions::default()
     };
     let folder = route.folder;
-    let expected_change_kind = match &route.operation {
-        FolderOperation::Move { .. } => Some(ChangeKind::Move),
-        FolderOperation::Rename | FolderOperation::RenameProject => Some(ChangeKind::Rename),
-        FolderOperation::Unchanged => None,
-    };
     let committed = match (route.operation, parsed) {
         (FolderOperation::Move { parent, .. }, ParsedFolderArgs::Move(_)) => Some(
             call.registry
@@ -761,7 +710,7 @@ pub(super) async fn handle(
             .scope
             .check(committed.receipt.scope())
             .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
-        if committed.value
+        if committed.value.folder
             != (FolderRef {
                 space_id: route.scope.space_id.clone(),
                 folder_id: folder.clone(),
@@ -772,17 +721,7 @@ pub(super) async fn handle(
                 invalid(ValidationReason::SourceMismatch),
             ));
         }
-        // Resolve the exact revision produced by this folder mutation from the
-        // immutable change log so replays never leak a later manual edit's revision.
-        let exact_rev = exact_folder_revision(
-            call,
-            &scope,
-            &folder,
-            &committed.receipt,
-            expected_change_kind.expect("committed folder op has change kind"),
-        )
-        .await
-        .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+        let exact_rev = committed.value.revision;
         let snapshot = match snapshot_by_id(call, &scope, &folder).await {
             Ok(current) => Some(current),
             Err(error) if in_app && corpus::hidden(&error) => {

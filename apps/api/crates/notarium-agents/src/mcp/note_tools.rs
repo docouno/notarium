@@ -6,18 +6,15 @@ use notarium_core::{
     ids::{FolderId, NoteId, RevisionId},
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
-        Committed, DeleteDisposition, DeleteNote, EnsureFolderPath, FolderSnapshot, GetNote,
-        MoveNote, Mutation, NoteMetadataSnapshot, NoteRevision, NoteSnapshot, Preconditions,
-        RenameNote, SpaceContext,
+        Committed, DeleteDisposition, DeleteNote, FolderSnapshot, GetNote, Mutation,
+        NoteMetadataSnapshot, NoteRevision, NoteSnapshot, Preconditions, RenameNote, SpaceContext,
     },
-    receipt::{CausalBasis, CommandIdentity, ReceiptSet},
+    receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{
-    EgressTarget, ToolCallContext, ToolName, corpus, decode, derive_key, invalid, session,
-};
+use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
 
 mod create;
 mod edit;
@@ -531,94 +528,6 @@ fn same_folder_path(actual: &str, expected: &str) -> bool {
     }
 }
 
-/// Returns `true` only when `(base, path)` resolves to an exact live folder path
-/// rather than a historical folder alias (where `ensure_folder_path` would still
-/// create a new live folder at `path`).
-pub(super) async fn live_folder_exists_at(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    base: Option<&FolderId>,
-    path: &str,
-) -> Result<bool, PortError> {
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return Ok(true);
-    }
-    let Some(resolved) = call
-        .registry
-        .engine
-        .resolve_folder_path(scope.clone(), base.cloned(), trimmed.to_owned())
-        .await?
-    else {
-        return Ok(false);
-    };
-    let expected = match base {
-        Some(base_id) => {
-            let base_snap = folder_base(call, scope, base_id).await?;
-            let prefix = base_snap.path.trim_matches('/');
-            if prefix.is_empty() {
-                trimmed.to_owned()
-            } else {
-                format!("{prefix}/{trimmed}")
-            }
-        }
-        None => trimmed.to_owned(),
-    };
-    Ok(same_folder_path(&resolved.path, &expected))
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum JournaledDestination {
-    Detailed { folder: FolderRef, created: bool },
-    Legacy(FolderRef),
-}
-
-impl JournaledDestination {
-    fn into_parts(self, has_path: bool) -> (FolderRef, bool) {
-        match self {
-            Self::Detailed { folder, created } => (folder, created),
-            Self::Legacy(folder) => (folder, has_path),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum DestinationPrecheck {
-    WithStrip {
-        existed: bool,
-        stripped_segments: u16,
-    },
-    Legacy(bool),
-}
-
-impl DestinationPrecheck {
-    fn existed(self) -> bool {
-        match self {
-            Self::WithStrip { existed, .. } | Self::Legacy(existed) => existed,
-        }
-    }
-
-    fn stored_stripped_segments(self) -> Option<u16> {
-        match self {
-            Self::WithStrip {
-                stripped_segments, ..
-            } => Some(stripped_segments),
-            Self::Legacy(_) => None,
-        }
-    }
-}
-
-enum DestinationPrefix<'a> {
-    None,
-    OptionalProjectPath {
-        live_path: &'a str,
-        saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
-    },
-    RequiredProjectRoot,
-}
-
 fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"notarium.mcp.project-prefix.v1\0");
@@ -643,111 +552,28 @@ pub(super) fn project_prefix_digest(
     Ok(Some((count, normalized_prefix_digest(&segments))))
 }
 
-async fn resolve_stripped_segments(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    base: &Option<FolderId>,
+pub(super) fn strip_optional_project_prefix(
     raw_path: &str,
-    prefix: &DestinationPrefix<'_>,
-    allow_trashed_root: bool,
-) -> Result<u16, PortError> {
-    match prefix {
-        DestinationPrefix::None => Ok(0),
-        DestinationPrefix::OptionalProjectPath {
-            live_path,
-            saved_digest,
-        } => {
-            if let Some((count, expected)) = *saved_digest {
-                let segments: Vec<&str> =
-                    raw_path.split('/').filter(|seg| !seg.is_empty()).collect();
-                let count_usize = usize::from(count);
-                if count_usize > 0
-                    && segments.len() >= count_usize
-                    && normalized_prefix_digest(&segments[..count_usize]) == expected
-                {
-                    Ok(count)
-                } else {
-                    Ok(0)
-                }
-            } else if !live_path.is_empty()
-                && corpus::strip_folder_prefix(raw_path, live_path).is_some()
-            {
-                segment_count(live_path)
-            } else if allow_trashed_root
-                && let Some(base_id) = base.as_ref()
-                && let Some(first_seg) = raw_path
-                    .trim_matches('/')
-                    .split('/')
-                    .next()
-                    .filter(|seg| !seg.is_empty())
-            {
-                // Legacy pre-`WithStrip` replay after project rename: check whether
-                // the leading segment resolves via `folder_aliases` to `base_id`.
-                match call
-                    .registry
-                    .catalog
-                    .project_by_slug(scope.with_preflight_taint(), first_seg.to_owned())
-                    .await
-                {
-                    Ok(found) if &found.folder.folder_id == base_id => Ok(1),
-                    Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(0),
-                    Err(error) => Err(error),
-                }
-            } else {
-                Ok(0)
-            }
+    live_path: &str,
+    saved_digest: Option<(u16, notarium_core::ids::ContentDigest)>,
+) -> Result<String, PortError> {
+    let stripped = if let Some((count, expected)) = saved_digest {
+        let segments: Vec<&str> = raw_path.split('/').filter(|seg| !seg.is_empty()).collect();
+        let count_usize = usize::from(count);
+        if count_usize > 0
+            && segments.len() >= count_usize
+            && normalized_prefix_digest(&segments[..count_usize]) == expected
+        {
+            count
+        } else {
+            0
         }
-        DestinationPrefix::RequiredProjectRoot => {
-            let root_id = base
-                .as_ref()
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            let root = match folder_base(call, scope, root_id).await {
-                Ok(root) => root,
-                Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_root => {
-                    let root_ref = FolderRef {
-                        space_id: scope.scope().space_id.clone(),
-                        folder_id: root_id.clone(),
-                    };
-                    let trashed_account = notarium_core::ports::AccountContext::new(
-                        scope.auth().with_preflight_taint(),
-                        call.budget(),
-                    );
-                    match call
-                        .registry
-                        .catalog
-                        .trashed_folder_ancestry(trashed_account, root_ref)
-                        .await
-                    {
-                        Ok(trashed) => {
-                            // `ancestors` includes `root_id` through the Space root; the path
-                            // depth omits the Space root itself (at least 1 segment for a project).
-                            let depth = trashed.ancestors.len().saturating_sub(1).max(1);
-                            if let Ok(count) = u16::try_from(depth)
-                                && usize::from(count) <= usize::from(segment_count(raw_path)?)
-                            {
-                                return Ok(count);
-                            }
-                            return Ok(0);
-                        }
-                        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(0),
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            if corpus::strip_folder_prefix(raw_path, &root.path).is_none() {
-                if allow_trashed_root {
-                    let count = segment_count(&root.path)?;
-                    if count <= segment_count(raw_path)? {
-                        return Ok(count);
-                    }
-                    return Ok(0);
-                }
-                return Err(DomainError::SpaceReadOnly.into());
-            }
-            segment_count(&root.path)
-        }
-    }
+    } else if !live_path.is_empty() && corpus::strip_folder_prefix(raw_path, live_path).is_some() {
+        segment_count(live_path)?
+    } else {
+        0
+    };
+    strip_leading_segments(raw_path, stripped)
 }
 
 fn segment_count(path: &str) -> Result<u16, PortError> {
@@ -767,7 +593,7 @@ fn strip_leading_segments(path: &str, count: u16) -> Result<String, PortError> {
     Ok(segments[skip..].join("/"))
 }
 
-async fn admit_destination_anchor_for_replay(
+pub(super) async fn admit_destination_anchor_for_replay(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     base: &Option<FolderId>,
@@ -811,360 +637,80 @@ async fn admit_destination_anchor_for_replay(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn validate_destination(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    class: DocClass,
-    ensured: JournaledDestination,
-    has_path: bool,
-    allow_trashed_replay: bool,
-) -> Result<(FolderRef, bool), PortError> {
-    const ERR_LABEL: &str = "notarium.mcp.folder-destination.v1";
-    let (destination, created) = ensured.into_parts(has_path);
-    if destination.space_id != scope.scope().space_id {
-        let mismatch = invalid(ValidationReason::ScopeMismatch);
-        return Err(if created {
-            post_commit_error(ERR_LABEL, mismatch)
-        } else {
-            mismatch
-        });
-    }
-    let map_err = |error: PortError| {
-        if created {
-            post_commit_error(ERR_LABEL, error)
-        } else {
-            batch_operational_error(ERR_LABEL, error, false)
-        }
-    };
-    let map_replay_err = |error: PortError| {
-        if allow_trashed_replay
-            && matches!(error, PortError::Domain(_))
-            && !matches!(error, PortError::Domain(DomainError::RateLimited { .. }))
-        {
-            error
-        } else {
-            map_err(error)
-        }
-    };
-    let live_opt = match call
-        .registry
-        .catalog
-        .folder(call.account(), destination.clone())
-        .await
-    {
-        Ok(live) => Some(live),
-        Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => None,
-        Err(error) => return Err(map_replay_err(error)),
-    };
-    if let Some(live) = live_opt {
-        let lifecycle_hidden = if allow_trashed_replay {
-            live.lifecycle == Lifecycle::Purged
-        } else {
-            live.lifecycle != Lifecycle::Active
-        };
-        if live.reference != destination
-            || live.space.id != destination.space_id
-            || lifecycle_hidden
-        {
-            let not_found: PortError = DomainError::ResourceNotFound.into();
-            return Err(map_replay_err(not_found));
-        }
-        scope
-            .auth()
-            .can_view_folder(&live.space, &destination.folder_id, &live.ancestor_folders)
-            .map_err(|error| map_replay_err(error.into()))?;
-        if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-            let resolved = folder_base(call, scope, &destination.folder_id)
-                .await
-                .map_err(map_replay_err)?;
-            let project = resolved.project.map(|folder_id| FolderRef {
-                space_id: destination.space_id.clone(),
-                folder_id,
-            });
-            corpus::admit_folder_write(
-                call,
-                scope,
-                &destination,
-                project.clone(),
-                &live.ancestor_folders,
-                class,
-            )
-            .await
-            .map_err(map_replay_err)?;
-            corpus::record_folder_origin(call, scope, &destination, project)
-                .await
-                .map_err(map_replay_err)?;
-        }
-        return Ok((destination, created));
-    }
-    let trashed_account = notarium_core::ports::AccountContext::new(
-        scope.auth().with_preflight_taint(),
-        call.budget(),
-    );
-    let trashed = call
-        .registry
-        .catalog
-        .trashed_folder_ancestry(trashed_account, destination.clone())
-        .await
-        .map_err(map_replay_err)?;
-    if trashed.reference != destination {
-        return Err(map_replay_err(DomainError::ResourceNotFound.into()));
-    }
-    if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        let project = trashed.project.map(|folder_id| FolderRef {
-            space_id: destination.space_id.clone(),
-            folder_id,
-        });
-        corpus::admit_folder_write(
-            call,
-            scope,
-            &destination,
-            project,
-            &trashed.ancestors,
-            class,
-        )
-        .await
-        .map_err(map_replay_err)?;
-    }
-    Ok((destination, created))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn ensure_destination(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    base: Option<FolderId>,
-    raw_path: String,
-    prefix: DestinationPrefix<'_>,
-    class: DocClass,
-    content_command: &CommandIdentity,
-    label: &str,
-    expected_source: Option<&NoteRoute>,
-) -> Result<(FolderRef, bool), PortError> {
-    const ERR_LABEL: &str = "notarium.mcp.folder-destination.v1";
-    let (ensured, has_path, allow_trashed_replay): (JournaledDestination, bool, bool) =
-        if let Some(hit) = call
-            .lookup_journal_with_key::<JournaledDestination>(
-                label,
-                &content_command.key,
-                content_command.hash,
-            )
-            .await?
-        {
-            (hit, !raw_path.is_empty(), true)
-        } else {
-            // Persist both the pre-existence check and the leading-segment
-            // strip count before calling `ensure_folder_path` so a dedup
-            // failure after folder creation survives project renames/trash
-            // without storing user folder names in `control.mcp_dedup` or
-            // losing `created: true` on retry.
-            let existed_label = format!("{label}_existed");
-            let mut existed_replayed = true;
-            let precheck: DestinationPrecheck = call
-                .journal_with_key(
-                    &existed_label,
-                    &content_command.key,
-                    content_command.hash,
-                    || async {
-                        existed_replayed = false;
-                        let stripped_segments = resolve_stripped_segments(
-                            call, scope, &base, &raw_path, &prefix, false,
-                        )
-                        .await?;
-                        let path = strip_leading_segments(&raw_path, stripped_segments)?;
-                        admit_destination_anchor(call, scope, &base, &path, class).await?;
-                        if let Some(route) = expected_source {
-                            let live = metadata_snapshot(
-                                call,
-                                scope,
-                                &route.note,
-                                None,
-                                CausalBasis::Await(Default::default()),
-                            )
-                            .await?;
-                            if live.metadata.lifecycle() != Lifecycle::Active {
-                                return Err(DomainError::ResourceNotFound.into());
-                            }
-                            if live.metadata.revision() != &route.revision {
-                                return Err(DomainError::RevisionConflict {
-                                    current: live.metadata.revision().clone(),
-                                    lineage: None,
-                                }
-                                .into());
-                            }
-                        }
-                        let existed =
-                            live_folder_exists_at(call, scope, base.as_ref(), &path).await?;
-                        Ok(DestinationPrecheck::WithStrip {
-                            existed,
-                            stripped_segments,
-                        })
-                    },
-                )
-                .await?;
-            let existed = precheck.existed();
-            let escalate_unknown = existed_replayed && !existed;
-            let legacy_precheck = precheck.stored_stripped_segments().is_none();
-            let stripped_segments = match precheck.stored_stripped_segments() {
-                Some(count) => count,
-                None => resolve_stripped_segments(call, scope, &base, &raw_path, &prefix, true)
-                    .await
-                    .map_err(|error| batch_operational_error(ERR_LABEL, error, escalate_unknown))?,
-            };
-            let mut path = strip_leading_segments(&raw_path, stripped_segments)?;
-            if existed_replayed {
-                admit_destination_anchor_for_replay(call, scope, &base, &path, class, true)
-                    .await
-                    .map_err(|error| batch_operational_error(ERR_LABEL, error, escalate_unknown))?;
-            }
-            let folder_key = derive_key(
-                "notarium.mcp.folder-destination.v1",
-                &[content_command.key.as_str().as_bytes(), label.as_bytes()],
-            );
-            let run_ensure = |candidate_path: String| {
-                let base = base.clone();
-                let folder_key = folder_key.clone();
-                async move {
-                    call.registry
-                        .engine
-                        .ensure_folder_path(
-                            call.corpus_writer(scope.clone()).await?,
-                            Mutation {
-                                identity: CommandIdentity {
-                                    scope: content_command.scope.clone(),
-                                    actor: content_command.actor.clone(),
-                                    key: folder_key,
-                                    hash: content_command.hash,
-                                },
-                                preconditions: Preconditions::default(),
-                                input: EnsureFolderPath {
-                                    base,
-                                    path: candidate_path,
-                                },
-                            },
-                        )
-                        .await
-                }
-            };
-            let ensured = match run_ensure(path.clone()).await {
-                Ok(ensured) => ensured,
-                Err(PortError::Domain(DomainError::IdempotencyKeyReused)) if legacy_precheck => {
-                    // `IdempotencyKeyReused` proves `folder_key` already committed under some
-                    // stripped path on attempt 1 before `DestinationPrecheck::WithStrip` existed.
-                    // Because `folder_key` is already committed, probing other strip counts can
-                    // only replay the exact committed hash and can never create new folders.
-                    let max_strip = segment_count(&raw_path)?;
-                    let mut recovered = None;
-                    for candidate_strip in 0..=max_strip {
-                        if candidate_strip == stripped_segments {
-                            continue;
-                        }
-                        let candidate_path = strip_leading_segments(&raw_path, candidate_strip)?;
-                        match run_ensure(candidate_path.clone()).await {
-                            Ok(ensured) => {
-                                path = candidate_path;
-                                recovered = Some(ensured);
-                                break;
-                            }
-                            Err(PortError::Domain(DomainError::IdempotencyKeyReused)) => continue,
-                            Err(error) => {
-                                return Err(batch_operational_error(ERR_LABEL, error, true));
-                            }
-                        }
-                    }
-                    recovered.ok_or(DomainError::IdempotencyKeyReused)?
-                }
-                Err(error) => {
-                    return Err(batch_operational_error(ERR_LABEL, error, escalate_unknown));
-                }
-            };
-            let folder_created = ensured.created;
-            let folder = ensured.folder;
-            let has_path = !path.is_empty();
-            let plan = JournaledDestination::Detailed {
-                folder,
-                created: folder_created,
-            };
-            let recorded = call
-                .record_journal_with_key(label, &content_command.key, content_command.hash, &plan)
-                .await
-                .map_err(|error| {
-                    if folder_created {
-                        post_commit_error(ERR_LABEL, error)
-                    } else {
-                        batch_operational_error(ERR_LABEL, error, false)
-                    }
-                })?;
-            (recorded, has_path, existed_replayed)
-        };
-    validate_destination(call, scope, class, ensured, has_path, allow_trashed_replay).await
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MovePrefixPlan {
+    stripped_segments: u16,
 }
 
 async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
     let folder = clean_path(&input.to_folder)?;
-    let (route, _) = route(call, &input.target.note, None).await?;
+    let (route, trashed_replay) = route(call, &input.target.note, None).await?;
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
     let slug = note_slug(before.provenance.as_ref())?;
     let class = before.metadata.class();
     let identity = call.command_identity(&route.scope, "move_note", 0);
-    // Consult the journaled destination and precheck before stripping the live
-    // project path prefix so a project-scoped replay survives project rename/trash.
-    let (parent, created_folder) = if let Some(hit) = call
-        .lookup_journal_with_key::<JournaledDestination>(
-            "move_destination",
-            &identity.key,
-            identity.hash,
-        )
-        .await?
-    {
-        validate_destination(call, &scope, class, hit, !folder.is_empty(), true).await?
+    let base = scope
+        .auth()
+        .spaces()
+        .get(&route.scope.space_id)
+        .and_then(|grant| grant.project_root.clone());
+    let mut prefix_replayed = false;
+    let suffix = if let Some(root_id) = &base {
+        let mut replayed = true;
+        let plan: MovePrefixPlan = call
+            .journal_with_key("move_prefix", &identity.key, identity.hash, || async {
+                replayed = false;
+                let root = folder_base(call, &scope, root_id).await?;
+                if corpus::strip_folder_prefix(&folder, &root.path).is_none() {
+                    return Err(DomainError::SpaceReadOnly.into());
+                }
+                Ok(MovePrefixPlan {
+                    stripped_segments: segment_count(&root.path)?,
+                })
+            })
+            .await?;
+        prefix_replayed = replayed;
+        strip_leading_segments(&folder, plan.stripped_segments)?
     } else {
-        let base = scope
-            .auth()
-            .spaces()
-            .get(&route.scope.space_id)
-            .and_then(|grant| grant.project_root.clone());
-        let prefix = if base.is_some() {
-            DestinationPrefix::RequiredProjectRoot
-        } else {
-            DestinationPrefix::None
-        };
-        ensure_destination(
-            call,
-            &scope,
-            base,
-            folder,
-            prefix,
-            class,
-            &identity,
-            "move_destination",
-            Some(&route),
-        )
-        .await?
+        folder
     };
-    let writer = call
-        .corpus_writer(scope.clone())
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, created_folder))?;
+    admit_destination_anchor_for_replay(
+        call,
+        &scope,
+        &base,
+        &suffix,
+        class,
+        prefix_replayed || trashed_replay,
+    )
+    .await?;
+    let destination = if suffix.is_empty() {
+        notarium_core::ports::NoteDestination::Existing(base)
+    } else {
+        notarium_core::ports::NoteDestination::EnsureSuffix { base, suffix }
+    };
+    let writer = call.corpus_writer(scope.clone()).await?;
     let committed = call
         .registry
         .engine
-        .move_note(
+        .move_note_to(
             writer,
             Mutation {
                 identity,
                 preconditions: preconditions(&route),
-                input: MoveNote {
+                input: notarium_core::ports::MoveNoteTo {
                     note: route.note.clone(),
-                    parent: Some(parent.folder_id),
+                    destination,
                     slug,
                 },
             },
         )
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, created_folder))?;
+        .await?;
+    let committed = Committed {
+        value: committed.value.note_revision(),
+        receipt: committed.receipt,
+    };
     receipt_result(call, scope, &route.note, committed, "moved")
         .await
         .map_err(|error| post_commit_error(LABEL, error))

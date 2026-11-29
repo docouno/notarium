@@ -2584,8 +2584,8 @@ async fn measure_folder_moves(
         let failed = |stage, detail| MoveFailure::new(stage, Some(number), Some(receipt), detail);
         if committed.receipt.scope() != &space.scope
             || receipt.get() != expected_seq
-            || committed.value.space_id != space.scope.space_id
-            || committed.value.folder_id != moving_folder
+            || committed.value.folder.space_id != space.scope.space_id
+            || committed.value.folder.folder_id != moving_folder
         {
             return Err(failed(
                 "verify_move_receipt",

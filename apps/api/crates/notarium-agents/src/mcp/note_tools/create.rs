@@ -8,10 +8,7 @@ use notarium_core::{
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
     model::{FolderRef, HistoryScope, Lifecycle},
     patch::CarrierEditOrigin,
-    ports::{
-        Committed, CreateNote, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions,
-        SpaceContext,
-    },
+    ports::{Committed, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions, SpaceContext},
     receipt::CommandIdentity,
     span::ByteSpan,
     value::{Timestamp, YamlValue},
@@ -683,31 +680,37 @@ async fn execute(
 ) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
     const LABEL: &str = "notarium.mcp.create-note.v1";
     let scope = placement.write_scope.clone();
-    let (parent, created_folder) = super::ensure_destination(
+    let project_id = placement.project.reference.folder_id.clone();
+    let suffix = super::strip_optional_project_prefix(
+        &prepared.raw_path,
+        &placement.path,
+        placement.project.project_prefix_digest,
+    )
+    .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
+    super::admit_destination_anchor_for_replay(
         call,
         &scope,
-        Some(placement.project.reference.folder_id.clone()),
-        prepared.raw_path.clone(),
-        super::DestinationPrefix::OptionalProjectPath {
-            live_path: &placement.path,
-            saved_digest: placement.project.project_prefix_digest,
-        },
+        &Some(project_id.clone()),
+        &suffix,
         DocClass::UserDoc,
-        &prepared.command,
-        "create_destination",
-        None,
+        placement.replayed,
     )
     .await
     .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    if created_folder {
-        *committed_any = true;
-    }
+    let destination = if suffix.is_empty() {
+        notarium_core::ports::NoteDestination::Existing(Some(project_id))
+    } else {
+        notarium_core::ports::NoteDestination::EnsureSuffix {
+            base: Some(project_id),
+            suffix,
+        }
+    };
     let write = Mutation {
         identity: prepared.command.clone(),
         preconditions: Preconditions::default(),
-        input: CreateNote {
+        input: notarium_core::ports::CreateNoteAt {
             note: prepared.note.clone(),
-            parent: Some(parent.folder_id.clone()),
+            destination,
             slug: prepared.slug.clone(),
             class: DocClass::UserDoc,
             carrier,
@@ -721,11 +724,16 @@ async fn execute(
     let committed = call
         .registry
         .engine
-        .create_note(writer, write)
+        .create_note_at(writer, write)
         .await
         .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
     *committed_any = true;
-    Ok((committed, parent.folder_id))
+    let parent = committed.value.parent.clone();
+    let committed = Committed {
+        value: committed.value.note_revision(),
+        receipt: committed.receipt,
+    };
+    Ok((committed, parent))
 }
 
 async fn result(

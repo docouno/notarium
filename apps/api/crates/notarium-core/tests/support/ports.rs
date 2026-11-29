@@ -54,6 +54,11 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<CreateNote>,
         ) -> PortFuture<'_, Committed<NoteRevision>>;
+    fn create_note_at(
+            &self,
+            ctx: SpaceContext,
+            request: Mutation<CreateNoteAt>,
+        ) -> PortFuture<'_, Committed<NotePlacement>>;
     fn edit_note(
             &self,
             ctx: SpaceContext,
@@ -79,6 +84,11 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<MoveNote>,
         ) -> PortFuture<'_, Committed<NoteRevision>>;
+    fn move_note_to(
+            &self,
+            ctx: SpaceContext,
+            request: Mutation<MoveNoteTo>,
+        ) -> PortFuture<'_, Committed<NotePlacement>>;
     fn rename_note(
             &self,
             ctx: SpaceContext,
@@ -88,17 +98,17 @@ impl NoteWritePort for RejectingPorts {
             &self,
             ctx: SpaceContext,
             request: Mutation<MoveFolder>,
-        ) -> PortFuture<'_, Committed<FolderRef>>;
+        ) -> PortFuture<'_, Committed<FolderRevision>>;
     fn rename_folder(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameFolder>,
-        ) -> PortFuture<'_, Committed<FolderRef>>;
+        ) -> PortFuture<'_, Committed<FolderRevision>>;
     fn rename_project(
             &self,
             ctx: SpaceContext,
             request: Mutation<RenameProject>,
-        ) -> PortFuture<'_, Committed<FolderRef>>;
+        ) -> PortFuture<'_, Committed<FolderRevision>>;
     fn accept_batch(
             &self,
             ctx: SpaceContext,

@@ -340,27 +340,6 @@ fn stable_id(call: &ToolCallContext<'_>, label: &str) -> [u8; 16] {
     bytes
 }
 
-async fn ability_folder(
-    call: &ToolCallContext<'_>,
-    history: &HistoryScope,
-    parent: Option<FolderId>,
-) -> Result<notarium_core::ports::EnsuredFolder, PortError> {
-    call.registry
-        .engine
-        .ensure_folder_path(
-            writer(call, history).await?,
-            Mutation {
-                identity: call.command_identity(history, "ability-folder", 0),
-                preconditions: Preconditions::default(),
-                input: EnsureFolderPath {
-                    base: parent,
-                    path: ".abilities".into(),
-                },
-            },
-        )
-        .await
-}
-
 fn post_commit_step_error(label: &str, error: PortError, committed: bool) -> PortError {
     if committed && matches!(error, PortError::Domain(DomainError::RateLimited { .. })) {
         return super::super::note_tools::post_commit_error(label, error);
@@ -566,26 +545,13 @@ pub(super) async fn create(
         }
     }
     let carrier = created_carrier(&args, kind, &format_attachments(attachments, &plan.skills)?)?;
-    let ensured_parent = ensure_ability_folder_journaled(
-        call,
-        &plan.home.scope,
-        plan.home.parent.clone(),
-        "create-ability-folder",
-        CREATE_LABEL,
-    )
-    .await
-    .map_err(|error| {
-        super::super::note_tools::batch_operational_error(CREATE_LABEL, error, plan_replayed)
-    })?;
-    let parent = ensured_parent.folder();
-    let folder_created = ensured_parent.created();
-    let prior_committed = plan_replayed || folder_created;
+    let prior_committed = plan_replayed;
     let note_id = NoteId::from_bytes(stable_id(call, "ability-entrypoint-id"));
     let ability_id = AbilityId::from_bytes(stable_id(call, "ability-package-id"));
     let entrypoint = call
         .registry
         .engine
-        .create_note(
+        .create_note_at(
             writer(call, &plan.home.scope).await.map_err(|error| {
                 super::super::note_tools::batch_operational_error(
                     CREATE_LABEL,
@@ -596,9 +562,12 @@ pub(super) async fn create(
             Mutation {
                 identity: call.command_identity(&plan.home.scope, "create-ability-entrypoint", 0),
                 preconditions: Preconditions::default(),
-                input: CreateNote {
+                input: notarium_core::ports::CreateNoteAt {
                     note: note_id.clone(),
-                    parent: Some(parent),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: plan.home.parent.clone(),
+                        suffix: ".abilities".to_owned(),
+                    },
                     class: DocClass::Skill,
                     slug: slug.clone(),
                     carrier,
@@ -991,7 +960,6 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
     let mut reference = plan.original.clone();
     let mut steps = Vec::new();
     let mut authored_changed = false;
-    let mut folder_ensured = false;
     let mut carrier_edited = false;
     let mut carrier_moved = false;
     let mut published = false;
@@ -1003,7 +971,6 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
             return Ok(());
         }
         let mut trashed_replay = false;
-        let mut trashed_live_parent: Option<FolderId> = None;
         let journaled_outcome = if plan_replayed {
             call.lookup_journal_with_key::<PackageReplayOutcome>(
                 "edit-ability-package-outcome",
@@ -1055,7 +1022,6 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     live.metadata.listing(scope.auth())?;
-                    trashed_live_parent = live.parent.clone();
                     let slug = original_slug(call, &plan, plan_replayed).await?;
                     trashed_replay = true;
                     (
@@ -1138,60 +1104,10 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
                         .await?;
                     live.metadata.authorize_current_write(scope.auth())?;
                 }
-                let journaled_parent = if plan_replayed {
-                    call.lookup_journal_with_key::<JournaledAbilityFolder>(
-                        "edit-ability-promote-folder",
-                        &call.request_key,
-                        call.request_hash,
-                    )
-                    .await?
-                } else {
-                    None
-                };
-                let parent = if let Some(saved) = journaled_parent {
-                    folder_ensured = saved.created();
-                    saved.folder()
-                } else if trashed_replay {
-                    if call
-                        .lookup_journal_with_key::<bool>(
-                            "edit-ability-promote-folder-existed",
-                            &call.request_key,
-                            call.request_hash,
-                        )
-                        .await?
-                        == Some(false)
-                    {
-                        folder_ensured = true;
-                    }
-                    let scope = call.space(plan.scope.clone())?;
-                    if let Some(found) = call
-                        .registry
-                        .engine
-                        .resolve_folder_path(scope, None, ".abilities".to_owned())
-                        .await?
-                    {
-                        found.reference.folder_id
-                    } else {
-                        trashed_live_parent
-                            .clone()
-                            .ok_or(DomainError::ResourceNotFound)?
-                    }
-                } else {
-                    let ensured = ensure_ability_folder_journaled(
-                        call,
-                        &plan.scope,
-                        None,
-                        "edit-ability-promote-folder",
-                        "notarium.mcp.edit-ability.v1",
-                    )
-                    .await?;
-                    folder_ensured = ensured.created();
-                    ensured.folder()
-                };
                 let settled = call
                     .registry
                     .engine
-                    .move_note(
+                    .move_note_to(
                         writer(call, &plan.scope).await?,
                         Mutation {
                             identity: call.command_identity(&plan.scope, "move-ability-carrier", 0),
@@ -1199,9 +1115,12 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
                                 revision: Some(note_revision.clone()),
                                 ..Default::default()
                             },
-                            input: MoveNote {
+                            input: notarium_core::ports::MoveNoteTo {
                                 note: plan.entrypoint.clone(),
-                                parent: Some(parent),
+                                destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                    base: None,
+                                    suffix: ".abilities".to_owned(),
+                                },
                                 slug: orig_slug,
                             },
                         },
@@ -1325,7 +1244,7 @@ pub(super) async fn edit(call: &ToolCallContext<'_>, args: EditArgs) -> Result<V
             return Err(post_commit_step_error(
                 EDIT_LABEL,
                 error,
-                partial_package || folder_ensured || plan_replayed,
+                partial_package || plan_replayed,
             ));
         }
         let uncommitted_promotion = plan.promote && promotion.is_none();
@@ -1566,90 +1485,6 @@ struct TrashPlan {
     reference: AbilityRef,
     entrypoint: NoteRef,
     note_revision: RevisionId,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum JournaledAbilityFolder {
-    Detailed { folder: FolderId, created: bool },
-    Legacy(FolderId),
-}
-
-impl JournaledAbilityFolder {
-    fn folder(&self) -> FolderId {
-        match self {
-            Self::Detailed { folder, .. } | Self::Legacy(folder) => folder.clone(),
-        }
-    }
-
-    fn created(&self) -> bool {
-        match self {
-            Self::Detailed { created, .. } => *created,
-            Self::Legacy(_) => true,
-        }
-    }
-}
-
-async fn ensure_ability_folder_journaled(
-    call: &ToolCallContext<'_>,
-    scope: &HistoryScope,
-    parent: Option<FolderId>,
-    label: &str,
-    err_label: &str,
-) -> Result<JournaledAbilityFolder, PortError> {
-    if let Some(saved) = call
-        .lookup_journal_with_key::<JournaledAbilityFolder>(
-            label,
-            &call.request_key,
-            call.request_hash,
-        )
-        .await?
-    {
-        return Ok(saved);
-    }
-    let existed_label = format!("{label}-existed");
-    let mut existed_replayed = true;
-    let existed: bool = call
-        .journal_with_key(
-            &existed_label,
-            &call.request_key,
-            call.request_hash,
-            || async {
-                existed_replayed = false;
-                let space = call.space(scope.clone())?;
-                super::super::note_tools::live_folder_exists_at(
-                    call,
-                    &space,
-                    parent.as_ref(),
-                    ".abilities",
-                )
-                .await
-            },
-        )
-        .await
-        .map_err(|error| {
-            super::super::note_tools::batch_operational_error(err_label, error, false)
-        })?;
-    let ensured = ability_folder(call, scope, parent).await.map_err(|error| {
-        super::super::note_tools::batch_operational_error(
-            err_label,
-            error,
-            existed_replayed && !existed,
-        )
-    })?;
-    let recorded = JournaledAbilityFolder::Detailed {
-        folder: ensured.folder.folder_id,
-        created: ensured.created,
-    };
-    call.record_journal_with_key(label, &call.request_key, call.request_hash, &recorded)
-        .await
-        .map_err(|error| {
-            if recorded.created() {
-                post_commit_ability_error(err_label, error)
-            } else {
-                super::super::note_tools::batch_operational_error(err_label, error, false)
-            }
-        })
 }
 
 pub(super) async fn trash(

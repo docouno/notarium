@@ -126,7 +126,6 @@ pub struct ProjectionFixtures {
     lose_note_create_acks: Mutex<usize>,
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
     fail_next_move_note_not_committed: Mutex<bool>,
-    fail_next_ensure_folder_path_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
     lose_chat_append_acks: Mutex<usize>,
     before_chat_consume: Mutex<Option<MutationPause>>,
@@ -257,14 +256,6 @@ impl ProjectionFixtures {
         *self.fail_next_move_note_not_committed.lock().unwrap() = true;
     }
 
-    /// Fail the next `ensure_folder_path` call with `DeadlineExceeded(NotCommitted)`.
-    pub fn fail_next_ensure_folder_path_not_committed(&self) {
-        *self
-            .fail_next_ensure_folder_path_not_committed
-            .lock()
-            .unwrap() = true;
-    }
-
     /// Fail the 1-based `nth` `link_many` call with `DeadlineExceeded(NotCommitted)`.
     pub fn fail_nth_link_many_not_committed(&self, nth: usize) {
         assert!(nth >= 1);
@@ -356,9 +347,9 @@ canonical_port!(NoteWritePort;
     delete_note(Mutation<DeleteNote>) -> Committed<NoteRevision>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
-    move_folder(Mutation<MoveFolder>) -> Committed<FolderRef>,
-    rename_folder(Mutation<RenameFolder>) -> Committed<FolderRef>,
-    rename_project(Mutation<RenameProject>) -> Committed<FolderRef>,
+    move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,
+    rename_folder(Mutation<RenameFolder>) -> Committed<FolderRevision>,
+    rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     link(Mutation<Link>) -> Committed<Link>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
@@ -445,16 +436,30 @@ canonical_port!(NoteWritePort;
         })
     }
 
-    fn ensure_folder_path(
+    fn create_note_at(
         &self,
         ctx: SpaceContext,
-        request: Mutation<EnsureFolderPath>,
-    ) -> PortFuture<'_, EnsuredFolder> {
+        request: Mutation<CreateNoteAt>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
-            if std::mem::take(&mut *self.1.fail_next_ensure_folder_path_not_committed.lock().unwrap()) {
+            let should_fail = {
+                let mut slot = self.1.fail_nth_create_note_not_committed.lock().unwrap();
+                match *slot {
+                    Some(1) => {
+                        *slot = None;
+                        true
+                    }
+                    Some(n) => {
+                        *slot = Some(n - 1);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if should_fail {
                 return Err(PortError::DeadlineExceeded(
                     OperationalFailure::new(
-                        ContentDigest::from_bytes([175; 32]),
+                        ContentDigest::from_bytes([172; 32]),
                         CommitEffect::NotCommitted,
                         RetryAdvice::Never,
                         false,
@@ -462,8 +467,28 @@ canonical_port!(NoteWritePort;
                     .unwrap(),
                 ));
             }
-            self.0.ensure_folder_path(ctx, request).await
+            let committed = NoteWritePort::create_note_at(&self.0, ctx, request).await?;
+            if lose_ack(&self.1.lose_note_create_acks) {
+                return Err(PortError::Unavailable(
+                    OperationalFailure::new(
+                        ContentDigest::from_bytes([171; 32]),
+                        CommitEffect::Unknown,
+                        RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+            Ok(committed)
         })
+    }
+
+    fn ensure_folder_path(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<EnsureFolderPath>,
+    ) -> PortFuture<'_, EnsuredFolder> {
+        self.0.ensure_folder_path(ctx, request)
     }
 
     fn move_note(
@@ -485,6 +510,28 @@ canonical_port!(NoteWritePort;
                 ));
             }
             NoteWritePort::move_note(&self.0, ctx, request).await
+        })
+    }
+
+    fn move_note_to(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MoveNoteTo>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
+        Box::pin(async move {
+            MutationPause::enter(&self.1.before_note_move, ctx.budget.cancellation.clone()).await;
+            if std::mem::take(&mut *self.1.fail_next_move_note_not_committed.lock().unwrap()) {
+                return Err(PortError::DeadlineExceeded(
+                    OperationalFailure::new(
+                        ContentDigest::from_bytes([174; 32]),
+                        CommitEffect::NotCommitted,
+                        RetryAdvice::Never,
+                        false,
+                    )
+                    .unwrap(),
+                ));
+            }
+            NoteWritePort::move_note_to(&self.0, ctx, request).await
         })
     }
 

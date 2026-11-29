@@ -2999,6 +2999,21 @@ impl StoredCommittedNoteRevV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredCommittedNotePlacementV1 {
+    pub value: notarium_core::ports::NotePlacement,
+    pub receipt: MutationReceiptToken,
+}
+
+impl StoredCommittedNotePlacementV1 {
+    pub fn into_committed(self) -> Committed<notarium_core::ports::NotePlacement> {
+        Committed {
+            value: self.value,
+            receipt: self.receipt,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredCommittedFolderRefV1 {
     pub value: FolderRef,
     pub receipt: MutationReceiptToken,
@@ -3006,6 +3021,21 @@ pub(crate) struct StoredCommittedFolderRefV1 {
 
 impl StoredCommittedFolderRefV1 {
     pub fn into_committed(self) -> Committed<FolderRef> {
+        Committed {
+            value: self.value,
+            receipt: self.receipt,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredCommittedFolderRevV1 {
+    pub value: notarium_core::ports::FolderRevision,
+    pub receipt: MutationReceiptToken,
+}
+
+impl StoredCommittedFolderRevV1 {
+    pub fn into_committed(self) -> Committed<notarium_core::ports::FolderRevision> {
         Committed {
             value: self.value,
             receipt: self.receipt,

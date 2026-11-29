@@ -9,8 +9,8 @@ use notarium_core::{
     ids::{FolderId, NoteId, RevisionId},
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
-        ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote, EnsureFolderPath,
-        FolderSnapshot, MoveNote, Mutation, Preconditions, RenameNote, SpaceContext,
+        ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote, FolderSnapshot,
+        Mutation, RenameNote, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity},
 };
@@ -904,75 +904,15 @@ impl Destination {
         )
     }
 
-    pub(super) async fn apply(
-        &self,
-        call: &ToolCallContext<'_>,
-        scope: SpaceContext,
-        identity: CommandIdentity,
-        expected_source: Option<&NoteRoute>,
-    ) -> Result<FolderRef, PortError> {
-        if let Some(exact) = self.exact() {
-            return Ok(exact.clone());
+    pub(super) fn to_port(&self) -> notarium_core::ports::NoteDestination {
+        if self.tail.is_empty() {
+            notarium_core::ports::NoteDestination::Existing(Some(self.anchor.folder_id.clone()))
+        } else {
+            notarium_core::ports::NoteDestination::EnsureSuffix {
+                base: Some(self.anchor.folder_id.clone()),
+                suffix: self.tail.clone(),
+            }
         }
-        if let Some(hit) = call
-            .lookup_journal_with_key::<FolderRef>(
-                "confirmed_destination",
-                &identity.key,
-                identity.hash,
-            )
-            .await?
-        {
-            return Ok(hit);
-        }
-        const CONFIRMED_DEST_LABEL: &str = "notarium.confirmed-destination.v1";
-        let mut attempted_replayed = true;
-        let _: bool = call
-            .journal_with_key(
-                "confirmed_destination_attempted",
-                &identity.key,
-                identity.hash,
-                || async {
-                    attempted_replayed = false;
-                    Ok(true)
-                },
-            )
-            .await
-            .map_err(|error| super::batch_operational_error(CONFIRMED_DEST_LABEL, error, false))?;
-        // Record the resolved identity for replay even when a sibling step
-        // created the whole suffix. The subsequent note write rechecks it.
-        let scope = call
-            .fence_confirmed_effect(self.bind(scope, expected_source)?)
-            .await
-            .map_err(|error| {
-                super::batch_operational_error(CONFIRMED_DEST_LABEL, error, attempted_replayed)
-            })?;
-        let folder = call
-            .registry
-            .engine
-            .ensure_folder_path(
-                scope,
-                Mutation {
-                    identity: identity.clone(),
-                    preconditions: Preconditions::default(),
-                    input: EnsureFolderPath {
-                        base: Some(self.anchor.folder_id.clone()),
-                        path: self.tail.clone(),
-                    },
-                },
-            )
-            .await
-            .map_err(|error| {
-                super::batch_operational_error(CONFIRMED_DEST_LABEL, error, attempted_replayed)
-            })?
-            .folder;
-        call.record_journal_with_key(
-            "confirmed_destination",
-            &identity.key,
-            identity.hash,
-            &folder,
-        )
-        .await
-        .map_err(|error| super::post_commit_error(CONFIRMED_DEST_LABEL, error))
     }
 }
 
@@ -1370,36 +1310,29 @@ pub(in crate::mcp) async fn apply_proposal(
             ..
         } => {
             const LABEL: &str = "notarium.mcp.confirmed-move-note.v1";
-            let creates_folder = destination.exact().is_none();
             let (scope, identity) = step(&route.scope, "move_note", 0)?;
-            let (folder_scope, folder_identity) = step(&route.scope, "move_destination", 0)?;
-            let parent = destination
-                .apply(owner, folder_scope, folder_identity, Some(&route))
-                .await?;
-            let bound = destination
-                .bind(scope.clone(), Some(&route))
-                .map_err(|error| super::batch_operational_error(LABEL, error, creates_folder))?;
-            let leased = owner
-                .fence_confirmed_effect(bound)
-                .await
-                .map_err(|error| super::batch_operational_error(LABEL, error, creates_folder))?;
+            let bound = destination.bind(scope.clone(), Some(&route))?;
+            let leased = owner.fence_confirmed_effect(bound).await?;
             let result = owner
                 .registry
                 .engine
-                .move_note(
+                .move_note_to(
                     leased,
                     Mutation {
                         identity,
                         preconditions: preconditions(&route),
-                        input: MoveNote {
+                        input: notarium_core::ports::MoveNoteTo {
                             note: route.note.clone(),
-                            parent: Some(parent.folder_id),
+                            destination: destination.to_port(),
                             slug,
                         },
                     },
                 )
-                .await
-                .map_err(|error| super::batch_operational_error(LABEL, error, creates_folder))?;
+                .await?;
+            let result = notarium_core::ports::Committed {
+                value: result.value.note_revision(),
+                receipt: result.receipt,
+            };
             receipt_result(owner, scope, &route.note, result, "moved")
                 .await
                 .map_err(|error| super::post_commit_error(LABEL, error))

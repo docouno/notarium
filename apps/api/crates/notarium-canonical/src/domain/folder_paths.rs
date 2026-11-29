@@ -1097,6 +1097,207 @@ pub(super) async fn check_confirmed_note_destination_tx(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedNoteDestination {
+    Existing(FolderId),
+    EnsureSuffix {
+        base: FolderId,
+        suffix: String,
+        parts: Vec<(String, String)>,
+    },
+}
+
+impl ResolvedNoteDestination {
+    pub(super) fn base_option(&self, root: &FolderId) -> Option<FolderId> {
+        let base = match self {
+            Self::Existing(id) | Self::EnsureSuffix { base: id, .. } => id,
+        };
+        (base != root).then(|| base.clone())
+    }
+}
+
+pub(super) fn parse_note_destination(
+    destination: &notarium_core::ports::NoteDestination,
+    root: &FolderId,
+) -> Result<ResolvedNoteDestination, PortError> {
+    match destination {
+        notarium_core::ports::NoteDestination::Existing(parent) => Ok(
+            ResolvedNoteDestination::Existing(parent.clone().unwrap_or_else(|| root.clone())),
+        ),
+        notarium_core::ports::NoteDestination::EnsureSuffix { base, suffix } => {
+            let base = base.clone().unwrap_or_else(|| root.clone());
+            let parts = components(suffix)?;
+            if parts.is_empty() {
+                Ok(ResolvedNoteDestination::Existing(base))
+            } else {
+                Ok(ResolvedNoteDestination::EnsureSuffix {
+                    base,
+                    suffix: suffix.clone(),
+                    parts,
+                })
+            }
+        }
+    }
+}
+
+pub(super) fn validate_confirmed_note_destination(
+    step: &ConfirmedChatStep,
+    destination: &ResolvedNoteDestination,
+    is_move: bool,
+) -> Result<(), PortError> {
+    let approved = step.destination().ok_or_else(invalid_destination)?;
+    if step.witness().effect_kind().is_move() != approved.move_source.is_some()
+        || approved.move_source.is_some() != is_move
+    {
+        return Err(invalid_destination());
+    }
+    let valid = if approved.missing_suffix.is_empty() {
+        matches!(
+            destination,
+            ResolvedNoteDestination::Existing(id) if id == &approved.anchor.folder_id
+        )
+    } else {
+        matches!(
+            destination,
+            ResolvedNoteDestination::EnsureSuffix { base, suffix, parts }
+                if base == &approved.anchor.folder_id
+                    && suffix == &approved.missing_suffix
+                    && !parts.is_empty()
+        )
+    };
+    if !valid {
+        return Err(invalid_destination());
+    }
+    Ok(())
+}
+
+pub(super) struct PlannedNoteDestination {
+    pub nearest_folder: FolderId,
+    pub missing: Vec<(String, String)>,
+    pub confirmation: Option<ContentDigest>,
+}
+
+pub(super) async fn resolve_destination_preflight_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    destination: &ResolvedNoteDestination,
+) -> Result<FolderId, PortError> {
+    if space.space.lifecycle != SpaceLifecycle::Active {
+        auth.authorize_space_write(&space.space)?;
+    }
+    match destination {
+        ResolvedNoteDestination::Existing(parent) => Ok(parent.clone()),
+        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
+            let (nearest, _) =
+                existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
+            Ok(nearest)
+        }
+    }
+}
+
+pub(super) async fn plan_note_destination_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    destination: &ResolvedNoteDestination,
+    confirmed: Option<&ConfirmedChatStep>,
+    note_class: DocClass,
+    is_create: bool,
+) -> Result<PlannedNoteDestination, PortError> {
+    let (nearest_folder, missing, confirmation) = match destination {
+        ResolvedNoteDestination::Existing(parent) => {
+            if let Some(step) = confirmed {
+                check_confirmed_note_destination_tx(tx, space, auth, step, parent).await?;
+            }
+            (parent.clone(), Vec::new(), None)
+        }
+        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
+            if space.space.lifecycle != SpaceLifecycle::Active {
+                auth.authorize_space_write(&space.space)?;
+            }
+            let (folder, existing_count, confirmation) = if let Some(step) = confirmed {
+                let (folder, count) = confirmed_prefix_tx(tx, space, auth, step, parts).await?;
+                (folder, count, Some(confirmation_marker(step)))
+            } else {
+                let (folder, count) =
+                    existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
+                (folder, count, None)
+            };
+            (folder, parts[existing_count..].to_vec(), confirmation)
+        }
+    };
+    if !missing.is_empty() {
+        let folder_class = if confirmed.is_some() && is_create {
+            DocClass::UserDoc
+        } else if note_class == DocClass::Skill
+            && missing.len() == 1
+            && missing[0].1 == ".abilities"
+        {
+            match folder_mutation_class(auth, &space.scope.space_id) {
+                Ok(class) => class,
+                Err(DomainError::SpaceReadOnly) if auth.authorize_ability_mutation().is_ok() => {
+                    DocClass::Skill
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            folder_mutation_class(auth, &space.scope.space_id)?
+        };
+        let (facts, ancestry) = FolderAncestryCache::default()
+            .build_resource_facts_tx(tx, &space.space, &nearest_folder, folder_class, None, true)
+            .await?;
+        auth.authorize_direct_write(&facts, &facts)?;
+        if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {
+            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+        }
+    }
+    Ok(PlannedNoteDestination {
+        nearest_folder,
+        missing,
+        confirmation,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn materialize_missing_folders_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    planned: &PlannedNoteDestination,
+    item_ctx: &mut crate::writer::ItemExecCtx,
+    visibility_seq: SpaceSeq,
+    now: notarium_core::value::Timestamp,
+) -> Result<(FolderId, Vec<BatchEventDraft>), PortError> {
+    let mut folder = planned.nearest_folder.clone();
+    if planned.missing.is_empty() {
+        return Ok((folder, Vec::new()));
+    }
+    let mut events = Vec::with_capacity(planned.missing.len());
+    for (slug, folded) in &planned.missing {
+        let id = FolderId::from_bytes(ordered_id_16()?);
+        let seq = item_ctx.alloc_next_seq()?;
+        events.push(
+            insert_child(
+                tx,
+                space,
+                auth,
+                &folder,
+                &id,
+                slug,
+                folded,
+                seq,
+                visibility_seq,
+                now,
+                planned.confirmation,
+            )
+            .await?,
+        );
+        folder = id;
+    }
+    Ok((folder, events))
+}
+
 async fn check_move_source_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
@@ -1140,7 +1341,7 @@ async fn insert_child(
         space_id, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
         is_project, lifecycle_state, rev_seq, head_rev_id, created_seq, updated_seq,
         updated_at_sec, updated_at_nsec
-    ) VALUES ($1, $2, $3, 0, $4, $5, $4, 0, 'active', $6, $7, $6, $6, $8, $9)";
+    ) VALUES ($1, $2, $3, 0, $4, $5, $4, 0, 'active', $6, $7, $6, $8, $9, $10)";
     macro_rules! insert {
         ($conn:expr) => {
             sqlx::query(sql)
@@ -1151,6 +1352,7 @@ async fn insert_child(
                 .bind(folded)
                 .bind(seq.get() as i64)
                 .bind(revision.as_str())
+                .bind(visibility.get() as i64)
                 .bind(sec)
                 .bind(nsec)
                 .execute($conn)

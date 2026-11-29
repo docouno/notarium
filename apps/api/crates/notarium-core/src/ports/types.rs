@@ -157,10 +157,28 @@ pub struct GetNote {
     pub revision: Option<RevisionId>,
     pub causal: CausalBasis,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NoteDestination {
+    Existing(Option<FolderId>),
+    EnsureSuffix {
+        base: Option<FolderId>,
+        suffix: String,
+    },
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateNote {
     pub note: NoteId,
     pub parent: Option<FolderId>,
+    pub slug: String,
+    pub class: DocClass,
+    pub carrier: String,
+    #[serde(default)]
+    pub folder_page: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateNoteAt {
+    pub note: NoteId,
+    pub destination: NoteDestination,
     pub slug: String,
     pub class: DocClass,
     pub carrier: String,
@@ -202,6 +220,12 @@ pub struct MoveNote {
     pub parent: Option<FolderId>,
     pub slug: String,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MoveNoteTo {
+    pub note: NoteId,
+    pub destination: NoteDestination,
+    pub slug: String,
+}
 #[derive(Clone, Debug)]
 pub struct RenameNote {
     pub note: NoteId,
@@ -227,6 +251,25 @@ pub struct RenameProject {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NoteRevision {
     pub note: NoteId,
+    pub revision: RevisionId,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NotePlacement {
+    pub note: NoteId,
+    pub revision: RevisionId,
+    pub parent: FolderId,
+}
+impl NotePlacement {
+    pub fn note_revision(&self) -> NoteRevision {
+        NoteRevision {
+            note: self.note.clone(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FolderRevision {
+    pub folder: FolderRef,
     pub revision: RevisionId,
 }
 #[derive(Clone, Debug)]

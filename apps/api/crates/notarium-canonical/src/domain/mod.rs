@@ -9,13 +9,13 @@ use notarium_core::{
     ports::{
         AbilityPackageRevision, AcceptBatch, AppendMemory, BatchResult, BoardMoveResult,
         BoardMutationFactsProvider, BoardPlannerAuthority, ChangeRead, ChangeReadResult,
-        ChildFolders, Committed, CreateNote, DeleteDisposition, DeleteNote, EditNote,
-        EnsureFolderPath, ExternalObservation, ExternalObservationResult, FolderSnapshot, GetNote,
-        Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult, MintAndPurge,
-        MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, Mutation, NoteCard, NoteRevision,
-        NoteSnapshot, NoteWritePort, PageLimit, PortFuture, PublishAbilityPackage,
-        ReadAbilityResource, RenameFolder, RenameNote, RenameProject, RollbackResult, SpaceContext,
-        TrashAbilityPackage,
+        ChildFolders, Committed, CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote,
+        EnsureFolderPath, ExternalObservation, ExternalObservationResult, FolderRevision,
+        FolderSnapshot, GetNote, Link, LinkBatch, LiveCollabInterceptor, MemoryAppendResult,
+        MintAndPurge, MintAndPurgeResult, MoveBoardCard, MoveFolder, MoveNote, MoveNoteTo,
+        Mutation, NoteCard, NotePlacement, NoteRevision, NoteSnapshot, NoteWritePort, PageLimit,
+        PortFuture, PublishAbilityPackage, ReadAbilityResource, RenameFolder, RenameNote,
+        RenameProject, RollbackResult, SpaceContext, TrashAbilityPackage,
     },
 };
 
@@ -54,6 +54,15 @@ impl NoteWritePort for CanonicalStore {
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::create_note_impl(&store, ctx, request).await })
+    }
+
+    fn create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CreateNoteAt>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
+        let store = self.clone();
+        Box::pin(async move { notes::create_note_at_impl(&store, ctx, request).await })
     }
 
     fn edit_note(
@@ -107,6 +116,15 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { notes::move_note_impl(&store, ctx, request).await })
     }
 
+    fn move_note_to(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MoveNoteTo>,
+    ) -> PortFuture<'_, Committed<NotePlacement>> {
+        let store = self.clone();
+        Box::pin(async move { notes::move_note_to_impl(&store, ctx, request).await })
+    }
+
     fn rename_note(
         &self,
         ctx: SpaceContext,
@@ -120,7 +138,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<MoveFolder>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::move_folder_impl(&store, ctx, request).await })
     }
@@ -129,7 +147,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameFolder>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::rename_folder_impl(&store, ctx, request).await })
     }
@@ -138,7 +156,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: Mutation<RenameProject>,
-    ) -> PortFuture<'_, Committed<FolderRef>> {
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
         let store = self.clone();
         Box::pin(async move { folders::rename_project_impl(&store, ctx, request).await })
     }

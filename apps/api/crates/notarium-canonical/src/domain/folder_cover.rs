@@ -22,10 +22,24 @@ use crate::{
 pub(crate) const SLUG: &str = "index";
 
 pub(super) fn validate_create(input: &CreateNote) -> Result<String, PortError> {
-    if input.folder_page && input.class != DocClass::UserDoc {
+    validate_create_fields(&input.slug, input.class, input.folder_page)
+}
+
+pub(super) fn validate_create_at(
+    input: &notarium_core::ports::CreateNoteAt,
+) -> Result<String, PortError> {
+    validate_create_fields(&input.slug, input.class, input.folder_page)
+}
+
+fn validate_create_fields(
+    slug: &str,
+    class: DocClass,
+    folder_page: bool,
+) -> Result<String, PortError> {
+    if folder_page && class != DocClass::UserDoc {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    validate_new_slug(&input.slug, input.folder_page)
+    validate_new_slug(slug, folder_page)
 }
 
 pub(super) async fn authorize_cover_folder_mutation_tx(
