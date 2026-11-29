@@ -483,6 +483,7 @@ fn build_edit_plan(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EditAbilityPlan {
+    identity: AbilityIdentity,
     kind: AbilityKind,
     scope: AbilityScope,
     base_revision: RevisionId,
@@ -494,9 +495,6 @@ pub(super) async fn edit(
     args: EditArgs,
 ) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    let identity = parse_explicit_identity(call, &args.reference)
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
     let has_content_edit = args.name.is_some()
         || args.description.is_some()
         || args.instructions.is_some()
@@ -529,6 +527,13 @@ pub(super) async fn edit(
             .await?
     } else {
         None
+    };
+    let identity = if let Some(saved) = &existing_plan {
+        saved.identity.clone()
+    } else {
+        parse_explicit_identity(call, &args.reference)
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?
     };
 
     let (kind, scope, mut version_token, mut final_name, mut final_description, mut final_skills) =
@@ -592,7 +597,13 @@ pub(super) async fn edit(
                 .explicit_read(space_ctx.auth())?
                 .to_owned();
             let header = frontmatter::analyze(&source, DocClass::Skill)?;
-            let parsed = parse_ability_frontmatter(header.fields.as_ref(), note.note_id.as_str())?;
+            let fallback_slug = snapshot
+                .provenance
+                .as_ref()
+                .and_then(|p| p.path.rsplit('/').next())
+                .and_then(|file| file.strip_suffix(".md"))
+                .unwrap_or(note.note_id.as_str());
+            let parsed = parse_ability_frontmatter(header.fields.as_ref(), fallback_slug)?;
             final_name = validated_name.clone().unwrap_or(parsed.name);
             final_description = match &validated_desc {
                 Some(val) => val.clone(),
@@ -703,6 +714,7 @@ pub(super) async fn edit(
                 validated_inst,
             )?;
             let prepared = EditAbilityPlan {
+                identity: identity.clone(),
                 kind,
                 scope: scope.clone(),
                 base_revision: current_rev.clone(),

@@ -32,7 +32,7 @@ pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
     let lowered = trimmed.to_lowercase();
-    if lowered == "." || lowered == ".." {
+    if lowered.len() > MAX_ABILITY_NAME_BYTES || lowered == "." || lowered == ".." {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
     Ok(lowered)
@@ -247,5 +247,14 @@ mod tests {
         let md = "---\nkind: skill\nname: cyclic\nskills:\n  - other\n---\nBody\n";
         let header = analyze(md, notarium_core::classes::DocClass::Skill).unwrap();
         assert!(parse_ability_frontmatter(header.fields.as_ref(), "cyclic").is_err());
+    }
+
+    #[test]
+    fn rejects_ability_name_that_exceeds_limit_after_lowercasing() {
+        // 43x U+0130 is 86 UTF-8 bytes before lowercasing, 129 bytes after.
+        let expanding = "\u{0130}".repeat(43);
+        assert!(expanding.len() <= MAX_ABILITY_NAME_BYTES);
+        assert!(expanding.to_lowercase().len() > MAX_ABILITY_NAME_BYTES);
+        assert!(normalize_ability_name(&expanding).is_err());
     }
 }

@@ -296,16 +296,18 @@ async fn collect_candidates(
         out.extend(list_system_abilities(&call.account()));
     }
 
-    if let Some(instance_id) = call.auth.instance_space().cloned()
-        && let Ok(ctx) = session::space(call, &instance_id).await
-    {
-        match call
-            .registry
-            .catalog
-            .list_space_abilities(ctx.with_preflight_taint(), None)
-            .await
-        {
-            Ok(items) => out.extend(items),
+    if let Some(instance_id) = call.auth.instance_space().cloned() {
+        match session::space(call, &instance_id).await {
+            Ok(ctx) => match call
+                .registry
+                .catalog
+                .list_space_abilities(ctx.with_preflight_taint(), None)
+                .await
+            {
+                Ok(items) => out.extend(items),
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            },
             Err(err) if corpus::hidden(&err) => {}
             Err(err) => return Err(err),
         }
@@ -552,6 +554,10 @@ async fn list_with_project(
             if is_foreign_non_instance(call, &meta.reference().space_id) {
                 foreign_observed = true;
             }
+        } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
+            && !record_omitted_skill_metadata(call, &item).await?
+        {
+            continue;
         }
         let mut row = json!({
             "ref": item.reference.identity.mute_key(),
@@ -633,34 +639,57 @@ async fn resolve_ability(
     };
 
     if let Some(identity) = parse_explicit_identity(call, selector).await? {
-        if matches!(identity, AbilityIdentity::System { .. })
-            && !in_app_allows_system_abilities(call)
-        {
-            return Err(invalid(ValidationReason::ClassEgressForbidden));
-        }
-        let muted = mutes.contains(&identity);
-        if muted && !allow_muted {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let summary = call
-            .registry
-            .catalog
-            .ability_summary(call.account(), identity)
-            .await?;
-        if let Some(kind) = expected_kind
-            && summary.kind != kind
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if !allow_muted {
-            validate_summary(&summary, summary.kind)?;
-            if let AbilityScope::Project(owner_project) = &summary.reference.scope
-                && project.as_ref() != Some(owner_project)
+        let explicit_foreign = project
+            .as_ref()
+            .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+            || matches!(
+                &identity,
+                AbilityIdentity::Note { note } if is_foreign_non_instance(call, &note.space_id)
+            );
+        let outcome: Result<(AbilitySummary, bool, Option<FolderRef>), PortError> = async {
+            if matches!(identity, AbilityIdentity::System { .. })
+                && !in_app_allows_system_abilities(call)
+            {
+                return Err(invalid(ValidationReason::ClassEgressForbidden));
+            }
+            let muted = mutes.contains(&identity);
+            if muted && !allow_muted {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let summary = call
+                .registry
+                .catalog
+                .ability_summary(call.account(), identity)
+                .await?;
+            if let Some(kind) = expected_kind
+                && summary.kind != kind
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            if !allow_muted {
+                validate_summary(&summary, summary.kind)?;
+                match &summary.reference.scope {
+                    AbilityScope::Project(owner_project)
+                        if project.as_ref() != Some(owner_project) =>
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    AbilityScope::Space(owner_space)
+                        if project.as_ref().is_some_and(|p| &p.space_id != owner_space) =>
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    _ => {}
+                }
+            }
+            Ok((summary, muted, project))
         }
-        return Ok((summary, muted, project));
+        .await;
+        return outcome.inspect_err(|_| {
+            if explicit_foreign {
+                call.commit_external_read();
+            }
+        });
     }
 
     let wanted = normalize_ability_name(selector)?;
@@ -786,6 +815,10 @@ async fn read_ability_body(
                 return Err(DomainError::ResourceNotFound.into());
             }
             let carrier_text = corpus::note_document(call, &ctx, &snapshot.document).await?;
+            let foreign = is_foreign_non_instance(call, &note.space_id);
+            if foreign {
+                call.commit_external_read();
+            }
             if !matches!(call.target, EgressTarget::ExternalMcp)
                 && carrier_text.len() > MAX_IN_APP_BODY_BYTES
             {
@@ -795,7 +828,6 @@ async fn read_ability_body(
             let raw_body =
                 carrier_text[carrier.body.start()..carrier.body.end()].trim_start_matches('\n');
             let body = raw_body.strip_suffix('\n').unwrap_or(raw_body).to_owned();
-            let foreign = is_foreign_non_instance(call, &note.space_id);
             Ok((body, foreign))
         }
     }
@@ -1057,117 +1089,116 @@ async fn use_ability(
     foreign_observed |= project
         .as_ref()
         .is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
-    let mut used_tokens = estimate_conservative_tokens(&summary.name)
-        .saturating_add(
-            summary
-                .description
-                .as_deref()
-                .map_or(0, estimate_conservative_tokens),
-        )
-        .saturating_add(estimate_conservative_tokens(&instructions));
-    if used_tokens > budget_tokens {
-        if foreign_observed {
-            call.commit_external_read();
+    let outcome: Result<Value, PortError> = async {
+        let mut used_tokens = estimate_conservative_tokens(&summary.name)
+            .saturating_add(
+                summary
+                    .description
+                    .as_deref()
+                    .map_or(0, estimate_conservative_tokens),
+            )
+            .saturating_add(estimate_conservative_tokens(&instructions));
+        if used_tokens > budget_tokens {
+            return Err(invalid(ValidationReason::BudgetExceeded));
         }
-        return Err(invalid(ValidationReason::BudgetExceeded));
-    }
 
-    if kind == AbilityKind::Skill {
-        if foreign_observed {
-            call.commit_external_read();
+        if kind == AbilityKind::Skill {
+            return Ok(json!({
+                "ref": summary.reference.identity.mute_key(),
+                "versionToken": summary.reference.revision,
+                "kind": "skill",
+                "name": summary.name,
+                "description": summary.description,
+                "scope": scope_json(&summary.reference.scope),
+                "instructions": instructions,
+                "budgetTokens": budget_tokens,
+                "usedTokens": used_tokens,
+            }));
         }
-        return Ok(json!({
+
+        let mutes = call
+            .registry
+            .control
+            .list_ability_mutes(call.account())
+            .await?;
+        let attached = resolve_attached_skills(
+            call,
+            &summary,
+            &mutes,
+            args.space.as_deref(),
+            args.project.as_deref(),
+            project.as_ref(),
+            args.session.as_ref(),
+        )
+        .await?;
+
+        let mut loaded_skills = Vec::new();
+        let mut omitted_skills = Vec::new();
+        for skill in attached {
+            let checkpoint = call.provenance_checkpoint();
+            match read_ability_body(call, &skill).await {
+                Ok((skill_body, skill_foreign)) => {
+                    let skill_tokens = estimate_conservative_tokens(&skill_body);
+                    if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
+                        used_tokens = used_tokens.saturating_add(skill_tokens);
+                        foreign_observed |= skill_foreign;
+                        loaded_skills.push(json!({
+                            "ref": skill.reference.identity.mute_key(),
+                            "versionToken": skill.reference.revision,
+                            "name": skill.name,
+                            "description": skill.description,
+                            "scope": scope_json(&skill.reference.scope),
+                            "instructions": skill_body,
+                        }));
+                    } else {
+                        call.rollback_provenance(checkpoint);
+                        if record_omitted_skill_metadata(call, &skill).await? {
+                            foreign_observed |= skill_foreign;
+                            omitted_skills.push(json!({
+                                "ref": skill.reference.identity.mute_key(),
+                                "name": skill.name,
+                                "description": skill.description,
+                                "scope": scope_json(&skill.reference.scope),
+                            }));
+                        }
+                    }
+                }
+                Err(err) if corpus::hidden(&err) => {
+                    call.rollback_provenance(checkpoint);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if let Some(episode_id) = &args.session
+            && !matches!(
+                call.auth.kind(),
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            )
+        {
+            bind_episode_role_from_mcp(call, episode_id, &summary.reference, project.as_ref())
+                .await?;
+        }
+
+        Ok(json!({
             "ref": summary.reference.identity.mute_key(),
             "versionToken": summary.reference.revision,
-            "kind": "skill",
+            "kind": "role",
             "name": summary.name,
             "description": summary.description,
             "scope": scope_json(&summary.reference.scope),
             "instructions": instructions,
+            "skills": loaded_skills,
+            "omittedSkills": omitted_skills,
             "budgetTokens": budget_tokens,
             "usedTokens": used_tokens,
-        }));
+        }))
     }
-
-    let mutes = call
-        .registry
-        .control
-        .list_ability_mutes(call.account())
-        .await?;
-    let attached = resolve_attached_skills(
-        call,
-        &summary,
-        &mutes,
-        args.space.as_deref(),
-        args.project.as_deref(),
-        project.as_ref(),
-        args.session.as_ref(),
-    )
-    .await?;
-
-    let mut loaded_skills = Vec::new();
-    let mut omitted_skills = Vec::new();
-    for skill in attached {
-        let checkpoint = call.provenance_checkpoint();
-        match read_ability_body(call, &skill).await {
-            Ok((skill_body, skill_foreign)) => {
-                let skill_tokens = estimate_conservative_tokens(&skill_body);
-                if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
-                    used_tokens = used_tokens.saturating_add(skill_tokens);
-                    foreign_observed |= skill_foreign;
-                    loaded_skills.push(json!({
-                        "ref": skill.reference.identity.mute_key(),
-                        "versionToken": skill.reference.revision,
-                        "name": skill.name,
-                        "description": skill.description,
-                        "scope": scope_json(&skill.reference.scope),
-                        "instructions": skill_body,
-                    }));
-                } else {
-                    call.rollback_provenance(checkpoint);
-                    if record_omitted_skill_metadata(call, &skill).await? {
-                        foreign_observed |= skill_foreign;
-                        omitted_skills.push(json!({
-                            "ref": skill.reference.identity.mute_key(),
-                            "name": skill.name,
-                            "description": skill.description,
-                            "scope": scope_json(&skill.reference.scope),
-                        }));
-                    }
-                }
-            }
-            Err(err) if corpus::hidden(&err) => {
-                call.rollback_provenance(checkpoint);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    if let Some(episode_id) = &args.session
-        && !matches!(
-            call.auth.kind(),
-            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-        )
-    {
-        bind_episode_role_from_mcp(call, episode_id, &summary.reference, project.as_ref()).await?;
-    }
+    .await;
     if foreign_observed {
         call.commit_external_read();
     }
-
-    Ok(json!({
-        "ref": summary.reference.identity.mute_key(),
-        "versionToken": summary.reference.revision,
-        "kind": "role",
-        "name": summary.name,
-        "description": summary.description,
-        "scope": scope_json(&summary.reference.scope),
-        "instructions": instructions,
-        "skills": loaded_skills,
-        "omittedSkills": omitted_skills,
-        "budgetTokens": budget_tokens,
-        "usedTokens": used_tokens,
-    }))
+    outcome
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1317,6 +1348,11 @@ pub(super) async fn activate_session_role(
                     && !matches!(
                         &summary.reference.scope,
                         AbilityScope::Project(owner_project) if project_ref != Some(owner_project)
+                    )
+                    && !matches!(
+                        &summary.reference.scope,
+                        AbilityScope::Space(owner_space)
+                            if project_ref.is_some_and(|p| &p.space_id != owner_space)
                     ) =>
             {
                 summary
@@ -1330,80 +1366,85 @@ pub(super) async fn activate_session_role(
     };
 
     let (instructions, mut foreign_observed) = read_ability_body(call, &summary).await?;
-    let mut used_tokens = estimate_conservative_tokens(&summary.name)
-        .saturating_add(
-            summary
-                .description
-                .as_deref()
-                .map_or(0, estimate_conservative_tokens),
-        )
-        .saturating_add(estimate_conservative_tokens(&instructions));
-    let session_budget = DEFAULT_ACTIVATION_TOKENS
-        .max(used_tokens)
-        .min(MAX_ACTIVATION_TOKENS);
-    if used_tokens > session_budget {
-        return Err(invalid(ValidationReason::BudgetExceeded));
-    }
-    let mutes = call
-        .registry
-        .control
-        .list_ability_mutes(call.account())
-        .await?;
-    let attached =
-        resolve_attached_skills(call, &summary, &mutes, None, None, project_ref, None).await?;
-    let mut loaded_skills = Vec::new();
-    let mut omitted_skills = Vec::new();
-    for skill in attached {
-        let checkpoint = call.provenance_checkpoint();
-        match read_ability_body(call, &skill).await {
-            Ok((skill_body, skill_foreign)) => {
-                let skill_tokens = estimate_conservative_tokens(&skill_body);
-                if used_tokens.saturating_add(skill_tokens) <= session_budget {
-                    used_tokens = used_tokens.saturating_add(skill_tokens);
-                    foreign_observed |= skill_foreign;
-                    loaded_skills.push(json!({
-                        "ref": skill.reference.identity.mute_key(),
-                        "versionToken": skill.reference.revision,
-                        "name": skill.name,
-                        "description": skill.description,
-                        "scope": scope_json(&skill.reference.scope),
-                        "instructions": skill_body,
-                    }));
-                } else {
-                    call.rollback_provenance(checkpoint);
-                    if record_omitted_skill_metadata(call, &skill).await? {
+    foreign_observed |= project_ref.is_some_and(|p| is_foreign_non_instance(call, &p.space_id));
+    let outcome: Result<Option<Value>, PortError> = async {
+        let mut used_tokens = estimate_conservative_tokens(&summary.name)
+            .saturating_add(
+                summary
+                    .description
+                    .as_deref()
+                    .map_or(0, estimate_conservative_tokens),
+            )
+            .saturating_add(estimate_conservative_tokens(&instructions));
+        let session_budget = DEFAULT_ACTIVATION_TOKENS
+            .max(used_tokens)
+            .min(MAX_ACTIVATION_TOKENS);
+        if used_tokens > session_budget {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
+        let mutes = call
+            .registry
+            .control
+            .list_ability_mutes(call.account())
+            .await?;
+        let attached =
+            resolve_attached_skills(call, &summary, &mutes, None, None, project_ref, None).await?;
+        let mut loaded_skills = Vec::new();
+        let mut omitted_skills = Vec::new();
+        for skill in attached {
+            let checkpoint = call.provenance_checkpoint();
+            match read_ability_body(call, &skill).await {
+                Ok((skill_body, skill_foreign)) => {
+                    let skill_tokens = estimate_conservative_tokens(&skill_body);
+                    if used_tokens.saturating_add(skill_tokens) <= session_budget {
+                        used_tokens = used_tokens.saturating_add(skill_tokens);
                         foreign_observed |= skill_foreign;
-                        omitted_skills.push(json!({
+                        loaded_skills.push(json!({
                             "ref": skill.reference.identity.mute_key(),
+                            "versionToken": skill.reference.revision,
                             "name": skill.name,
                             "description": skill.description,
                             "scope": scope_json(&skill.reference.scope),
+                            "instructions": skill_body,
                         }));
+                    } else {
+                        call.rollback_provenance(checkpoint);
+                        if record_omitted_skill_metadata(call, &skill).await? {
+                            foreign_observed |= skill_foreign;
+                            omitted_skills.push(json!({
+                                "ref": skill.reference.identity.mute_key(),
+                                "name": skill.name,
+                                "description": skill.description,
+                                "scope": scope_json(&skill.reference.scope),
+                            }));
+                        }
                     }
                 }
+                Err(err) if corpus::hidden(&err) => {
+                    call.rollback_provenance(checkpoint);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) if corpus::hidden(&err) => {
-                call.rollback_provenance(checkpoint);
-            }
-            Err(err) => return Err(err),
         }
+        Ok(Some(json!({
+            "ref": summary.reference.identity.mute_key(),
+            "versionToken": summary.reference.revision,
+            "kind": "role",
+            "name": summary.name,
+            "description": summary.description,
+            "scope": scope_json(&summary.reference.scope),
+            "instructions": instructions,
+            "skills": loaded_skills,
+            "omittedSkills": omitted_skills,
+            "budgetTokens": session_budget,
+            "usedTokens": used_tokens,
+        })))
     }
+    .await;
     if foreign_observed {
         call.commit_external_read();
     }
-    Ok(Some(json!({
-        "ref": summary.reference.identity.mute_key(),
-        "versionToken": summary.reference.revision,
-        "kind": "role",
-        "name": summary.name,
-        "description": summary.description,
-        "scope": scope_json(&summary.reference.scope),
-        "instructions": instructions,
-        "skills": loaded_skills,
-        "omittedSkills": omitted_skills,
-        "budgetTokens": session_budget,
-        "usedTokens": used_tokens,
-    })))
+    outcome
 }
 
 /// Lists runtime ability summaries visible for `start_session` bootstrap output.
@@ -1475,27 +1516,41 @@ pub async fn bind_chat_role(
     } else {
         let wanted = normalize_ability_name(trimmed)?;
         let mut candidates = list_system_abilities(&owner_account);
-        if let Some(instance_id) = primary.auth().instance_space()
-            && let Ok(live) = registry
+        if let Some(instance_id) = primary.auth().instance_space() {
+            match registry
                 .catalog
                 .space(primary.budget.clone(), instance_id.clone())
                 .await
-            && live.space.lifecycle == notarium_core::auth::SpaceLifecycle::Active
-            && let Ok(inst_ctx) =
-                SpaceContext::new(primary.auth().clone(), live.history, primary.budget.clone())
-            && let Ok(items) = registry.catalog.list_space_abilities(inst_ctx, None).await
-        {
-            candidates.extend(items);
+            {
+                Ok(live) if live.space.lifecycle == notarium_core::auth::SpaceLifecycle::Active => {
+                    if let Ok(inst_ctx) = SpaceContext::new(
+                        primary.auth().clone(),
+                        live.history,
+                        primary.budget.clone(),
+                    ) {
+                        match registry.catalog.list_space_abilities(inst_ctx, None).await {
+                            Ok(items) => candidates.extend(items),
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
         let proj_folder = project
             .filter(|p| p.space_id == primary.scope().space_id)
             .map(|p| p.folder_id.clone());
-        if let Ok(items) = registry
+        match registry
             .catalog
             .list_space_abilities(primary.with_preflight_taint(), proj_folder)
             .await
         {
-            candidates.extend(items);
+            Ok(items) => candidates.extend(items),
+            Err(err) if corpus::hidden(&err) => {}
+            Err(err) => return Err(err),
         }
         let matching: Vec<AbilitySummary> = candidates
             .into_iter()

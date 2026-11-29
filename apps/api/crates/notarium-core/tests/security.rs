@@ -1738,6 +1738,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         folder_id: FolderId::from_bytes([0xA1; 16]),
     };
     let mut space_ab_skill = facts(1, DocClass::Skill);
+    space_ab_skill.note = Some(NoteId::from_bytes([0x65; 16]));
     space_ab_skill.in_space_abilities = true;
     let moved_out_skill = facts(1, DocClass::Skill); // in_space_abilities = false
     let single_proj_scope = InAppProviderScope {

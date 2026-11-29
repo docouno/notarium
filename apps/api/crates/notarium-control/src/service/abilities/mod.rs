@@ -200,7 +200,9 @@ impl ControlService {
                                     access_denied()
                                 }
                             })?;
-                            if !grant.read_classes.contains(&DocClass::Skill) {
+                            if !grant.read_classes.contains(&DocClass::Skill)
+                                || grant.project_root.is_some()
+                            {
                                 return Err(DomainError::AbilityWriteForbidden.into());
                             }
                         }

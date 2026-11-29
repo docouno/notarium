@@ -212,13 +212,43 @@ fn links_match_approved(role: &AbilitySummary, skills: &[AbilitySummary]) -> boo
     }
     let mut matched = vec![false; skills.len()];
     for link in &role.skill_links {
-        let Some(pos) = skills
-            .iter()
-            .position(|skill| link_matches_summary(link, &role.reference.scope, skill))
-        else {
-            return false;
-        };
-        matched[pos] = true;
+        match link {
+            AbilitySkillLink::Slug(_) => {
+                let matching: Vec<(usize, &AbilitySummary)> = skills
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, skill)| link_matches_summary(link, &role.reference.scope, skill))
+                    .collect();
+                let Some(best_prec) = matching
+                    .iter()
+                    .map(|(_, skill)| skill.reference.scope.precedence())
+                    .min()
+                else {
+                    return false;
+                };
+                let winners: Vec<usize> = matching
+                    .into_iter()
+                    .filter(|(_, skill)| skill.reference.scope.precedence() == best_prec)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if winners.len() != 1 {
+                    return false;
+                }
+                matched[winners[0]] = true;
+            }
+            AbilitySkillLink::Note { .. } | AbilitySkillLink::System(_) => {
+                let mut found = false;
+                for (idx, skill) in skills.iter().enumerate() {
+                    if link_matches_summary(link, &role.reference.scope, skill) {
+                        matched[idx] = true;
+                        found = true;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+        }
     }
     matched.into_iter().all(|v| v)
 }
@@ -486,15 +516,18 @@ impl<'a> Reader<'a> {
         }
         if let Some(instance) = self.primary.auth().instance_space()
             && role_scope.can_attach(&AbilityScope::Instance)
-            && let Ok(ctx) = self.source(instance).await
         {
-            match self.registry.catalog.list_space_abilities(ctx, None).await {
-                Ok(items) => out.extend(items.into_iter().filter(|item| {
-                    item.kind == AbilityKind::Skill
-                        && item.healthy
-                        && item.lifecycle == Lifecycle::Active
-                        && !mutes.contains(&item.reference.identity)
-                })),
+            match self.source(instance).await {
+                Ok(ctx) => match self.registry.catalog.list_space_abilities(ctx, None).await {
+                    Ok(items) => out.extend(items.into_iter().filter(|item| {
+                        item.kind == AbilityKind::Skill
+                            && item.healthy
+                            && item.lifecycle == Lifecycle::Active
+                            && !mutes.contains(&item.reference.identity)
+                    })),
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                },
                 Err(err) if corpus::hidden(&err) => {}
                 Err(err) => return Err(err),
             }
@@ -510,22 +543,24 @@ impl<'a> Reader<'a> {
             )),
             AbilityScope::Instance | AbilityScope::System => None,
         };
-        if let Some((space, project)) = space_and_project
-            && let Ok(ctx) = self.source(&space).await
-        {
-            match self
-                .registry
-                .catalog
-                .list_space_abilities(ctx, project)
-                .await
-            {
-                Ok(items) => out.extend(items.into_iter().filter(|item| {
-                    item.kind == AbilityKind::Skill
-                        && item.healthy
-                        && item.lifecycle == Lifecycle::Active
-                        && role_scope.can_attach(&item.reference.scope)
-                        && !mutes.contains(&item.reference.identity)
-                })),
+        if let Some((space, project)) = space_and_project {
+            match self.source(&space).await {
+                Ok(ctx) => match self
+                    .registry
+                    .catalog
+                    .list_space_abilities(ctx, project)
+                    .await
+                {
+                    Ok(items) => out.extend(items.into_iter().filter(|item| {
+                        item.kind == AbilityKind::Skill
+                            && item.healthy
+                            && item.lifecycle == Lifecycle::Active
+                            && role_scope.can_attach(&item.reference.scope)
+                            && !mutes.contains(&item.reference.identity)
+                    })),
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                },
                 Err(err) if corpus::hidden(&err) => {}
                 Err(err) => return Err(err),
             }

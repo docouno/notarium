@@ -746,6 +746,11 @@ pub(crate) async fn rename_project_impl(
                 if folder_row.is_root || !folder_row.is_project {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
+                if new_slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+                    return Err(
+                        DomainError::validation(ValidationReason::InvalidPathComponent).into(),
+                    );
+                }
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != folder_row.head_rev_id
                 {

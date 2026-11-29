@@ -2729,6 +2729,16 @@ fn execute_single_fast_item(
         let existing_opt = if let Some(in_batch) = cache.in_batch_receipts.get(&rcpt_key) {
             authorize_replay_rusqlite(conn, &meta.scope, idemp)
                 .map_err(FastItemExecError::PreWrite)?;
+            if in_batch.command_hash == idemp.command_hash {
+                authorize_replayed_placement_rusqlite(
+                    conn,
+                    &meta.scope,
+                    idemp,
+                    &in_batch.status,
+                    &in_batch.response_blob,
+                )
+                .map_err(FastItemExecError::PreWrite)?;
+            }
             let receipt = StoredReceiptRow {
                 command_hash: in_batch.command_hash,
                 status: in_batch.status.clone(),
@@ -4487,12 +4497,71 @@ fn lookup_command_receipt_rusqlite(
         sanitized_blob
     };
 
+    let resolved_hash = ContentDigest::from_bytes(arr);
+    if resolved_hash == idemp.command_hash {
+        authorize_replayed_placement_rusqlite(conn, scope, idemp, &status, &effective_blob)?;
+    }
+
     let receipt = StoredReceiptRow {
-        command_hash: ContentDigest::from_bytes(arr),
+        command_hash: resolved_hash,
         status,
         response_blob: effective_blob,
     };
     Ok(Some(receipt))
+}
+
+fn authorize_replayed_placement_rusqlite(
+    conn: &rusqlite::Connection,
+    scope: &HistoryScope,
+    idemp: &crate::writer::CommandIdentitySpec,
+    status: &str,
+    response_blob: &[u8],
+) -> Result<(), PortError> {
+    if status != "completed" {
+        return Ok(());
+    }
+    let Some(crate::writer::replay::ReplayAuthority {
+        auth,
+        policy: crate::writer::replay::ReplayPolicy::Documents(targets),
+        ..
+    }) = idemp.authority.as_deref()
+    else {
+        return Ok(());
+    };
+    if !targets.iter().any(|t| {
+        matches!(
+            t,
+            crate::writer::replay::ReplayResource::CreateAt(..)
+                | crate::writer::replay::ReplayResource::MoveAt(_)
+        )
+    }) {
+        return Ok(());
+    }
+    let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
+        crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+    let srec = load_space_record_rusqlite(conn, &scope.space_id)?;
+    srec.scope.check(scope)?;
+    let parent = &stored.value.parent;
+    for target in targets {
+        let class = match target {
+            crate::writer::replay::ReplayResource::CreateAt(_, orig_class) => *orig_class,
+            crate::writer::replay::ReplayResource::MoveAt(note) => {
+                let Some(head) = load_note_head_row_opt_rusqlite(conn, &srec.space.id, note)?
+                else {
+                    return Err(DomainError::ResourceNotFound.into());
+                };
+                head.doc_class
+            }
+            _ => continue,
+        };
+        let (facts, ancestry) =
+            build_resource_facts_rusqlite(conn, &srec.space, parent, class, None, false)?;
+        if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        auth.authorize_direct_write(&facts, &facts)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn is_note_purge_fenced_rusqlite(
@@ -4842,8 +4911,7 @@ pub(crate) fn build_resource_facts_rusqlite(
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_rusqlite(conn, &space.id, parent_folder_id, require_active_folders)?;
-    let in_space_abilities =
-        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
+    let in_space_abilities = anc.is_space_abilities(class);
     let facts = ResourceFacts {
         space: space.clone(),
         class,
@@ -4882,8 +4950,7 @@ pub(crate) fn build_resource_facts_cached(
         cache.folder_ancestry.insert(key, loaded.clone());
         loaded
     };
-    let in_space_abilities =
-        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
+    let in_space_abilities = anc.is_space_abilities(class);
     let facts = ResourceFacts {
         space: space.clone(),
         class,

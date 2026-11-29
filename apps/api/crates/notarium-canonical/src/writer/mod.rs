@@ -2813,12 +2813,19 @@ async fn lookup_active_command_receipt_tx(
         sanitized_blob
     };
 
+    let resolved_hash = if idemp.matches_legacy_detail(&arr, &effective_blob) {
+        hash
+    } else {
+        ContentDigest::from_bytes(arr)
+    };
+    if resolved_hash == idemp.command_hash {
+        idemp
+            .authorize_replayed_placement(tx, scope, &status, &effective_blob)
+            .await?;
+    }
+
     let receipt = StoredReceiptRow {
-        command_hash: if idemp.matches_legacy_detail(&arr, &effective_blob) {
-            hash
-        } else {
-            ContentDigest::from_bytes(arr)
-        },
+        command_hash: resolved_hash,
         status,
         response_blob: effective_blob,
     };

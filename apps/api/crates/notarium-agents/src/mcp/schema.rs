@@ -259,7 +259,7 @@ impl ToolName {
             RecentActivity => vec![
                 opt("project", key()),
                 opt("limit", integer(1, 100)),
-                opt("since", string(1, 32_768)),
+                opt("since", string(1, 36_864)),
             ],
             Search => vec![
                 req("query", byte_string(1, 4096)),

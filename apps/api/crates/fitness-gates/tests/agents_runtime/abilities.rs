@@ -8,7 +8,7 @@ use notarium_core::{
     auth::{ChatAudience, SpaceKind, SpaceRole},
     classes::{DocClass, ProviderMessage},
     error::ValidationReason,
-    model::FolderRef,
+    model::{FolderRef, NoteRef},
     ports::{
         AbilityIdentity, AbilityScope, AccountMutation, ClaimSchedule, CreateSchedule, CreateSpace,
         MembershipChange, NewAccount, PreferenceModelKind, ProviderAttachmentTarget,
@@ -950,9 +950,127 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     assert_eq!(keeper_loaded.parts.len(), 2);
     assert!(!keeper_ctx.auth().taint().is_tainted());
 
-    // Creating a higher-precedence Space skill with the same slug shadows the approved
-    // Instance skill and forces RoleChanged on pin_schedule_abilities; muting that shadowing
-    // Space skill restores the pinned Instance skill cleanly.
+    // 1. Author a Space role linking the Instance skill by bare NoteId (no space prefix) and
+    //    verify schedule_ability_candidate resolves and pins it cleanly via Instance fallback.
+    let inst_skill_note_id = inst_skill.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shared_write_ctx = SpaceContext::new(
+        admin_refreshed.auth().clone(),
+        shared.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let bare_role_note = NoteId::from_bytes([194; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_write_ctx.clone(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared_write_ctx.scope().clone(),
+                    actor: shared_write_ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([194; 16]),
+                    hash: ContentDigest::from_bytes([194; 32]),
+                },
+                preconditions: notarium_core::ports::Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: bare_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "bare-inst-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: bare-inst-role\nskills:\n  - {inst_skill_note_id}\n---\n\nBare Instance skill link role.\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bare_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: bare_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("bare NoteId link to Instance skill must pass schedule approval");
+    assert_eq!(bare_approval.approved_skills.len(), 1);
+    assert_eq!(
+        bare_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+
+    // 2. Author a slug-linked Space role (`skills: [global-policy]`) and verify that creating
+    //    a higher-precedence Space skill with slug `global-policy` triggers slug-shadowing
+    //    rejection during pin_schedule_abilities, while muting that shadowing Space skill lets
+    //    the approved Instance skill pin cleanly.
+    let slug_role_note = NoteId::from_bytes([195; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_write_ctx.clone(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared_write_ctx.scope().clone(),
+                    actor: shared_write_ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([195; 16]),
+                    hash: ContentDigest::from_bytes([195; 32]),
+                },
+                preconditions: notarium_core::ports::Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: slug_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "slug-reviewer".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: slug-reviewer\nskills:\n  - global-policy\n---\n\nSlug-linked role.\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: slug_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(slug_approval.approved_skills.len(), 1);
+    assert_eq!(
+        slug_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+
     let space_shadow = call(
         &fixture,
         &admin_refreshed,
@@ -962,7 +1080,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
             "kind": "skill",
             "name": "global-policy",
             "instructions": "SPACE_OVERRIDE_TEXT",
-            "scope": { "kind": "space", "spaceId": shared.history.space_id.as_str() }
+            "scope": { "kind": "space", "space": shared.history.space_id.as_str() }
         }),
     )
     .await
@@ -972,14 +1090,30 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         .unwrap()
         .to_owned();
     let space_shadow_id = AbilityIdentity::parse_mute_key(&space_shadow_ref).unwrap();
+    let slug_keeper_auth = admin_refreshed
+        .auth()
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([195; 16]),
+            shared.history.space_id.clone(),
+            None,
+            std::collections::BTreeSet::from([
+                NoteRef {
+                    space_id: shared.history.space_id.clone(),
+                    note_id: slug_role_note.clone(),
+                },
+                slug_approval.approved_skills[0].note_ref().unwrap().clone(),
+            ]),
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
     let pinned_refs = vec![
-        approval.approved_role.clone(),
-        approval.approved_skills[0].clone(),
+        slug_approval.approved_role.clone(),
+        slug_approval.approved_skills[0].clone(),
     ];
     let shadow_pin = fixture
         .canonical
         .pin_schedule_abilities(
-            AccountContext::new(keeper_ctx.auth().clone(), budget()),
+            AccountContext::new(slug_keeper_auth.clone(), budget()),
             pinned_refs.clone(),
             std::collections::BTreeSet::new(),
         )
@@ -987,22 +1121,22 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     assert!(
         matches!(
             shadow_pin,
-            Err(PortError::Domain(DomainError::RoleModifiedReconsent { .. }))
+            Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "unpinned Space skill shadowing approved Instance skill must force RoleModifiedReconsent"
+        "unpinned Space skill shadowing slug-linked Instance skill must reject pin_schedule_abilities"
     );
-    let muted_pin = fixture
+    let mut muted_lease = fixture
         .canonical
         .pin_schedule_abilities(
-            AccountContext::new(keeper_ctx.auth().clone(), budget()),
+            AccountContext::new(slug_keeper_auth, budget()),
             pinned_refs,
             std::collections::BTreeSet::from([space_shadow_id]),
         )
-        .await;
-    assert!(
-        muted_pin.is_ok(),
-        "muting the shadowing Space skill must let the approved Instance skill pin cleanly"
-    );
+        .await
+        .expect(
+            "muting the shadowing Space skill must let the approved Instance skill pin cleanly",
+        );
+    muted_lease.close().await.unwrap();
     call(
         &fixture,
         &admin_refreshed,

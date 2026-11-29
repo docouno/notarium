@@ -76,13 +76,23 @@ pub(super) fn episode_project_admitted(
                                     .as_ref()
                                     .is_none_or(|root| root == &reference.folder_id)
                         })
+                        && auth.in_app_provider().is_none_or(|iap| {
+                            iap.spaces.get(&reference.space_id).is_some_and(|ceiling| {
+                                !ceiling
+                                    .classes_for_project(Some(&reference.folder_id))
+                                    .is_empty()
+                            })
+                        })
                 }
                 None => {
                     !auth.spaces().iter().any(|(id, grant)| {
                         !auth.is_instance_space(id) && grant.project_root.is_some()
                     }) && auth.spaces().iter().any(|(id, grant)| {
                         !auth.is_instance_space(id) && !grant.read_classes.is_empty()
-                    }) && episode_name.is_none()
+                    }) && auth
+                        .in_app_provider()
+                        .is_none_or(|iap| iap.primary_project.is_none())
+                        && episode_name.is_none()
                 }
             };
     }
@@ -158,6 +168,7 @@ pub(super) fn episode_visible_to_narrowed(
         return false;
     }
     if auth.is_space_narrowed()
+        || auth.in_app_provider().is_some()
         || auth
             .spaces()
             .iter()

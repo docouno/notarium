@@ -1627,6 +1627,14 @@ pub(crate) struct FolderAncestryFacts {
 }
 
 impl FolderAncestryFacts {
+    pub(crate) fn is_space_abilities(&self, class: DocClass) -> bool {
+        class == DocClass::Skill
+            && self.project.is_none()
+            && self.ancestors.len() == 2
+            && crate::codec::normalize_slug_key(&self.folder_path)
+                .is_ok_and(|folded| folded == notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+    }
+
     pub(crate) fn note_provenance(
         &self,
         note: &NoteId,
@@ -1830,9 +1838,7 @@ impl HistoricalFolderCache {
                     cover_note,
                     folder_lifecycle,
                 };
-                let in_space_abilities = class == DocClass::Skill
-                    && anc.project.is_none()
-                    && anc.folder_path == ".abilities";
+                let in_space_abilities = anc.is_space_abilities(class);
                 let facts = ResourceFacts {
                     space: space.clone(),
                     class,
@@ -2136,8 +2142,7 @@ impl FolderAncestryCache {
         let anc = self
             .load_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders)
             .await?;
-        let in_space_abilities =
-            class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
+        let in_space_abilities = anc.is_space_abilities(class);
         let facts = ResourceFacts {
             space: space.clone(),
             class,
@@ -2266,8 +2271,7 @@ pub(crate) async fn build_resource_facts_tx(
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders).await?;
-    let in_space_abilities =
-        class == DocClass::Skill && anc.project.is_none() && anc.folder_path == ".abilities";
+    let in_space_abilities = anc.is_space_abilities(class);
     let facts = ResourceFacts {
         space: space.clone(),
         class,

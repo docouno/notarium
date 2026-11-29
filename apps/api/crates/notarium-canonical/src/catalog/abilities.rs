@@ -61,7 +61,7 @@ async fn find_active_abilities_folder_tx(
 ) -> Result<Option<FolderId>, PortError> {
     let sql = "SELECT folder_id FROM folder_heads
                WHERE space_id = $1 AND parent_folder_id = $2
-                 AND slug_fold = $3 AND lifecycle_state = 'active'
+                 AND slug_fold = $3 AND lifecycle_state = 'active' AND is_project = 0
                LIMIT 1";
     let raw: Option<String> = match tx {
         BackendConn::Sqlite(c) => sqlx::query_scalar(sql)
@@ -97,7 +97,10 @@ async fn classify_ability_scope_tx(
         Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if parent.lifecycle != Lifecycle::Active || parent.slug_fold != ABILITIES_FOLDER_SLUG {
+    if parent.lifecycle != Lifecycle::Active
+        || parent.is_project
+        || parent.slug_fold != ABILITIES_FOLDER_SLUG
+    {
         return Ok(None);
     }
     let Some(container_id) = parent.parent_folder_id.as_ref() else {

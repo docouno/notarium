@@ -25,7 +25,7 @@ const MAX_CANDIDATES: usize = 200;
 const MAX_IN_APP_CANDIDATES: usize = 4096;
 const MAX_METADATA_PROBES: usize = 512;
 const CURSOR_PREFIX: &str = "ra1:";
-const MAX_CURSOR_BYTES: usize = 32_768;
+const MAX_CURSOR_BYTES: usize = 36_864;
 const MAX_CURSOR_SPACES: usize = 256;
 
 struct PreparedTarget {
@@ -57,13 +57,28 @@ struct Args {
 struct RawSinceCursor {
     v: u8,
     s: Vec<(SpaceId, String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Since {
     None,
     Timestamp(Timestamp),
-    Cursor(BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>),
+    Cursor {
+        spaces: BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
+        after_ts: Option<Timestamp>,
+    },
+}
+
+impl Since {
+    fn after_timestamp(&self) -> Option<Timestamp> {
+        match self {
+            Self::Timestamp(ts) => Some(*ts),
+            Self::Cursor { after_ts, .. } => *after_ts,
+            Self::None => None,
+        }
+    }
 }
 
 fn encode_incarnation(inc: &HistoryIncarnation) -> String {
@@ -117,13 +132,26 @@ fn parse_since(raw: Option<&str>) -> Result<Since, PortError> {
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
         }
-        return Ok(Since::Cursor(map));
+        let after_ts = parsed
+            .t
+            .as_deref()
+            .map(|raw_ts| {
+                Timestamp::parse(raw_ts).map_err(|_| invalid(ValidationReason::InvalidQuery))
+            })
+            .transpose()?;
+        return Ok(Since::Cursor {
+            spaces: map,
+            after_ts,
+        });
     }
     let ts = Timestamp::parse(raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     Ok(Since::Timestamp(ts))
 }
 
-fn encode_cursor(entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)]) -> Result<String, PortError> {
+fn encode_cursor(
+    entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)],
+    after_ts: Option<Timestamp>,
+) -> Result<String, PortError> {
     if entries.len() > MAX_CURSOR_SPACES {
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
@@ -133,6 +161,7 @@ fn encode_cursor(entries: &[(SpaceId, HistoryIncarnation, SpaceSeq)]) -> Result<
             .iter()
             .map(|(space, inc, seq)| (space.clone(), encode_incarnation(inc), seq.get()))
             .collect(),
+        t: after_ts.map(String::from),
     };
     let json = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidState))?;
     let encoded = format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(json));
@@ -164,8 +193,8 @@ pub(super) async fn recent(
     let args: Args = decode(args)?;
     let limit = usize::from(PageLimit::new(args.limit.unwrap_or(20))?.get());
     let since = parse_since(args.since.as_deref())?;
-    let cursor_mode = matches!(since, Since::Cursor(_));
-    let drain_mode = matches!(since, Since::Cursor(_) | Since::Timestamp(_));
+    let cursor_mode = matches!(since, Since::Cursor { .. });
+    let drain_mode = matches!(since, Since::Cursor { .. } | Since::Timestamp(_));
     let has_since = !matches!(since, Since::None);
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     if !external
@@ -264,7 +293,7 @@ pub(super) async fn recent(
                     .saturating_sub(u64::from(SPACE_WINDOW)),
             )?;
             let start_after = match &since {
-                Since::Cursor(map) => {
+                Since::Cursor { spaces: map, .. } => {
                     if let Some(existing) = space_progress.get(&target.scope.space_id) {
                         existing.start_after
                     } else {
@@ -432,7 +461,7 @@ pub(super) async fn recent(
                     // Rank-only revisions and purged rows have no authored note metadata.
                     continue;
                 }
-                if let Since::Timestamp(since_ts) = since
+                if let Some(since_ts) = since.after_timestamp()
                     && change
                         .provenance
                         .as_ref()
@@ -579,9 +608,10 @@ pub(super) async fn recent(
                 let Some(facts) = snapshot.provenance else {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 };
-                if let Since::Timestamp(since_ts) = since
+                if let Some(since_ts) = since.after_timestamp()
                     && facts.modified_at < since_ts
                 {
+                    advance_cursor(&mut space_progress);
                     continue;
                 }
                 if target
@@ -691,7 +721,7 @@ pub(super) async fn recent(
                         (space_id.clone(), prog.incarnation, seq)
                     })
                     .collect();
-                result["cursor"] = json!(encode_cursor(&cursor_entries)?);
+                result["cursor"] = json!(encode_cursor(&cursor_entries, since.after_timestamp())?);
                 result["resyncRequired"] = json!(resync_required);
             }
         }
@@ -757,19 +787,39 @@ mod tests {
         let s2 = SpaceId::from_bytes([2; 16]);
         let i1 = HistoryIncarnation::from_bytes([0xA1; 16]);
         let i2 = HistoryIncarnation::from_bytes([0xB2; 16]);
-        let encoded = encode_cursor(&[
-            (s1.clone(), i1, SpaceSeq::new(7).unwrap()),
-            (s2.clone(), i2, SpaceSeq::ZERO),
-        ])
+        let encoded = encode_cursor(
+            &[
+                (s1.clone(), i1, SpaceSeq::new(7).unwrap()),
+                (s2.clone(), i2, SpaceSeq::ZERO),
+            ],
+            None,
+        )
         .unwrap();
         assert!(encoded.starts_with(CURSOR_PREFIX));
         let parsed = parse_since(Some(&encoded)).unwrap();
         assert_eq!(
             parsed,
-            Since::Cursor(BTreeMap::from([
-                (s1.clone(), (i1, SpaceSeq::new(7).unwrap())),
-                (s2, (i2, SpaceSeq::ZERO)),
-            ]))
+            Since::Cursor {
+                spaces: BTreeMap::from([
+                    (s1.clone(), (i1, SpaceSeq::new(7).unwrap())),
+                    (s2.clone(), (i2, SpaceSeq::ZERO)),
+                ]),
+                after_ts: None,
+            }
+        );
+
+        let ts_bound = Timestamp::parse("2026-11-28T12:34:56Z").unwrap();
+        let encoded_ts = encode_cursor(
+            &[(s1.clone(), i1, SpaceSeq::new(3).unwrap())],
+            Some(ts_bound),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_since(Some(&encoded_ts)).unwrap(),
+            Since::Cursor {
+                spaces: BTreeMap::from([(s1.clone(), (i1, SpaceSeq::new(3).unwrap()))]),
+                after_ts: Some(ts_bound),
+            }
         );
 
         let ts = parse_since(Some("2026-11-28T12:34:56Z")).unwrap();
@@ -800,6 +850,7 @@ mod tests {
                         (s1.clone(), encode_incarnation(&i1), 1),
                         (s1, encode_incarnation(&i1), 2),
                     ],
+                    t: None,
                 })
                 .unwrap()
             )
@@ -827,16 +878,19 @@ mod tests {
                 (
                     SpaceId::from_bytes(bytes),
                     HistoryIncarnation::from_bytes(bytes),
-                    SpaceSeq::new(u64::from(idx) + 1).unwrap(),
+                    SpaceSeq::new(i64::MAX as u64).unwrap(),
                 )
             })
             .collect();
-        let encoded = encode_cursor(&entries).expect("256-space cursor must fit within 32 KiB");
+        let ts_bound = Timestamp::parse("2026-11-28T12:34:56.123456789Z").unwrap();
+        let encoded = encode_cursor(&entries, Some(ts_bound))
+            .expect("256-space max-seq cursor with timestamp must fit within 36 KiB");
         assert!(encoded.len() <= MAX_CURSOR_BYTES);
-        let Since::Cursor(parsed) = parse_since(Some(&encoded)).unwrap() else {
+        let Since::Cursor { spaces, after_ts } = parse_since(Some(&encoded)).unwrap() else {
             panic!("expected cursor");
         };
-        assert_eq!(parsed.len(), 256);
+        assert_eq!(spaces.len(), 256);
+        assert_eq!(after_ts, Some(ts_bound));
 
         let mut too_many = entries;
         too_many.push((
@@ -845,7 +899,7 @@ mod tests {
             SpaceSeq::ZERO,
         ));
         assert!(matches!(
-            encode_cursor(&too_many),
+            encode_cursor(&too_many, None),
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                 if diagnostic.reason == ValidationReason::BudgetExceeded
         ));

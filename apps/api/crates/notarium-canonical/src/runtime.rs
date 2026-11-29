@@ -1762,6 +1762,9 @@ impl CanonicalStore {
         self.inner
             .check_writer_epoch(&spec.scope.space_id, spec.active_epoch)?;
         let slug_fold = normalize_slug_key(&spec.slug)?;
+        if spec.is_project && slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+        }
         let project_slug_fold = match (&spec.is_project, &spec.project_slug) {
             (false, None) => None,
             (true, Some(ps)) => Some(normalize_slug_key(ps)?),

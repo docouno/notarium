@@ -171,21 +171,25 @@ fn link_matches_summary(
     role: &AbilitySummary,
     link: &AbilitySkillLink,
     skill: &AbilitySummary,
+    instance_space: Option<&SpaceId>,
 ) -> bool {
     match link {
         AbilitySkillLink::System(name) => {
             matches!(&skill.reference.identity, AbilityIdentity::System { name: s } if s == name)
         }
-        AbilitySkillLink::Note { space_id, note_id } => {
-            let expected_space = space_id
-                .as_ref()
-                .or_else(|| role.reference.note_ref().map(|n| &n.space_id));
-            matches!(
-                (&skill.reference.identity, expected_space),
-                (AbilityIdentity::Note { note }, Some(space))
-                    if &note.space_id == space && &note.note_id == note_id
-            )
-        }
+        AbilitySkillLink::Note { space_id, note_id } => match &skill.reference.identity {
+            AbilityIdentity::Note { note } if &note.note_id == note_id => {
+                if let Some(explicit) = space_id {
+                    &note.space_id == explicit
+                } else {
+                    role.reference
+                        .note_ref()
+                        .is_some_and(|n| n.space_id == note.space_id)
+                        || instance_space.is_some_and(|inst| *inst == note.space_id)
+                }
+            }
+            _ => false,
+        },
         AbilitySkillLink::Slug(slug) => skill.name == *slug,
     }
 }
@@ -232,7 +236,7 @@ impl ApprovalRefs<'_> {
         for link in &role.skill_links {
             let mut matched_any = false;
             for (idx, summary) in skill_summaries.iter().enumerate() {
-                if link_matches_summary(role, link, summary) {
+                if link_matches_summary(role, link, summary, instance_space) {
                     matched_skills[idx] = true;
                     matched_any = true;
                 }

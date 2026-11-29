@@ -267,6 +267,7 @@ fn authority_fingerprint(ctx: &SpaceContext) -> Result<ContentDigest, PortError>
         grant.role,
         &grant.read_classes,
         &grant.project_root,
+        auth.is_provider_derived_project_space(&ctx.scope().space_id),
         auth.readonly_abilities(),
         auth.readonly_abilities_in_project_only(),
         auth.keeper_log(),
@@ -1500,7 +1501,7 @@ impl ListCardPlan {
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
             && self.location.project.is_none()
-            && self.location.display_path == ".abilities";
+            && self.location.norm_path == ".abilities";
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1576,7 +1577,7 @@ impl CardPlan {
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
             && self.location.project.is_none()
-            && self.location.display_path == ".abilities";
+            && self.location.norm_path == ".abilities";
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1664,7 +1665,7 @@ fn recorded_visible(
             note: Some(note.note_id.clone()),
             in_space_abilities: note.doc_class == DocClass::Skill
                 && location.project.is_none()
-                && location.display_path == ".abilities",
+                && location.norm_path == ".abilities",
         })
         .is_ok()
 }

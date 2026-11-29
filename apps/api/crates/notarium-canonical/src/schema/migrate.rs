@@ -816,13 +816,24 @@ mod tests {
             .execute(&mut db)
             .await
             .unwrap();
-        sqlx::raw_sql(
-            "INSERT INTO spaces VALUES('sp1',zeroblob(16),'root','s','s','personal','owner','active',1,1,'{}',0,0);
-             INSERT INTO blob_catalog VALUES('sp1',zeroblob(32),16,16,1,'pub1','open','active',0);
-             INSERT INTO blob_references VALUES('sp1','ability_resource','ab1','rev1','aux',zeroblob(32),'pub1',1);
-             INSERT INTO revisions VALUES('sp1',zeroblob(16),'rev1','ability','ab1',1,1,NULL,X'80',0,0,'owner',NULL,0,0);
-             INSERT INTO change_log VALUES('sp1',zeroblob(16),1,1,1,'ability','ab1','create',0,0,NULL);",
-        )
+        let space_id = notarium_core::ids::SpaceId::from_bytes([9; 16]);
+        let sp = space_id.as_str();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO spaces VALUES('{sp}',zeroblob(16),'root','s','s','personal','owner','active',1,1,'{{}}',0,0);
+             INSERT INTO blob_catalog VALUES('{sp}',zeroblob(32),16,16,1,'pub1','open','active',0);
+             INSERT INTO blob_publications VALUES('{sp}','pub1',zeroblob(32),1,'local_zstd_v1','active',1,1,16,16,1,1);
+             INSERT INTO blob_references VALUES('{sp}','ability_resource','ab1','rev1','aux',zeroblob(32),'pub1',1);
+             INSERT INTO revisions(
+                 space_id, history_incarnation, rev_id, entity_type, entity_key,
+                 space_seq, visibility_seq, metadata_msgpack, actor_id,
+                 created_at_sec, created_at_nsec
+             ) VALUES('{sp}',zeroblob(16),'rev1','ability','ab1',1,1,X'80','owner',0,0);
+             INSERT INTO change_log(
+                 space_id, space_seq, history_incarnation, command_id,
+                 command_first_seq, command_last_seq, entity_type, entity_id,
+                 op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
+             ) VALUES('{sp}',1,zeroblob(16),'cmd1',1,1,'ability','ab1','create','rev1','active',NULL,NULL,0);"
+        )))
         .execute(&mut db)
         .await
         .unwrap();
@@ -836,8 +847,9 @@ mod tests {
                 (SELECT COUNT(*) FROM revisions WHERE entity_type='ability'),
                 (SELECT COUNT(*) FROM change_log WHERE entity_type='ability'),
                 (SELECT COUNT(*) FROM blob_references WHERE owner_kind='ability_resource'),
-                (SELECT COUNT(*) FROM blob_retirements WHERE space_id='sp1')",
+                (SELECT COUNT(*) FROM blob_retirements WHERE space_id=$1)",
         )
+        .bind(sp)
         .fetch_one(&mut db)
         .await
         .unwrap();

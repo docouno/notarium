@@ -348,6 +348,57 @@ impl CommandIdentitySpec {
         }
         Ok(())
     }
+
+    pub(crate) async fn authorize_replayed_placement(
+        &self,
+        tx: &mut BackendConn<'_>,
+        scope: &HistoryScope,
+        status: &str,
+        response_blob: &[u8],
+    ) -> Result<(), PortError> {
+        if status != "completed" {
+            return Ok(());
+        }
+        let Some(ReplayAuthority {
+            auth,
+            policy: ReplayPolicy::Documents(targets),
+            ..
+        }) = self.authority.as_deref()
+        else {
+            return Ok(());
+        };
+        let has_placement = targets
+            .iter()
+            .any(|t| matches!(t, ReplayResource::CreateAt(..) | ReplayResource::MoveAt(_)));
+        if !has_placement {
+            return Ok(());
+        }
+        let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
+            crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+        let srec = load_space_record(tx, &scope.space_id).await?;
+        srec.scope.check(scope)?;
+        let parent = &stored.value.parent;
+        for target in targets {
+            let class = match target {
+                ReplayResource::CreateAt(_, orig_class) => *orig_class,
+                ReplayResource::MoveAt(note) => {
+                    let Some(head) = load_note_head_row_opt_tx(tx, &srec.space.id, note).await?
+                    else {
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
+                    head.doc_class
+                }
+                _ => continue,
+            };
+            let (facts, ancestry) =
+                build_resource_facts_tx(tx, &srec.space, parent, class, None, false).await?;
+            if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            auth.authorize_direct_write(&facts, &facts)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn authorize_schema_space(
