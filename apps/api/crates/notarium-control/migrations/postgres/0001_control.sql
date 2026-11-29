@@ -486,3 +486,4 @@ CREATE TABLE v1_control.revocation_events (
     CHECK (8 + 8 + coalesce(octet_length(event_id),0) <= 2048)
 );
 CREATE INDEX revocation_pending ON v1_control.revocation_events(delivered_at,committed_at,event_id);
+CREATE INDEX revocation_events_committed ON v1_control.revocation_events(committed_at,event_id);

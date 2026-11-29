@@ -23,9 +23,10 @@ struct Cursor {
     id: String,
 }
 impl ProviderService {
-    /// Startup/maintenance composition drains these bounded pages. A database
-    /// age alone never proves another process dead: the registry must atomically
-    /// fence an inactive call, and any live registration makes this pass skip it.
+    /// Startup/maintenance composition drains these bounded pages. Active
+    /// calls registered on this process are skipped via `revoker.is_active`,
+    /// while stale rows older than the 300s cutoff (well past the 120s call
+    /// timeout ceiling) are settled under a `FOR UPDATE` row lock.
     pub async fn recover_calls(
         &self,
         ctx: MaintenanceContext,

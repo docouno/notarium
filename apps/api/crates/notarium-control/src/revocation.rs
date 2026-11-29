@@ -18,18 +18,29 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const REVOCATION_PG_CHANNEL: &str = "notarium_revocations";
 
-const MAX_HIGH_WATER: usize = 65_536;
+const MAX_HIGH_WATER_PER_TIER: usize = 65_536;
+/// Minimum time a recorded high-water entry is protected from eviction. Exceeds
+/// the maximum Control/provider call admission budget (120 s) so no delayed
+/// post-SQL snapshot can slip past an evicted revocation mark.
+const HIGH_WATER_RETENTION_FLOOR: Duration = Duration::from_secs(300);
 const MAX_REGISTRATION_SELECTORS: usize = 16_384;
 const PG_POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 const PG_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 const PG_LISTENER_LOOKBACK_MS: i64 = 60_000;
+/// Overlap window re-scanned on each fallback poll so concurrent out-of-order
+/// PostgreSQL commits or minor inter-pod clock skew cannot skip an event.
+const PG_FALLBACK_OVERLAP_MS: i64 = 30_000;
+const PG_POLL_PAGE_LIMIT: i64 = 200;
 const PG_LISTENER_REVOKE_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,23 +52,124 @@ pub(crate) struct PgRevocationNotify {
     pub reason: RevocationReason,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CancellationRegistry {
     inner: Arc<RegistryInner>,
 }
 
-#[derive(Default)]
+impl Default for CancellationRegistry {
+    fn default() -> Self {
+        Self::with_limits(MAX_HIGH_WATER_PER_TIER, HIGH_WATER_RETENTION_FLOOR)
+    }
+}
+
 struct RegistryInner {
     state: Mutex<RegistryState>,
     subscribers: RwLock<Vec<Arc<dyn RevocationSubscriber>>>,
+    listener_failures: AtomicU64,
+}
+
+struct HighWaterEntry {
+    version: AuthorityVersion,
+    order_seq: u64,
+    recorded_at: Instant,
 }
 
 #[derive(Default)]
+struct HighWaterTier {
+    entries: BTreeMap<RevocationSelector, HighWaterEntry>,
+    order: BTreeMap<u64, RevocationSelector>,
+    next_seq: u64,
+    /// Set if an eviction had to drop an entry younger than `retention_floor`.
+    /// New registrations in this tier fail closed until every pre-eviction SQL
+    /// snapshot has aged past the retention floor.
+    overflowed_until: Option<Instant>,
+}
+
+impl HighWaterTier {
+    fn get(&self, selector: &RevocationSelector) -> Option<AuthorityVersion> {
+        self.entries.get(selector).map(|entry| entry.version)
+    }
+
+    fn check_admissible(&mut self, now: Instant) -> Result<(), PortError> {
+        if let Some(until) = self.overflowed_until {
+            if now < until {
+                return Err(revocation_unavailable());
+            }
+            self.overflowed_until = None;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        selector: &RevocationSelector,
+        authority_version: AuthorityVersion,
+        now: Instant,
+        capacity: usize,
+        retention_floor: Duration,
+    ) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if let Some(existing) = self.entries.get_mut(selector) {
+            if authority_version > existing.version {
+                existing.version = authority_version;
+            }
+            let old_seq = existing.order_seq;
+            existing.order_seq = seq;
+            existing.recorded_at = now;
+            self.order.remove(&old_seq);
+            self.order.insert(seq, selector.clone());
+            return;
+        }
+        let cap = capacity.max(1);
+        while self.entries.len() >= cap {
+            let Some((&oldest_seq, oldest_selector)) = self.order.first_key_value() else {
+                break;
+            };
+            let oldest_selector = oldest_selector.clone();
+            self.order.remove(&oldest_seq);
+            if let Some(removed) = self.entries.remove(&oldest_selector)
+                && now.saturating_duration_since(removed.recorded_at) < retention_floor
+            {
+                let until = now + retention_floor;
+                self.overflowed_until = Some(match self.overflowed_until {
+                    Some(prev) => prev.max(until),
+                    None => until,
+                });
+            }
+        }
+        self.entries.insert(
+            selector.clone(),
+            HighWaterEntry {
+                version: authority_version,
+                order_seq: seq,
+                recorded_at: now,
+            },
+        );
+        self.order.insert(seq, selector.clone());
+    }
+}
+
+fn is_transient_selector(selector: &RevocationSelector) -> bool {
+    matches!(
+        selector,
+        RevocationSelector::Session(_)
+            | RevocationSelector::OAuthAccess(_)
+            | RevocationSelector::AgentRun { .. }
+            | RevocationSelector::ProviderCall(_)
+            | RevocationSelector::ScheduledRun { .. }
+    )
+}
+
 struct RegistryState {
     closed: bool,
+    authority_lost: bool,
     next_id: u64,
-    high_water: BTreeMap<RevocationSelector, AuthorityVersion>,
-    high_water_order: VecDeque<RevocationSelector>,
+    high_water_capacity: usize,
+    high_water_retention_floor: Duration,
+    long_lived_high_water: HighWaterTier,
+    transient_high_water: HighWaterTier,
     entries: BTreeMap<u64, Entry>,
     by_selector: BTreeMap<RevocationSelector, BTreeSet<u64>>,
 }
@@ -81,7 +193,7 @@ impl RegistryInner {
 
 impl RegistryState {
     fn ensure_open(&self) -> Result<(), PortError> {
-        if self.closed {
+        if self.closed || self.authority_lost {
             return Err(revocation_unavailable());
         }
         Ok(())
@@ -95,30 +207,70 @@ impl RegistryState {
         Ok(self.next_id)
     }
 
+    fn tier(&self, selector: &RevocationSelector) -> &HighWaterTier {
+        if is_transient_selector(selector) {
+            &self.transient_high_water
+        } else {
+            &self.long_lived_high_water
+        }
+    }
+
+    fn tier_mut(&mut self, selector: &RevocationSelector) -> &mut HighWaterTier {
+        if is_transient_selector(selector) {
+            &mut self.transient_high_water
+        } else {
+            &mut self.long_lived_high_water
+        }
+    }
+
     fn record_high_water(
         &mut self,
         selector: &RevocationSelector,
         authority_version: AuthorityVersion,
+        now: Instant,
     ) {
-        if let Some(existing) = self.high_water.get_mut(selector) {
-            if authority_version > *existing {
-                *existing = authority_version;
-            }
-            return;
-        }
-        self.high_water.insert(selector.clone(), authority_version);
-        self.high_water_order.push_back(selector.clone());
-        while self.high_water_order.len() > MAX_HIGH_WATER {
-            if let Some(oldest) = self.high_water_order.pop_front() {
-                self.high_water.remove(&oldest);
-            }
-        }
+        let cap = self.high_water_capacity;
+        let floor = self.high_water_retention_floor;
+        self.tier_mut(selector)
+            .record(selector, authority_version, now, cap, floor);
+    }
+
+    fn high_water_version(&self, selector: &RevocationSelector) -> Option<AuthorityVersion> {
+        self.tier(selector).get(selector)
     }
 }
 
 impl CancellationRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_limits(high_water_capacity: usize, high_water_retention_floor: Duration) -> Self {
+        Self {
+            inner: Arc::new(RegistryInner {
+                state: Mutex::new(RegistryState {
+                    closed: false,
+                    authority_lost: false,
+                    next_id: 0,
+                    high_water_capacity,
+                    high_water_retention_floor,
+                    long_lived_high_water: HighWaterTier::default(),
+                    transient_high_water: HighWaterTier::default(),
+                    entries: BTreeMap::new(),
+                    by_selector: BTreeMap::new(),
+                }),
+                subscribers: RwLock::new(Vec::new()),
+                listener_failures: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn listener_failures(&self) -> u64 {
+        self.inner.listener_failures.load(Ordering::Relaxed)
+    }
+
+    fn record_listener_failure(&self) {
+        self.inner.listener_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Permanently close this registry generation and cancel every active registration.
@@ -137,8 +289,39 @@ impl CancellationRegistry {
         }
     }
 
+    /// Fail closed when distributed revocation connectivity is lost: cancel
+    /// every active lease and reject new admissions until `mark_authority_healthy`
+    /// confirms a fresh catch-up from the durable revocation log.
+    pub fn mark_authority_lost(&self) {
+        let cancellations = {
+            let mut state = self.inner.lock();
+            state.authority_lost = true;
+            state
+                .entries
+                .values()
+                .map(|entry| entry.cancellation.clone())
+                .collect::<Vec<_>>()
+        };
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+    }
+
+    /// Re-open admissions after distributed revocation connectivity and catch-up
+    /// are restored. Has no effect if the registry has been permanently closed.
+    pub fn mark_authority_healthy(&self) {
+        let mut state = self.inner.lock();
+        if !state.closed {
+            state.authority_lost = false;
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner.lock().closed
+    }
+
+    pub fn is_authority_lost(&self) -> bool {
+        self.inner.lock().authority_lost
     }
 
     /// Synchronous helper for callers already holding a validated `MaintenanceContext`.
@@ -158,30 +341,32 @@ impl CancellationRegistry {
         if cancellation.is_cancelled() {
             return Err(revocation_cancelled());
         }
-        if selectors.is_empty() {
-            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        if selectors.is_empty() || selectors.len() > MAX_REGISTRATION_SELECTORS {
+            return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
         let mut deduped = BTreeMap::new();
-        for item in selectors {
+        for vs in selectors {
+            // Retain the lowest observed version if a caller passes the same
+            // selector twice so revocation checks remain conservative.
             deduped
-                .entry(item.selector)
+                .entry(vs.selector)
                 .and_modify(|existing: &mut AuthorityVersion| {
-                    *existing = (*existing).min(item.observed_version);
+                    *existing = (*existing).min(vs.observed_version);
                 })
-                .or_insert(item.observed_version);
+                .or_insert(vs.observed_version);
         }
-        if deduped.len() > MAX_REGISTRATION_SELECTORS {
-            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-        }
+        let now = Instant::now();
         let mut stale = false;
         let lease = {
             let mut state = self.inner.lock();
             state.ensure_open()?;
+            for selector in deduped.keys() {
+                state.tier_mut(selector).check_admissible(now)?;
+            }
             for (selector, observed) in &deduped {
                 if state
-                    .high_water
-                    .get(selector)
-                    .is_some_and(|&revoked| *observed < revoked)
+                    .high_water_version(selector)
+                    .is_some_and(|revoked| *observed < revoked)
                 {
                     stale = true;
                     break;
@@ -228,10 +413,10 @@ impl CancellationRegistry {
     ) -> bool {
         let state = self.inner.lock();
         state.closed
+            || state.authority_lost
             || state
-                .high_water
-                .get(selector)
-                .is_some_and(|&revoked| observed_version < revoked)
+                .high_water_version(selector)
+                .is_some_and(|revoked| observed_version < revoked)
     }
 
     fn apply_local_revocation(
@@ -239,10 +424,13 @@ impl CancellationRegistry {
         selector: &RevocationSelector,
         authority_version: AuthorityVersion,
     ) -> Result<(), PortError> {
+        let now = Instant::now();
         let to_cancel = {
             let mut state = self.inner.lock();
-            state.ensure_open()?;
-            state.record_high_water(selector, authority_version);
+            if state.closed {
+                return Err(revocation_unavailable());
+            }
+            state.record_high_water(selector, authority_version, now);
             let mut matched = Vec::new();
             if let Some(ids) = state.by_selector.get(selector) {
                 for id in ids {
@@ -342,23 +530,41 @@ impl SessionRevocationPort for CancellationRegistry {
                 authority_version,
                 reason,
             };
+            let mut first_error: Option<PortError> = None;
             for subscriber in subscribers {
-                if ctx.budget.cancellation.is_cancelled() {
-                    return Err(revocation_cancelled());
-                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(revocation_deadline());
-                }
+                let (child_remaining, child_cancel) = if ctx.budget.cancellation.is_cancelled() {
+                    if first_error.is_none() {
+                        first_error = Some(revocation_cancelled());
+                    }
+                    // Still give remaining in-process cleanup subscribers a
+                    // bounded non-zero slice to clear local state without
+                    // inheriting an already-cancelled token.
+                    (Duration::from_millis(1), Cancellation::default())
+                } else if remaining.is_zero() {
+                    if first_error.is_none() {
+                        first_error = Some(revocation_deadline());
+                    }
+                    (Duration::from_millis(1), Cancellation::default())
+                } else {
+                    (remaining, ctx.budget.cancellation.clone())
+                };
                 let child = MaintenanceContext {
                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                     budget: CallBudget {
                         request: ctx.budget.request.clone(),
-                        remaining,
-                        cancellation: ctx.budget.cancellation.clone(),
+                        remaining: child_remaining,
+                        cancellation: child_cancel,
                     },
                 };
-                subscriber.on_revocation(child, notice.clone()).await?;
+                if let Err(err) = subscriber.on_revocation(child, notice.clone()).await
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
             }
             Ok(())
         })
@@ -374,8 +580,12 @@ impl SessionRevocationPort for CancellationRegistry {
 }
 
 /// Propagate committed PostgreSQL `revocation_events` across service pods via
-/// `LISTEN notarium_revocations` with a 2-second fallback poll on reconnect or
-/// missed notifications.
+/// `LISTEN notarium_revocations` with an overlap-window 2-second fallback poll.
+///
+/// Fails closed via `CancellationRegistry::mark_authority_lost()` whenever the
+/// PostgreSQL listener connection or fallback poll fails, and re-enables
+/// admissions only after re-establishing `LISTEN` and completing a clean
+/// catch-up drain.
 pub fn spawn_pg_revocation_listener(
     pool: sqlx::PgPool,
     registry: CancellationRegistry,
@@ -386,20 +596,14 @@ pub fn spawn_pg_revocation_listener(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0);
-        let mut since_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
-        let mut last_event_id = String::new();
+        let mut watermark_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
+        let mut seen_events: HashMap<String, i64> = HashMap::new();
         while !shutdown.is_cancelled() && !registry.is_closed() {
             let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
                 Ok(listener) => listener,
                 Err(_) => {
-                    poll_pg_events(
-                        &pool,
-                        &registry,
-                        &shutdown,
-                        &mut since_ms,
-                        &mut last_event_id,
-                    )
-                    .await;
+                    registry.record_listener_failure();
+                    registry.mark_authority_lost();
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break,
@@ -408,20 +612,32 @@ pub fn spawn_pg_revocation_listener(
                 }
             };
             if listener.listen(REVOCATION_PG_CHANNEL).await.is_err() {
+                registry.record_listener_failure();
+                registry.mark_authority_lost();
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
-            poll_pg_events(
+            if poll_pg_events(
                 &pool,
                 &registry,
                 &shutdown,
-                &mut since_ms,
-                &mut last_event_id,
+                &mut watermark_ms,
+                &mut seen_events,
             )
-            .await;
+            .await
+            .is_err()
+            {
+                registry.mark_authority_lost();
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
+                }
+            }
+            registry.mark_authority_healthy();
             let mut fallback = tokio::time::interval(PG_POLL_FALLBACK_INTERVAL);
             fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -432,39 +648,70 @@ pub fn spawn_pg_revocation_listener(
                         if registry.is_closed() {
                             return;
                         }
-                        poll_pg_events(
+                        if poll_pg_events(
                             &pool,
                             &registry,
                             &shutdown,
-                            &mut since_ms,
-                            &mut last_event_id,
+                            &mut watermark_ms,
+                            &mut seen_events,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            registry.mark_authority_lost();
+                            break;
+                        }
                     }
                     received = listener.recv() => {
                         match received {
                             Ok(notification) => {
-                                if let Ok(payload) = serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
-                                    let request = RequestId::parse(&payload.event_id)
-                                        .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
-                                    let _ = registry
-                                        .revoke(
-                                            MaintenanceContext {
-                                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                                                budget: CallBudget {
-                                                    request,
-                                                    remaining: PG_LISTENER_REVOKE_BUDGET,
-                                                    cancellation: shutdown.clone(),
+                                match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
+                                    Ok(payload) => {
+                                        if seen_events.contains_key(&payload.event_id) {
+                                            continue;
+                                        }
+                                        let request = RequestId::parse(&payload.event_id)
+                                            .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
+                                        match registry
+                                            .revoke(
+                                                MaintenanceContext {
+                                                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                                                    budget: CallBudget {
+                                                        request,
+                                                        remaining: PG_LISTENER_REVOKE_BUDGET,
+                                                        cancellation: shutdown.clone(),
+                                                    },
                                                 },
-                                            },
-                                            payload.selector,
-                                            payload.authority_version,
-                                            payload.reason,
-                                        )
-                                        .await;
+                                                payload.selector,
+                                                payload.authority_version,
+                                                payload.reason,
+                                            )
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                let now_seen = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                                                    .unwrap_or(watermark_ms);
+                                                seen_events.insert(payload.event_id, now_seen.max(watermark_ms));
+                                            }
+                                            Err(_) => {
+                                                // Leave out of `seen_events` so the 2s fallback
+                                                // poll retries and tracks failure health.
+                                                registry.record_listener_failure();
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        registry.record_listener_failure();
+                                    }
                                 }
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                registry.record_listener_failure();
+                                registry.mark_authority_lost();
+                                break;
+                            }
                         }
                     }
                 }
@@ -477,66 +724,104 @@ async fn poll_pg_events(
     pool: &sqlx::PgPool,
     registry: &CancellationRegistry,
     shutdown: &Cancellation,
-    since_ms: &mut i64,
-    last_event_id: &mut String,
-) {
+    watermark_ms: &mut i64,
+    seen_events: &mut HashMap<String, i64>,
+) -> Result<(), ()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SelectorEnvelope {
         version: u8,
         selector: RevocationSelector,
     }
-    let rows = sqlx::query_as::<_, (String, String, String, i64, i64)>(
-        "SELECT event_id, selector, reason, authority_version, committed_at \
-         FROM v1_control.revocation_events \
-         WHERE (committed_at, event_id) > ($1, $2) \
-         ORDER BY committed_at, event_id LIMIT 200",
-    )
-    .bind(*since_ms)
-    .bind(last_event_id.as_str())
-    .fetch_all(pool)
-    .await;
-    let Ok(rows) = rows else {
-        return;
-    };
-    for (event_id, selector_json, reason_str, version, committed_at) in rows {
+    let scan_from_ms = watermark_ms.saturating_sub(PG_FALLBACK_OVERLAP_MS);
+    let mut page_ms = scan_from_ms;
+    let mut page_event_id = String::new();
+    let mut max_delivered_ms = *watermark_ms;
+
+    loop {
         if shutdown.is_cancelled() || registry.is_closed() {
-            return;
+            return Ok(());
         }
-        *since_ms = committed_at;
-        *last_event_id = event_id.clone();
-        let Ok(envelope) = serde_json::from_str::<SelectorEnvelope>(&selector_json) else {
-            continue;
+        let rows = sqlx::query_as::<_, (String, String, String, i64, i64)>(
+            "SELECT event_id, selector, reason, authority_version, committed_at \
+             FROM v1_control.revocation_events \
+             WHERE committed_at >= $1 \
+               AND (committed_at, event_id) > ($2, $3) \
+             ORDER BY committed_at, event_id LIMIT $4",
+        )
+        .bind(scan_from_ms)
+        .bind(page_ms)
+        .bind(page_event_id.as_str())
+        .bind(PG_POLL_PAGE_LIMIT)
+        .fetch_all(pool)
+        .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(_) => {
+                registry.record_listener_failure();
+                return Err(());
+            }
         };
-        if envelope.version != 1 {
-            continue;
-        }
-        let Ok(reason) =
-            serde_json::from_value::<RevocationReason>(serde_json::Value::String(reason_str))
-        else {
-            continue;
-        };
-        let Ok(authority_version) = AuthorityVersion::try_from(version) else {
-            continue;
-        };
-        let request =
-            RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
-        let _ = registry
-            .revoke(
-                MaintenanceContext {
-                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                    budget: CallBudget {
-                        request,
-                        remaining: PG_LISTENER_REVOKE_BUDGET,
-                        cancellation: shutdown.clone(),
+        let row_count = rows.len();
+        for (event_id, selector_json, reason_str, version, committed_at) in rows {
+            if shutdown.is_cancelled() || registry.is_closed() {
+                return Ok(());
+            }
+            page_ms = committed_at;
+            page_event_id = event_id.clone();
+            if seen_events.contains_key(&event_id) {
+                max_delivered_ms = max_delivered_ms.max(committed_at);
+                continue;
+            }
+            let Ok(envelope) = serde_json::from_str::<SelectorEnvelope>(&selector_json) else {
+                registry.record_listener_failure();
+                continue;
+            };
+            if envelope.version != 1 {
+                continue;
+            }
+            let Ok(reason) =
+                serde_json::from_value::<RevocationReason>(serde_json::Value::String(reason_str))
+            else {
+                continue;
+            };
+            let Ok(authority_version) = AuthorityVersion::try_from(version) else {
+                continue;
+            };
+            let request =
+                RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
+            if registry
+                .revoke(
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                        budget: CallBudget {
+                            request,
+                            remaining: PG_LISTENER_REVOKE_BUDGET,
+                            cancellation: shutdown.clone(),
+                        },
                     },
-                },
-                envelope.selector,
-                authority_version,
-                reason,
-            )
-            .await;
+                    envelope.selector,
+                    authority_version,
+                    reason,
+                )
+                .await
+                .is_err()
+            {
+                registry.record_listener_failure();
+                return Err(());
+            }
+            seen_events.insert(event_id, committed_at);
+            max_delivered_ms = max_delivered_ms.max(committed_at);
+        }
+        if (row_count as i64) < PG_POLL_PAGE_LIMIT {
+            break;
+        }
     }
+
+    *watermark_ms = max_delivered_ms;
+    let prune_before = watermark_ms.saturating_sub(PG_FALLBACK_OVERLAP_MS.saturating_mul(2));
+    seen_events.retain(|_, ts| *ts >= prune_before);
+    Ok(())
 }
 
 fn failure(label: &str) -> OperationalFailure {
@@ -564,7 +849,7 @@ fn revocation_unavailable() -> PortError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notarium_core::ids::PrincipalId;
+    use notarium_core::ids::{AgentRunId, AuthSessionId, PrincipalId, SpaceId};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn ctx(seed: u8) -> MaintenanceContext {
@@ -667,7 +952,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribers_receive_notices_and_close_cancels_all() {
+    async fn subscribers_receive_notices_and_continue_past_first_error() {
+        struct FailingSubscriber(AtomicUsize);
+        impl RevocationSubscriber for FailingSubscriber {
+            fn on_revocation<'a>(
+                &'a self,
+                _ctx: MaintenanceContext,
+                _notice: RevocationNotice,
+            ) -> PortFuture<'a, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(revocation_unavailable()) })
+            }
+        }
         struct Counter(AtomicUsize);
         impl RevocationSubscriber for Counter {
             fn on_revocation<'a>(
@@ -681,7 +977,9 @@ mod tests {
         }
 
         let registry = CancellationRegistry::new();
+        let failing = Arc::new(FailingSubscriber(AtomicUsize::new(0)));
         let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        registry.subscribe(failing.clone());
         registry.subscribe(counter.clone());
 
         let call = RevocationSelector::ProviderCall(RequestId::from_bytes([9; 16]));
@@ -696,20 +994,135 @@ mod tests {
             .unwrap();
         assert!(registry.is_active(&call));
 
-        registry
+        let res = registry
             .revoke(
                 ctx(2),
                 RevocationSelector::Principal(PrincipalId::from_bytes([2; 16])),
                 1,
                 RevocationReason::Logout,
             )
-            .await
-            .unwrap();
-        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+            .await;
+        assert!(matches!(res, Err(PortError::Unavailable(_))));
+        assert_eq!(failing.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "second subscriber must still run after earlier subscriber error"
+        );
         assert!(!cancel.is_cancelled());
 
         registry.close();
         assert!(cancel.is_cancelled());
         assert!(matches!(lease.check(), Err(PortError::Unavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn transient_flood_never_evicts_long_lived_and_young_overflow_fails_closed() {
+        let registry = CancellationRegistry::with_limits(2, Duration::from_secs(60));
+        let principal = RevocationSelector::Principal(PrincipalId::from_bytes([10; 16]));
+        let space = SpaceId::from_bytes([11; 16]);
+
+        // Revoke a long-lived principal at version 2.
+        registry
+            .revoke(
+                ctx(1),
+                principal.clone(),
+                2,
+                RevocationReason::PermissionChanged,
+            )
+            .await
+            .unwrap();
+
+        // Flood transient tier well past its 2-entry capacity.
+        for i in 0..8u8 {
+            let run = RevocationSelector::AgentRun {
+                space: space.clone(),
+                run: AgentRunId::from_bytes([i; 16]),
+            };
+            registry
+                .revoke(ctx(2), run, 1, RevocationReason::PermissionChanged)
+                .await
+                .unwrap();
+        }
+
+        // Long-lived principal high-water mark MUST still reject stale version 1.
+        assert!(matches!(
+            registry
+                .register(
+                    ctx(3),
+                    vec![VersionedSelector::new(principal.clone(), 1)],
+                    Cancellation::default(),
+                )
+                .await,
+            Err(PortError::Cancelled(_))
+        ));
+        // Long-lived fresh version 2 is still admissible (transient overflow did
+        // not poison the long-lived tier).
+        assert!(
+            registry
+                .register(
+                    ctx(4),
+                    vec![VersionedSelector::new(principal, 2)],
+                    Cancellation::default(),
+                )
+                .await
+                .is_ok()
+        );
+
+        // Transient tier overflowed with young entries, so new transient
+        // registrations fail closed with Unavailable rather than allowing an
+        // evicted stale snapshot to slip through.
+        let session = RevocationSelector::Session(AuthSessionId::from_bytes([99; 16]));
+        assert!(matches!(
+            registry
+                .register(
+                    ctx(5),
+                    vec![VersionedSelector::terminal(session)],
+                    Cancellation::default(),
+                )
+                .await,
+            Err(PortError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn authority_loss_cancels_active_leases_and_recovers_when_healthy() {
+        let registry = CancellationRegistry::new();
+        let principal = RevocationSelector::Principal(PrincipalId::from_bytes([21; 16]));
+        let cancel = Cancellation::default();
+        let lease = registry
+            .register(
+                ctx(1),
+                vec![VersionedSelector::new(principal.clone(), 1)],
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(lease.check().is_ok());
+
+        registry.mark_authority_lost();
+        assert!(cancel.is_cancelled());
+        assert!(matches!(lease.check(), Err(PortError::Unavailable(_))));
+        assert!(matches!(
+            registry
+                .register(
+                    ctx(2),
+                    vec![VersionedSelector::new(principal.clone(), 1)],
+                    Cancellation::default(),
+                )
+                .await,
+            Err(PortError::Unavailable(_))
+        ));
+
+        registry.mark_authority_healthy();
+        let recovered = registry
+            .register(
+                ctx(3),
+                vec![VersionedSelector::new(principal, 1)],
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert!(recovered.check().is_ok());
     }
 }
