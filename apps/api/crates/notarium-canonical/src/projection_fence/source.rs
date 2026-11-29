@@ -560,8 +560,8 @@ pub(super) async fn owner_space_record(
             // This connection observes any previously submitted COMMIT before
             // admitting a fresh scope, including an abandoned caller's commit.
             let mut writer = budgeted(budget, deadline, writer.lock()).await?;
-            let pair = writer.as_mut().ok_or_else(not_ready)?;
-            let mut reader = BackendConn::Sqlite(&mut pair.sqlx_conn);
+            let conn = writer.as_mut().ok_or_else(not_ready)?;
+            let mut reader = BackendConn::Sqlite(conn);
             let record = budgeted(
                 budget,
                 deadline,

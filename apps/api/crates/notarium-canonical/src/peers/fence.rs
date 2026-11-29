@@ -137,10 +137,6 @@ fn publish_lookup_state(
     }
     store
         .inner
-        .sqlite_has_any_collab_sessions
-        .store(true, std::sync::atomic::Ordering::Release);
-    store
-        .inner
         .sqlite_writer_commit_gen
         .fetch_add(2, std::sync::atomic::Ordering::Release);
 }

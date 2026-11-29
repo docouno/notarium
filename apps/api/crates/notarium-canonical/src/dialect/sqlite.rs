@@ -43,7 +43,6 @@ pub async fn open_and_bootstrap_sqlite(
 ) -> Result<
     (
         SqliteConnection,
-        rusqlite::Connection,
         Vec<rusqlite::Connection>,
         SqlitePool,
         DatabaseWitness,
@@ -67,7 +66,6 @@ pub async fn open_and_bootstrap_sqlite(
         let _ = dir_file.sync_all();
     }
 
-    let rusqlite_writer = open_rusqlite_writer_connection(&db_path)?;
     let fast_reader_count = (read_pool_size as usize * 4).clamp(16, 32);
     let mut fast_readers = Vec::with_capacity(fast_reader_count);
     for _ in 0..fast_reader_count {
@@ -75,13 +73,7 @@ pub async fn open_and_bootstrap_sqlite(
     }
 
     let read_pool = open_sqlite_read_pool(&db_path, read_pool_size).await?;
-    Ok((
-        writer_conn,
-        rusqlite_writer,
-        fast_readers,
-        read_pool,
-        witness,
-    ))
+    Ok((writer_conn, fast_readers, read_pool, witness))
 }
 
 // This newly opened connection has no TEMP objects; changing temp_store
@@ -101,105 +93,6 @@ async fn bootstrap_new_writer(
         .map_err(|err| internal_not_committed("sqlite_writer_temp_store", err.to_string()))?;
     verify_writer_pragmas(&mut conn).await?;
     Ok((conn, witness))
-}
-
-pub fn open_rusqlite_writer_connection(db_path: &Path) -> Result<rusqlite::Connection, PortError> {
-    let conn = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| internal_not_committed("rusqlite_writer_connect", err.to_string()))?;
-
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|err| internal_not_committed("rusqlite_writer_busy_timeout", err.to_string()))?;
-    conn.set_prepared_statement_cache_capacity(256);
-
-    conn.execute_batch(
-        "PRAGMA fullfsync = ON;
-         PRAGMA synchronous = FULL;
-         PRAGMA secure_delete = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA wal_autocheckpoint = 0;
-         PRAGMA journal_size_limit = 67108864;
-         PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -524288;
-         PRAGMA mmap_size = 268435456;
-         PRAGMA temp_store = MEMORY;",
-    )
-    .map_err(|err| internal_not_committed("rusqlite_apply_pragma", err.to_string()))?;
-
-    let secure_delete: i64 = conn
-        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
-        .map_err(|err| internal_not_committed("rusqlite_verify_secure_delete", err.to_string()))?;
-    if secure_delete != 1 {
-        return Err(internal_not_committed(
-            "sqlite_secure_delete_disabled",
-            format!("PRAGMA secure_delete={secure_delete}, expected 1"),
-        ));
-    }
-
-    let journal_mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .map_err(|err| internal_not_committed("rusqlite_verify_journal_mode", err.to_string()))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(internal_not_committed(
-            "sqlite_journal_mode_invalid",
-            format!("PRAGMA journal_mode={journal_mode}, expected wal"),
-        ));
-    }
-
-    let (synchronous, fullfsync): (i64, i64) = conn
-        .query_row(
-            "SELECT synchronous, fullfsync FROM pragma_synchronous, pragma_fullfsync",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|err| internal_not_committed("rusqlite_verify_synchronous", err.to_string()))?;
-    if (synchronous, fullfsync) != (2, 1) {
-        return Err(internal_not_committed(
-            "sqlite_synchronous_invalid",
-            format!("expected synchronous=2 and fullfsync=1, got {synchronous} and {fullfsync}"),
-        ));
-    }
-
-    let autocheckpoint: i64 = conn
-        .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
-        .map_err(|err| internal_not_committed("rusqlite_verify_autocheckpoint", err.to_string()))?;
-    if autocheckpoint != 0 {
-        return Err(internal_not_committed(
-            "sqlite_autocheckpoint_invalid",
-            format!("PRAGMA wal_autocheckpoint={autocheckpoint}, expected 0"),
-        ));
-    }
-
-    let journal_limit: i64 = conn
-        .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
-        .map_err(|err| internal_not_committed("rusqlite_verify_journal_limit", err.to_string()))?;
-    if journal_limit != SQLITE_JOURNAL_SIZE_LIMIT_BYTES {
-        return Err(internal_not_committed(
-            "sqlite_journal_limit_invalid",
-            format!(
-                "PRAGMA journal_size_limit={journal_limit}, expected {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}"
-            ),
-        ));
-    }
-
-    let foreign_keys: i64 = conn
-        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
-        .map_err(|err| internal_not_committed("rusqlite_verify_foreign_keys", err.to_string()))?;
-    if foreign_keys != 1 {
-        return Err(internal_not_committed(
-            "sqlite_foreign_keys_disabled",
-            format!("PRAGMA foreign_keys={foreign_keys}, expected 1"),
-        ));
-    }
-
-    // Install `wal_hook` AFTER `PRAGMA wal_autocheckpoint = 0` (which calls `sqlite3_wal_hook(NULL)`!).
-    conn.wal_hook(Some(crate::wal::sqlite_writer_wal_hook));
-
-    Ok(conn)
 }
 
 pub fn open_rusqlite_readonly_connection(

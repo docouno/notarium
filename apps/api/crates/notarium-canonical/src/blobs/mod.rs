@@ -464,10 +464,6 @@ impl StagedBlobTicket {
         Ok(())
     }
 
-    pub(crate) fn requires_local_wave_barrier(&self) -> bool {
-        self.deferred_local_key.is_some()
-    }
-
     pub(crate) fn take_deferred_local_staging(&self) -> Option<DeferredLocalStaging> {
         self.deferred_local_publish
             .as_ref()

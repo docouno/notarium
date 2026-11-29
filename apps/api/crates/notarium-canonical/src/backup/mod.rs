@@ -3091,7 +3091,7 @@ impl PreparedBackup for CanonicalPreparedBackup {
                     () = abandoned.cancelled() => {
                         return Err(cancelled_not_committed("backup_hold_abandoned", "hold acquisition dropped"));
                     }
-                    guard = store.inner.aux_workers.read() => guard,
+                    guard = store.inner.backup_hold_workers.read() => guard,
                 };
                 let generation = mint_artifact_id()?;
                 let stop = async {
@@ -4160,8 +4160,7 @@ async fn load_restored_room_fences(
 mod sqlite_sync_tests {
     use super::*;
     use crate::dialect::sqlite::{
-        open_rusqlite_checkpoint_connection, open_rusqlite_writer_connection,
-        open_sqlite_writer_connection,
+        open_rusqlite_checkpoint_connection, open_sqlite_writer_connection,
     };
 
     #[test]
@@ -4244,7 +4243,6 @@ mod sqlite_sync_tests {
         let target = root.join("backup.sqlite");
         std::fs::File::create(&target).unwrap();
         for conn in [
-            open_rusqlite_writer_connection(&path).unwrap(),
             open_rusqlite_checkpoint_connection(&path).unwrap(),
             open_sqlite_backup_destination(&target).unwrap(),
         ] {

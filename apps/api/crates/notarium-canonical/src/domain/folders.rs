@@ -1655,8 +1655,6 @@ pub(crate) async fn is_note_live_readable_tx(
     Ok(auth.authorize_read(&facts).is_ok())
 }
 
-pub(crate) const FOLDER_SUBTREE_AUTH_SQL_WITH_ROOT: &str = FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT;
-
 const FOLDER_SUBTREE_AUTH_SQLITE_WITH_ROOT: &str = "WITH RECURSIVE subtree(folder_id, locked) AS (
         SELECT folder_id,
                CASE WHEN lifecycle_state != 'purged' AND write_lock_json IS NOT NULL THEN 1 ELSE 0 END

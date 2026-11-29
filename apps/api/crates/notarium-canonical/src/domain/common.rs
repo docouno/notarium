@@ -119,7 +119,7 @@ impl CommandDeadline {
         intent: crate::writer::PreparedWriteIntent,
     ) -> Result<T, PortError> {
         store
-            .submit_write_command_until(budget, self.at, intent, None, None)
+            .submit_write_command_until(budget, self.at, intent, None)
             .await
     }
 
@@ -133,14 +133,7 @@ impl CommandDeadline {
         canonical_effect: Option<notarium_core::ports::CanonicalEffectAdmission>,
     ) -> Result<T, PortError> {
         store
-            .submit_write_command_until_with_effect(
-                budget,
-                self.at,
-                intent,
-                canonical_effect,
-                None,
-                None,
-            )
+            .submit_write_command_until_with_effect(budget, self.at, intent, canonical_effect, None)
             .await
     }
 
@@ -710,29 +703,6 @@ impl RoomFenceTable {
         }
     }
 
-    /// Synchronous equivalent of `is_room_active` for `spawn_blocking` SQLite fast-path workers.
-    pub fn is_room_active_blocking(
-        &self,
-        scope: &HistoryScope,
-        note: &NoteId,
-    ) -> Result<bool, PortError> {
-        let Some(lock) = self.existing_fence(scope, note) else {
-            return Ok(false);
-        };
-        let probe_id = CommandIdentity {
-            scope: scope.clone(),
-            actor: PrincipalId::from_bytes([0u8; 16]),
-            key: notarium_core::ids::CommandKey::from_bytes([0u8; 16]),
-            hash: ContentDigest::from_bytes([0u8; 32]),
-        };
-        let guard = lock.try_lock().map_err(|_| Self::busy_fence())?;
-        match guard.reserve(probe_id) {
-            Ok(RollbackReservation::SkippedRoomActive) => Ok(true),
-            Ok(RollbackReservation::Closed(_)) => Ok(false),
-            Err(err) => Err(err.into()),
-        }
-    }
-
     pub fn remove_note(&self, space_id: &SpaceId, note: &NoteId) {
         let mut map = self.fences.lock().expect("room fence table mutex");
         let key = (space_id.clone(), note.clone());
@@ -891,41 +861,9 @@ impl RoomFenceTable {
         Ok(guard)
     }
 
-    pub fn consume_reservation_blocking(
-        &self,
-        scope: &HistoryScope,
-        note: &NoteId,
-        mut reservation: ClosedRoomReservation,
-        identity: &CommandIdentity,
-    ) -> Result<tokio::sync::OwnedMutexGuard<RoomFenceState>, PortError> {
-        let mut guard = self.lock_for_consume(scope, note, &mut reservation)?;
-        guard.consume(reservation, identity)?;
-        Ok(guard)
-    }
-
     /// Locks the per-note fence in ascending order and reserves a closed-room permit without mutating
     /// the fence epoch until all pre-write validations pass and `guard.consume(...)` is invoked.
     pub async fn try_lock_closed_for_rollback(
-        &self,
-        scope: &HistoryScope,
-        note: &NoteId,
-        identity: &CommandIdentity,
-    ) -> Result<
-        Option<(
-            tokio::sync::OwnedMutexGuard<RoomFenceState>,
-            ClosedRoomReservation,
-        )>,
-        PortError,
-    > {
-        let guard = self.lock_for_write(scope, note)?;
-        match guard.reserve(identity.clone())? {
-            RollbackReservation::SkippedRoomActive => Ok(None),
-            RollbackReservation::Closed(res) => Ok(Some((guard, res))),
-        }
-    }
-
-    /// Synchronous equivalent of `try_lock_closed_for_rollback` for `spawn_blocking` SQLite fast-path workers.
-    pub fn try_lock_closed_for_rollback_blocking(
         &self,
         scope: &HistoryScope,
         note: &NoteId,
@@ -3282,7 +3220,8 @@ mod room_fence_bounds_tests {
                 .unwrap();
             assert!(
                 table
-                    .consume_reservation_blocking(&scope, &note, res, &id)
+                    .consume_reservation(&scope, &note, res, &id)
+                    .await
                     .is_ok()
             );
         }
@@ -3310,7 +3249,8 @@ mod room_fence_bounds_tests {
         }
         assert!(
             table
-                .consume_reservation_blocking(&scope, &pinned_note, pinned_res, &pinned_id)
+                .consume_reservation(&scope, &pinned_note, pinned_res, &pinned_id)
+                .await
                 .is_ok(),
             "pinned in-flight reservation must not suffer spurious SourceMismatch on eviction"
         );
@@ -3348,7 +3288,8 @@ mod room_fence_bounds_tests {
             "victim entry should have been evicted"
         );
         let stale_err = stale_table
-            .consume_reservation_blocking(&scope, &victim, stale_res, &victim_id)
+            .consume_reservation(&scope, &victim, stale_res, &victim_id)
+            .await
             .unwrap_err();
         assert!(
             matches!(

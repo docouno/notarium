@@ -978,7 +978,6 @@ pub(crate) async fn move_board_card_impl(
                 deadline.at,
                 intent,
                 None,
-                None,
             )
             .await
         {
@@ -1062,7 +1061,7 @@ impl CanonicalStore {
             BoardRoomWrite::Accepted(work.transition),
         );
         let stored: StoredCommittedBoardMoveV1 = self
-            .submit_write_command_until(&ctx.budget, deadline.at, intent, None, Some(active_op))
+            .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op))
             .await?;
         Ok(stored.into_committed())
     }

@@ -235,7 +235,7 @@ impl CanonicalStore {
             Some(CarrierRoomWrite::Accepted(work.transition)),
         );
         let stored: StoredCommittedNoteRevV1 = self
-            .submit_write_command_until(&ctx.budget, deadline.at, intent, None, Some(active_op))
+            .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op))
             .await?;
         Ok(stored.into_committed())
     }
@@ -711,43 +711,22 @@ pub(crate) async fn create_note_impl(
             )
         })
         .await??;
-    let (intent, fast_plan) = if store.is_sqlite_local()
-        && !request.input.folder_page
-        && !idemp.requires_standard_writer()
-    {
-        let (intent, plan) = crate::sqlite_fast::build_create_note_fast_intent(
-            &space_rec.scope,
-            space_rec.active_epoch,
-            Some(idemp.clone()),
-            ctx.auth().clone(),
-            request.input,
-            slug_fold,
-            info,
-            ticket,
-        )?;
-        (intent, Some(plan))
-    } else {
-        (
-            build_create_note_intent(
-                &space_rec.scope,
-                space_rec.active_epoch,
-                Some(idemp.clone()),
-                ctx.auth().clone(),
-                request.input,
-                slug_fold,
-                info,
-                ticket,
-            ),
-            None,
-        )
-    };
+    let intent = build_create_note_intent(
+        &space_rec.scope,
+        space_rec.active_epoch,
+        Some(idemp.clone()),
+        ctx.auth().clone(),
+        request.input,
+        slug_fold,
+        info,
+        ticket,
+    );
     ctx.budget.remaining = deadline.remaining(&budget)?;
     store
         .submit_write_command_until::<StoredCommittedNoteRevV1>(
             &ctx.budget,
             deadline.at,
             intent,
-            fast_plan,
             Some(active_op_guard),
         )
         .await
@@ -1321,11 +1300,26 @@ pub(crate) async fn create_note_at_impl(
             &ctx.budget,
             deadline.at,
             intent,
-            None,
             Some(active_op_guard),
         )
         .await
         .map(StoredCommittedNotePlacementV1::into_committed)
+}
+
+enum EditBaseRead {
+    Lookup,
+    Guarded(crate::blobs::FastLocalBlobReadPlan),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum EditPhase1Read {
+    Replayed(StoredCommittedNoteRevV1),
+    Proceed {
+        space_rec: crate::SpaceRecord,
+        base_head: NoteHeadRow,
+        base_digest: ContentDigest,
+        base_read: EditBaseRead,
+    },
 }
 
 pub(crate) async fn edit_note_impl(
@@ -1333,8 +1327,6 @@ pub(crate) async fn edit_note_impl(
     mut ctx: SpaceContext,
     request: Mutation<EditNote>,
 ) -> Result<Committed<NoteRevision>, PortError> {
-    use crate::sqlite_fast::EditBaseRead;
-
     let budget = ctx.budget.clone();
     let deadline = super::common::CommandDeadline::start(&budget, "edit_note");
     let active_op_guard = store.enter_write_op(&ctx.scope().space_id)?;
@@ -1347,143 +1339,141 @@ pub(crate) async fn edit_note_impl(
     );
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    let phase1 = if store.is_sqlite_local() && !idemp.requires_standard_writer() {
-        deadline
-            .prepare_read(&budget, || {
-                crate::sqlite_fast::edit_note_phase1_sqlite_local(
-                    store,
-                    &ctx,
-                    deadline,
-                    &request.input.note,
-                    &request.preconditions,
-                    request.input.plan.base_content_hash,
-                    &idemp,
-                )
-            })
-            .await
-    } else {
-        let scope_p1 = ctx.scope().clone();
-        let auth_p1 = ctx.auth().clone();
-        let nid_p1 = request.input.note.clone();
-        let prec_p1 = request.preconditions.clone();
-        let expected_hash_p1 = request.input.plan.base_content_hash;
-        let idemp_p1 = idemp.clone();
-        let store_p1 = store.clone();
+    let phase1 = deadline
+        .prepare_read(&budget, || {
+            let scope_p1 = ctx.scope().clone();
+            let auth_p1 = ctx.auth().clone();
+            let nid_p1 = request.input.note.clone();
+            let prec_p1 = request.preconditions.clone();
+            let expected_hash_p1 = request.input.plan.base_content_hash;
+            let idemp_p1 = idemp.clone();
+            let store_p1 = store.clone();
+            let mut attempt_budget = budget.clone();
+            attempt_budget.remaining = deadline
+                .at
+                .saturating_duration_since(tokio::time::Instant::now());
 
-        store
-            .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                Box::pin(async move {
-                    let srec = load_space_record(tx, &scope_p1.space_id).await?;
-                    srec.scope.check(&scope_p1)?;
+            async move {
+                store_p1
+                    .with_read_tx_budget(Some(&attempt_budget), |tx| {
+                        let store_tx = store_p1.clone();
+                        Box::pin(async move {
+                            let srec = load_space_record(tx, &scope_p1.space_id).await?;
+                            srec.scope.check(&scope_p1)?;
 
-                    // Check idempotency receipt BEFORE reading live head so replayed edits work even if head moved on!
-                    store_p1
-                        .inner
-                        .check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
-                    if let Some(existing) =
-                        crate::writer::lookup_command_receipt_tx(tx, &scope_p1, &idemp_p1).await?
-                    {
-                        if existing.command_hash != idemp_p1.command_hash {
-                            return Err(DomainError::IdempotencyKeyReused.into());
-                        }
-                        if existing.status == "completed" {
-                            let decoded: StoredCommittedNoteRevV1 =
-                                rmp_serde::from_slice(&existing.response_blob).map_err(|err| {
-                                    internal_not_committed(
-                                        "decode_replayed_receipt",
-                                        err.to_string(),
+                            // Check idempotency receipt BEFORE reading live head so replayed edits work even if head moved on!
+                            store_tx
+                                .inner
+                                .check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
+                            if let Some(existing) =
+                                crate::writer::lookup_command_receipt_tx(tx, &scope_p1, &idemp_p1)
+                                    .await?
+                            {
+                                if existing.command_hash != idemp_p1.command_hash {
+                                    return Err(DomainError::IdempotencyKeyReused.into());
+                                }
+                                if existing.status == "completed" {
+                                    let decoded: StoredCommittedNoteRevV1 = rmp_serde::from_slice(
+                                        &existing.response_blob,
                                     )
-                                })?;
-                            return Ok(crate::sqlite_fast::EditPhase1Read::Replayed(decoded));
-                        }
-                    }
+                                    .map_err(|err| {
+                                        internal_not_committed(
+                                            "decode_replayed_receipt",
+                                            err.to_string(),
+                                        )
+                                    })?;
+                                    return Ok(EditPhase1Read::Replayed(decoded));
+                                }
+                            }
 
-                    if is_note_purge_fenced_tx(tx, &scope_p1.space_id, nid_p1.as_str()).await? {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let head = load_note_head_row_tx(tx, &scope_p1.space_id, &nid_p1).await?;
-                    if head.lifecycle != Lifecycle::Active {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let (facts, _) = build_resource_facts_tx(
-                        tx,
-                        &srec.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        Some(head.note_id.clone()),
-                        true,
-                    )
-                    .await?;
-                    auth_p1.authorize_direct_write(&facts, &facts)?;
-                    if let Some(expected_rev) = &prec_p1.revision
-                        && *expected_rev != head.head_rev_id
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    check_collab_preconditions_tx(tx, &scope_p1.space_id, &nid_p1, &prec_p1)
-                        .await?;
+                            if is_note_purge_fenced_tx(tx, &scope_p1.space_id, nid_p1.as_str())
+                                .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let head =
+                                load_note_head_row_tx(tx, &scope_p1.space_id, &nid_p1).await?;
+                            if head.lifecycle != Lifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let (facts, _) = build_resource_facts_tx(
+                                tx,
+                                &srec.space,
+                                &head.parent_folder_id,
+                                head.doc_class,
+                                Some(head.note_id.clone()),
+                                true,
+                            )
+                            .await?;
+                            auth_p1.authorize_direct_write(&facts, &facts)?;
+                            if let Some(expected_rev) = &prec_p1.revision
+                                && *expected_rev != head.head_rev_id
+                            {
+                                return Err(DomainError::RevisionConflict {
+                                    current: head.head_rev_id,
+                                    lineage: None,
+                                }
+                                .into());
+                            }
+                            check_collab_preconditions_tx(
+                                tx,
+                                &scope_p1.space_id,
+                                &nid_p1,
+                                &prec_p1,
+                            )
+                            .await?;
 
-                    let base_digest = head.content_digest.ok_or_else(|| {
-                        internal_not_committed(
-                            "active_note_missing_digest",
-                            "active note lacks content_blake3",
-                        )
-                    })?;
-                    if base_digest != expected_hash_p1 {
-                        return Err(
-                            DomainError::validation(ValidationReason::SourceMismatch).into()
-                        );
-                    }
+                            let base_digest = head.content_digest.ok_or_else(|| {
+                                internal_not_committed(
+                                    "active_note_missing_digest",
+                                    "active note lacks content_blake3",
+                                )
+                            })?;
+                            if base_digest != expected_hash_p1 {
+                                return Err(DomainError::validation(
+                                    ValidationReason::SourceMismatch,
+                                )
+                                .into());
+                            }
 
-                    let fast_local_read = store_p1
-                        .try_prepare_local_blob_read_in_tx(tx, &srec.scope.space_id, base_digest)
-                        .await?;
+                            let fast_local_read = store_tx
+                                .try_prepare_local_blob_read_in_tx(
+                                    tx,
+                                    &srec.scope.space_id,
+                                    base_digest,
+                                )
+                                .await?;
 
-                    Ok(crate::sqlite_fast::EditPhase1Read::Proceed {
-                        space_rec: srec,
-                        base_head: head,
-                        base_anc: None,
-                        base_digest,
-                        base_read: fast_local_read
-                            .map_or(EditBaseRead::Lookup, EditBaseRead::Guarded),
-                        phase1_receipt_checked_gen: None,
+                            Ok(EditPhase1Read::Proceed {
+                                space_rec: srec,
+                                base_head: head,
+                                base_digest,
+                                base_read: fast_local_read
+                                    .map_or(EditBaseRead::Lookup, EditBaseRead::Guarded),
+                            })
+                        })
                     })
-                })
-            })
-            .await
-    };
+                    .await
+            }
+        })
+        .await;
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
     let phase1 = phase1?;
 
-    let (space_rec, base_head, base_anc, base_digest, base_read, phase1_receipt_checked_gen) =
-        match phase1 {
-            crate::sqlite_fast::EditPhase1Read::Replayed(replayed) => {
-                return Ok(replayed.into_committed());
-            }
-            crate::sqlite_fast::EditPhase1Read::Proceed {
-                space_rec,
-                base_head,
-                base_anc,
-                base_digest,
-                base_read,
-                phase1_receipt_checked_gen,
-            } => (
-                space_rec,
-                base_head,
-                base_anc,
-                base_digest,
-                base_read,
-                phase1_receipt_checked_gen,
-            ),
-        };
+    let (space_rec, base_head, base_digest, base_read) = match phase1 {
+        EditPhase1Read::Replayed(replayed) => {
+            return Ok(replayed.into_committed());
+        }
+        EditPhase1Read::Proceed {
+            space_rec,
+            base_head,
+            base_digest,
+            base_read,
+        } => (space_rec, base_head, base_digest, base_read),
+    };
 
     let raw_bytes = match base_read {
-        EditBaseRead::Verified(bytes) => bytes,
         EditBaseRead::Guarded(plan) if base_head.byte_size <= 64 * 1024 => plan.read_verified()?,
         EditBaseRead::Guarded(plan) => {
             deadline
@@ -1614,46 +1604,6 @@ pub(crate) async fn edit_note_impl(
         })
         .await??;
 
-    if store.is_sqlite_local()
-        && !idemp.requires_standard_writer()
-        && !matches!(reservation_opt, Some(CarrierRoomWrite::Accepted(_)))
-    {
-        let closed_reservation = match reservation_opt {
-            Some(CarrierRoomWrite::Reserved(res)) => Some(res),
-            _ => None,
-        };
-        let phase1_cached = base_anc.map(|anc| (base_head.clone(), anc));
-        let (intent, fast_plan) = crate::sqlite_fast::build_carrier_replacement_fast_intent(
-            store,
-            &space_rec.scope,
-            space_rec.active_epoch,
-            Some(idemp),
-            "edit_note",
-            ctx.auth().clone(),
-            request.identity,
-            request.preconditions,
-            request.input.note,
-            base_head.head_rev_id,
-            None,
-            info,
-            ticket,
-            closed_reservation,
-            phase1_receipt_checked_gen,
-            phase1_cached,
-        )?;
-        ctx.budget.remaining = deadline.remaining(&budget)?;
-        let stored: StoredCommittedNoteRevV1 = store
-            .submit_write_command_until(
-                &ctx.budget,
-                deadline.at,
-                intent,
-                Some(fast_plan),
-                Some(active_op_guard),
-            )
-            .await?;
-        return Ok(stored.into_committed());
-    }
-
     let intent = build_carrier_replacement_intent(
         store,
         &space_rec.scope,
@@ -1673,13 +1623,7 @@ pub(crate) async fn edit_note_impl(
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
     let stored: StoredCommittedNoteRevV1 = store
-        .submit_write_command_until(
-            &ctx.budget,
-            deadline.at,
-            intent,
-            None,
-            Some(active_op_guard),
-        )
+        .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op_guard))
         .await?;
     Ok(stored.into_committed())
 }
@@ -3628,7 +3572,7 @@ pub(crate) async fn rename_note_impl(
                 None,
             );
             let stored: StoredCommittedNoteRevV1 = store
-                .submit_write_command_until(&ctx.budget, deadline.at, intent, None, None)
+                .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
                 .await?;
             return Ok(stored.into_committed());
         }
@@ -3646,7 +3590,7 @@ pub(crate) async fn rename_note_impl(
         Ok(move_pin),
     );
     let stored: StoredCommittedNoteRevV1 = store
-        .submit_write_command_until(&ctx.budget, deadline.at, intent, None, None)
+        .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
         .await?;
     Ok(stored.into_committed())
 }
@@ -5793,7 +5737,6 @@ impl CanonicalStore {
                 &ctx.budget,
                 deadline.at,
                 intent,
-                None,
                 Some(active_op),
             )
             .await

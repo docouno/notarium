@@ -251,7 +251,7 @@ pub(crate) async fn rollback_agent_run_by_id(
         );
         ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
         let done: StoredCommittedRollbackV1 = store
-            .submit_write_command_until(&ctx.budget, deadline, intent, None, Some(guard))
+            .submit_write_command_until(&ctx.budget, deadline, intent, Some(guard))
             .await?;
         return Ok(done.into_committed());
     }
@@ -420,7 +420,6 @@ async fn execute_room_planned_rollback(
                 &ctx.budget,
                 deadline,
                 intent,
-                None,
                 None,
             )
             .await

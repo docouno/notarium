@@ -82,7 +82,7 @@ async fn execute(
         Command::Provision { .. } => None,
     };
     store
-        .with_auxiliary_visibility_command(
+        .with_standalone_visibility_command(
             space_id,
             visible_space,
             Some((&budget, deadline)),

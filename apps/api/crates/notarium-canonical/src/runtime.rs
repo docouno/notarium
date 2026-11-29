@@ -1,4 +1,3 @@
-mod auxiliary;
 pub(crate) mod disclosure;
 mod lease;
 
@@ -14,7 +13,6 @@ use crate::dialect::postgres::{StorePgConnection, StorePgPool};
 use notarium_core::{
     DomainError,
     auth::{Space, SpaceKind, SpaceLifecycle},
-    classes::DocClass,
     epoch::DatabaseWitness,
     error::{PortError, ValidationReason},
     ids::{
@@ -33,9 +31,9 @@ use crate::{
     changes::{BroadcastHub, BroadcastSignal, DEFAULT_BROADCAST_CAPACITY},
     codec::{
         FolderRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload,
-        cancelled_not_committed, deadline_not_committed, decode_timestamp_parts, doc_class_to_db,
+        cancelled_not_committed, deadline_not_committed, decode_timestamp_parts,
         encode_timestamp_parts, i64_to_space_seq, internal_not_committed, lifecycle_from_db,
-        lifecycle_to_db, new_prefixed_hex_id, new_revision_id, normalize_slug_key, now_unix_ms,
+        lifecycle_to_db, new_prefixed_hex_id, new_revision_id, normalize_slug_key,
         now_utc_timestamp, unavailable_retryable,
     },
     config::{BlobBackendConfig, CanonicalConfig, SqlBackendConfig},
@@ -103,20 +101,25 @@ async fn pg_read_cancelled(budget: Option<&CallBudget>) -> PortError {
 }
 
 #[cfg(feature = "test-support")]
-use crate::{
-    blobs::{
-        BlobOwnerKind, BlobReferenceClaim, activate_and_bind_blob_ref_tx,
-        release_owner_blob_refs_tx,
-    },
-    writer::{BatchEventDraft, CommandIdentitySpec, ItemCommitArtifacts, PreparedWriteIntent},
+use crate::blobs::{
+    BlobOwnerKind, BlobReferenceClaim, activate_and_bind_blob_ref_tx, release_owner_blob_refs_tx,
 };
 #[cfg(feature = "test-support")]
+use crate::writer::CommandIdentitySpec;
+use crate::writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent};
+#[cfg(feature = "test-support")]
 use notarium_core::{ids::RequestId, ports::Cancellation};
+
+#[cfg(feature = "test-support")]
+pub(crate) struct VisibilityCommitPause {
+    committed: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SqlDriverState {
     Sqlite {
-        writer: Arc<Mutex<Option<crate::sqlite_fast::SqliteWriterPair>>>,
+        writer: Arc<Mutex<Option<sqlx::SqliteConnection>>>,
         disclosures: disclosure::DisclosureLocks,
         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool,
         read_pool: SqlitePool,
@@ -147,7 +150,7 @@ pub(crate) struct CanonicalInner {
     pub broadcast_hub: BroadcastHub,
     pub live_visibility: crate::projection_fence::LiveLifecycleFence,
     #[cfg(feature = "test-support")]
-    visibility_commit_pause: std::sync::Mutex<Option<auxiliary::VisibilityCommitPause>>,
+    visibility_commit_pause: std::sync::Mutex<Option<VisibilityCommitPause>>,
     pub board_provider: std::sync::RwLock<Option<crate::domain::BoardProviderBinding>>,
     pub collab_interceptor: OnceLock<Arc<dyn notarium_core::ports::LiveCollabInterceptor>>,
     pub room_fences: Arc<crate::domain::RoomFenceTable>,
@@ -165,7 +168,7 @@ pub(crate) struct CanonicalInner {
     pub backup_cleanups: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub deferred_local_orphan_cleanups: std::sync::Mutex<DeferredLocalOrphans>,
     pub backup_cleanups_closed: AtomicBool,
-    pub aux_workers: Arc<tokio::sync::RwLock<()>>,
+    pub backup_hold_workers: Arc<tokio::sync::RwLock<()>>,
     pub last_backup_memory_stats:
         std::sync::Mutex<Option<crate::backup::BackupExporterMemoryStats>>,
     pub backup_step_delay_us: std::sync::atomic::AtomicU64,
@@ -178,14 +181,11 @@ pub(crate) struct CanonicalInner {
     pub sqlite_auth_commit_gen: std::sync::atomic::AtomicU64,
     /// Set when a direct SQLite write future is dropped mid-commit, leaving
     /// `sqlite_writer_commit_gen` odd until the next writer lock holder drains
-    /// `pair.sqlx_conn` FIFO.
+    /// the `sqlx::SqliteConnection` worker FIFO.
     pub sqlite_commit_drain_needed: AtomicBool,
     /// Set alongside `sqlite_commit_drain_needed` when the cancelled commit
     /// also advanced `sqlite_auth_commit_gen`.
     pub sqlite_auth_commit_drain_needed: AtomicBool,
-    pub sqlite_has_any_purge_fences: AtomicBool,
-    pub sqlite_has_any_space_schemas: AtomicBool,
-    pub sqlite_has_any_collab_sessions: AtomicBool,
     pub shutting_down: AtomicBool,
     pub owner_locks: Mutex<Vec<DataRootOwnerLock>>,
 }
@@ -278,21 +278,18 @@ impl CanonicalInner {
     /// needed) from odd back to even.
     pub(crate) async fn drain_pending_sqlite_commit_if_needed(
         &self,
-        pair: &mut crate::sqlite_fast::SqliteWriterPair,
+        conn: &mut sqlx::SqliteConnection,
     ) -> Result<(), PortError> {
         if !self.sqlite_commit_drain_needed.load(Ordering::Acquire) {
             return Ok(());
         }
-        sqlx::query("SELECT 1")
-            .execute(&mut pair.sqlx_conn)
-            .await
-            .map_err(|err| {
-                unavailable_retryable(
-                    "sqlite_writer_commit_drain",
-                    err.to_string(),
-                    Duration::from_millis(50),
-                )
-            })?;
+        sqlx::query("SELECT 1").execute(conn).await.map_err(|err| {
+            unavailable_retryable(
+                "sqlite_writer_commit_drain",
+                err.to_string(),
+                Duration::from_millis(50),
+            )
+        })?;
         if self
             .sqlite_auth_commit_drain_needed
             .swap(false, Ordering::AcqRel)
@@ -378,15 +375,6 @@ impl CanonicalInner {
                 "WriteCoordinator was not initialized",
             )
         })
-    }
-
-    pub(crate) fn latch_sqlite_aux_tables_populated(&self) {
-        self.sqlite_has_any_purge_fences
-            .store(true, Ordering::Release);
-        self.sqlite_has_any_space_schemas
-            .store(true, Ordering::Release);
-        self.sqlite_has_any_collab_sessions
-            .store(true, Ordering::Release);
     }
 }
 
@@ -518,86 +506,56 @@ impl CanonicalRuntime {
 
         let blobs = BlobBackendDriver::open(&config.blobs, custom_s3_transport).await?;
 
-        let (sql, witness, init_has_purge_fences, init_has_space_schemas, init_has_collab_sessions) =
-            match &config.sql {
-                SqlBackendConfig::Sqlite {
-                    data_root,
-                    read_pool_size,
-                    read_deadline,
-                    ..
-                } => {
-                    let (writer, rusqlite_writer, fast_readers, read_pool, witness) =
-                        open_and_bootstrap_sqlite(
-                            data_root,
-                            &config.installation_id,
-                            *read_pool_size,
-                        )
+        let (sql, witness) = match &config.sql {
+            SqlBackendConfig::Sqlite {
+                data_root,
+                read_pool_size,
+                read_deadline,
+                ..
+            } => {
+                let (writer, fast_readers, read_pool, witness) =
+                    open_and_bootstrap_sqlite(data_root, &config.installation_id, *read_pool_size)
                         .await?;
-                    let has_pf = rusqlite_writer
-                        .query_row(
-                            "SELECT 1 FROM revision_purge_fences LIMIT 1",
-                            [],
-                            |_| Ok(()),
-                        )
-                        .is_ok();
-                    let has_ss = rusqlite_writer
-                        .query_row("SELECT 1 FROM space_field_schemas LIMIT 1", [], |_| Ok(()))
-                        .is_ok();
-                    let has_cs = rusqlite_writer
-                        .query_row("SELECT 1 FROM collab_sessions LIMIT 1", [], |_| Ok(()))
-                        .is_ok();
-                    let db_path = data_root.canonical();
-                    (
-                        SqlDriverState::Sqlite {
-                            disclosures: Default::default(),
-                            writer: Arc::new(Mutex::new(Some(
-                                crate::sqlite_fast::SqliteWriterPair {
-                                    sqlx_conn: writer,
-                                    rusqlite_conn: Some(rusqlite_writer),
-                                    db_path: db_path.clone(),
-                                },
-                            ))),
-                            fast_read_pool: crate::sqlite_fast::SqliteFastReadPool::new(
-                                db_path,
-                                fast_readers,
-                            ),
-                            read_pool,
-                            read_deadline: *read_deadline,
-                        },
-                        witness,
-                        has_pf,
-                        has_ss,
-                        has_cs,
-                    )
-                }
-                SqlBackendConfig::Postgres {
+                let db_path = data_root.canonical();
+                (
+                    SqlDriverState::Sqlite {
+                        disclosures: Default::default(),
+                        writer: Arc::new(Mutex::new(Some(writer))),
+                        fast_read_pool: crate::sqlite_fast::SqliteFastReadPool::new(
+                            db_path,
+                            fast_readers,
+                        ),
+                        read_pool,
+                        read_deadline: *read_deadline,
+                    },
+                    witness,
+                )
+            }
+            SqlBackendConfig::Postgres {
+                connect,
+                schema,
+                pool_size,
+                statement_timeout,
+            } => {
+                let (pool, witness, validated_schema) = open_and_bootstrap_postgres(
                     connect,
                     schema,
-                    pool_size,
-                    statement_timeout,
-                } => {
-                    let (pool, witness, validated_schema) = open_and_bootstrap_postgres(
-                        connect,
-                        schema,
-                        &config.installation_id,
-                        *pool_size,
-                    )
-                    .await?;
-                    (
-                        SqlDriverState::Postgres {
-                            pool,
-                            fast_read_conn: std::sync::Mutex::new(None),
-                            can_cache_fast_conn: *pool_size > 2,
-                            schema: validated_schema,
-                            statement_timeout: *statement_timeout,
-                        },
-                        witness,
-                        true,
-                        true,
-                        true,
-                    )
-                }
-            };
+                    &config.installation_id,
+                    *pool_size,
+                )
+                .await?;
+                (
+                    SqlDriverState::Postgres {
+                        pool,
+                        fast_read_conn: std::sync::Mutex::new(None),
+                        can_cache_fast_conn: *pool_size > 2,
+                        schema: validated_schema,
+                        statement_timeout: *statement_timeout,
+                    },
+                    witness,
+                )
+            }
+        };
 
         let inner = Arc::new(CanonicalInner {
             config,
@@ -628,16 +586,13 @@ impl CanonicalRuntime {
             backup_cleanups: std::sync::Mutex::new(Vec::new()),
             deferred_local_orphan_cleanups: std::sync::Mutex::new(DeferredLocalOrphans::default()),
             backup_cleanups_closed: AtomicBool::new(false),
-            aux_workers: Arc::new(tokio::sync::RwLock::new(())),
+            backup_hold_workers: Arc::new(tokio::sync::RwLock::new(())),
             last_backup_memory_stats: std::sync::Mutex::new(None),
             backup_step_delay_us: std::sync::atomic::AtomicU64::new(0),
             sqlite_writer_commit_gen: std::sync::atomic::AtomicU64::new(0),
             sqlite_auth_commit_gen: std::sync::atomic::AtomicU64::new(0),
             sqlite_commit_drain_needed: AtomicBool::new(false),
             sqlite_auth_commit_drain_needed: AtomicBool::new(false),
-            sqlite_has_any_purge_fences: AtomicBool::new(init_has_purge_fences),
-            sqlite_has_any_space_schemas: AtomicBool::new(init_has_space_schemas),
-            sqlite_has_any_collab_sessions: AtomicBool::new(init_has_collab_sessions),
             shutting_down: AtomicBool::new(false),
             owner_locks: Mutex::new(locks),
         });
@@ -736,10 +691,9 @@ impl CanonicalRuntime {
         if let Some(coord) = self.inner.writer_coord.get() {
             coord.drain_and_shutdown().await;
         }
-        // Reject new auxiliary writers and wait for every in-flight auxiliary worker
-        // (including post-rollback `on_pre_commit_abort` hooks and undelivered staging
-        // leases) to finish before closing local CAS cleanup admission.
-        let _aux_drained = self.inner.aux_workers.write().await;
+        // Reject new backup-hold acquisitions and wait for in-flight hold tasks
+        // to finish before closing backup cleanup admission.
+        let _holds_drained = self.inner.backup_hold_workers.write().await;
         // Close cleanup admission under `backup_cleanups` lock and drain all pending
         // local CAS orphan cleanup tasks BEFORE the final deferred orphan sweep and
         // BEFORE shutting down WAL / SQL pools and releasing `DataRootOwnerLock`, so
@@ -788,14 +742,8 @@ impl CanonicalRuntime {
                 fast_read_pool.close_all().await;
                 read_pool.close().await;
                 let mut guard = writer.lock().await;
-                if let Some(mut pair) = guard.take() {
-                    if let Some(rconn) = pair.rusqlite_conn.take() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = rconn.close();
-                        })
-                        .await;
-                    }
-                    let _ = pair.sqlx_conn.close().await;
+                if let Some(conn) = guard.take() {
+                    let _ = conn.close().await;
                 }
             }
             SqlDriverState::Postgres {
@@ -1204,7 +1152,7 @@ impl CanonicalStore {
         let value = match &self.inner.sql {
             SqlDriverState::Sqlite { writer, .. } => {
                 let mut guard = writer.lock().await;
-                let pair = guard.as_mut().ok_or_else(|| {
+                let conn = guard.as_mut().ok_or_else(|| {
                     unavailable_retryable(
                         "sqlite_writer_closed",
                         "SQLite writer connection closed",
@@ -1212,9 +1160,9 @@ impl CanonicalStore {
                     )
                 })?;
                 self.inner
-                    .drain_pending_sqlite_commit_if_needed(pair)
+                    .drain_pending_sqlite_commit_if_needed(conn)
                     .await?;
-                let mut conn = BackendConn::Sqlite(&mut pair.sqlx_conn);
+                let mut conn = BackendConn::Sqlite(conn);
                 let mut transaction = WriteTransaction::begin(&mut conn).await?;
                 let value = match op(&mut transaction.conn()).await {
                     Ok(value) => value,
@@ -1319,8 +1267,55 @@ impl CanonicalStore {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn pause_next_visibility_commit_for_test(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (committed, observed) = tokio::sync::oneshot::channel();
+        let (resume, waiting) = tokio::sync::oneshot::channel();
+        let previous = self
+            .inner
+            .visibility_commit_pause
+            .lock()
+            .expect("visibility test pause")
+            .replace(VisibilityCommitPause {
+                committed,
+                resume: waiting,
+            });
+        assert!(
+            previous.is_none(),
+            "one pending visibility commit pause per runtime"
+        );
+        (observed, resume)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn has_pending_visibility_commit_pause_for_test(&self) -> bool {
+        self.inner
+            .visibility_commit_pause
+            .lock()
+            .expect("visibility test pause")
+            .is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn pause_after_visibility_commit_for_test(&self) {
+        let pause = self
+            .inner
+            .visibility_commit_pause
+            .lock()
+            .expect("visibility test pause")
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.committed.send(());
+            let _ = pause.resume.await;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn execute_diagnostic_write_sql_for_test(&self, sql: &str) -> Result<u64, PortError> {
-        self.inner.latch_sqlite_aux_tables_populated();
         let owned = sql.to_owned();
         self.with_write_tx(|tx| {
             Box::pin(async move {
@@ -1723,7 +1718,7 @@ impl CanonicalStore {
     /// Initializes a canonical Space row and its permanent root folder atomically.
     pub async fn create_space(&self, spec: CreateSpaceSpec) -> Result<SpaceRecord, PortError> {
         let inner = Arc::clone(&self.inner);
-        self.with_auxiliary_command(
+        self.with_standalone_command(
             spec.space_id.clone(),
             None,
             move |record: SpaceRecord| {
@@ -1771,235 +1766,220 @@ impl CanonicalStore {
             None => now_utc_timestamp()?,
         };
         let (sec, nsec) = encode_timestamp_parts(ts);
-        let now_ms = now_unix_ms()?;
         let rev_id = new_revision_id()?;
         let cmd_id = new_prefixed_hex_id("cmd_")?;
+        let scope = spec.scope.clone();
+        let active_epoch = spec.active_epoch;
 
-        let inner = Arc::clone(&self.inner);
-        let writer_owner = Arc::clone(&inner);
-        let broadcast_scope = spec.scope.clone();
-        self.with_auxiliary_visibility_command(
-            spec.scope.space_id.clone(),
-            Some(spec.scope.space_id.clone()),
-            None,
-            move |out: (FolderRef, RevisionId, SpaceSeq)| {
-                inner.broadcast_hub.publish(BroadcastSignal::Committed {
-                    scope: broadcast_scope,
-                    new_last_seq: out.2,
-                    targets: crate::changes::CommittedTargets::All,
-                });
-                Ok(out)
-            },
-            move |tx| Box::pin(async move {
-                let spec_cl = spec;
-                let slug_fold_cl = slug_fold;
-                let proj_fold_cl = project_slug_fold;
-                let rev_cl = rev_id;
-                let cmd_cl = cmd_id;
-                writer_owner.check_writer_epoch(&spec_cl.scope.space_id, spec_cl.active_epoch)?;
-                let space_rec = load_space_record(tx, &spec_cl.scope.space_id).await?;
-                space_rec.scope.check(&spec_cl.scope)?;
-                if space_rec.active_epoch != spec_cl.active_epoch {
-                    return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-                }
+        let intent = PreparedWriteIntent {
+            scope,
+            active_epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(move |tx, item_ctx| {
+                Box::pin(async move {
+                    let parent_id = spec
+                        .parent
+                        .clone()
+                        .unwrap_or_else(|| item_ctx.root_folder_id.clone());
 
-                // Checked sequence bump BEFORE any effect!
-                let next_seq = space_rec.last_seq.checked_next()?;
-                let next_seq_i64 = next_seq.get() as i64;
+                    if parent_id == spec.folder_id {
+                        return Err(DomainError::validation(
+                            ValidationReason::InvalidPathComponent,
+                        )
+                        .into());
+                    }
+                    if spec.is_project && parent_id != item_ctx.root_folder_id {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    }
 
-                let parent_id = spec_cl
-                    .parent
-                    .clone()
-                    .unwrap_or_else(|| space_rec.root_folder_id.clone());
-
-                if parent_id == spec_cl.folder_id {
-                    return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-                }
-                if spec_cl.is_project && parent_id != space_rec.root_folder_id {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-
-                // Verify parent exists in THIS Space, is Active, and stays within MAX_FOLDER_DEPTH (256).
-                ensure_active_folder_in_space(tx, &spec_cl.scope.space_id, &parent_id).await?;
-                let parent_anc = crate::domain::common::load_folder_ancestry_tx(
-                    tx,
-                    &spec_cl.scope.space_id,
-                    &parent_id,
-                    true,
-                )
-                .await?;
-                let parent_depth = parent_anc.ancestors.len().saturating_sub(1);
-                if parent_depth + 1 > crate::domain::common::MAX_FOLDER_DEPTH {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-
-                // Check folder_id uniqueness and active sibling Unicode NFC+casefold collision.
-                if folder_exists_in_space(tx, &spec_cl.scope.space_id, &spec_cl.folder_id).await?
-                    || active_folder_sibling_exists(
+                    // Verify parent exists in THIS Space, is Active, and stays within MAX_FOLDER_DEPTH (256).
+                    ensure_active_folder_in_space(tx, &spec.scope.space_id, &parent_id).await?;
+                    let parent_anc = crate::domain::common::load_folder_ancestry_tx(
                         tx,
-                        &spec_cl.scope.space_id,
+                        &spec.scope.space_id,
                         &parent_id,
-                        &slug_fold_cl,
+                        true,
                     )
-                    .await?
-                {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: spec_cl.scope.space_id.clone(),
-                            parent: Some(parent_id),
-                            component: spec_cl.slug.clone(),
-                        },
+                    .await?;
+                    let parent_depth = parent_anc.ancestors.len().saturating_sub(1);
+                    if parent_depth + 1 > crate::domain::common::MAX_FOLDER_DEPTH {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     }
-                    .into());
-                }
 
-                if let Some(pf) = &proj_fold_cl
-                    && active_project_slug_exists(tx, &spec_cl.scope.space_id, pf).await?
-                {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: spec_cl.scope.space_id.clone(),
-                            parent: Some(parent_id),
-                            component: spec_cl.project_slug.clone().unwrap_or_default(),
-                        },
-                    }
-                    .into());
-                }
-
-                let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
-                    FolderRevisionMetadata {
-                        confirmation: None,
-                        folder_id: spec_cl.folder_id.clone(),
-                        parent_folder_id: Some(parent_id.clone()),
-                        is_root: false,
-                        slug: spec_cl.slug.clone(),
-                        slug_fold: slug_fold_cl.clone(),
-                        display_name: spec_cl.display_name.clone(),
-                        is_project: spec_cl.is_project,
-                        project_slug: spec_cl.project_slug.clone(),
-                        description: None,
-                        cover_note_id: None,
-                        write_locked: false,
-                        lifecycle: Lifecycle::Active,
-                    },
-                ))
-                .encode()?;
-
-                bump_space_seq_checked(
-                    tx,
-                    &spec_cl.scope,
-                    spec_cl.active_epoch,
-                    1,
-                    space_rec.last_seq,
-                )
-                .await?;
-
-                let is_proj_int: i32 = i32::from(spec_cl.is_project);
-                match tx {
-                    BackendConn::Sqlite(conn) => {
-                        sqlx::query(
-                            "INSERT INTO folder_heads (
-                                space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
-                                display_name, is_project, project_slug, project_slug_fold,
-                                description, cover_note_id, write_lock_json, lifecycle_state,
-                                rev_seq, head_rev_id, created_seq, updated_seq,
-                                updated_at_sec, updated_at_nsec
-                            ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
+                    // Check folder_id uniqueness and active sibling Unicode NFC+casefold collision.
+                    if folder_exists_in_space(tx, &spec.scope.space_id, &spec.folder_id).await?
+                        || active_folder_sibling_exists(
+                            tx,
+                            &spec.scope.space_id,
+                            &parent_id,
+                            &slug_fold,
                         )
-                        .bind(spec_cl.scope.space_id.as_str())
-                        .bind(spec_cl.folder_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&spec_cl.slug)
-                        .bind(&slug_fold_cl)
-                        .bind(&spec_cl.display_name)
-                        .bind(is_proj_int)
-                        .bind(spec_cl.project_slug.as_deref())
-                        .bind(proj_fold_cl.as_deref())
-                        .bind(next_seq_i64)
-                        .bind(rev_cl.as_str())
-                        .bind(next_seq_i64)
-                        .bind(next_seq_i64)
-                        .bind(sec)
-                        .bind(nsec)
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| internal_not_committed("sqlite_insert_folder", err.to_string()))?;
+                        .await?
+                    {
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: spec.scope.space_id.clone(),
+                                parent: Some(parent_id),
+                                component: spec.slug.clone(),
+                            },
+                        }
+                        .into());
                     }
-                    BackendConn::Postgres(conn) => {
-                        sqlx::query(
-                            "INSERT INTO folder_heads (
-                                space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
-                                display_name, is_project, project_slug, project_slug_fold,
-                                description, cover_note_id, write_lock_json, lifecycle_state,
-                                rev_seq, head_rev_id, created_seq, updated_seq,
-                                updated_at_sec, updated_at_nsec
-                            ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL, 'active', $10, $11, $10, $10, $12, $13)",
-                        )
-                        .bind(spec_cl.scope.space_id.as_str())
-                        .bind(spec_cl.folder_id.as_str())
-                        .bind(parent_id.as_str())
-                        .bind(&spec_cl.slug)
-                        .bind(&slug_fold_cl)
-                        .bind(&spec_cl.display_name)
-                        .bind(is_proj_int)
-                        .bind(spec_cl.project_slug.as_deref())
-                        .bind(proj_fold_cl.as_deref())
-                        .bind(next_seq_i64)
-                        .bind(rev_cl.as_str())
-                        .bind(sec)
-                        .bind(nsec)
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| internal_not_committed("pg_insert_folder", err.to_string()))?;
+
+                    if let Some(pf) = &project_slug_fold
+                        && active_project_slug_exists(tx, &spec.scope.space_id, pf).await?
+                    {
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: spec.scope.space_id.clone(),
+                                parent: Some(parent_id),
+                                component: spec.project_slug.clone().unwrap_or_default(),
+                            },
+                        }
+                        .into());
                     }
-                }
 
-                insert_revision_row(
-                    tx,
-                    &spec_cl.scope,
-                    &rev_cl,
-                    "folder",
-                    spec_cl.folder_id.as_str(),
-                    next_seq,
-                    next_seq,
-                    None,
-                    None,
-                    None,
-                    &meta_bytes,
-                    &spec_cl.actor,
-                    None,
-                    ts,
-                )
-                .await?;
+                    let next_seq = item_ctx.alloc_next_seq()?;
+                    let next_seq_i64 = next_seq.get() as i64;
 
-                insert_command_and_event(
-                    tx,
-                    &spec_cl.scope,
-                    &cmd_cl,
-                    "create_folder",
-                    next_seq,
-                    "folder",
-                    spec_cl.folder_id.as_str(),
-                    "create",
-                    &rev_cl,
-                    Lifecycle::Active,
-                    None,
-                    None,
-                    now_ms,
-                )
-                .await?;
+                    let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
+                        FolderRevisionMetadata {
+                            confirmation: None,
+                            folder_id: spec.folder_id.clone(),
+                            parent_folder_id: Some(parent_id.clone()),
+                            is_root: false,
+                            slug: spec.slug.clone(),
+                            slug_fold: slug_fold.clone(),
+                            display_name: spec.display_name.clone(),
+                            is_project: spec.is_project,
+                            project_slug: spec.project_slug.clone(),
+                            description: None,
+                            cover_note_id: None,
+                            write_locked: false,
+                            lifecycle: Lifecycle::Active,
+                        },
+                    ))
+                    .encode()?;
 
-                Ok((
-                    FolderRef {
-                        space_id: spec_cl.scope.space_id,
-                        folder_id: spec_cl.folder_id,
-                    },
-                    rev_cl,
-                    next_seq,
-                ))
+                    let is_proj_int: i32 = i32::from(spec.is_project);
+                    match tx {
+                        BackendConn::Sqlite(conn) => {
+                            sqlx::query(
+                                "INSERT INTO folder_heads (
+                                    space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
+                                    display_name, is_project, project_slug, project_slug_fold,
+                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    rev_seq, head_rev_id, created_seq, updated_seq,
+                                    updated_at_sec, updated_at_nsec
+                                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
+                            )
+                            .bind(spec.scope.space_id.as_str())
+                            .bind(spec.folder_id.as_str())
+                            .bind(parent_id.as_str())
+                            .bind(&spec.slug)
+                            .bind(&slug_fold)
+                            .bind(&spec.display_name)
+                            .bind(is_proj_int)
+                            .bind(spec.project_slug.as_deref())
+                            .bind(project_slug_fold.as_deref())
+                            .bind(next_seq_i64)
+                            .bind(rev_id.as_str())
+                            .bind(next_seq_i64)
+                            .bind(next_seq_i64)
+                            .bind(sec)
+                            .bind(nsec)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("sqlite_insert_folder", err.to_string())
+                            })?;
+                        }
+                        BackendConn::Postgres(conn) => {
+                            sqlx::query(
+                                "INSERT INTO folder_heads (
+                                    space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
+                                    display_name, is_project, project_slug, project_slug_fold,
+                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    rev_seq, head_rev_id, created_seq, updated_seq,
+                                    updated_at_sec, updated_at_nsec
+                                ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL, 'active', $10, $11, $10, $10, $12, $13)",
+                            )
+                            .bind(spec.scope.space_id.as_str())
+                            .bind(spec.folder_id.as_str())
+                            .bind(parent_id.as_str())
+                            .bind(&spec.slug)
+                            .bind(&slug_fold)
+                            .bind(&spec.display_name)
+                            .bind(is_proj_int)
+                            .bind(spec.project_slug.as_deref())
+                            .bind(project_slug_fold.as_deref())
+                            .bind(next_seq_i64)
+                            .bind(rev_id.as_str())
+                            .bind(sec)
+                            .bind(nsec)
+                            .execute(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed("pg_insert_folder", err.to_string())
+                            })?;
+                        }
+                    }
+
+                    insert_revision_row(
+                        tx,
+                        &spec.scope,
+                        &rev_id,
+                        "folder",
+                        spec.folder_id.as_str(),
+                        next_seq,
+                        next_seq,
+                        None,
+                        None,
+                        None,
+                        &meta_bytes,
+                        &spec.actor,
+                        None,
+                        ts,
+                    )
+                    .await?;
+
+                    let out = (
+                        FolderRef {
+                            space_id: spec.scope.space_id,
+                            folder_id: spec.folder_id.clone(),
+                        },
+                        rev_id.clone(),
+                        next_seq,
+                    );
+                    let response_bytes = CanonicalStore::encode_command_outcome(&out)?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: cmd_id,
+                        command_kind: "create_folder".to_owned(),
+                        events: vec![BatchEventDraft {
+                            space_seq: next_seq,
+                            entity_type: "folder".to_owned(),
+                            entity_id: spec.folder_id.as_str().to_owned(),
+                            op_kind: "create".to_owned(),
+                            rev_id,
+                            lifecycle: Lifecycle::Active,
+                            doc_class: None,
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: response_bytes.clone(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes,
+                    })
+                })
             }),
-        )
-        .await
+        };
+        let budget = crate::writer::internal_unbounded_budget();
+        let deadline = deadline_after(tokio::time::Instant::now(), budget.remaining);
+        self.submit_write_command_until(&budget, deadline, intent, None)
+            .await
     }
 
     /// Sets a non-root folder's lifecycle (`Trash` or `Restore`), preserving active-sibling uniqueness.
@@ -2024,7 +2004,6 @@ impl CanonicalStore {
             None => now_utc_timestamp()?,
         };
         let (sec, nsec) = encode_timestamp_parts(ts);
-        let now_ms = now_unix_ms()?;
         let new_rev = new_revision_id()?;
         let cmd_id = new_prefixed_hex_id("cmd_")?;
         let scope_cl = scope.clone();
@@ -2032,265 +2011,259 @@ impl CanonicalStore {
         let expected_cl = expected_revision.clone();
         let actor_cl = actor.clone();
 
-        let inner = Arc::clone(&self.inner);
-        let writer_owner = Arc::clone(&inner);
-        let broadcast_scope = scope.clone();
-        self.with_auxiliary_visibility_command(
-            scope.space_id.clone(),
-            Some(scope.space_id.clone()),
-            None,
-            move |out: (RevisionId, SpaceSeq)| {
-                inner.broadcast_hub.publish(BroadcastSignal::Committed {
-                    scope: broadcast_scope,
-                    new_last_seq: out.1,
-                    targets: crate::changes::CommittedTargets::All,
-                });
-                Ok(out)
-            },
-            move |tx| Box::pin(async move {
-                let new_rev_cl = new_rev;
-                let cmd_cl_in = cmd_id;
-                writer_owner.check_writer_epoch(&scope_cl.space_id, active_epoch)?;
-                let space_rec = load_space_record_for_update_opt(tx, &scope_cl.space_id)
-                    .await?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                space_rec.scope.check(&scope_cl)?;
-                if space_rec.active_epoch != active_epoch {
-                    return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-                }
-                if folder_cl == space_rec.root_folder_id {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-                let next_seq = space_rec.last_seq.checked_next()?;
-                let next_seq_i64 = next_seq.get() as i64;
-
-                let folder_row = load_folder_head_row(tx, &scope_cl.space_id, &folder_cl).await?;
-                if folder_row.is_root {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-                if folder_row.head_rev_id != expected_cl {
-                    return Err(DomainError::RevisionConflict {
-                        current: folder_row.head_rev_id,
-                        lineage: None,
+        let intent = PreparedWriteIntent {
+            scope: scope.clone(),
+            active_epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(move |tx, item_ctx| {
+                Box::pin(async move {
+                    if folder_cl == item_ctx.root_folder_id {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
                     }
-                    .into());
-                }
+                    let folder_row =
+                        load_folder_head_row(tx, &scope_cl.space_id, &folder_cl).await?;
+                    if folder_row.is_root {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    }
+                    if folder_row.head_rev_id != expected_cl {
+                        return Err(DomainError::RevisionConflict {
+                            current: folder_row.head_rev_id,
+                            lineage: None,
+                        }
+                        .into());
+                    }
 
-                let parent_id = folder_row.parent_folder_id.clone().ok_or_else(|| {
-                    internal_not_committed("non_root_missing_parent", "non-root folder missing parent")
-                })?;
+                    let parent_id = folder_row.parent_folder_id.clone().ok_or_else(|| {
+                        internal_not_committed(
+                            "non_root_missing_parent",
+                            "non-root folder missing parent",
+                        )
+                    })?;
 
-                let op_kind = match (folder_row.lifecycle, target_lifecycle) {
-                    (Lifecycle::Active, Lifecycle::Trashed) => {
-                        let has_open_room: Option<i32> = match tx {
-                            BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                                "WITH RECURSIVE sub(folder_id, depth) AS (
-                                     SELECT folder_id, 0 FROM folder_heads
-                                      WHERE space_id = ?1 AND folder_id = ?2
-                                     UNION ALL
-                                     SELECT f.folder_id, s.depth + 1 FROM sub s
-                                     CROSS JOIN folder_heads f
-                                      WHERE f.space_id = ?1 AND f.parent_folder_id = s.folder_id AND s.depth < 257
-                                 )
-                                 SELECT 1 FROM sub s
-                                 CROSS JOIN note_heads n
-                                 CROSS JOIN collab_sessions c
-                                 WHERE n.space_id = ?1 AND n.parent_folder_id = s.folder_id
-                                   AND c.space_id = ?1 AND c.note_id = n.note_id
-                                   AND c.room_state IN ('active', 'fenced')
-                                 LIMIT 1",
+                    let op_kind = match (folder_row.lifecycle, target_lifecycle) {
+                        (Lifecycle::Active, Lifecycle::Trashed) => {
+                            let has_open_room: Option<i32> = match tx {
+                                BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                                    "WITH RECURSIVE sub(folder_id, depth) AS (
+                                         SELECT folder_id, 0 FROM folder_heads
+                                          WHERE space_id = ?1 AND folder_id = ?2
+                                         UNION ALL
+                                         SELECT f.folder_id, s.depth + 1 FROM sub s
+                                         CROSS JOIN folder_heads f
+                                          WHERE f.space_id = ?1 AND f.parent_folder_id = s.folder_id AND s.depth < 257
+                                     )
+                                     SELECT 1 FROM sub s
+                                     CROSS JOIN note_heads n
+                                     CROSS JOIN collab_sessions c
+                                     WHERE n.space_id = ?1 AND n.parent_folder_id = s.folder_id
+                                       AND c.space_id = ?1 AND c.note_id = n.note_id
+                                       AND c.room_state IN ('active', 'fenced')
+                                     LIMIT 1",
+                                )
+                                .bind(scope_cl.space_id.as_str())
+                                .bind(folder_cl.as_str())
+                                .fetch_optional(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_check_folder_rooms",
+                                        err.to_string(),
+                                    )
+                                })?,
+                                BackendConn::Postgres(conn) => sqlx::query_scalar(
+                                    "WITH RECURSIVE sub(folder_id, depth) AS (
+                                         SELECT folder_id, 0 FROM folder_heads
+                                          WHERE space_id = $1 AND folder_id = $2
+                                         UNION ALL
+                                         SELECT f.folder_id, s.depth + 1 FROM folder_heads f
+                                         JOIN sub s ON f.parent_folder_id = s.folder_id
+                                          WHERE f.space_id = $1 AND s.depth < 257
+                                     )
+                                     SELECT 1 FROM sub s
+                                     JOIN note_heads n
+                                       ON n.space_id = $1 AND n.parent_folder_id = s.folder_id
+                                     JOIN collab_sessions c
+                                       ON c.space_id = $1 AND c.note_id = n.note_id
+                                     WHERE c.room_state IN ('active', 'fenced')
+                                     LIMIT 1",
+                                )
+                                .bind(scope_cl.space_id.as_str())
+                                .bind(folder_cl.as_str())
+                                .fetch_optional(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "pg_check_folder_rooms",
+                                        err.to_string(),
+                                    )
+                                })?,
+                            };
+                            if has_open_room.is_some() {
+                                return Err(unavailable_retryable(
+                                    "trash_folder_blocked_by_active_room",
+                                    "cannot trash folder while a descendant note has an active or fenced collaboration room",
+                                    Duration::from_millis(50),
+                                ));
+                            }
+                            "trash"
+                        }
+                        (Lifecycle::Trashed, Lifecycle::Active) => {
+                            ensure_active_folder_in_space(tx, &scope_cl.space_id, &parent_id)
+                                .await?;
+                            if active_folder_sibling_exists(
+                                tx,
+                                &scope_cl.space_id,
+                                &parent_id,
+                                &folder_row.slug_fold,
                             )
+                            .await?
+                            {
+                                return Err(DomainError::PathConflict {
+                                    target: PathTarget {
+                                        space_id: scope_cl.space_id.clone(),
+                                        parent: Some(parent_id),
+                                        component: folder_row.slug,
+                                    },
+                                }
+                                .into());
+                            }
+                            if let Some(proj_fold) = &folder_row.project_slug_fold
+                                && active_project_slug_exists(tx, &scope_cl.space_id, proj_fold)
+                                    .await?
+                            {
+                                return Err(DomainError::PathConflict {
+                                    target: PathTarget {
+                                        space_id: scope_cl.space_id.clone(),
+                                        parent: Some(parent_id),
+                                        component: folder_row.project_slug.unwrap_or_default(),
+                                    },
+                                }
+                                .into());
+                            }
+                            "restore"
+                        }
+                        _ => {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidState).into()
+                            );
+                        }
+                    };
+
+                    let next_seq = item_ctx.alloc_next_seq()?;
+                    let next_seq_i64 = next_seq.get() as i64;
+
+                    let lc_str = lifecycle_to_db(target_lifecycle);
+                    match tx {
+                        BackendConn::Sqlite(conn) => {
+                            sqlx::query(
+                                "UPDATE folder_heads
+                                 SET lifecycle_state = ?, rev_seq = ?, head_rev_id = ?, updated_seq = ?,
+                                     updated_at_sec = ?, updated_at_nsec = ?
+                                 WHERE space_id = ? AND folder_id = ?",
+                            )
+                            .bind(lc_str)
+                            .bind(next_seq_i64)
+                            .bind(new_rev.as_str())
+                            .bind(next_seq_i64)
+                            .bind(sec)
+                            .bind(nsec)
                             .bind(scope_cl.space_id.as_str())
                             .bind(folder_cl.as_str())
-                            .fetch_optional(&mut **conn)
+                            .execute(&mut **conn)
                             .await
                             .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_check_folder_rooms",
-                                    err.to_string(),
-                                )
-                            })?,
-                            BackendConn::Postgres(conn) => sqlx::query_scalar(
-                                "WITH RECURSIVE sub(folder_id, depth) AS (
-                                     SELECT folder_id, 0 FROM folder_heads
-                                      WHERE space_id = $1 AND folder_id = $2
-                                     UNION ALL
-                                     SELECT f.folder_id, s.depth + 1 FROM folder_heads f
-                                     JOIN sub s ON f.parent_folder_id = s.folder_id
-                                      WHERE f.space_id = $1 AND s.depth < 257
-                                 )
-                                 SELECT 1 FROM sub s
-                                 JOIN note_heads n
-                                   ON n.space_id = $1 AND n.parent_folder_id = s.folder_id
-                                 JOIN collab_sessions c
-                                   ON c.space_id = $1 AND c.note_id = n.note_id
-                                 WHERE c.room_state IN ('active', 'fenced')
-                                 LIMIT 1",
+                                internal_not_committed("sqlite_update_folder_lc", err.to_string())
+                            })?;
+                        }
+                        BackendConn::Postgres(conn) => {
+                            sqlx::query(
+                                "UPDATE folder_heads
+                                 SET lifecycle_state = $1, rev_seq = $2, head_rev_id = $3, updated_seq = $2,
+                                     updated_at_sec = $4, updated_at_nsec = $5
+                                 WHERE space_id = $6 AND folder_id = $7",
                             )
+                            .bind(lc_str)
+                            .bind(next_seq_i64)
+                            .bind(new_rev.as_str())
+                            .bind(sec)
+                            .bind(nsec)
                             .bind(scope_cl.space_id.as_str())
                             .bind(folder_cl.as_str())
-                            .fetch_optional(&mut **conn)
+                            .execute(&mut **conn)
                             .await
                             .map_err(|err| {
-                                internal_not_committed(
-                                    "pg_check_folder_rooms",
-                                    err.to_string(),
-                                )
-                            })?,
-                        };
-                        if has_open_room.is_some() {
-                            return Err(unavailable_retryable(
-                                "trash_folder_blocked_by_active_room",
-                                "cannot trash folder while a descendant note has an active or fenced collaboration room",
-                                Duration::from_millis(50),
-                            ));
+                                internal_not_committed("pg_update_folder_lc", err.to_string())
+                            })?;
                         }
-                        "trash"
                     }
-                    (Lifecycle::Trashed, Lifecycle::Active) => {
-                        ensure_active_folder_in_space(tx, &scope_cl.space_id, &parent_id).await?;
-                        if active_folder_sibling_exists(
-                            tx,
-                            &scope_cl.space_id,
-                            &parent_id,
-                            &folder_row.slug_fold,
-                        )
-                        .await?
-                        {
-                            return Err(DomainError::PathConflict {
-                                target: PathTarget {
-                                    space_id: scope_cl.space_id.clone(),
-                                    parent: Some(parent_id),
-                                    component: folder_row.slug,
-                                },
-                            }
-                            .into());
-                        }
-                        if let Some(proj_fold) = &folder_row.project_slug_fold
-                            && active_project_slug_exists(tx, &scope_cl.space_id, proj_fold).await?
-                        {
-                            return Err(DomainError::PathConflict {
-                                target: PathTarget {
-                                    space_id: scope_cl.space_id.clone(),
-                                    parent: Some(parent_id),
-                                    component: folder_row.project_slug.unwrap_or_default(),
-                                },
-                            }
-                            .into());
-                        }
-                        "restore"
-                    }
-                    _ => return Err(DomainError::validation(ValidationReason::InvalidState).into()),
-                };
 
-                bump_space_seq_checked(
-                    tx,
-                    &scope_cl,
-                    active_epoch,
-                    1,
-                    space_rec.last_seq,
-                )
-                .await?;
+                    let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
+                        FolderRevisionMetadata {
+                            confirmation: None,
+                            folder_id: folder_cl.clone(),
+                            parent_folder_id: Some(parent_id),
+                            is_root: false,
+                            slug: folder_row.slug,
+                            slug_fold: folder_row.slug_fold,
+                            display_name: folder_row.display_name,
+                            is_project: folder_row.is_project,
+                            project_slug: folder_row.project_slug,
+                            description: folder_row.description,
+                            cover_note_id: folder_row.cover_note_id,
+                            write_locked: folder_row.write_locked,
+                            lifecycle: target_lifecycle,
+                        },
+                    ))
+                    .encode()?;
 
-                let lc_str = lifecycle_to_db(target_lifecycle);
-                match tx {
-                    BackendConn::Sqlite(conn) => {
-                        sqlx::query(
-                            "UPDATE folder_heads
-                             SET lifecycle_state = ?, rev_seq = ?, head_rev_id = ?, updated_seq = ?,
-                                 updated_at_sec = ?, updated_at_nsec = ?
-                             WHERE space_id = ? AND folder_id = ?",
-                        )
-                        .bind(lc_str)
-                        .bind(next_seq_i64)
-                        .bind(new_rev_cl.as_str())
-                        .bind(next_seq_i64)
-                        .bind(sec)
-                        .bind(nsec)
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(folder_cl.as_str())
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| internal_not_committed("sqlite_update_folder_lc", err.to_string()))?;
-                    }
-                    BackendConn::Postgres(conn) => {
-                        sqlx::query(
-                            "UPDATE folder_heads
-                             SET lifecycle_state = $1, rev_seq = $2, head_rev_id = $3, updated_seq = $2,
-                                 updated_at_sec = $4, updated_at_nsec = $5
-                             WHERE space_id = $6 AND folder_id = $7",
-                        )
-                        .bind(lc_str)
-                        .bind(next_seq_i64)
-                        .bind(new_rev_cl.as_str())
-                        .bind(sec)
-                        .bind(nsec)
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(folder_cl.as_str())
-                        .execute(&mut **conn)
-                        .await
-                        .map_err(|err| internal_not_committed("pg_update_folder_lc", err.to_string()))?;
-                    }
-                }
+                    insert_revision_row(
+                        tx,
+                        &scope_cl,
+                        &new_rev,
+                        "folder",
+                        folder_cl.as_str(),
+                        next_seq,
+                        next_seq,
+                        Some(&folder_row.head_rev_id),
+                        None,
+                        None,
+                        &meta_bytes,
+                        &actor_cl,
+                        None,
+                        ts,
+                    )
+                    .await?;
 
-                let meta_bytes = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(
-                    FolderRevisionMetadata {
-                        confirmation: None,
-                        folder_id: folder_cl.clone(),
-                        parent_folder_id: Some(parent_id),
-                        is_root: false,
-                        slug: folder_row.slug,
-                        slug_fold: folder_row.slug_fold,
-                        display_name: folder_row.display_name,
-                        is_project: folder_row.is_project,
-                        project_slug: folder_row.project_slug,
-                        description: folder_row.description,
-                        cover_note_id: folder_row.cover_note_id,
-                        write_locked: folder_row.write_locked,
-                        lifecycle: target_lifecycle,
-                    },
-                ))
-                .encode()?;
-
-                insert_revision_row(
-                    tx,
-                    &scope_cl,
-                    &new_rev_cl,
-                    "folder",
-                    folder_cl.as_str(),
-                    next_seq,
-                    next_seq,
-                    Some(&folder_row.head_rev_id),
-                    None,
-                    None,
-                    &meta_bytes,
-                    &actor_cl,
-                    None,
-                    ts,
-                )
-                .await?;
-
-                insert_command_and_event(
-                    tx,
-                    &scope_cl,
-                    &cmd_cl_in,
-                    "set_folder_lifecycle",
-                    next_seq,
-                    "folder",
-                    folder_cl.as_str(),
-                    op_kind,
-                    &new_rev_cl,
-                    target_lifecycle,
-                    None,
-                    None,
-                    now_ms,
-                )
-                .await?;
-
-                Ok((new_rev_cl, next_seq))
+                    let out = (new_rev.clone(), next_seq);
+                    let response_bytes = CanonicalStore::encode_command_outcome(&out)?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: cmd_id,
+                        command_kind: "set_folder_lifecycle".to_owned(),
+                        events: vec![BatchEventDraft {
+                            space_seq: next_seq,
+                            entity_type: "folder".to_owned(),
+                            entity_id: folder_cl.as_str().to_owned(),
+                            op_kind: op_kind.to_owned(),
+                            rev_id: new_rev,
+                            lifecycle: target_lifecycle,
+                            doc_class: None,
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: response_bytes.clone(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes,
+                    })
+                })
             }),
-        )
-        .await
+        };
+        let budget = crate::writer::internal_unbounded_budget();
+        let deadline = deadline_after(tokio::time::Instant::now(), budget.remaining);
+        self.submit_write_command_until(&budget, deadline, intent, None)
+            .await
     }
 
     /// Reads an entity's immutable revision snapshot at a validated command-end cutoff (`visibility_seq <= cutoff`).
@@ -3415,116 +3388,6 @@ pub(crate) async fn insert_revision_rows_batch_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_insert_revisions_batch", err.to_string()))?;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_command_and_event(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    command_id: &str,
-    command_kind: &str,
-    seq: SpaceSeq,
-    entity_type: &str,
-    entity_id: &str,
-    op_kind: &str,
-    rev_id: &RevisionId,
-    lifecycle: Lifecycle,
-    doc_class: Option<DocClass>,
-    payload_id: Option<&str>,
-    committed_at_ms: i64,
-) -> Result<(), PortError> {
-    let seq_i64 = seq.get() as i64;
-    let lc_str = lifecycle_to_db(lifecycle);
-    let class_str = doc_class.map(doc_class_to_db);
-
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "INSERT INTO change_commands (
-                    space_id, history_incarnation, command_id, first_seq, last_seq,
-                    command_kind, payload_id, committed_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(command_id)
-            .bind(seq_i64)
-            .bind(seq_i64)
-            .bind(command_kind)
-            .bind(payload_id)
-            .bind(committed_at_ms)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_insert_change_cmd", err.to_string()))?;
-
-            sqlx::query(
-                "INSERT INTO change_log (
-                    space_id, space_seq, history_incarnation, command_id,
-                    command_first_seq, command_last_seq, entity_type, entity_id,
-                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(seq_i64)
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(command_id)
-            .bind(seq_i64)
-            .bind(seq_i64)
-            .bind(entity_type)
-            .bind(entity_id)
-            .bind(op_kind)
-            .bind(rev_id.as_str())
-            .bind(lc_str)
-            .bind(class_str)
-            .bind(payload_id)
-            .bind(committed_at_ms)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_insert_change_log", err.to_string()))?;
-        }
-        BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "INSERT INTO change_commands (
-                    space_id, history_incarnation, command_id, first_seq, last_seq,
-                    command_kind, payload_id, committed_at_ms
-                ) VALUES ($1, $2, $3, $4, $4, $5, $6, $7)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(command_id)
-            .bind(seq_i64)
-            .bind(command_kind)
-            .bind(payload_id)
-            .bind(committed_at_ms)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_insert_change_cmd", err.to_string()))?;
-
-            sqlx::query(
-                "INSERT INTO change_log (
-                    space_id, space_seq, history_incarnation, command_id,
-                    command_first_seq, command_last_seq, entity_type, entity_id,
-                    op_kind, rev_id, lifecycle_state, doc_class, payload_id, committed_at_ms
-                ) VALUES ($1, $2, $3, $4, $2, $2, $5, $6, $7, $8, $9, $10, $11, $12)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(seq_i64)
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .bind(command_id)
-            .bind(entity_type)
-            .bind(entity_id)
-            .bind(op_kind)
-            .bind(rev_id.as_str())
-            .bind(lc_str)
-            .bind(class_str)
-            .bind(payload_id)
-            .bind(committed_at_ms)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_insert_change_log", err.to_string()))?;
         }
     }
     Ok(())

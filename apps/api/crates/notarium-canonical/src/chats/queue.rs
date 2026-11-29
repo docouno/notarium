@@ -123,7 +123,7 @@ pub(super) async fn claim(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     store
-        .with_guarded_auxiliary_command(
+        .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
@@ -256,7 +256,7 @@ pub(super) async fn finish(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     store
-        .with_guarded_auxiliary_command(
+        .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),
@@ -415,7 +415,7 @@ pub(super) async fn dismiss_pending(
     let owned = store.clone();
     let effect = ctx.canonical_effect().cloned();
     store
-        .with_guarded_auxiliary_command(
+        .with_guarded_standalone_command(
             ctx.scope().space_id.clone(),
             None,
             Some((&budget, deadline)),

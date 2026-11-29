@@ -2265,7 +2265,7 @@ async fn heartbeat_job_lease_impl(
     let space = scope.space_id.clone();
     let timing = Some((budget, deadline));
     store
-        .with_auxiliary_command(space, timing, Ok, move |tx| {
+        .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
                 lock_peer_space(tx, &inner, &scope_cl).await?;
 
@@ -2795,7 +2795,7 @@ async fn open_collab_session_impl(
     #[cfg(feature = "test-support")]
     let faults = store.writer_faults()?;
     store
-        .with_auxiliary_command(space, timing, move |transition| {
+        .with_standalone_command(space, timing, move |transition| {
             #[cfg(feature = "test-support")]
             if faults.drop_room_open_response_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 // COMMIT succeeded. Dropping the unpublished transition keeps
@@ -3295,7 +3295,7 @@ async fn checkpoint_collab_snapshot_impl(
     let space = spec.scope.space_id.clone();
     let timing = Some((budget, deadline));
     store
-        .with_auxiliary_command(space, timing, Ok, move |tx| {
+        .with_standalone_command(space, timing, Ok, move |tx| {
             Box::pin(async move {
                 let srec = lock_peer_space(tx, &inner, &spec.scope).await?;
                 if is_note_purge_fenced_tx(tx, &srec.scope.space_id, spec.note.as_str()).await? {
@@ -3432,7 +3432,7 @@ async fn close_collab_snapshot_impl(
     let timing = Some((budget, deadline));
     let space = spec.scope.space_id.clone();
     store
-        .with_auxiliary_command(space, timing, RoomTransition::confirmed, move |tx| {
+        .with_standalone_command(space, timing, RoomTransition::confirmed, move |tx| {
             let spec_cl = spec;
             Box::pin(async move {
                 let srec = lock_peer_space(tx, &inner, &spec_cl.scope).await?;
@@ -3587,7 +3587,7 @@ async fn fence_collab_session_impl(
     let deadline = crate::domain::common::CommandDeadline::start(budget, "fence_collab_session");
     let room_store = store.clone();
     store
-        .with_auxiliary_command(
+        .with_standalone_command(
             spec.scope.space_id.clone(),
             Some((budget, deadline)),
             RoomTransition::confirmed,
