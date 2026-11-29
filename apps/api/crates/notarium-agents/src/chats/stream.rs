@@ -1,6 +1,6 @@
-//! Bounded byte-offset replay for a supervised run.
+//! Canonical snapshot watch and bounded ephemeral current-step streaming for a supervised run.
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -8,31 +8,46 @@ use notarium_core::{
     DomainError, DomainResult,
     auth::BranchTaint,
     error::ValidationReason,
-    ids::{AgentRunId, ChatThreadId, CommandKey, ContentDigest, ThreadEntrySeq},
+    ids::{AgentRunId, ChatThreadId, CommandKey, RevisionId, ThreadEntrySeq},
     ports::{ChatEntry, ChatEntryKind, ProviderToolCall},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-pub const STREAM_WINDOW_BYTES: usize = 64 * 1024;
-pub const STREAM_FRAME_BYTES: usize = 16 * 1024;
+use crate::revocation::ThreadRedactionState;
+
+pub const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+pub const MAX_EPHEMERAL_STEP_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StreamCursor {
     pub run: AgentRunId,
-    pub byte_offset: u64,
+    pub committed_leaf: ThreadEntrySeq,
+    pub revision: RevisionId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StreamCheckpoint {
-    pub cursor: StreamCursor,
+pub struct StreamSnapshot {
+    pub run: AgentRunId,
     pub committed_leaf: ThreadEntrySeq,
-    /// The client discards transient deltas for this partially observed step.
-    /// Its eventual Committed event points at the complete canonical entry.
+    pub revision: RevisionId,
+    pub redacted: bool,
+    /// When set, the client discards any local partial deltas for this step.
+    /// If the run is still active, the complete current step streams next from byte 0.
     pub incomplete_step: Option<u32>,
     pub terminal: Option<RunTerminal>,
+}
+
+impl StreamSnapshot {
+    pub fn cursor(&self) -> StreamCursor {
+        StreamCursor {
+            run: self.run.clone(),
+            committed_leaf: self.committed_leaf,
+            revision: self.revision.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -56,154 +71,110 @@ pub enum RunFailure {
     Internal,
 }
 
-/// The payload of an encoded frame. Only the producer methods below emit
-/// events. In particular, model arguments enter after provider validation.
-#[derive(Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
-pub enum AgentRunEvent<'a> {
+pub enum EphemeralStepEvent {
     TextDelta {
         step: u32,
-        text: &'a str,
+        text: String,
     },
-    ToolCallStart {
+    ToolCall {
         step: u32,
-        call_id: &'a CommandKey,
-        name: &'a str,
-    },
-    ToolCallDelta {
-        step: u32,
-        call_id: &'a CommandKey,
-        index: u32,
-        fragment: &'a str,
-        last: bool,
-    },
-    ToolCallResult {
-        step: u32,
-        call_id: &'a CommandKey,
-        entry_seq: ThreadEntrySeq,
-        preview: &'a str,
-        preview_truncated: bool,
-    },
-    TaintApprovalNeeded {
-        step: u32,
-        call_id: &'a CommandKey,
-        entry_seq: ThreadEntrySeq,
-        proposal: ContentDigest,
-    },
-    Committed {
-        entry_seq: ThreadEntrySeq,
-        step: Option<u32>,
-        transient_start: Option<u64>,
-        transient_end: Option<u64>,
-    },
-    RunFinished,
-    RunFailed {
-        code: RunFailure,
+        call_id: CommandKey,
+        name: String,
+        arguments: BTreeMap<String, serde_json::Value>,
     },
 }
 
-#[derive(Serialize)]
-struct Envelope<'a> {
-    run: &'a AgentRunId,
-    #[serde(flatten)]
-    event: AgentRunEvent<'a>,
-}
-
-#[derive(Clone)]
-pub struct StreamFrame {
-    pub start_offset: u64,
-    pub end_offset: u64,
-    payload: Arc<[u8]>,
-    tainted: bool,
-}
-
-impl StreamFrame {
-    /// Complete UTF-8 JSON, before any SSE framing. Event-ID is end_offset.
-    pub fn payload(&self) -> &[u8] {
-        &self.payload
-    }
-
-    pub(crate) fn is_tainted(&self) -> bool {
-        self.tainted
-    }
-}
-
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamRead {
-    Frame(StreamFrame),
-    CatchUpRequired(StreamCheckpoint),
+    Delta(EphemeralStepEvent),
+    Snapshot(StreamSnapshot),
     Closed,
 }
 
-#[derive(Clone, Copy)]
-struct TransientStep {
+struct EphemeralToolCall {
+    call_id: CommandKey,
+    name: String,
+    arguments: BTreeMap<String, serde_json::Value>,
+}
+
+struct EphemeralStep {
     step: u32,
-    start: u64,
+    text: String,
+    tool_calls: Vec<EphemeralToolCall>,
+    tool_call_bytes: usize,
 }
 
-struct State {
-    frames: VecDeque<StreamFrame>,
-    retained: usize,
-    end: u64,
+impl EphemeralStep {
+    fn new(step: u32) -> Self {
+        Self {
+            step,
+            text: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_bytes: 0,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.text.len().saturating_add(self.tool_call_bytes)
+    }
+
+    fn has_output(&self) -> bool {
+        !self.text.is_empty() || !self.tool_calls.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WatchSignal {
+    sync_seq: u64,
+    ephemeral_seq: u64,
+}
+
+struct StreamState {
     committed_leaf: ThreadEntrySeq,
-    transient: Option<TransientStep>,
-    redacted_incomplete_step: Option<u32>,
-    last_step: Option<u32>,
+    revision: RevisionId,
+    base_redaction_gen: u64,
+    observed_redaction_gen: u64,
+    redacted: bool,
     terminal: Option<RunTerminal>,
-    redaction_pending: usize,
-    visibility_floor: u64,
+    entry_tainted: bool,
+    last_step: Option<u32>,
+    ephemeral: Option<EphemeralStep>,
+    aborted_step: Option<u32>,
+    sync_seq: u64,
+    ephemeral_seq: u64,
 }
 
-impl State {
-    fn checkpoint(&self, run: &AgentRunId) -> StreamCheckpoint {
-        StreamCheckpoint {
-            cursor: StreamCursor {
-                run: run.clone(),
-                byte_offset: self.end,
-            },
+impl StreamState {
+    fn incomplete_step(&self) -> Option<u32> {
+        self.ephemeral
+            .as_ref()
+            .filter(|step| step.has_output())
+            .map(|step| step.step)
+            .or(self.aborted_step)
+    }
+
+    fn snapshot(&self, run: &AgentRunId) -> StreamSnapshot {
+        StreamSnapshot {
+            run: run.clone(),
             committed_leaf: self.committed_leaf,
-            incomplete_step: self
-                .transient
-                .filter(|transient| transient.start < self.end)
-                .map(|transient| transient.step)
-                .or(self.redacted_incomplete_step),
+            revision: self.revision.clone(),
+            redacted: self.redacted,
+            incomplete_step: self.incomplete_step(),
             terminal: self.terminal,
         }
     }
 
-    fn valid_boundary(&self, offset: u64) -> bool {
-        offset == self.end || self.frames.iter().any(|frame| frame.start_offset == offset)
-    }
-
-    fn reset_visibility(&mut self) {
-        if let Some(step) = self
-            .transient
-            .filter(|transient| transient.start < self.end)
-            .map(|transient| transient.step)
-        {
-            self.redacted_incomplete_step = Some(step);
+    fn signal(&self) -> WatchSignal {
+        WatchSignal {
+            sync_seq: self.sync_seq,
+            ephemeral_seq: self.ephemeral_seq,
         }
-        self.frames.clear();
-        self.retained = 0;
-        self.transient = None;
-        self.end = self.end.saturating_add(1);
-        self.visibility_floor = self.end;
-    }
-
-    fn frame(&self, payload: Vec<u8>, tainted: bool) -> DomainResult<StreamFrame> {
-        let end = self
-            .end
-            .checked_add(payload.len() as u64)
-            .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?;
-        Ok(StreamFrame {
-            start_offset: self.end,
-            end_offset: end,
-            payload: payload.into(),
-            tainted,
-        })
     }
 
     fn require_open(&self) -> DomainResult<()> {
@@ -213,318 +184,273 @@ impl State {
         Ok(())
     }
 
-    fn require_step(&self, step: u32) -> DomainResult<TransientStep> {
-        self.require_open()?;
-        self.transient
-            .filter(|transient| transient.step == step)
-            .ok_or_else(invalid_state)
-    }
-
-    fn require_committed(&self, entry: ThreadEntrySeq) -> DomainResult<()> {
-        self.require_open()?;
-        if entry == ThreadEntrySeq::ZERO || entry > self.committed_leaf {
-            return Err(invalid_state());
+    fn apply_redaction(&mut self, generation: u64) -> bool {
+        if generation <= self.observed_redaction_gen {
+            return false;
         }
-        Ok(())
+        self.observed_redaction_gen = generation;
+        if generation > self.base_redaction_gen {
+            if let Some(step) = self.ephemeral.take()
+                && step.has_output()
+            {
+                self.aborted_step = Some(step.step);
+            }
+            self.redacted = true;
+            self.sync_seq = self.sync_seq.saturating_add(1);
+            return true;
+        }
+        false
     }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// There is one retained frame deque for a run. Watch carries only a wakeup.
-/// A subscriber holds the current frame while its transport writes it.
-#[derive(Clone)]
-pub(crate) struct StepStreamBuffer {
+pub(crate) struct RunStream {
     run: AgentRunId,
     thread: ChatThreadId,
     taint: BranchTaint,
-    state: Arc<Mutex<State>>,
-    changed: watch::Sender<u64>,
+    redaction: Arc<watch::Sender<ThreadRedactionState>>,
+    state: Arc<Mutex<StreamState>>,
+    changed: watch::Sender<WatchSignal>,
 }
 
-impl StepStreamBuffer {
-    #[cfg(test)]
-    pub fn new(run: AgentRunId, thread: ChatThreadId, initial_leaf: ThreadEntrySeq) -> Self {
-        Self::new_with_taint(run, thread, initial_leaf, BranchTaint::default())
-    }
-
-    pub fn new_with_taint(
+impl RunStream {
+    pub fn new(
         run: AgentRunId,
         thread: ChatThreadId,
         initial_leaf: ThreadEntrySeq,
+        initial_revision: RevisionId,
         taint: BranchTaint,
+        redaction: Arc<watch::Sender<ThreadRedactionState>>,
     ) -> Self {
-        let (changed, _) = watch::channel(0);
+        let base_redaction_gen = redaction.borrow().generation;
+        let state = StreamState {
+            committed_leaf: initial_leaf,
+            revision: initial_revision,
+            base_redaction_gen,
+            observed_redaction_gen: base_redaction_gen,
+            redacted: false,
+            terminal: None,
+            entry_tainted: false,
+            last_step: None,
+            ephemeral: None,
+            aborted_step: None,
+            sync_seq: 0,
+            ephemeral_seq: 0,
+        };
+        let (changed, _rx) = watch::channel(state.signal());
         Self {
             run,
             thread,
             taint,
-            state: Arc::new(Mutex::new(State {
-                frames: VecDeque::new(),
-                retained: 0,
-                end: 0,
-                committed_leaf: initial_leaf,
-                transient: None,
-                redacted_incomplete_step: None,
-                last_step: None,
-                terminal: None,
-                redaction_pending: 0,
-                visibility_floor: 0,
-            })),
+            redaction,
+            state: Arc::new(Mutex::new(state)),
             changed,
         }
     }
 
-    pub(crate) fn is_tainted(&self) -> bool {
-        self.taint.is_tainted()
+    pub(crate) fn redaction_keepalive(&self) -> Arc<watch::Sender<ThreadRedactionState>> {
+        Arc::clone(&self.redaction)
+    }
+
+    pub(crate) fn observe_revision(&self, revision: &RevisionId) {
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        if !state.redacted && state.terminal.is_none() {
+            state.revision = revision.clone();
+        }
+    }
+
+    fn sync_redaction(&self, state: &mut StreamState) {
+        let generation = self.redaction.borrow().generation;
+        if state.apply_redaction(generation) {
+            self.changed.send_replace(state.signal());
+        }
     }
 
     pub fn begin_step(&self, step: u32) -> DomainResult<()> {
         let mut state = lock(&self.state);
-        if state.visibility_floor != 0 {
+        self.sync_redaction(&mut state);
+        if state.redacted {
             return Ok(());
         }
         state.require_open()?;
-        if state.transient.is_some() || state.last_step.is_some_and(|previous| step <= previous) {
+        if state.ephemeral.is_some() || state.last_step.is_some_and(|previous| step <= previous) {
             return Err(invalid_state());
         }
-        state.transient = Some(TransientStep {
-            step,
-            start: state.end,
-        });
+        state.ephemeral = Some(EphemeralStep::new(step));
         state.last_step = Some(step);
         Ok(())
     }
 
     pub fn text_delta(&self, step: u32, text: &str) -> DomainResult<()> {
-        let room = self.fragment_room(AgentRunEvent::TextDelta { step, text: "" })?;
-        let mut remaining = text;
-        while !remaining.is_empty() {
-            let (piece, rest) = bounded_prefix(remaining, room)?;
-            self.append_step(step, AgentRunEvent::TextDelta { step, text: piece })?;
-            remaining = rest;
+        if text.is_empty() {
+            return Ok(());
         }
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        if state.redacted {
+            return Ok(());
+        }
+        state.require_open()?;
+        let ephemeral = state
+            .ephemeral
+            .as_mut()
+            .filter(|current| current.step == step)
+            .ok_or_else(invalid_state)?;
+        if ephemeral.byte_len().saturating_add(text.len()) > MAX_EPHEMERAL_STEP_BYTES {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded));
+        }
+        ephemeral.text.push_str(text);
+        state.ephemeral_seq = state.ephemeral_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
         Ok(())
     }
 
     pub fn tool_call(&self, step: u32, call: &ProviderToolCall) -> DomainResult<()> {
         let call_id = CommandKey::parse_v1(call.id.as_str())?;
-        let arguments = serde_json::to_string(&call.arguments).map_err(|_| invalid_state())?;
-        self.append_step(
-            step,
-            AgentRunEvent::ToolCallStart {
-                step,
-                call_id: &call_id,
-                name: &call.name,
-            },
-        )?;
-        let mut remaining = arguments.as_str();
-        let mut index = 0;
-        while !remaining.is_empty() {
-            let room = self.fragment_room(AgentRunEvent::ToolCallDelta {
-                step,
-                call_id: &call_id,
-                index,
-                fragment: "",
-                last: false,
-            })?;
-            let (fragment, rest) = bounded_prefix(remaining, room)?;
-            self.append_step(
-                step,
-                AgentRunEvent::ToolCallDelta {
-                    step,
-                    call_id: &call_id,
-                    index,
-                    fragment,
-                    last: rest.is_empty(),
-                },
-            )?;
-            remaining = rest;
-            index = index
-                .checked_add(1)
-                .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?;
+        let args_len = serde_json::to_string(&call.arguments)
+            .map_err(|_| invalid_state())?
+            .len();
+        let entry_bytes = call.name.len().saturating_add(args_len);
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        if state.redacted {
+            return Ok(());
         }
+        state.require_open()?;
+        let ephemeral = state
+            .ephemeral
+            .as_mut()
+            .filter(|current| current.step == step)
+            .ok_or_else(invalid_state)?;
+        if ephemeral.byte_len().saturating_add(entry_bytes) > MAX_EPHEMERAL_STEP_BYTES {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded));
+        }
+        ephemeral.tool_calls.push(EphemeralToolCall {
+            call_id,
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        });
+        ephemeral.tool_call_bytes = ephemeral.tool_call_bytes.saturating_add(entry_bytes);
+        state.ephemeral_seq = state.ephemeral_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
         Ok(())
     }
 
-    /// Called after acknowledgment of a durable append. A late callback for an
-    /// already incorporated entry does not rewind the selected branch. If a
-    /// peer's earlier commit notification was missed, the canonical snapshot
-    /// covers the gap before ordinary live replay resumes.
-    pub fn committed(&self, entry: &ChatEntry, step: Option<u32>) -> DomainResult<bool> {
+    /// Called after acknowledgment of a durable append. Clears any matching
+    /// ephemeral step buffer and signals a canonical snapshot without rewinding
+    /// `committed_leaf`.
+    pub fn committed(
+        &self,
+        entry: &ChatEntry,
+        step: Option<u32>,
+        revision: Option<&RevisionId>,
+    ) -> DomainResult<bool> {
         if entry.thread != self.thread || !entry.is_chain_node {
             return Err(invalid_state());
         }
         let mut state = lock(&self.state);
-        if state.visibility_floor != 0 {
-            let mut changed = false;
-            if entry.kind == ChatEntryKind::Model
-                && entry.run.as_ref() == Some(&self.run)
-                && state.redacted_incomplete_step.is_some()
-                && step.is_none_or(|s| state.redacted_incomplete_step == Some(s))
-            {
-                state.redacted_incomplete_step = None;
-                changed = true;
-            }
-            if entry.seq > state.committed_leaf {
-                state.committed_leaf = entry.seq;
-                state.reset_visibility();
-                changed = true;
-            } else if changed {
-                state.reset_visibility();
-            }
-            if changed {
-                self.changed.send_replace(state.end);
-            }
-            return Ok(false);
+        self.sync_redaction(&mut state);
+        if state.redacted {
+            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision));
         }
         // A peer may finish a durable submission while this run is closing.
-        // Its receipt still succeeds after the stream stops accepting frames.
         if state.terminal.is_some() && step.is_none() {
             return Ok(false);
         }
         state.require_open()?;
         let superseded = entry.seq <= state.committed_leaf;
-        let boundary = match step {
+        match step {
             Some(step)
                 if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) =>
             {
-                if superseded && state.transient.is_none_or(|current| current.step != step) {
+                let matches_ephemeral = state
+                    .ephemeral
+                    .as_ref()
+                    .is_some_and(|current| current.step == step);
+                if superseded && !matches_ephemeral {
                     return Ok(false);
                 }
-                Some(state.require_step(step)?)
+                if !matches_ephemeral {
+                    return Err(invalid_state());
+                }
+                state.ephemeral = None;
+                state.aborted_step = None;
             }
             Some(_) => return Err(invalid_state()),
             None if superseded => return Ok(false),
-            None => None,
-        };
-        self.record_committed(&mut state, entry, step, boundary, superseded)
+            None => {}
+        }
+        if entry.seq > state.committed_leaf {
+            state.committed_leaf = entry.seq;
+        }
+        if let Some(revision) = revision {
+            state.revision = revision.clone();
+        }
+        state.entry_tainted |= entry.tainted;
+        state.sync_seq = state.sync_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
+        Ok(true)
     }
 
-    pub fn reconcile_committed(&self, entry: &ChatEntry) -> DomainResult<bool> {
+    pub fn reconcile_committed(
+        &self,
+        entry: &ChatEntry,
+        revision: Option<&RevisionId>,
+    ) -> DomainResult<bool> {
         if entry.thread != self.thread || !entry.is_chain_node {
             return Err(invalid_state());
         }
         let mut state = lock(&self.state);
-        if state.visibility_floor != 0 {
-            let mut changed = false;
-            if entry.kind == ChatEntryKind::Model
-                && entry.run.as_ref() == Some(&self.run)
-                && state.redacted_incomplete_step.is_some()
-            {
-                state.redacted_incomplete_step = None;
-                changed = true;
-            }
-            if entry.seq > state.committed_leaf {
-                state.committed_leaf = entry.seq;
-                state.reset_visibility();
-                changed = true;
-            } else if changed {
-                state.reset_visibility();
-            }
-            if changed {
-                self.changed.send_replace(state.end);
-            }
+        self.sync_redaction(&mut state);
+        if state.redacted {
+            return Ok(self.apply_redacted_commit(&mut state, entry, None, revision));
+        }
+        if state.terminal.is_some() || entry.seq <= state.committed_leaf {
             return Ok(false);
         }
-        if state.terminal.is_some() {
-            return Ok(false);
+        if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {
+            state.ephemeral = None;
+            state.aborted_step = None;
         }
-        let superseded = entry.seq <= state.committed_leaf;
-        if superseded {
-            return Ok(false);
+        state.committed_leaf = entry.seq;
+        if let Some(revision) = revision {
+            state.revision = revision.clone();
         }
-        let boundary =
-            if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {
-                state.transient
-            } else {
-                None
-            };
-        let step = boundary.map(|transient| transient.step);
-        self.record_committed(&mut state, entry, step, boundary, false)
-    }
-
-    fn record_committed(
-        &self,
-        state: &mut State,
-        entry: &ChatEntry,
-        step: Option<u32>,
-        boundary: Option<TransientStep>,
-        superseded: bool,
-    ) -> DomainResult<bool> {
-        let frame = state.frame(
-            self.encode(AgentRunEvent::Committed {
-                entry_seq: entry.seq,
-                step,
-                transient_start: boundary.map(|boundary| boundary.start),
-                transient_end: boundary.map(|_| state.end),
-            })?,
-            self.taint.is_tainted() || entry.tainted,
-        )?;
-        let contiguous =
-            !superseded && entry.parent.unwrap_or(ThreadEntrySeq::ZERO) == state.committed_leaf;
-        state.committed_leaf = state.committed_leaf.max(entry.seq);
-        if boundary.is_some() {
-            state.transient = None;
-        }
-        if !contiguous {
-            // Advance beyond every previous cursor, including viewers already
-            // at the old tail. Their next read will capture this checkpoint.
-            state.frames.clear();
-            state.retained = 0;
-            state.end = frame.end_offset;
-            self.changed.send_replace(state.end);
-        } else {
-            self.insert(state, frame);
-        }
+        state.entry_tainted |= entry.tainted;
+        state.sync_seq = state.sync_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
         Ok(true)
     }
 
-    pub fn tool_result(
+    fn apply_redacted_commit(
         &self,
-        step: u32,
-        call_id: &CommandKey,
-        entry_seq: ThreadEntrySeq,
-        preview: &str,
-    ) -> DomainResult<()> {
-        let room = self.fragment_room(AgentRunEvent::ToolCallResult {
-            step,
-            call_id,
-            entry_seq,
-            preview: "",
-            preview_truncated: false,
-        })?;
-        let (preview, remainder) = bounded_prefix(preview, room)?;
-        self.append_committed_event(
-            entry_seq,
-            AgentRunEvent::ToolCallResult {
-                step,
-                call_id,
-                entry_seq,
-                preview,
-                preview_truncated: !remainder.is_empty(),
-            },
-        )
-    }
-
-    pub fn approval_needed(
-        &self,
-        step: u32,
-        call_id: &CommandKey,
-        entry_seq: ThreadEntrySeq,
-        proposal: ContentDigest,
-    ) -> DomainResult<()> {
-        self.append_committed_event(
-            entry_seq,
-            AgentRunEvent::TaintApprovalNeeded {
-                step,
-                call_id,
-                entry_seq,
-                proposal,
-            },
-        )
+        state: &mut StreamState,
+        entry: &ChatEntry,
+        step: Option<u32>,
+        revision: Option<&RevisionId>,
+    ) -> bool {
+        let mut changed = false;
+        if entry.kind == ChatEntryKind::Model
+            && entry.run.as_ref() == Some(&self.run)
+            && state.aborted_step.is_some()
+            && step.is_none_or(|s| state.aborted_step == Some(s))
+        {
+            state.aborted_step = None;
+            changed = true;
+        }
+        if entry.seq > state.committed_leaf {
+            state.committed_leaf = entry.seq;
+            changed = true;
+        }
+        if let Some(revision) = revision {
+            state.revision = revision.clone();
+        }
+        state.entry_tainted |= entry.tainted;
+        if changed {
+            state.sync_seq = state.sync_seq.saturating_add(1);
+            self.changed.send_replace(state.signal());
+        }
+        false
     }
 
     pub fn finish(&self) -> DomainResult<()> {
@@ -535,225 +461,183 @@ impl StepStreamBuffer {
         self.finish_with(RunTerminal::Failed { code })
     }
 
-    pub(crate) fn subscribe(&self, cursor: Option<&StreamCursor>) -> StepSubscription {
-        let state = lock(&self.state);
-        let changed = self.changed.subscribe();
-        let resume = cursor
-            .filter(|cursor| cursor.run == self.run && state.valid_boundary(cursor.byte_offset));
-        StepSubscription {
-            state: Arc::clone(&self.state),
-            run: self.run.clone(),
-            changed,
-            next_offset: resume.map_or(state.end, |cursor| cursor.byte_offset),
-            checkpoint: resume.is_none().then(|| state.checkpoint(&self.run)),
-        }
-    }
-
-    pub(crate) fn pause_for_redaction(self: &Arc<Self>) -> StreamRedaction {
-        let mut state = lock(&self.state);
-        state.redaction_pending = state.redaction_pending.saturating_add(1);
-        StreamRedaction {
-            buffer: self.clone(),
-            discard: true,
-        }
-    }
-
-    fn append_step(&self, step: u32, event: AgentRunEvent<'_>) -> DomainResult<()> {
-        let payload = self.encode(event)?;
-        let tainted = self.taint.is_tainted();
-        let mut state = lock(&self.state);
-        if state.visibility_floor != 0 {
-            return Ok(());
-        }
-        state.require_step(step)?;
-        let frame = state.frame(payload, tainted)?;
-        self.insert(&mut state, frame);
-        Ok(())
-    }
-
-    fn append_committed_event(
-        &self,
-        entry: ThreadEntrySeq,
-        event: AgentRunEvent<'_>,
-    ) -> DomainResult<()> {
-        let payload = self.encode(event)?;
-        let tainted = self.taint.is_tainted();
-        let mut state = lock(&self.state);
-        if state.visibility_floor != 0 {
-            return Ok(());
-        }
-        state.require_committed(entry)?;
-        let frame = state.frame(payload, tainted)?;
-        self.insert(&mut state, frame);
-        Ok(())
-    }
-
     fn finish_with(&self, terminal: RunTerminal) -> DomainResult<()> {
-        let event = match terminal {
-            RunTerminal::Finished => AgentRunEvent::RunFinished,
-            RunTerminal::Failed { code } => AgentRunEvent::RunFailed { code },
-        };
-        let payload = self.encode(event)?;
-        let tainted = self.taint.is_tainted();
         let mut state = lock(&self.state);
-        if state.terminal == Some(terminal) {
+        self.sync_redaction(&mut state);
+        if state.terminal.is_some() {
             return Ok(());
         }
-        state.require_open()?;
-        if terminal == RunTerminal::Finished && state.transient.is_some() {
+        if matches!(terminal, RunTerminal::Finished) && state.ephemeral.is_some() {
             return Err(invalid_state());
         }
-        let frame = state.frame(payload, tainted)?;
-        if matches!(terminal, RunTerminal::Failed { .. })
-            && let Some(step) = state
-                .transient
-                .filter(|transient| transient.start < state.end)
-                .map(|transient| transient.step)
+        if let Some(step) = state.ephemeral.take()
+            && step.has_output()
         {
-            state.redacted_incomplete_step = Some(step);
+            state.aborted_step = Some(step.step);
         }
         state.terminal = Some(terminal);
-        state.transient = None;
-        self.insert(&mut state, frame);
+        state.sync_seq = state.sync_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
         Ok(())
     }
 
-    fn encode(&self, event: AgentRunEvent<'_>) -> DomainResult<Vec<u8>> {
-        let bytes = serde_json::to_vec(&Envelope {
-            run: &self.run,
-            event,
-        })
-        .map_err(|_| invalid_state())?;
-        if bytes.len() > STREAM_FRAME_BYTES {
-            return Err(DomainError::validation(ValidationReason::InvalidLimit));
+    pub fn subscribe(&self, cursor: Option<&StreamCursor>) -> StepSubscription {
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        let matches_cursor = cursor.is_some_and(|cursor| {
+            cursor.run == self.run
+                && cursor.committed_leaf == state.committed_leaf
+                && cursor.revision == state.revision
+                && !state.redacted
+                && state.terminal.is_none()
+                && state.incomplete_step().is_none()
+        });
+        let seen_sync = matches_cursor.then_some(state.sync_seq);
+        let watch_rx = self.changed.subscribe();
+        let redaction_rx = self.redaction.subscribe();
+        drop(state);
+        StepSubscription {
+            run: self.run.clone(),
+            taint: self.taint.clone(),
+            state: Arc::clone(&self.state),
+            watch_rx,
+            redaction_rx,
+            seen_sync,
+            ephemeral_step: None,
+            text_pos: 0,
+            tool_call_pos: 0,
+            delivered_terminal: false,
         }
-        Ok(bytes)
-    }
-
-    fn fragment_room(&self, empty: AgentRunEvent<'_>) -> DomainResult<usize> {
-        Ok(STREAM_FRAME_BYTES - self.encode(empty)?.len())
-    }
-
-    fn insert(&self, state: &mut State, frame: StreamFrame) {
-        let size = frame.payload.len();
-        while state.retained + size > STREAM_WINDOW_BYTES {
-            let evicted = state
-                .frames
-                .pop_front()
-                .expect("encoded frame fits the stream window");
-            state.retained -= evicted.payload.len();
-        }
-        state.retained += size;
-        state.end = frame.end_offset;
-        state.frames.push_back(frame);
-        self.changed.send_replace(state.end);
     }
 }
 
-pub(crate) struct StreamRedaction {
-    buffer: Arc<StepStreamBuffer>,
-    discard: bool,
-}
-
-impl StreamRedaction {
-    pub(crate) fn keep_history(&mut self) {
-        self.discard = false;
-    }
-}
-
-impl Drop for StreamRedaction {
-    fn drop(&mut self) {
-        let mut state = lock(&self.buffer.state);
-        if self.discard {
-            // Watch notifications and all consumers use this same lock.
-            // Invalidate old tail cursors as well as cursors into erased frames.
-            state.reset_visibility();
-        }
-        state.redaction_pending = state.redaction_pending.saturating_sub(1);
-        self.buffer.changed.send_replace(state.end);
-    }
-}
-
-pub(crate) struct StepSubscription {
-    state: Arc<Mutex<State>>,
+pub struct StepSubscription {
     run: AgentRunId,
-    changed: watch::Receiver<u64>,
-    next_offset: u64,
-    checkpoint: Option<StreamCheckpoint>,
+    taint: BranchTaint,
+    state: Arc<Mutex<StreamState>>,
+    watch_rx: watch::Receiver<WatchSignal>,
+    redaction_rx: watch::Receiver<ThreadRedactionState>,
+    seen_sync: Option<u64>,
+    ephemeral_step: Option<u32>,
+    text_pos: usize,
+    tool_call_pos: usize,
+    delivered_terminal: bool,
 }
 
 impl StepSubscription {
-    pub(crate) async fn next(&mut self) -> StreamRead {
+    pub(crate) fn is_tainted(&self) -> bool {
+        self.taint.is_tainted() || lock(&self.state).entry_tainted
+    }
+
+    pub async fn next(&mut self) -> StreamRead {
+        if self.delivered_terminal {
+            return StreamRead::Closed;
+        }
         loop {
+            let redaction = *self.redaction_rx.borrow_and_update();
+            if redaction.pending > 0 {
+                if self.redaction_rx.changed().await.is_err() {
+                    self.delivered_terminal = true;
+                    return StreamRead::Closed;
+                }
+                continue;
+            }
             {
-                let state = lock(&self.state);
-                if state.redaction_pending == 0 {
-                    if self.next_offset < state.visibility_floor
-                        || self
-                            .checkpoint
-                            .as_ref()
-                            .is_some_and(|saved| saved.cursor.byte_offset < state.visibility_floor)
-                    {
-                        self.checkpoint = None;
-                        self.next_offset = state.end;
-                        return StreamRead::CatchUpRequired(state.checkpoint(&self.run));
+                let mut state = lock(&self.state);
+                if redaction.generation > state.observed_redaction_gen {
+                    state.apply_redaction(redaction.generation);
+                }
+                if self.seen_sync != Some(state.sync_seq) {
+                    self.seen_sync = Some(state.sync_seq);
+                    self.ephemeral_step = None;
+                    self.text_pos = 0;
+                    self.tool_call_pos = 0;
+                    let snapshot = state.snapshot(&self.run);
+                    if snapshot.terminal.is_some() {
+                        self.delivered_terminal = true;
                     }
-                    if let Some(checkpoint) = self.checkpoint.take() {
-                        return StreamRead::CatchUpRequired(checkpoint);
+                    return StreamRead::Snapshot(snapshot);
+                }
+                if !state.redacted
+                    && state.terminal.is_none()
+                    && let Some(ephemeral) = &state.ephemeral
+                {
+                    if self.ephemeral_step != Some(ephemeral.step) {
+                        self.ephemeral_step = Some(ephemeral.step);
+                        self.text_pos = 0;
+                        self.tool_call_pos = 0;
                     }
-                    if self.next_offset != state.end {
-                        return match state
-                            .frames
-                            .iter()
-                            .find(|frame| frame.start_offset == self.next_offset)
-                        {
-                            Some(frame) => {
-                                self.next_offset = frame.end_offset;
-                                StreamRead::Frame(frame.clone())
-                            }
-                            None => {
-                                self.next_offset = state.end;
-                                StreamRead::CatchUpRequired(state.checkpoint(&self.run))
-                            }
+                    if self.text_pos < ephemeral.text.len() {
+                        let remaining = &ephemeral.text[self.text_pos..];
+                        let chunk_len = if remaining.len() <= STREAM_CHUNK_BYTES {
+                            remaining.len()
+                        } else {
+                            remaining.floor_char_boundary(STREAM_CHUNK_BYTES)
                         };
+                        let chunk = remaining[..chunk_len].to_owned();
+                        self.text_pos += chunk_len;
+                        return StreamRead::Delta(EphemeralStepEvent::TextDelta {
+                            step: ephemeral.step,
+                            text: chunk,
+                        });
                     }
-                    if state.terminal.is_some() {
+                    if self.tool_call_pos < ephemeral.tool_calls.len() {
+                        let call = &ephemeral.tool_calls[self.tool_call_pos];
+                        self.tool_call_pos += 1;
+                        return StreamRead::Delta(EphemeralStepEvent::ToolCall {
+                            step: ephemeral.step,
+                            call_id: call.call_id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
+                }
+                if state.terminal.is_some() {
+                    self.delivered_terminal = true;
+                    return StreamRead::Closed;
+                }
+                // Snapshot the watch value under `state` lock so no concurrent
+                // producer update can slip between unlock and `changed().await`.
+                drop(self.watch_rx.borrow_and_update());
+            }
+            tokio::select! {
+                changed = self.redaction_rx.changed() => {
+                    if changed.is_err() {
+                        self.delivered_terminal = true;
                         return StreamRead::Closed;
                     }
                 }
-                // Publication holds this same lock while notifying watch.
-                // Seeing the current tail and marking it seen is atomic.
-                drop(self.changed.borrow_and_update());
-            }
-            if self.changed.changed().await.is_err() {
-                return StreamRead::Closed;
+                changed = self.watch_rx.changed() => {
+                    if changed.is_err() {
+                        let redaction = *self.redaction_rx.borrow_and_update();
+                        if redaction.pending > 0 {
+                            continue;
+                        }
+                        let mut state = lock(&self.state);
+                        if redaction.generation > state.observed_redaction_gen {
+                            state.apply_redaction(redaction.generation);
+                        }
+                        if self.seen_sync != Some(state.sync_seq) {
+                            self.seen_sync = Some(state.sync_seq);
+                            let snapshot = state.snapshot(&self.run);
+                            self.delivered_terminal = true;
+                            return StreamRead::Snapshot(snapshot);
+                        }
+                        self.delivered_terminal = true;
+                        return StreamRead::Closed;
+                    }
+                }
             }
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 fn invalid_state() -> DomainError {
     DomainError::validation(ValidationReason::InvalidState)
-}
-
-fn bounded_prefix(text: &str, limit: usize) -> DomainResult<(&str, &str)> {
-    // These are the lengths used by serde_json in a JSON string. UTF-8
-    // characters above the ASCII control range remain UTF-8.
-    let mut used = 0;
-    for (offset, char) in text.char_indices() {
-        used += match char {
-            '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
-            '\0'..='\u{1f}' => 6,
-            char => char.len_utf8(),
-        };
-        if used > limit {
-            if offset == 0 {
-                return Err(DomainError::validation(ValidationReason::InvalidLimit));
-            }
-            return Ok(text.split_at(offset));
-        }
-    }
-    Ok((text, ""))
 }
 
 #[cfg(test)]

@@ -518,8 +518,11 @@ async fn stop_and_drain_run_respects_caller_cancellation_and_zero_budget_without
 
 #[tokio::test]
 async fn thread_stream_pause_discards_unread_frames_and_pending_submitters_refcount() {
-    use crate::chats::stream::{StepStreamBuffer, StreamRead};
-    use notarium_core::ids::{ChatThreadId, HistoryIncarnation, PendingInputId, ThreadEntrySeq};
+    use crate::chats::stream::{RunStream, StreamRead};
+    use notarium_core::auth::BranchTaint;
+    use notarium_core::ids::{
+        ChatThreadId, HistoryIncarnation, PendingInputId, RevisionId, ThreadEntrySeq,
+    };
     use notarium_core::model::HistoryScope;
 
     let hub = RevocationHub::new_local();
@@ -531,23 +534,28 @@ async fn thread_stream_pause_discards_unread_frames_and_pending_submitters_refco
     let thread = ChatThreadId::from_bytes([0x53; 16]);
     let run = AgentRunId::from_bytes([0x54; 16]);
 
-    let buffer = Arc::new(StepStreamBuffer::new(
+    let buffer = Arc::new(RunStream::new(
         run,
         thread.clone(),
         ThreadEntrySeq::ZERO,
+        RevisionId::from_bytes([0x50; 16]),
+        BranchTaint::default(),
+        hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
-    hub.register_thread_stream(scope.clone(), thread.clone(), Arc::downgrade(&buffer));
     let mut sub = buffer.subscribe(None);
     buffer.begin_step(1).unwrap();
     buffer.text_delta(1, "secret before redaction").unwrap();
-    // Pause via the shared RevocationHub (simulating redaction on another supervisor).
-    hub.pause_thread_streams(&scope, &thread);
+    // Pause and commit redaction via the shared RevocationHub.
+    let guard = hub.begin_thread_redaction(&scope, &thread);
+    drop(guard);
     match sub.next().await {
-        StreamRead::CatchUpRequired(_) => {}
-        StreamRead::Frame(_) => {
-            panic!("unread pre-redaction frame must be discarded")
+        StreamRead::Snapshot(snapshot) => {
+            assert!(snapshot.redacted);
         }
-        StreamRead::Closed => panic!("expected CatchUpRequired, not Closed"),
+        StreamRead::Delta(_) => {
+            panic!("unread pre-redaction delta must be discarded")
+        }
+        StreamRead::Closed => panic!("expected redacted Snapshot, not Closed"),
     }
 
     // Ref-counted pending credentials survive rollback of one duplicate submitter.
@@ -599,8 +607,9 @@ async fn thread_stream_pause_discards_unread_frames_and_pending_submitters_refco
 
 #[tokio::test]
 async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redaction() {
-    use crate::chats::stream::{StepStreamBuffer, StreamRead};
-    use notarium_core::ids::{ChatThreadId, HistoryIncarnation, ThreadEntrySeq};
+    use crate::chats::stream::{RunStream, StreamRead};
+    use notarium_core::auth::BranchTaint;
+    use notarium_core::ids::{ChatThreadId, HistoryIncarnation, RevisionId, ThreadEntrySeq};
     use notarium_core::model::HistoryScope;
 
     let hub = RevocationHub::new_local();
@@ -611,27 +620,31 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
     };
     let thread = ChatThreadId::from_bytes([0x63; 16]);
 
-    let buf1 = Arc::new(StepStreamBuffer::new(
+    let buf1 = Arc::new(RunStream::new(
         AgentRunId::from_bytes([0x64; 16]),
         thread.clone(),
         ThreadEntrySeq::ZERO,
+        RevisionId::from_bytes([0x60; 16]),
+        BranchTaint::default(),
+        hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
-    hub.register_thread_stream(scope.clone(), thread.clone(), Arc::downgrade(&buf1));
     let mut sub1 = buf1.subscribe(None);
     buf1.begin_step(1).unwrap();
     buf1.text_delta(1, "pre-redaction frame").unwrap();
 
     // Two concurrent redactions on the same thread.
-    let guard1 = hub.pause_thread_streams(&scope, &thread);
-    let mut guard2 = hub.pause_thread_streams(&scope, &thread);
+    let guard1 = hub.begin_thread_redaction(&scope, &thread);
+    let mut guard2 = hub.begin_thread_redaction(&scope, &thread);
 
-    // A second supervisor starts a run and registers a new stream while guard1 is active.
-    let buf2 = Arc::new(StepStreamBuffer::new(
+    // A second supervisor starts a run and subscribes to the thread redaction signal while guard1 is active.
+    let buf2 = Arc::new(RunStream::new(
         AgentRunId::from_bytes([0x65; 16]),
         thread.clone(),
         ThreadEntrySeq::ZERO,
+        RevisionId::from_bytes([0x60; 16]),
+        BranchTaint::default(),
+        hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
-    hub.register_thread_stream(scope.clone(), thread.clone(), Arc::downgrade(&buf2));
     let mut sub2 = buf2.subscribe(None);
     buf2.begin_step(1).unwrap();
     buf2.text_delta(1, "mid-redaction frame").unwrap();
@@ -655,10 +668,16 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
 
     // First redaction commits and drops guard1 with discard = true.
     drop(guard1);
-    assert!(matches!(sub1.next().await, StreamRead::CatchUpRequired(_)));
-    assert!(matches!(sub2.next().await, StreamRead::CatchUpRequired(_)));
+    assert!(matches!(
+        sub1.next().await,
+        StreamRead::Snapshot(s) if s.redacted
+    ));
+    assert!(matches!(
+        sub2.next().await,
+        StreamRead::Snapshot(s) if s.redacted
+    ));
 
-    // Dropping a run lease and its buffer cleans up the thread_streams entry.
+    // Dropping a run lease and its stream cleans up the thread_redactions entry.
     let run3 = AgentRunId::from_bytes([0x66; 16]);
     let human = caller(
         0x67,
@@ -684,19 +703,21 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
             None,
         )
         .unwrap();
-    let buf3 = Arc::new(StepStreamBuffer::new(
+    let buf3 = Arc::new(RunStream::new(
         run3,
         thread2.clone(),
         ThreadEntrySeq::ZERO,
+        RevisionId::from_bytes([0x6A; 16]),
+        BranchTaint::default(),
+        hub.thread_redaction_signal(scope.clone(), thread2.clone()),
     ));
-    hub.register_thread_stream(scope.clone(), thread2.clone(), Arc::downgrade(&buf3));
     drop(buf3);
     drop(lease);
     assert!(
         !hub.inner
             .lock()
-            .thread_streams
+            .thread_redactions
             .contains_key(&(scope, thread2)),
-        "RunRevocationLease::drop must prune dead thread_streams keys"
+        "RunRevocationLease::drop must prune dead thread_redactions keys"
     );
 }

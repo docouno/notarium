@@ -2,7 +2,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use notarium_agents::chats::{
     AgentRunSupervisor, ChatRunOptions, ChatSubscription, ExclusiveDataRoot, StartChatRun,
-    stream::StreamRead,
+    stream::{EphemeralStepEvent, RunFailure, RunTerminal, StreamRead, StreamSnapshot},
 };
 use notarium_control::auth::token::{TokenKind, mint};
 use notarium_core::{
@@ -211,10 +211,11 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .await
         .unwrap()
         .unwrap();
-    let StreamRead::CatchUpRequired(checkpoint) = subscription.next().await else {
-        panic!("expected initial checkpoint")
+    let StreamRead::Snapshot(checkpoint) = subscription.next().await else {
+        panic!("expected initial snapshot")
     };
-    assert_eq!(checkpoint.cursor.run, run);
+    assert_eq!(checkpoint.run, run);
+    let checkpoint_cursor = checkpoint.cursor();
     drop(subscription);
     let mut buffered = supervisor
         .subscribe(viewer.clone(), scope.clone(), thread.clone(), None)
@@ -226,7 +227,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
             viewer,
             scope.clone(),
             thread.clone(),
-            Some(&checkpoint.cursor),
+            Some(&checkpoint_cursor),
         )
         .await
         .unwrap()
@@ -241,7 +242,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
             owner.clone(),
             scope.clone(),
             thread.clone(),
-            Some(&checkpoint.cursor),
+            Some(&checkpoint_cursor),
         )
         .await
         .unwrap()
@@ -285,7 +286,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
             owner.clone(),
             scope.clone(),
             thread.clone(),
-            Some(&checkpoint.cursor),
+            Some(&checkpoint_cursor),
         )
         .await
         .unwrap()
@@ -298,13 +299,17 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
     )
     .await;
     drop(final_wire);
-    let events = stream_events(resumed).await;
+    let snapshots = stream_snapshots(resumed).await;
     assert!(
-        events
+        snapshots
             .iter()
-            .any(|event| event["type"] == "tool_call_result")
+            .any(|snap| snap.committed_leaf > checkpoint.committed_leaf),
+        "resumed stream must advance committed_leaf past step-0 commits: {snapshots:?}"
     );
-    assert_eq!(events.last().unwrap()["type"], "run_finished");
+    assert_eq!(
+        snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Finished)
+    );
     let head = idle_leaf(fixture, personal, &thread).await;
     let saved = branch(fixture, personal, &thread, head).await;
     let mut generated: Vec<_> = saved
@@ -367,9 +372,13 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         "length",
     )
     .await;
-    let events = stream_events(stream).await;
-    assert_eq!(events.last().unwrap()["type"], "run_failed");
-    assert_eq!(events.last().unwrap()["code"], "budget_exceeded");
+    let snapshots = stream_snapshots(stream).await;
+    assert_eq!(
+        snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Failed {
+            code: RunFailure::BudgetExceeded
+        })
+    );
     let partial_head = idle_leaf(fixture, personal, &thread).await;
     assert!(partial.run.is_some());
     let entries = fixture
@@ -444,12 +453,12 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         "length",
     )
     .await;
-    let events = stream_events(stream).await;
-    assert_eq!(events.last().unwrap()["type"], "run_failed");
-    assert_eq!(events.last().unwrap()["code"], "budget_exceeded");
-    assert!(
-        !events.iter().any(|event| event["type"] == "tool_result"),
-        "truncated tool call on finish=length must not execute"
+    let snapshots = stream_snapshots(stream).await;
+    assert_eq!(
+        snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Failed {
+            code: RunFailure::BudgetExceeded
+        })
     );
     let partial_head = idle_leaf(fixture, personal, &thread).await;
     assert!(partial_with_tool.run.is_some());
@@ -562,19 +571,22 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         "stop",
     )
     .await;
-    let lost_events = stream_events(lost_ack_stream).await;
+    let lost_snapshots = stream_snapshots(lost_ack_stream).await;
     let actual_head = idle_leaf(fixture, personal, &thread).await;
     assert!(lost_ack_turn.run.is_some());
     assert!(
         actual_head > partial_head,
         "canonical must hold the committed Model entry after lost acks"
     );
-    assert_eq!(lost_events.last().unwrap()["type"], "run_failed");
+    assert!(matches!(
+        lost_snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Failed { .. })
+    ));
     assert!(
-        lost_events
+        lost_snapshots
             .iter()
-            .any(|event| event["type"] == "committed" && event["entrySeq"] == json!(actual_head)),
-        "stream must reconcile committed_leaf to canonical head before run_failed: {lost_events:?}"
+            .any(|snap| snap.committed_leaf == actual_head),
+        "stream must reconcile committed_leaf to canonical head before run_failed: {lost_snapshots:?}"
     );
     let partial_head = actual_head;
 
@@ -602,9 +614,13 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .stop(owner.clone(), scope.clone(), thread.clone(), stopping)
         .await
         .unwrap();
-    let events = stream_events(subscription).await;
-    assert_eq!(events.last().unwrap()["type"], "run_failed");
-    assert_eq!(events.last().unwrap()["code"], "cancelled");
+    let snapshots = stream_snapshots(subscription).await;
+    assert_eq!(
+        snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Failed {
+            code: RunFailure::Cancelled
+        })
+    );
     let mut pending = [0; 1];
     let closed = timeout(Duration::from_secs(5), blocked.read(&mut pending))
         .await
@@ -661,10 +677,11 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .await
         .unwrap()
         .last_seq;
-    let StreamRead::CatchUpRequired(reset) = retained.next().await else {
+    let StreamRead::Snapshot(reset) = retained.next().await else {
         panic!("a retained viewer must refresh canonical history after redaction");
     };
-    assert!(reset.cursor.byte_offset > checkpoint.cursor.byte_offset);
+    assert!(reset.redacted);
+    assert_eq!(reset.terminal, Some(RunTerminal::Finished));
     assert!(matches!(retained.next().await, StreamRead::Closed));
     assert!(
         branch(fixture, personal, &thread, head)
@@ -705,16 +722,17 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .await
         .unwrap()
         .unwrap();
-    let StreamRead::CatchUpRequired(fresh) = witness.next().await else {
-        panic!("expected the fresh stream checkpoint");
+    let StreamRead::Snapshot(fresh) = witness.next().await else {
+        panic!("expected the fresh stream snapshot");
     };
-    assert_eq!(fresh.cursor.run, clean_run);
+    assert_eq!(fresh.run, clean_run);
+    let fresh_cursor = fresh.cursor();
     let mut lagging = supervisor
         .subscribe(
             owner.clone(),
             scope.clone(),
             thread.clone(),
-            Some(&fresh.cursor),
+            Some(&fresh_cursor),
         )
         .await
         .unwrap()
@@ -728,12 +746,19 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes())
         .await
         .unwrap();
-    let StreamRead::Frame(frame) = timeout(Duration::from_secs(10), witness.next())
+    let StreamRead::Delta(delta) = timeout(Duration::from_secs(10), witness.next())
         .await
         .unwrap()
     else {
         panic!("expected fresh response delta");
     };
+    assert_eq!(
+        delta,
+        EphemeralStepEvent::TextDelta {
+            step: 0,
+            text: "Fresh response".into(),
+        }
+    );
     assert!(
         matches!(lost_redaction_ack().await, Err(PortError::Unavailable(error))
         if error.effect() == notarium_core::error::CommitEffect::Unknown)
@@ -743,21 +768,24 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
         .await
         .unwrap();
     assert_eq!(replay.receipt.seq(), redacted_at);
-    let StreamRead::Frame(saved) = timeout(Duration::from_secs(10), lagging.next())
+    let StreamRead::Delta(saved) = timeout(Duration::from_secs(10), lagging.next())
         .await
         .unwrap()
     else {
-        panic!("redaction replay discarded fresh frames");
+        panic!("redaction replay discarded fresh deltas");
     };
-    assert_eq!(saved.payload(), frame.payload());
+    assert_eq!(saved, delta);
     finish_ollama_stream(
         &mut wire,
         json!({"role":"assistant","content":" complete"}),
         "stop",
     )
     .await;
-    let events = stream_events(lagging).await;
-    assert_eq!(events.last().unwrap()["type"], "run_finished");
+    let snapshots = stream_snapshots(lagging).await;
+    assert_eq!(
+        snapshots.last().and_then(|snap| snap.terminal),
+        Some(RunTerminal::Finished)
+    );
     idle_leaf(fixture, personal, &thread).await;
     Box::pin(resilience_submit_gate_and_archival(
         fixture,
@@ -1181,7 +1209,7 @@ async fn resilience_submit_gate_and_archival(
         .unwrap();
     consume_release.send(()).unwrap();
     // Wait for `run_task` to finish closing settlement and close its stream.
-    let _ = stream_events(shared_stream).await;
+    let _ = stream_snapshots(shared_stream).await;
     // Restore the Space to Active and verify `active_run_id` and the pending queue were cleared.
     fixture
         .control
@@ -1280,10 +1308,7 @@ async fn queue_conflicts_and_lost_ack(
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        observer.next().await,
-        StreamRead::CatchUpRequired(_)
-    ));
+    assert!(matches!(observer.next().await, StreamRead::Snapshot(_)));
     let cancelled = PendingInputId::from_bytes([0x6e; 16]);
     let materialized = former_input.id.clone();
     for (index, id, body) in [
@@ -1399,11 +1424,11 @@ async fn queue_conflicts_and_lost_ack(
         "stop",
     )
     .await;
-    let StreamRead::CatchUpRequired(watermark) = timeout(Duration::from_secs(15), observer.next())
+    let StreamRead::Snapshot(watermark) = timeout(Duration::from_secs(15), observer.next())
         .await
         .unwrap()
     else {
-        panic!("the missed peer and restored consume receipt require a fresh checkpoint");
+        panic!("the missed peer and restored consume receipt require a fresh snapshot");
     };
     let attempts = fixture.projections.chat_consume_attempts();
     assert_eq!(attempts.len(), 4);
@@ -1746,16 +1771,14 @@ pub(super) async fn idle_leaf(
     .unwrap()
 }
 
-async fn stream_events(mut stream: ChatSubscription) -> Vec<Value> {
+async fn stream_snapshots(mut stream: ChatSubscription) -> Vec<StreamSnapshot> {
     timeout(Duration::from_secs(15), async {
-        let mut events = Vec::new();
+        let mut snapshots = Vec::new();
         loop {
             match stream.next().await {
-                StreamRead::Frame(frame) => {
-                    events.push(serde_json::from_slice(frame.payload()).unwrap())
-                }
-                StreamRead::Closed => return events,
-                StreamRead::CatchUpRequired(_) => (),
+                StreamRead::Snapshot(snapshot) => snapshots.push(snapshot),
+                StreamRead::Delta(_) => (),
+                StreamRead::Closed => return snapshots,
             }
         }
     })

@@ -213,6 +213,7 @@ impl AgentRunSupervisor {
                 // The canonical append protects the same precondition again at commit.
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
+            run.stream.observe_revision(&branch.thread.revision);
             let abilities_ctx = run.context(budget.remaining())?;
             let abilities_ctx = SpaceContext::new(
                 abilities_ctx
@@ -294,7 +295,7 @@ impl AgentRunSupervisor {
                     )
                     .await?;
                 leaf = entry.seq;
-                run.stream.committed(&entry, None)?;
+                run.stream.committed(&entry, None, None)?;
                 continue;
             }
 
@@ -347,7 +348,7 @@ impl AgentRunSupervisor {
                 )
                 .await?;
             leaf = model_entry.seq;
-            run.stream.committed(&model_entry, Some(step))?;
+            run.stream.committed(&model_entry, Some(step), None)?;
             if settled.calls.is_empty() {
                 return crate::completion::terminal_outcome(settled.finish);
             }
@@ -361,6 +362,7 @@ impl AgentRunSupervisor {
                 {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }
+                run.stream.observe_revision(&current.thread.revision);
                 let result = self
                     .invoke_tool(
                         run,
@@ -401,13 +403,7 @@ impl AgentRunSupervisor {
                     )
                     .await?;
                 leaf = entry.seq;
-                run.stream.committed(&entry, None)?;
-                run.stream
-                    .tool_result(step, &call_id, leaf, &result.display)?;
-                if let Some(proposal) = result.proposal {
-                    run.stream
-                        .approval_needed(step, &call_id, leaf, proposal.id)?;
-                }
+                run.stream.committed(&entry, None, None)?;
             }
         }
     }
@@ -575,7 +571,6 @@ impl AgentRunSupervisor {
                     display_budget.1,
                 ),
                 proposal: result.proposal().map(|draft| ToolProposal {
-                    id: draft.id(),
                     envelope: draft.envelope().to_owned(),
                     effect: draft.effect(),
                 }),
@@ -595,7 +590,6 @@ impl AgentRunSupervisor {
 }
 
 struct ToolProposal {
-    id: ContentDigest,
     envelope: String,
     effect: ConfirmedEffectKind,
 }

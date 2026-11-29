@@ -33,10 +33,10 @@ use crate::{
     mcp::{ToolRegistry, derive_digest, derive_key},
     revocation::{
         PendingCredential, PendingCredentialKey, RevocationHub, RunRevocationLease,
-        ViewerRevocationLease,
+        ThreadRedactionState, ViewerRevocationLease,
     },
 };
-use stream::{RunFailure, StepStreamBuffer, StepSubscription, StreamCursor, StreamRead};
+use stream::{RunFailure, RunStream, StepSubscription, StreamCursor, StreamRead};
 
 const MAINTENANCE_BUDGET: Duration = Duration::from_secs(5);
 
@@ -67,7 +67,7 @@ pub struct ChatSubscription {
     expires_at: Option<Instant>,
     viewer_taint: BranchTaint,
     _revocation: ViewerRevocationLease,
-    _buffer: Arc<StepStreamBuffer>,
+    _redaction_keepalive: Arc<tokio::sync::watch::Sender<ThreadRedactionState>>,
 }
 
 impl ChatSubscription {
@@ -90,14 +90,8 @@ impl ChatSubscription {
         {
             StreamRead::Closed
         } else {
-            match &next {
-                StreamRead::Frame(frame) if frame.is_tainted() => {
-                    self.viewer_taint.mark_external_read();
-                }
-                StreamRead::CatchUpRequired(_) if self._buffer.is_tainted() => {
-                    self.viewer_taint.mark_external_read();
-                }
-                _ => {}
+            if !matches!(next, StreamRead::Closed) && self.stream.is_tainted() {
+                self.viewer_taint.mark_external_read();
             }
             next
         }
@@ -247,7 +241,7 @@ struct ActiveRun {
     request: RequestId,
     options: ChatRunOptions,
     started: Instant,
-    stream: Arc<StepStreamBuffer>,
+    stream: Arc<RunStream>,
     cancellation: Cancellation,
     lease: RunRevocationLease,
     owner: OwnerLease,
@@ -413,7 +407,7 @@ impl AgentRunSupervisor {
                 expires_at: expires_at.map(Instant::from_std),
                 viewer_taint,
                 _revocation: revocation,
-                _buffer: run.stream.clone(),
+                _redaction_keepalive: run.stream.redaction_keepalive(),
             }))
         } else {
             Ok(None)
@@ -682,7 +676,7 @@ impl AgentRunSupervisor {
                 service
                     .inner
                     .revocations
-                    .pause_thread_streams(&scope, &thread)
+                    .begin_thread_redaction(&scope, &thread)
             });
             let result = match route.as_ref().map_or(Ok(()), |lease| lease.check()) {
                 Ok(()) => {
@@ -841,7 +835,8 @@ impl AgentRunSupervisor {
                     && matches!(entry.kind, ChatEntryKind::Human | ChatEntryKind::Redacted)
             })
         {
-            run.stream.committed(entry, None)?;
+            run.stream
+                .committed(entry, None, Some(&branch.thread.revision))?;
         }
         Ok(())
     }
@@ -886,7 +881,8 @@ impl AgentRunSupervisor {
                             )))
             })
         {
-            run.stream.reconcile_committed(entry)?;
+            run.stream
+                .reconcile_committed(entry, Some(&tail.thread.revision))?;
         }
         Ok(())
     }
@@ -1093,11 +1089,15 @@ impl AgentRunSupervisor {
             request: admission.request.clone(),
             options: request.options,
             started: Instant::now(),
-            stream: Arc::new(StepStreamBuffer::new_with_taint(
+            stream: Arc::new(RunStream::new(
                 run.clone(),
                 request.thread.clone(),
                 request.expected_leaf,
+                leaf.thread.revision.clone(),
                 ctx.auth().taint().clone(),
+                self.inner
+                    .revocations
+                    .thread_redaction_signal(request.scope.clone(), request.thread.clone()),
             )),
             cancellation,
             lease,
@@ -1114,11 +1114,6 @@ impl AgentRunSupervisor {
             if self.inner.shutdown.is_cancelled() {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
             }
-            self.inner.revocations.register_thread_stream(
-                request.scope.clone(),
-                request.thread.clone(),
-                Arc::downgrade(&state.stream),
-            );
             threads.active.insert(key.clone(), state.clone())
         };
         struct ActiveCandidateGuard<'a> {

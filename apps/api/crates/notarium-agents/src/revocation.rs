@@ -21,19 +21,20 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use crate::chats::{
-    ChatRunOptions,
-    stream::{StepStreamBuffer, StreamRedaction},
-};
+use crate::chats::ChatRunOptions;
 
 type Selectors = BTreeSet<RevocationSelector>;
 type RegistrationId = u64;
-type ThreadRedactionHold = Arc<Mutex<Vec<StreamRedaction>>>;
-type ActiveRedactionsMap = BTreeMap<(HistoryScope, ChatThreadId), Vec<ThreadRedactionHold>>;
 const MAX_SELECTORS: usize = 512;
 const RECENT_EVENTS: usize = 4096;
 const MAX_PENDING_CREDENTIALS: usize = 4096;
 const PENDING_CREDENTIAL_TTL: Duration = Duration::from_secs(90 * 60);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ThreadRedactionState {
+    pub pending: usize,
+    pub generation: u64,
+}
 
 #[derive(Clone)]
 pub struct RevocationHub {
@@ -55,8 +56,8 @@ struct State {
     viewers: BTreeMap<RegistrationId, Registered>,
     fences: BTreeMap<RegistrationId, Selectors>,
     pending: BTreeMap<PendingCredentialKey, PendingCredential>,
-    thread_streams: BTreeMap<(HistoryScope, ChatThreadId), Vec<Weak<StepStreamBuffer>>>,
-    active_redactions: ActiveRedactionsMap,
+    thread_redactions:
+        BTreeMap<(HistoryScope, ChatThreadId), Weak<watch::Sender<ThreadRedactionState>>>,
     events: BTreeMap<RequestId, EventDelivery>,
     event_order: VecDeque<RequestId>,
 }
@@ -630,68 +631,42 @@ impl RevocationHub {
         }
     }
 
-    pub(crate) fn register_thread_stream(
+    pub(crate) fn thread_redaction_signal(
         &self,
         scope: HistoryScope,
         thread: ChatThreadId,
-        stream: Weak<StepStreamBuffer>,
-    ) {
+    ) -> Arc<watch::Sender<ThreadRedactionState>> {
         let mut state = self.inner.lock();
         let prune_threshold = state.runs.len().saturating_mul(2).max(16);
-        if state.thread_streams.len() > prune_threshold {
-            state.thread_streams.retain(|_, entries| {
-                entries.retain(|existing| existing.strong_count() > 0);
-                !entries.is_empty()
-            });
+        if state.thread_redactions.len() > prune_threshold {
+            state
+                .thread_redactions
+                .retain(|_, existing| existing.strong_count() > 0);
         }
         let key = (scope, thread);
-        if let Some(active_list) = state.active_redactions.get(&key)
-            && let Some(strong) = stream.upgrade()
-        {
-            for active in active_list {
-                let mut holds = active.lock().unwrap_or_else(|error| error.into_inner());
-                holds.push(strong.pause_for_redaction());
-            }
+        if let Some(existing) = state.thread_redactions.get(&key).and_then(Weak::upgrade) {
+            return existing;
         }
-        let entry = state.thread_streams.entry(key).or_default();
-        entry.retain(|existing| existing.strong_count() > 0);
-        entry.push(stream);
+        let (sender, _receiver) = watch::channel(ThreadRedactionState::default());
+        let signal = Arc::new(sender);
+        state.thread_redactions.insert(key, Arc::downgrade(&signal));
+        signal
     }
 
-    pub(crate) fn pause_thread_streams(
+    pub(crate) fn begin_thread_redaction(
         &self,
         scope: &HistoryScope,
         thread: &ChatThreadId,
     ) -> ThreadRedactionGuard {
         let key = (scope.clone(), thread.clone());
-        let active = {
-            let mut state = self.inner.lock();
-            let mut holds = Vec::new();
-            if let Some(entries) = state.thread_streams.get_mut(&key) {
-                entries.retain(|weak| {
-                    if let Some(stream) = weak.upgrade() {
-                        holds.push(stream.pause_for_redaction());
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if entries.is_empty() {
-                    state.thread_streams.remove(&key);
-                }
-            }
-            let active = Arc::new(Mutex::new(holds));
-            state
-                .active_redactions
-                .entry(key.clone())
-                .or_default()
-                .push(Arc::clone(&active));
-            active
-        };
+        let signal = self.thread_redaction_signal(key.0.clone(), key.1.clone());
+        signal.send_modify(|state| {
+            state.pending = state.pending.saturating_add(1);
+        });
         ThreadRedactionGuard {
             hub: self.clone(),
             key,
-            active,
+            signal: Some(signal),
             discard: true,
         }
     }
@@ -845,7 +820,7 @@ impl RevocationHub {
 pub(crate) struct ThreadRedactionGuard {
     hub: RevocationHub,
     key: (HistoryScope, ChatThreadId),
-    active: Arc<Mutex<Vec<StreamRedaction>>>,
+    signal: Option<Arc<watch::Sender<ThreadRedactionState>>>,
     discard: bool,
 }
 
@@ -857,25 +832,24 @@ impl ThreadRedactionGuard {
 
 impl Drop for ThreadRedactionGuard {
     fn drop(&mut self) {
-        {
-            let mut state = self.hub.inner.lock();
-            if let Some(entries) = state.active_redactions.get_mut(&self.key) {
-                entries.retain(|entry| !Arc::ptr_eq(entry, &self.active));
-                if entries.is_empty() {
-                    state.active_redactions.remove(&self.key);
+        if let Some(signal) = self.signal.take() {
+            let discard = self.discard;
+            signal.send_modify(|state| {
+                state.pending = state.pending.saturating_sub(1);
+                if discard {
+                    state.generation = state.generation.saturating_add(1);
                 }
-            }
+            });
+            drop(signal);
         }
-        let mut holds = self
-            .active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !self.discard {
-            for hold in holds.iter_mut() {
-                hold.keep_history();
-            }
+        let mut state = self.hub.inner.lock();
+        if state
+            .thread_redactions
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            state.thread_redactions.remove(&self.key);
         }
-        holds.clear();
     }
 }
 
@@ -920,12 +894,12 @@ impl Drop for RunRevocationLease {
             let mut state = self.hub.inner.lock();
             if let Some(removed) = state.runs.remove(&self.run)
                 && let Some(key) = removed.thread
-                && let Some(entries) = state.thread_streams.get_mut(&key)
+                && state
+                    .thread_redactions
+                    .get(&key)
+                    .is_some_and(|weak| weak.strong_count() == 0)
             {
-                entries.retain(|weak| weak.strong_count() > 0);
-                if entries.is_empty() {
-                    state.thread_streams.remove(&key);
-                }
+                state.thread_redactions.remove(&key);
             }
         }
         self.cancellation.cancel();

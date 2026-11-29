@@ -1,7 +1,7 @@
 use super::*;
 use notarium_agents::chats::{
     AgentRunSupervisor, ChatRunOptions, ChatSubscription, ExclusiveDataRoot, StartChatRun,
-    stream::{StreamCheckpoint, StreamRead},
+    stream::{EphemeralStepEvent, RunTerminal, STREAM_CHUNK_BYTES, StreamRead, StreamSnapshot},
 };
 use notarium_control::auth::token::{TokenKind, mint};
 use notarium_core::{
@@ -277,24 +277,25 @@ async fn group_turn(
         .unwrap()
         .unwrap();
     let first = checkpoint(&mut connected).await;
-    assert_eq!(first.cursor.run, run);
+    assert_eq!(first.run, run);
     assert_eq!(first.committed_leaf, sender.value.seq);
     let expected = "Write \"<tag>\" & 🦀.\n".repeat(4500);
     assert!(expected.len() > 96 * 1024);
     let tail = start_ollama(&mut wire, &expected).await;
-    // The provider stream remains open. Wait for a fresh checkpoint to
-    // prove that the discarded cursor lies before the retained byte window.
+    // The provider stream remains open. Wait until > 64 KiB of ephemeral
+    // step-0 deltas arrive on the connected subscription, then drop and
+    // reconnect with the initial cursor to verify full mid-step recovery.
     timeout(WIRE_DEADLINE, async {
-        loop {
-            let mut snapshot = supervisor
-                .subscribe(human.clone(), scope.scope().clone(), thread.clone(), None)
-                .await
-                .unwrap()
-                .unwrap();
-            if checkpoint(&mut snapshot).await.cursor.byte_offset > 64 * 1024 {
-                break;
+        let mut received = 0usize;
+        while received <= 64 * 1024 {
+            match connected.next().await {
+                StreamRead::Delta(EphemeralStepEvent::TextDelta { step, text }) => {
+                    assert_eq!(step, 0);
+                    assert!(text.len() <= STREAM_CHUNK_BYTES);
+                    received += text.len();
+                }
+                other => panic!("expected step-0 text delta while streaming, got {other:?}"),
             }
-            sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -305,41 +306,53 @@ async fn group_turn(
             human.clone(),
             scope.scope().clone(),
             thread.clone(),
-            Some(&first.cursor),
+            Some(&first.cursor()),
         )
         .await
         .unwrap()
         .unwrap();
     let refreshed = checkpoint(&mut connected).await;
-    assert_eq!(refreshed.cursor.run, run);
+    assert_eq!(refreshed.run, run);
     assert_eq!(refreshed.committed_leaf, sender.value.seq);
     assert_eq!(refreshed.incomplete_step, Some(0));
+    let recovered = timeout(WIRE_DEADLINE, async {
+        let mut out = String::new();
+        while out.len() < expected.len() {
+            match connected.next().await {
+                StreamRead::Delta(EphemeralStepEvent::TextDelta { step, text }) => {
+                    assert_eq!(step, 0);
+                    assert!(text.len() <= STREAM_CHUNK_BYTES);
+                    out.push_str(&text);
+                }
+                other => panic!("expected replayed ephemeral text delta, got {other:?}"),
+            }
+        }
+        out
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered, expected);
     wire.get_mut().write_all(tail.as_bytes()).await.unwrap();
     drop(wire);
     let committed = timeout(WIRE_DEADLINE, async {
         let mut committed = None;
         loop {
             match connected.next().await {
-                StreamRead::Frame(frame) => {
-                    assert!(frame.payload().len() <= 16 * 1024);
-                    let event: Value = serde_json::from_slice(frame.payload()).unwrap();
-                    match event["type"].as_str().unwrap() {
-                        "committed" => {
-                            assert!(committed.is_none());
-                            committed = Some(
-                                serde_json::from_value::<ThreadEntrySeq>(event["entrySeq"].clone())
-                                    .unwrap(),
-                            );
-                        }
-                        "run_finished" => break committed.expect("model was committed"),
-                        "run_failed" => panic!("group run failed: {event}"),
-                        _ => (),
+                StreamRead::Delta(_) => (),
+                StreamRead::Snapshot(snapshot) => {
+                    assert_eq!(snapshot.run, run);
+                    if snapshot.committed_leaf > sender.value.seq {
+                        committed = Some(snapshot.committed_leaf);
                     }
-                }
-                StreamRead::CatchUpRequired(checkpoint) => {
-                    assert_eq!(checkpoint.cursor.run, run);
-                    if checkpoint.committed_leaf > sender.value.seq {
-                        committed = Some(checkpoint.committed_leaf);
+                    match snapshot.terminal {
+                        Some(RunTerminal::Finished) => {
+                            assert_eq!(snapshot.incomplete_step, None);
+                            break committed.expect("model was committed");
+                        }
+                        Some(RunTerminal::Failed { code }) => {
+                            panic!("group run failed: {code:?}");
+                        }
+                        None => (),
                     }
                 }
                 StreamRead::Closed => panic!("stream closed without the run result"),
@@ -436,20 +449,14 @@ async fn group_turn(
         let mut saw_peer = false;
         loop {
             match observer.next().await {
-                StreamRead::Frame(frame) => {
-                    let event: Value = serde_json::from_slice(frame.payload()).unwrap();
-                    match event["type"].as_str().unwrap() {
-                        "committed" => {
-                            assert_eq!(event["entrySeq"], accepted_peer.seq.get());
-                            saw_peer = true;
-                        }
-                        "run_failed" => break,
-                        "run_finished" => panic!("the stale Model cannot commit"),
-                        _ => (),
-                    }
-                }
-                StreamRead::CatchUpRequired(cut) => {
+                StreamRead::Delta(_) => (),
+                StreamRead::Snapshot(cut) => {
                     saw_peer |= cut.committed_leaf == accepted_peer.seq;
+                    match cut.terminal {
+                        Some(RunTerminal::Failed { .. }) => break,
+                        Some(RunTerminal::Finished) => panic!("the stale Model cannot commit"),
+                        None => (),
+                    }
                 }
                 StreamRead::Closed => panic!("stream closed before the failed CAS report"),
             }
@@ -709,9 +716,9 @@ async fn catch_up_long_group(
     .unwrap();
 }
 
-async fn checkpoint(subscription: &mut ChatSubscription) -> StreamCheckpoint {
-    let StreamRead::CatchUpRequired(checkpoint) = subscription.next().await else {
-        panic!("expected a stream checkpoint");
+async fn checkpoint(subscription: &mut ChatSubscription) -> StreamSnapshot {
+    let StreamRead::Snapshot(checkpoint) = subscription.next().await else {
+        panic!("expected a stream snapshot");
     };
     checkpoint
 }

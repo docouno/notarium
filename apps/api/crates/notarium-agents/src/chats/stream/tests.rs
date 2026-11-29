@@ -4,28 +4,47 @@ use notarium_core::{
     ports::{ChatBody, ProviderToolCallId},
 };
 use proptest::prelude::*;
-use serde_json::{Value, json};
+use serde_json::json;
 
 fn seq(value: u64) -> ThreadEntrySeq {
     ThreadEntrySeq::new(value).unwrap()
+}
+
+fn rev(byte: u8) -> RevisionId {
+    RevisionId::from_bytes([byte; 16])
 }
 
 fn thread() -> ChatThreadId {
     ChatThreadId::from_bytes([1; 16])
 }
 
-fn stream() -> StepStreamBuffer {
-    StepStreamBuffer::new(AgentRunId::from_bytes([2; 16]), thread(), seq(1))
+fn stream_with_redaction() -> (RunStream, Arc<watch::Sender<ThreadRedactionState>>) {
+    let (redaction_tx, _rx) = watch::channel(ThreadRedactionState::default());
+    let redaction = Arc::new(redaction_tx);
+    let run_stream = RunStream::new(
+        AgentRunId::from_bytes([2; 16]),
+        thread(),
+        seq(1),
+        rev(1),
+        BranchTaint::default(),
+        Arc::clone(&redaction),
+    );
+    (run_stream, redaction)
 }
 
-fn cursor(buffer: &StepStreamBuffer, byte_offset: u64) -> StreamCursor {
+fn stream() -> RunStream {
+    stream_with_redaction().0
+}
+
+fn cursor(stream: &RunStream, committed_leaf: u64, revision: u8) -> StreamCursor {
     StreamCursor {
-        run: buffer.run.clone(),
-        byte_offset,
+        run: stream.run.clone(),
+        committed_leaf: seq(committed_leaf),
+        revision: rev(revision),
     }
 }
 
-fn entry(buffer: &StepStreamBuffer, parent: u64, index: u64, kind: ChatEntryKind) -> ChatEntry {
+fn entry(stream: &RunStream, parent: u64, index: u64, kind: ChatEntryKind) -> ChatEntry {
     ChatEntry {
         thread: thread(),
         seq: seq(index),
@@ -34,7 +53,7 @@ fn entry(buffer: &StepStreamBuffer, parent: u64, index: u64, kind: ChatEntryKind
         depth: 0,
         ancestors: Vec::new(),
         author: PrincipalId::from_bytes([3; 16]),
-        run: (kind != ChatEntryKind::Human).then(|| buffer.run.clone()),
+        run: (kind != ChatEntryKind::Human).then(|| stream.run.clone()),
         kind,
         compacts_through: None,
         body: ChatBody::Inline(String::new()),
@@ -43,133 +62,150 @@ fn entry(buffer: &StepStreamBuffer, parent: u64, index: u64, kind: ChatEntryKind
     }
 }
 
-fn encoded(frame: &StreamFrame) -> Value {
-    assert!(frame.payload().len() <= STREAM_FRAME_BYTES);
-    assert_eq!(
-        frame.end_offset - frame.start_offset,
-        frame.payload().len() as u64
-    );
-    serde_json::from_slice(frame.payload()).unwrap()
-}
-
-async fn frame(viewer: &mut StepSubscription) -> StreamFrame {
+async fn delta(viewer: &mut StepSubscription) -> EphemeralStepEvent {
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), viewer.next())
         .await
-        .expect("stream sent no frame");
-    let StreamRead::Frame(frame) = event else {
-        panic!("expected a frame")
+        .expect("stream sent no delta");
+    let StreamRead::Delta(event) = event else {
+        panic!("expected a delta, got {event:?}")
     };
-    frame
+    event
 }
 
-async fn checkpoint(viewer: &mut StepSubscription) -> StreamCheckpoint {
+async fn snapshot(viewer: &mut StepSubscription) -> StreamSnapshot {
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), viewer.next())
         .await
-        .expect("stream sent no checkpoint");
-    let StreamRead::CatchUpRequired(checkpoint) = event else {
-        panic!("expected a checkpoint")
+        .expect("stream sent no snapshot");
+    let StreamRead::Snapshot(snapshot) = event else {
+        panic!("expected a snapshot, got {event:?}")
     };
-    checkpoint
+    snapshot
+}
+
+fn trigger_redaction(redaction: &watch::Sender<ThreadRedactionState>, discard: bool) {
+    redaction.send_modify(|state| {
+        state.pending = state.pending.saturating_add(1);
+    });
+    redaction.send_modify(|state| {
+        state.pending = state.pending.saturating_sub(1);
+        if discard {
+            state.generation = state.generation.saturating_add(1);
+        }
+    });
 }
 
 #[tokio::test]
 async fn text_is_replayable_across_escaped_utf8_boundaries() {
     let buffer = stream();
-    let text = "a🙂\\\"\u{1}\n\r\t\u{c}\u{8}".repeat(1600);
+    let text = "a\u{1F642}\\\"\u{1}\n\r\t\u{c}\u{8}".repeat(1600);
+    assert!(text.len() > STREAM_CHUNK_BYTES);
     buffer.begin_step(0).unwrap();
     buffer.text_delta(0, &text).unwrap();
-    let frame_count = lock(&buffer.state).frames.len();
-    assert!(frame_count > 1);
-    let mut replay = buffer.subscribe(Some(&cursor(&buffer, 0)));
+
+    // A mid-step subscriber receives a canonical Snapshot followed by bounded
+    // UTF-8 chunks reconstructing the complete in-flight step from byte 0.
+    let mut replay = buffer.subscribe(None);
+    let initial = snapshot(&mut replay).await;
+    assert_eq!(initial.committed_leaf, seq(1));
+    assert_eq!(initial.incomplete_step, Some(0));
+    assert!(!initial.redacted);
     let mut rebuilt = String::new();
-    let mut offset = 0;
-    for _ in 0..frame_count {
-        let frame = frame(&mut replay).await;
-        assert_eq!(frame.start_offset, offset);
-        let value = encoded(&frame);
-        assert_eq!(value["type"], "text_delta");
-        rebuilt.push_str(value["text"].as_str().unwrap());
-        offset = frame.end_offset;
+    let mut chunks = 0usize;
+    while rebuilt.len() < text.len() {
+        let EphemeralStepEvent::TextDelta { step, text: chunk } = delta(&mut replay).await else {
+            panic!("expected text delta");
+        };
+        assert_eq!(step, 0);
+        assert!(!chunk.is_empty() && chunk.len() <= STREAM_CHUNK_BYTES);
+        rebuilt.push_str(&chunk);
+        chunks += 1;
     }
+    assert!(chunks > 1);
     assert_eq!(rebuilt, text);
 
     for wrong in [
-        cursor(&buffer, 1),
-        cursor(&buffer, offset + 1),
+        cursor(&buffer, 2, 1),
+        cursor(&buffer, 1, 9),
         StreamCursor {
             run: AgentRunId::from_bytes([7; 16]),
-            byte_offset: offset,
+            committed_leaf: seq(1),
+            revision: rev(1),
         },
     ] {
-        let snapshot = checkpoint(&mut buffer.subscribe(Some(&wrong))).await;
-        assert_eq!(snapshot.cursor, cursor(&buffer, offset));
-        assert_eq!(snapshot.committed_leaf, seq(1));
-        assert_eq!(snapshot.incomplete_step, Some(0));
+        let snap = snapshot(&mut buffer.subscribe(Some(&wrong))).await;
+        assert_eq!(snap.cursor(), cursor(&buffer, 1, 1));
+        assert_eq!(snap.committed_leaf, seq(1));
+        assert_eq!(snap.incomplete_step, Some(0));
     }
 }
 
 #[tokio::test]
 async fn lagging_and_reconnecting_viewers_recover_the_complete_model_commit_once() {
     let buffer = stream();
-    let start = cursor(&buffer, 0);
+    let start = cursor(&buffer, 1, 1);
     let mut first = buffer.subscribe(Some(&start));
     let mut second = buffer.subscribe(Some(&start));
     buffer.begin_step(0).unwrap();
     buffer.text_delta(0, "early").unwrap();
-    assert_eq!(encoded(&frame(&mut first).await)["text"], "early");
+    assert_eq!(
+        delta(&mut first).await,
+        EphemeralStepEvent::TextDelta {
+            step: 0,
+            text: "early".into(),
+        }
+    );
 
-    let text = "🙂\"\\\u{1}\n".repeat(13_000);
+    let text = "\u{1F642}\"\\\u{1}\n".repeat(13_000);
     assert!(text.len() >= 96 * 1024);
     buffer.text_delta(0, &text).unwrap();
-    let before_commit = checkpoint(&mut second).await;
+
+    // A mid-step reconnecting viewer receives a snapshot with incomplete_step=Some(0)
+    // and can recover the entire current step from byte 0.
+    let mut reconnect = buffer.subscribe(Some(&start));
+    let before_commit = snapshot(&mut reconnect).await;
     assert_eq!(before_commit.committed_leaf, seq(1));
     assert_eq!(before_commit.incomplete_step, Some(0));
-    assert_eq!(checkpoint(&mut first).await, before_commit);
-    assert_eq!(checkpoint(&mut buffer.subscribe(None)).await, before_commit);
-
-    let mut reconnect = buffer.subscribe(Some(&before_commit.cursor));
-    let first_frame = tokio::spawn(async move { frame(&mut first).await });
-    tokio::task::yield_now().await;
-    let model = entry(&buffer, 1, 2, ChatEntryKind::Model);
-    assert!(buffer.committed(&model, Some(0)).unwrap());
-    assert!(!buffer.committed(&model, Some(0)).unwrap());
-
-    let first_commit = first_frame.await.unwrap();
-    for receipt in [
-        first_commit,
-        frame(&mut second).await,
-        frame(&mut reconnect).await,
-    ] {
-        assert_eq!(receipt.start_offset, before_commit.cursor.byte_offset);
-        assert_eq!(
-            encoded(&receipt),
-            json!({
-                "run": buffer.run,
-                "type": "committed",
-                "entrySeq": 2,
-                "step": 0,
-                "transientStart": 0,
-                "transientEnd": before_commit.cursor.byte_offset,
-            })
-        );
+    let mut recovered = String::new();
+    while recovered.len() < "early".len() + text.len() {
+        let EphemeralStepEvent::TextDelta { step, text: chunk } = delta(&mut reconnect).await
+        else {
+            panic!("expected text delta");
+        };
+        assert_eq!(step, 0);
+        assert!(chunk.len() <= STREAM_CHUNK_BYTES);
+        recovered.push_str(&chunk);
     }
-    let after_commit = checkpoint(&mut buffer.subscribe(Some(&start))).await;
+    assert_eq!(recovered, format!("early{text}"));
+
+    let model = entry(&buffer, 1, 2, ChatEntryKind::Model);
+    assert!(buffer.committed(&model, Some(0), Some(&rev(2))).unwrap());
+    assert!(!buffer.committed(&model, Some(0), Some(&rev(2))).unwrap());
+    assert!(lock(&buffer.state).ephemeral.is_none());
+
+    for viewer in [&mut first, &mut second, &mut reconnect] {
+        let committed = snapshot(viewer).await;
+        assert_eq!(committed.committed_leaf, seq(2));
+        assert_eq!(committed.revision, rev(2));
+        assert_eq!(committed.incomplete_step, None);
+        assert_eq!(committed.terminal, None);
+    }
+    let after_commit = snapshot(&mut buffer.subscribe(Some(&start))).await;
     assert_eq!(after_commit.committed_leaf, seq(2));
     assert_eq!(after_commit.incomplete_step, None);
 
     buffer.finish().unwrap();
-    assert_eq!(
-        encoded(&frame(&mut reconnect).await)["type"],
-        "run_finished"
-    );
+    let done_live = snapshot(&mut reconnect).await;
+    assert_eq!(done_live.terminal, Some(RunTerminal::Finished));
+    assert_eq!(done_live.committed_leaf, seq(2));
     assert!(matches!(reconnect.next().await, StreamRead::Closed));
-    let done = checkpoint(&mut buffer.subscribe(None)).await;
-    assert_eq!(done.terminal, Some(RunTerminal::Finished));
-    assert_eq!(done.committed_leaf, seq(2));
+
+    let done_new = snapshot(&mut buffer.subscribe(None)).await;
+    assert_eq!(done_new.terminal, Some(RunTerminal::Finished));
+    assert_eq!(done_new.committed_leaf, seq(2));
 }
 
 #[tokio::test]
-async fn validated_tool_call_fragments_and_committed_result_stay_bounded() {
+async fn validated_tool_call_and_ephemeral_step_budget_stay_bounded() {
     let buffer = stream();
     buffer.begin_step(0).unwrap();
     let call_id = CommandKey::from_bytes([4; 16]);
@@ -178,42 +214,35 @@ async fn validated_tool_call_fragments_and_committed_result_stay_bounded() {
         name: "example".into(),
         arguments: [(
             "large".to_owned(),
-            json!(format!("{}🙂\\\"\n", "x".repeat(48 * 1024))),
+            json!(format!("{}\u{1F642}\\\"\n", "x".repeat(48 * 1024))),
         )]
         .into(),
     };
     buffer.tool_call(0, &call).unwrap();
-    let mut replay = buffer.subscribe(Some(&cursor(&buffer, 0)));
+
+    // Exceeding the ephemeral step byte cap fails closed with BudgetExceeded.
+    let huge = "y".repeat(MAX_EPHEMERAL_STEP_BYTES);
+    assert!(matches!(
+        buffer.text_delta(0, &huge),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::BudgetExceeded
+    ));
+
+    let mut replay = buffer.subscribe(None);
+    let snap = snapshot(&mut replay).await;
+    assert_eq!(snap.incomplete_step, Some(0));
     assert_eq!(
-        encoded(&frame(&mut replay).await),
-        json!({"run": buffer.run, "type": "tool_call_start", "step": 0, "callId": call_id, "name": "example"})
-    );
-    let mut arguments = String::new();
-    let mut index = 0;
-    loop {
-        let part = encoded(&frame(&mut replay).await);
-        assert_eq!(part["type"], "tool_call_delta");
-        assert_eq!(part["callId"], call_id.as_str());
-        assert_eq!(part["index"], index);
-        arguments.push_str(part["fragment"].as_str().unwrap());
-        index += 1;
-        if part["last"] == true {
-            break;
+        delta(&mut replay).await,
+        EphemeralStepEvent::ToolCall {
+            step: 0,
+            call_id: call_id.clone(),
+            name: "example".into(),
+            arguments: call.arguments.clone(),
         }
-    }
-    assert!(index > 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&arguments).unwrap(),
-        json!(call.arguments)
     );
 
-    assert!(
-        buffer
-            .tool_result(0, &call_id, seq(3), "uncommitted")
-            .is_err()
-    );
     buffer
-        .committed(&entry(&buffer, 1, 2, ChatEntryKind::Model), Some(0))
+        .committed(&entry(&buffer, 1, 2, ChatEntryKind::Model), Some(0), None)
         .unwrap();
     buffer
         .committed(
@@ -226,48 +255,43 @@ async fn validated_tool_call_fragments_and_committed_result_stay_bounded() {
                 },
             ),
             None,
+            None,
         )
         .unwrap();
-    buffer
-        .tool_result(0, &call_id, seq(3), &"🙂\"\n".repeat(20_000))
-        .unwrap();
-    buffer
-        .approval_needed(0, &call_id, seq(3), ContentDigest::from_bytes([5; 32]))
-        .unwrap();
-    for seq in [2, 3] {
-        let event = encoded(&frame(&mut replay).await);
-        assert_eq!(event["type"], "committed");
-        assert_eq!(event["entrySeq"], seq);
-    }
-    let result = encoded(&frame(&mut replay).await);
-    assert_eq!(result["type"], "tool_call_result");
-    assert_eq!(result["entrySeq"], 3);
-    assert_eq!(result["previewTruncated"], true);
-    assert_eq!(
-        encoded(&frame(&mut replay).await)["type"],
-        "taint_approval_needed"
-    );
+    let after = snapshot(&mut replay).await;
+    assert_eq!(after.committed_leaf, seq(3));
+    assert_eq!(after.incomplete_step, None);
 }
 
 #[tokio::test]
 async fn missing_peer_commit_updates_even_live_tail_before_terminal() {
     let buffer = stream();
-    let mut viewer = buffer.subscribe(Some(&cursor(&buffer, 0)));
+    let mut viewer = buffer.subscribe(Some(&cursor(&buffer, 1, 1)));
     let mut wrong_thread = entry(&buffer, 1, 4, ChatEntryKind::Human);
     wrong_thread.thread = ChatThreadId::from_bytes([9; 16]);
-    assert!(buffer.committed(&wrong_thread, None).is_err());
+    assert!(buffer.committed(&wrong_thread, None, None).is_err());
     assert!(
         buffer
-            .committed(&entry(&buffer, 3, 4, ChatEntryKind::Human), None)
+            .committed(
+                &entry(&buffer, 3, 4, ChatEntryKind::Human),
+                None,
+                Some(&rev(4))
+            )
             .unwrap()
     );
-    let peer = checkpoint(&mut viewer).await;
+    let peer = snapshot(&mut viewer).await;
     assert_eq!(peer.committed_leaf, seq(4));
-    assert!(peer.cursor.byte_offset > 0);
+    assert_eq!(peer.revision, rev(4));
+    assert_eq!(peer.terminal, None);
+
     buffer.fail(RunFailure::AuthorityRevoked).unwrap();
+    let failed = snapshot(&mut viewer).await;
+    assert_eq!(failed.committed_leaf, seq(4));
     assert_eq!(
-        encoded(&frame(&mut viewer).await),
-        json!({"run": buffer.run, "type": "run_failed", "code": "authority_revoked"})
+        failed.terminal,
+        Some(RunTerminal::Failed {
+            code: RunFailure::AuthorityRevoked
+        })
     );
     assert!(matches!(viewer.next().await, StreamRead::Closed));
 }
@@ -275,44 +299,51 @@ async fn missing_peer_commit_updates_even_live_tail_before_terminal() {
 #[tokio::test]
 async fn late_model_ack_clears_its_step_without_rewinding_peer_watermark() {
     let buffer = stream();
-    let mut viewer = buffer.subscribe(Some(&cursor(&buffer, 0)));
+    let mut viewer = buffer.subscribe(Some(&cursor(&buffer, 1, 1)));
     buffer.begin_step(0).unwrap();
     buffer.text_delta(0, "pending model").unwrap();
-    assert_eq!(encoded(&frame(&mut viewer).await)["type"], "text_delta");
+    assert_eq!(
+        delta(&mut viewer).await,
+        EphemeralStepEvent::TextDelta {
+            step: 0,
+            text: "pending model".into(),
+        }
+    );
 
     let peer = entry(&buffer, 2, 3, ChatEntryKind::Human);
-    assert!(buffer.committed(&peer, None).unwrap());
-    let before_model_ack = checkpoint(&mut viewer).await;
+    assert!(buffer.committed(&peer, None, None).unwrap());
+    let before_model_ack = snapshot(&mut viewer).await;
     assert_eq!(before_model_ack.committed_leaf, seq(3));
     assert_eq!(before_model_ack.incomplete_step, Some(0));
 
     let model = entry(&buffer, 1, 2, ChatEntryKind::Model);
-    assert!(buffer.committed(&model, Some(0)).unwrap());
-    let after_model_ack = checkpoint(&mut viewer).await;
+    assert!(buffer.committed(&model, Some(0), None).unwrap());
+    let after_model_ack = snapshot(&mut viewer).await;
     assert_eq!(after_model_ack.committed_leaf, seq(3));
     assert_eq!(after_model_ack.incomplete_step, None);
-    assert!(after_model_ack.cursor.byte_offset > before_model_ack.cursor.byte_offset);
     buffer.begin_step(1).unwrap();
 }
 
 #[tokio::test]
 async fn redaction_invalidates_all_retained_viewers_and_cached_checkpoints() {
-    let buffer = Arc::new(stream());
-    let origin = cursor(&buffer, 0);
+    let (buffer, redaction) = stream_with_redaction();
+    let origin = cursor(&buffer, 1, 1);
     buffer.begin_step(0).unwrap();
     buffer.text_delta(0, "erased text").unwrap();
     buffer
-        .committed(&entry(&buffer, 1, 2, ChatEntryKind::Model), Some(0))
-        .unwrap();
-    let call = CommandKey::from_bytes([3; 16]);
-    buffer
-        .tool_result(0, &call, seq(2), "erased preview")
+        .committed(
+            &entry(&buffer, 1, 2, ChatEntryKind::Model),
+            Some(0),
+            Some(&rev(2)),
+        )
         .unwrap();
     let mut old = buffer.subscribe(Some(&origin));
     let mut unopened = buffer.subscribe(None);
-    let old_tail = checkpoint(&mut buffer.subscribe(None)).await.cursor;
+    let old_tail = snapshot(&mut buffer.subscribe(None)).await.cursor();
     let mut at_tail = buffer.subscribe(Some(&old_tail));
-    let hold = buffer.pause_for_redaction();
+
+    // Pending redaction suspends delivery before the transaction settles.
+    redaction.send_modify(|s| s.pending += 1);
     let mut suspended = Box::pin(old.next());
     std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(suspended.as_mut(), cx).is_pending())
@@ -321,45 +352,59 @@ async fn redaction_invalidates_all_retained_viewers_and_cached_checkpoints() {
     .then_some(())
     .expect("redaction must suspend delivery before the transaction settles");
     drop(suspended);
-    buffer
-        .tool_result(0, &call, seq(2), "late erased preview")
-        .unwrap();
-    drop(hold);
+
+    // Committing redaction bumps generation and clears pending.
+    redaction.send_modify(|s| {
+        s.pending -= 1;
+        s.generation += 1;
+    });
 
     for subscription in [&mut old, &mut unopened, &mut at_tail] {
-        let reset = checkpoint(subscription).await;
-        assert!(reset.cursor.byte_offset > old_tail.byte_offset);
+        let reset = snapshot(subscription).await;
+        assert!(reset.redacted);
         assert_eq!(reset.committed_leaf, seq(2));
         assert_eq!(reset.incomplete_step, None);
+        assert_eq!(reset.terminal, None);
     }
-    buffer
-        .tool_result(0, &call, seq(2), "delayed erased preview")
-        .unwrap();
+
+    // Post-redaction transient deltas are silently ignored.
+    buffer.begin_step(1).unwrap();
+    buffer.text_delta(1, "post-redaction ignored").unwrap();
     buffer.fail(RunFailure::Cancelled).unwrap();
     for subscription in [&mut old, &mut unopened, &mut at_tail] {
-        assert_eq!(encoded(&frame(subscription).await)["type"], "run_failed");
+        let failed = snapshot(subscription).await;
+        assert!(failed.redacted);
+        assert_eq!(
+            failed.terminal,
+            Some(RunTerminal::Failed {
+                code: RunFailure::Cancelled
+            })
+        );
         assert!(matches!(subscription.next().await, StreamRead::Closed));
     }
 }
 
 #[tokio::test]
 async fn redaction_mid_step_preserves_incomplete_step_in_catch_up() {
-    let buffer = Arc::new(stream());
+    let (buffer, redaction) = stream_with_redaction();
     let mut subscriber = buffer.subscribe(None);
-    let _ = checkpoint(&mut subscriber).await;
+    let _ = snapshot(&mut subscriber).await;
 
     buffer.begin_step(0).unwrap();
     buffer
         .text_delta(0, "partial output before redaction")
         .unwrap();
-    assert_eq!(encoded(&frame(&mut subscriber).await)["type"], "text_delta");
+    assert!(matches!(
+        delta(&mut subscriber).await,
+        EphemeralStepEvent::TextDelta { step: 0, .. }
+    ));
 
     // Redaction drops the live stream before the Model entry ever commits.
-    let hold = buffer.pause_for_redaction();
-    drop(hold);
+    trigger_redaction(&redaction, true);
     buffer.fail(RunFailure::Cancelled).unwrap();
 
-    let reset = checkpoint(&mut subscriber).await;
+    let reset = snapshot(&mut subscriber).await;
+    assert!(reset.redacted);
     assert_eq!(
         reset.incomplete_step,
         Some(0),
@@ -371,24 +416,28 @@ async fn redaction_mid_step_preserves_incomplete_step_in_catch_up() {
             code: RunFailure::Cancelled
         })
     );
+    assert!(matches!(subscriber.next().await, StreamRead::Closed));
 }
 
 #[tokio::test]
 async fn failure_before_redaction_and_late_model_ack_track_incomplete_step() {
-    // 1. Run fails after streaming deltas, then redaction wipes frames before
-    //    the subscriber observes the terminal frame -> checkpoint keeps step 0.
-    let buffer = Arc::new(stream());
+    // 1. Run fails after streaming deltas, then redaction invalidates the
+    //    thread before the subscriber observes the terminal snapshot.
+    let (buffer, redaction) = stream_with_redaction();
     let mut subscriber = buffer.subscribe(None);
-    let _ = checkpoint(&mut subscriber).await;
+    let _ = snapshot(&mut subscriber).await;
     buffer.begin_step(0).unwrap();
     buffer
         .text_delta(0, "partial output before failure")
         .unwrap();
-    assert_eq!(encoded(&frame(&mut subscriber).await)["type"], "text_delta");
+    assert!(matches!(
+        delta(&mut subscriber).await,
+        EphemeralStepEvent::TextDelta { step: 0, .. }
+    ));
     buffer.fail(RunFailure::Cancelled).unwrap();
-    let hold = buffer.pause_for_redaction();
-    drop(hold);
-    let reset = checkpoint(&mut subscriber).await;
+    trigger_redaction(&redaction, true);
+    let reset = snapshot(&mut subscriber).await;
+    assert!(reset.redacted);
     assert_eq!(reset.incomplete_step, Some(0));
     assert_eq!(
         reset.terminal,
@@ -399,22 +448,25 @@ async fn failure_before_redaction_and_late_model_ack_track_incomplete_step() {
 
     // 2. After mid-step redaction, a Human entry seq=3 races ahead of the
     //    Model ACK seq=2 -> late Model ACK must still clear incomplete_step.
-    let buffer2 = Arc::new(stream());
+    let (buffer2, redaction2) = stream_with_redaction();
     let mut sub2 = buffer2.subscribe(None);
-    let _ = checkpoint(&mut sub2).await;
+    let _ = snapshot(&mut sub2).await;
     buffer2.begin_step(0).unwrap();
     buffer2.text_delta(0, "in-flight output").unwrap();
-    assert_eq!(encoded(&frame(&mut sub2).await)["type"], "text_delta");
-    let hold2 = buffer2.pause_for_redaction();
-    drop(hold2);
+    assert!(matches!(
+        delta(&mut sub2).await,
+        EphemeralStepEvent::TextDelta { step: 0, .. }
+    ));
+    trigger_redaction(&redaction2, true);
     let human_ahead = entry(&buffer2, 2, 3, ChatEntryKind::Human);
-    buffer2.committed(&human_ahead, None).unwrap();
-    let cp_before_ack = checkpoint(&mut sub2).await;
+    buffer2.committed(&human_ahead, None, None).unwrap();
+    let cp_before_ack = snapshot(&mut sub2).await;
+    assert!(cp_before_ack.redacted);
     assert_eq!(cp_before_ack.committed_leaf, seq(3));
     assert_eq!(cp_before_ack.incomplete_step, Some(0));
     let late_model = entry(&buffer2, 1, 2, ChatEntryKind::Model);
-    buffer2.committed(&late_model, Some(0)).unwrap();
-    let cp_after_ack = checkpoint(&mut sub2).await;
+    buffer2.committed(&late_model, Some(0), None).unwrap();
+    let cp_after_ack = snapshot(&mut sub2).await;
     assert_eq!(cp_after_ack.committed_leaf, seq(3));
     assert_eq!(cp_after_ack.incomplete_step, None);
 }
@@ -423,39 +475,47 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     #[test]
-    fn window_keeps_complete_json_frames_at_measured_boundaries(
+    fn ephemeral_step_chunks_utf8_within_bounds(
         lengths in prop::collection::vec(1usize..=48 * 1024, 1..=16),
     ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let buffer = stream();
-        let source = "aб🙂\"\\\u{1} ".repeat(48 * 1024);
-        let mut remaining = 512 * 1024;
+        let source = "a\u{0431}\u{1F642}\"\\\u{1} ".repeat(24 * 1024);
+        let mut expected = String::new();
         buffer.begin_step(0).unwrap();
         for length in lengths {
-            let length = source.floor_char_boundary(length.min(remaining));
-            buffer.text_delta(0, &source[..length]).unwrap();
-            remaining -= length;
+            let room = MAX_EPHEMERAL_STEP_BYTES.saturating_sub(expected.len());
+            if room == 0 {
+                break;
+            }
+            let length = source.floor_char_boundary(length.min(room));
+            if length == 0 {
+                break;
+            }
+            let piece = &source[..length];
+            buffer.text_delta(0, piece).unwrap();
+            expected.push_str(piece);
         }
+        prop_assert!(expected.len() <= MAX_EPHEMERAL_STEP_BYTES);
 
-        let state = lock(&buffer.state);
-        let mut offset = state.frames.front().unwrap().start_offset;
-        let oldest = offset;
-        let total: usize = state.frames.iter().map(|frame| frame.payload().len()).sum();
-        prop_assert_eq!(state.retained, total);
-        prop_assert!(total <= STREAM_WINDOW_BYTES);
-        for frame in &state.frames {
-            prop_assert_eq!(frame.start_offset, offset);
-            prop_assert_eq!(&encoded(frame)["type"], "text_delta");
-            prop_assert!(state.valid_boundary(offset));
-            prop_assert!(!state.valid_boundary(offset + 1));
-            offset = frame.end_offset;
-        }
-        prop_assert_eq!(offset, state.end);
-        drop(state);
-
-        prop_assert!(buffer.subscribe(Some(&cursor(&buffer, oldest))).checkpoint.is_none());
-        prop_assert!(buffer.subscribe(Some(&cursor(&buffer, oldest + 1))).checkpoint.is_some());
-        if oldest > 0 {
-            prop_assert!(buffer.subscribe(Some(&cursor(&buffer, 0))).checkpoint.is_some());
-        }
+        let rebuilt = rt.block_on(async {
+            let mut sub = buffer.subscribe(None);
+            let snap = snapshot(&mut sub).await;
+            assert_eq!(snap.incomplete_step, (!expected.is_empty()).then_some(0));
+            let mut out = String::new();
+            while out.len() < expected.len() {
+                let EphemeralStepEvent::TextDelta { step, text } = delta(&mut sub).await else {
+                    panic!("expected text delta");
+                };
+                assert_eq!(step, 0);
+                assert!(!text.is_empty() && text.len() <= STREAM_CHUNK_BYTES);
+                out.push_str(&text);
+            }
+            out
+        });
+        prop_assert_eq!(rebuilt, expected);
     }
 }

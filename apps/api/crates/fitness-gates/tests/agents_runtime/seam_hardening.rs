@@ -6851,24 +6851,27 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
     // After get_note succeeds on Personal space, run.auth is cross-space tainted.
     // Committing the Tool entry into the Shared Space fails with CrossSpaceTainted
     // before step 2 can be dispatched; wait directly on the stream closing cleanly.
-    let stream_ev: Vec<Value> = timeout(Duration::from_secs(15), async {
-        let mut events = Vec::new();
-        loop {
-            match run_stream.next().await {
-                notarium_agents::chats::stream::StreamRead::Frame(frame) => {
-                    events.push(serde_json::from_slice(frame.payload()).unwrap());
+    let snapshots: Vec<notarium_agents::chats::stream::StreamSnapshot> =
+        timeout(Duration::from_secs(15), async {
+            let mut seen = Vec::new();
+            loop {
+                match run_stream.next().await {
+                    notarium_agents::chats::stream::StreamRead::Snapshot(snapshot) => {
+                        seen.push(snapshot);
+                    }
+                    notarium_agents::chats::stream::StreamRead::Delta(_) => (),
+                    notarium_agents::chats::stream::StreamRead::Closed => return seen,
                 }
-                notarium_agents::chats::stream::StreamRead::Closed => return events,
-                notarium_agents::chats::stream::StreamRead::CatchUpRequired(_) => (),
             }
-        }
-    })
-    .await
-    .expect("tainted run stream must close promptly");
-    assert_eq!(
-        stream_ev.last().and_then(|ev| ev.get("type")),
-        Some(&json!("run_failed")),
-        "tainted run must terminate with run_failed: {stream_ev:?}"
+        })
+        .await
+        .expect("tainted run stream must close promptly");
+    assert!(
+        matches!(
+            snapshots.last().and_then(|s| s.terminal),
+            Some(notarium_agents::chats::stream::RunTerminal::Failed { .. })
+        ),
+        "tainted run must terminate with RunTerminal::Failed: {snapshots:?}"
     );
     let settled_leaf = idle_leaf(fixture, &shared_ctx, &tid).await;
     assert_eq!(

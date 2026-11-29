@@ -225,7 +225,7 @@ impl AgentRunSupervisor {
                     if let Some(active) = active {
                         active
                             .stream
-                            .committed(&entry.value, None)
+                            .committed(&entry.value, None, None)
                             .map_err(|_| after_append(owner_unavailable()))?;
                     } else if let Some(branch) = branch
                         && branch.thread.active_run.is_none()
@@ -459,7 +459,7 @@ impl AgentRunSupervisor {
                     intervening_human,
                 } => {
                     let mentions_agent = attempt.item.mentions_agent;
-                    run.stream.committed(&entry, None)?;
+                    run.stream.committed(&entry, None, None)?;
                     if !intervening_human
                         && (run.kind == ChatThreadKind::Personal || mentions_agent)
                     {
