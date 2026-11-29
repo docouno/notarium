@@ -91,6 +91,10 @@ impl HighWaterTier {
         self.entries.get(selector).map(|entry| entry.version)
     }
 
+    fn is_overflowed(&self, now: Instant) -> bool {
+        self.overflowed_until.is_some_and(|until| now < until)
+    }
+
     fn check_admissible(&mut self, now: Instant) -> Result<(), PortError> {
         if let Some(until) = self.overflowed_until {
             if now < until {
@@ -411,9 +415,11 @@ impl CancellationRegistry {
         selector: &RevocationSelector,
         observed_version: AuthorityVersion,
     ) -> bool {
+        let now = Instant::now();
         let state = self.inner.lock();
         state.closed
             || state.authority_lost
+            || state.tier(selector).is_overflowed(now)
             || state
                 .high_water_version(selector)
                 .is_some_and(|revoked| observed_version < revoked)
@@ -591,6 +597,9 @@ pub fn spawn_pg_revocation_listener(
     registry: CancellationRegistry,
     shutdown: Cancellation,
 ) -> tokio::task::JoinHandle<()> {
+    // Fail closed immediately on startup until LISTEN is attached and the
+    // initial revocation catch-up drain succeeds.
+    registry.mark_authority_lost();
     tokio::spawn(async move {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -611,6 +620,10 @@ pub fn spawn_pg_revocation_listener(
                     }
                 }
             };
+            // Disable transparent auto-reconnect so any socket EOF surfaces as
+            // `Ok(None)` from `try_recv()`, letting us fail closed immediately
+            // and run a full catch-up drain before reopening admissions.
+            listener.eager_reconnect(false);
             if listener.listen(REVOCATION_PG_CHANNEL).await.is_err() {
                 registry.record_listener_failure();
                 registry.mark_authority_lost();
@@ -637,6 +650,9 @@ pub fn spawn_pg_revocation_listener(
                     () = tokio::time::sleep(PG_RECONNECT_BACKOFF) => continue,
                 }
             }
+            if shutdown.is_cancelled() || registry.is_closed() {
+                break;
+            }
             registry.mark_authority_healthy();
             let mut fallback = tokio::time::interval(PG_POLL_FALLBACK_INTERVAL);
             fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -662,9 +678,9 @@ pub fn spawn_pg_revocation_listener(
                             break;
                         }
                     }
-                    received = listener.recv() => {
+                    received = listener.try_recv() => {
                         match received {
-                            Ok(notification) => {
+                            Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
                                         if seen_events.contains_key(&payload.event_id) {
@@ -696,18 +712,23 @@ pub fn spawn_pg_revocation_listener(
                                                 seen_events.insert(payload.event_id, now_seen.max(watermark_ms));
                                             }
                                             Err(_) => {
-                                                // Leave out of `seen_events` so the 2s fallback
-                                                // poll retries and tracks failure health.
+                                                // Leave out of `seen_events`, fail closed, and
+                                                // reconnect so the catch-up drain retries this
+                                                // event before reopening admissions.
                                                 registry.record_listener_failure();
+                                                registry.mark_authority_lost();
+                                                break;
                                             }
                                         }
                                     }
                                     Err(_) => {
                                         registry.record_listener_failure();
+                                        registry.mark_authority_lost();
+                                        break;
                                     }
                                 }
                             }
-                            Err(_) => {
+                            Ok(None) | Err(_) => {
                                 registry.record_listener_failure();
                                 registry.mark_authority_lost();
                                 break;
@@ -740,7 +761,7 @@ async fn poll_pg_events(
 
     loop {
         if shutdown.is_cancelled() || registry.is_closed() {
-            return Ok(());
+            return Err(());
         }
         let rows = sqlx::query_as::<_, (String, String, String, i64, i64)>(
             "SELECT event_id, selector, reason, authority_version, committed_at \
@@ -765,7 +786,7 @@ async fn poll_pg_events(
         let row_count = rows.len();
         for (event_id, selector_json, reason_str, version, committed_at) in rows {
             if shutdown.is_cancelled() || registry.is_closed() {
-                return Ok(());
+                return Err(());
             }
             page_ms = committed_at;
             page_event_id = event_id.clone();
@@ -775,18 +796,21 @@ async fn poll_pg_events(
             }
             let Ok(envelope) = serde_json::from_str::<SelectorEnvelope>(&selector_json) else {
                 registry.record_listener_failure();
-                continue;
+                return Err(());
             };
             if envelope.version != 1 {
-                continue;
+                registry.record_listener_failure();
+                return Err(());
             }
             let Ok(reason) =
                 serde_json::from_value::<RevocationReason>(serde_json::Value::String(reason_str))
             else {
-                continue;
+                registry.record_listener_failure();
+                return Err(());
             };
             let Ok(authority_version) = AuthorityVersion::try_from(version) else {
-                continue;
+                registry.record_listener_failure();
+                return Err(());
             };
             let request =
                 RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
@@ -1058,6 +1082,7 @@ mod tests {
         ));
         // Long-lived fresh version 2 is still admissible (transient overflow did
         // not poison the long-lived tier).
+        assert!(!registry.is_revoked(&principal, 2));
         assert!(
             registry
                 .register(
@@ -1070,9 +1095,10 @@ mod tests {
         );
 
         // Transient tier overflowed with young entries, so new transient
-        // registrations fail closed with Unavailable rather than allowing an
-        // evicted stale snapshot to slip through.
+        // registrations and synchronous `is_revoked` checks fail closed rather
+        // than allowing an evicted stale snapshot to slip through.
         let session = RevocationSelector::Session(AuthSessionId::from_bytes([99; 16]));
+        assert!(registry.is_revoked(&session, 0));
         assert!(matches!(
             registry
                 .register(

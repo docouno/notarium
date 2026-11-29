@@ -2582,10 +2582,16 @@ impl StructuralSnapshot for Snapshot {
     }
 
     fn lookup(&self, note: &NoteId) -> DomainResult<Option<DenseNodeId>> {
+        // Check the live fence and required_erasure_seq BEFORE inspecting the
+        // shared Space-wide dense index so stale snapshots never distinguish
+        // unauthorized or purged NoteIds from nonexistent ones.
+        let permit = self.live_permit()?;
         let Some(id) = self.index.dense_id(note) else {
             return Ok(None);
         };
-        Ok(self.live_node(id)?.then(|| self.index.dense(id)))
+        Ok(self
+            .visible_under(&permit, id)
+            .then(|| self.index.dense(id)))
     }
 
     fn note_id(&self, node: DenseNodeId) -> DomainResult<NoteId> {
@@ -2671,6 +2677,7 @@ impl StructuralSnapshot for Snapshot {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         Box::pin(async move {
             self.within_request(async {
+                let _permit = self.read_live().await?;
                 filter.validate_declared(&self.published.fields)?;
                 if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
                     return Ok(None);

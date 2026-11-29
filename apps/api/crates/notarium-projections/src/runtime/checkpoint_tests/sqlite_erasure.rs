@@ -220,6 +220,14 @@ async fn sqlite_purge_and_redaction_advance_required_erasure_seq_and_scrub_async
         ),
         "retained pre-purge snapshot must never resurrect after post-purge re-admission"
     );
+    assert!(
+        matches!(
+            pre_purge_snap.lookup(&NoteId::from_bytes([0xFF; 16])),
+            Err(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "stale pre-purge snapshot must return CursorStale before checking dense_id (no existence oracle)"
+    );
     drop(pre_purge_snap);
     assert!(
         derived

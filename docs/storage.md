@@ -33,8 +33,8 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   Set the TCP transport's `root_cert` field to a PEM CA file to trust a private
   issuer. Local PostgreSQL fixtures connect through a Unix socket.
   Guarded writes check their synchronous `AuthorityGuard` at mailbox admission,
-  receipt replay and pre-commit savepoints without holding cross-service
-  revocation barriers across PostgreSQL connections.
+  receipt replay, savepoints and immediately before outer SQL commit without
+  holding cross-service revocation barriers across PostgreSQL connections.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
 local storage is used, verifies or bootstraps the schema transactionally and

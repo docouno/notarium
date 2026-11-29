@@ -2856,9 +2856,7 @@ async fn execute_batch_on_conn(
         }
         if !revoked_map.is_empty() {
             let conn_clean = transaction.rollback().await;
-            for action in after_commit {
-                action.settle(false);
-            }
+            drop(after_commit);
             store
                 .unlink_uncommitted_local_publications_async(newly_published_local)
                 .await;

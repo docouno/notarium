@@ -26,8 +26,8 @@ credential and target Space with Control, including intermediate folder creation
 inside atomic `create_note_at` and `move_note_to` commands.
 The canonical writer checks the synchronous `AuthorityGuard` (covering live
 cancellation and the earlier of the call deadline and credential expiry) at
-mailbox admission, receipt replay and pre-commit savepoints without holding
-cross-service revocation locks. Tool
+mailbox admission, receipt replay, savepoints and immediately before outer SQL
+commit without holding cross-service revocation locks. Tool
 telemetry records typed operations, references and counters. Each result
 includes self-contained Markdown in `content[0].text` and machine-readable
 fields in `structuredContent`. The text contains the revision and cursor
@@ -147,8 +147,8 @@ proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the
 credential and both the proposal source and destination Spaces through a
-synchronous `AuthorityGuard` checked at mailbox admission, receipt replay and
-pre-commit savepoints.
+synchronous `AuthorityGuard` checked at mailbox admission, receipt replay,
+savepoints and immediately before outer SQL commit.
 
 A SpaceGroup run is confined to its shared Space. The queue admits up to 16
 pending inputs per thread. Enqueue and run completion serialize on the current

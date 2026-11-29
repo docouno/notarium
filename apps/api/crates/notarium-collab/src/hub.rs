@@ -657,8 +657,13 @@ impl CollabHub {
         if let Some(space) = close_space
             && !stale_space_close
         {
-            self.settle_unhosted_before_archive(space, ctx.budget.clone(), deadline)
-                .await?;
+            self.settle_unhosted_before_archive(
+                space,
+                authority_version,
+                ctx.budget.clone(),
+                deadline,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -666,6 +671,7 @@ impl CollabHub {
     async fn settle_unhosted_before_archive(
         &self,
         space: &SpaceId,
+        authority_version: AuthorityVersion,
         mut budget: CallBudget,
         deadline: Instant,
     ) -> Result<(), PortError> {
@@ -685,12 +691,61 @@ impl CollabHub {
             if owned.is_empty() {
                 break;
             }
+            let mut progressed = false;
             for note in owned {
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 let slot = self.0.slot(&scope, &note);
-                let _held = lock_slot(&slot, &budget).await?;
+                let held = lock_slot(&slot, &budget).await?;
+                if let Some(live) = held
+                    .as_ref()
+                    .filter(|live| self.0.is_live_replacement(live, &scope))
+                {
+                    if live.opening_space_epoch() >= authority_version {
+                        // A room opened after Space reactivation proves this
+                        // SpaceClosed notification is stale; abort archive
+                        // recovery without touching any reactivated rooms.
+                        return Ok(());
+                    }
+                    let room = live.clone();
+                    drop(held);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match timeout(remaining, room.settle_after_revoke(true)).await {
+                        Ok(Ok(_)) => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            timeout(rem, room.stopped().cancelled())
+                                .await
+                                .map_err(|_| deadline_error(b"collab_revocation_stop"))?;
+                            if room.was_settled() {
+                                progressed = true;
+                                continue;
+                            }
+                            budget.remaining = deadline.saturating_duration_since(Instant::now());
+                            let reheld = lock_slot(&slot, &budget).await?;
+                            if let Some(live) = reheld
+                                .as_ref()
+                                .filter(|live| self.0.is_live_replacement(live, &scope))
+                            {
+                                if live.opening_space_epoch() >= authority_version {
+                                    return Ok(());
+                                }
+                                progressed = true;
+                                continue;
+                            }
+                            budget.remaining = deadline.saturating_duration_since(Instant::now());
+                            self.0.recover_unhosted(&budget, &scope, &note).await?;
+                            progressed = true;
+                            continue;
+                        }
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => return Err(deadline_error(b"collab_revocation_settle")),
+                    }
+                }
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
                 self.0.recover_unhosted(&budget, &scope, &note).await?;
+                progressed = true;
+            }
+            if !progressed {
+                break;
             }
         }
         budget.remaining = deadline.saturating_duration_since(Instant::now());
