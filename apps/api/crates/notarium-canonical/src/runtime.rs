@@ -1182,21 +1182,10 @@ impl CanonicalStore {
         if visibility.is_some() {
             self.pause_after_visibility_commit_for_test().await;
         }
-        let visibility_result = if let Some(visibility) = visibility {
-            visibility.published(self, &[]).await.map_err(|error| {
-                crate::codec::unknown_commit_non_idempotent(
-                    "projection_erase_after_commit",
-                    error.to_string(),
-                )
-            })
-        } else {
-            Ok(())
-        };
-        // A projection publication failure withholds a successful reply.
-        // The durable write still needs its local notification for repair.
-        let published = after_commit(value);
-        visibility_result?;
-        published
+        if let Some(visibility) = visibility {
+            visibility.published(self, &[]).await;
+        }
+        after_commit(value)
     }
 
     pub fn wal_telemetry(&self) -> Option<WalTelemetrySnapshot> {

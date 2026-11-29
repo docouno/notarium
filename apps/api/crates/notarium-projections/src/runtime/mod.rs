@@ -357,14 +357,6 @@ impl ProjectorRuntime {
             postgres_runtime_guard: postgres_runtime_guard.clone(),
         };
         let setup = async {
-            // Persist canonical cleanup registration only after generation selection
-            // succeeds so failed startups leave no dangling cleanup obligation.
-            let cleanup_registration = canonical
-                .prepare_projection_visibility_cleanup(
-                    &projection_context,
-                    control.cleanup_identity(&cache_identity),
-                )
-                .await?;
             let startup_scopes: Vec<HistoryScope> = spaces
                 .iter()
                 .map(|(_, scope, _, _)| scope.clone())
@@ -403,8 +395,6 @@ impl ProjectorRuntime {
                 ),
             });
             let board_provider = crate::board::register_board_provider(&engine)?;
-            let eraser = erasure::Eraser::new(&engine)?;
-            cleanup_registration.attach(Arc::new(eraser));
             Ok::<_, PortError>((engine, generation, board_provider))
         }
         .await;
@@ -899,6 +889,10 @@ impl ProjectionEngine {
     }
 
     pub(super) fn erasure_floor(&self, scope: &HistoryScope) -> SpaceSeq {
+        let fence_floor = self
+            .canonical
+            .live_visibility_fence()
+            .required_erasure_seq(scope);
         let scrub = {
             let channels = self
                 .space_events
@@ -909,16 +903,17 @@ impl ProjectionEngine {
                 .map(|channel| Arc::clone(&channel.scrub))
         };
         let Some(scrub) = scrub else {
-            return SpaceSeq::ZERO;
+            return fence_floor;
         };
         let state = scrub
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
+        let local_floor = state
             .scrub_floors
             .get(&scope.incarnation)
             .copied()
-            .unwrap_or(SpaceSeq::ZERO)
+            .unwrap_or(SpaceSeq::ZERO);
+        local_floor.max(fence_floor)
     }
 
     fn send_space_event(&self, space: &SpaceId, event: events::QueuedEvent) {
@@ -1061,6 +1056,13 @@ impl ProjectionEngine {
                 DomainError::validation(ValidationReason::NotReady)
             })?;
         scope.check(&cut.cut.scope)?;
+        let required_erasure = self
+            .canonical
+            .live_visibility_fence()
+            .required_erasure_seq(scope);
+        if cut.cut.projected_seq < required_erasure {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         Ok(cut)
     }
 
@@ -1173,6 +1175,11 @@ impl ProjectionEngine {
                     "caller cancelled",
                 ));
             }
+            let required = seq.max(
+                self.canonical
+                    .live_visibility_fence()
+                    .required_erasure_seq(scope),
+            );
             let generation = self.generation.load_full();
             let Some(slot) = generation.slot(&scope.space_id) else {
                 // Do not materialize phantom `SpaceSlot` entries for arbitrary or
@@ -1186,7 +1193,7 @@ impl ProjectionEngine {
                         && let Some(cut) = slot.admitted_cut()
                     {
                         scope.check(&cut.cut.scope)?;
-                        if cut.cut.projected_seq >= seq && !cut.base.repair_pending() {
+                        if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
                             return Ok(cut);
                         }
                     }
@@ -1225,7 +1232,7 @@ impl ProjectionEngine {
                 }
                 if let Some(cut) = slot.admitted_cut() {
                     scope.check(&cut.cut.scope)?;
-                    if cut.cut.projected_seq >= seq && !cut.base.repair_pending() {
+                    if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
                         return Ok(cut);
                     }
                 }

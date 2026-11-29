@@ -2640,12 +2640,8 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
 }
 
 #[tokio::test]
-async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() {
-    use notarium_canonical::StoppedProjectionDeployment;
-    use notarium_core::{
-        error::ValidationReason,
-        ports::{GraphNodeId, GraphQuery, GraphTier},
-    };
+async fn root_non_recursive_listing_supercluster_csprng_and_standalone_purge() {
+    use notarium_core::ports::{GraphNodeId, GraphQuery, GraphTier};
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -2868,38 +2864,16 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
         "fresh ClusterId must be 128-bit CSPRNG, not derived from anchor NoteId"
     );
 
-    let cache_id = std::fs::read_to_string(root.root().join("v1/projection_cache_id"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let revocation = MaintenanceContext {
-        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-        budget: budget(),
-    };
-    let witness = StoppedProjectionDeployment::attest(cache_id.clone()).unwrap();
-    let attached_err = store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        attached_err,
-        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-            if diagnostic.reason == ValidationReason::NotReady
-    ));
-
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
     drop(store);
 
+    // Reopening canonical standalone without a projector must allow immediate purge
+    // without requiring any external deployment decommission attestation.
     let (reopened_store, reopened_canonical) =
         CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
             .await
             .unwrap();
-    let witness = StoppedProjectionDeployment::attest(cache_id).unwrap();
-    reopened_store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap();
     reopened_store
         .delete_note(
             owner.clone(),

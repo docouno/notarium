@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 
-use notarium_canonical::ProjectionErasures;
 use notarium_core::{
     DomainError,
     classes::DocClass,
@@ -1745,56 +1744,6 @@ async fn chat_reference_current(
     )
     .await?;
     Ok(!redacted)
-}
-
-pub(super) enum EraseStep {
-    Reconciled,
-    NeedCanonicalCheck(Option<HistoryIncarnation>),
-}
-
-pub(super) async fn erase_committed_step(
-    tx: &mut SqlTransaction<'_>,
-    erasures: &ProjectionErasures,
-    verified_guard: Option<Option<HistoryIncarnation>>,
-) -> Result<EraseStep, PortError> {
-    // Lock or observe the existing guard without performing canonical I/O inside
-    // an open derived write transaction. If the guard is absent or belongs to
-    // another history, return to the caller to verify canonical outside the tx.
-    let existing = read_space_guard(tx, &erasures.scope.space_id, true).await?;
-    let observed = existing.as_ref().map(|g| g.incarnation);
-    let guard = if observed == Some(erasures.scope.incarnation) {
-        existing.expect("guard present")
-    } else {
-        if verified_guard != Some(observed) {
-            return Ok(EraseStep::NeedCanonicalCheck(observed));
-        }
-        let (guard, inserted) = lock_space_guard_with_origin(tx, &erasures.scope).await?;
-        if !inserted
-            && guard.incarnation != erasures.scope.incarnation
-            && Some(guard.incarnation) != observed
-        {
-            // Another transaction inserted a different guard between our check
-            // and ON CONFLICT DO NOTHING; nothing was written here.
-            return Ok(EraseStep::NeedCanonicalCheck(Some(guard.incarnation)));
-        }
-        guard
-    };
-    let scope = HistoryScope {
-        space_id: erasures.scope.space_id.clone(),
-        incarnation: guard.incarnation,
-    };
-    let through = if scope == erasures.scope {
-        erasures.through
-    } else {
-        SpaceSeq::MAX
-    };
-    let redacted = erasures
-        .redacted
-        .iter()
-        .map(|row| (row.thread.clone(), row.entry))
-        .collect::<Vec<_>>();
-    erase_guarded(tx, &scope, through, &erasures.purged, &redacted).await?;
-    Ok(EraseStep::Reconciled)
 }
 
 #[derive(Default)]

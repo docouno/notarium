@@ -191,109 +191,57 @@ const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state
         SELECT entity_id FROM change_log WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='folder'
     )";
 
-const ERASURES: &str = "SELECT entity_id,CAST(0 AS BIGINT),space_seq FROM change_log
-    WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note' AND op_kind='purge'
-    UNION ALL
-    SELECT e.thread_id,e.entry_seq,e.redacted_at_seq
-    FROM change_log l JOIN chat_entries e
-      ON e.space_id=l.space_id AND e.thread_id=l.entity_id AND e.redacted_at_seq=l.space_seq
-    WHERE l.space_id=$1 AND l.space_seq>$2 AND l.space_seq<=$3
-      AND l.entity_type='thread' AND l.op_kind='redact' AND e.redacted_at_seq IS NOT NULL";
+const ERASURE_FLOORS_SQL: &str = "SELECT
+    COALESCE((SELECT MAX(purge_seq) FROM revision_purge_fences WHERE space_id=$1 AND history_incarnation=$2), 0),
+    COALESCE((SELECT MAX(redacted_at_seq) FROM chat_entries WHERE space_id=$1 AND redacted_at_seq IS NOT NULL), 0)";
 
 struct Patch {
     record: SpaceRecord,
     folders: Vec<FolderColumns>,
     notes: Vec<NoteColumns>,
-    erasures: ProjectionErasures,
+    erasure_floors: Option<(SpaceSeq, SpaceSeq)>,
     can_refresh: bool,
 }
 
-async fn load_erasures(
+async fn read_erasure_floors_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
-    after: SpaceSeq,
-    through: SpaceSeq,
-) -> Result<ProjectionErasures, PortError> {
+) -> Result<(SpaceSeq, SpaceSeq), PortError> {
     let sid = scope.space_id.as_str();
-    let after = after.get() as i64;
-    let mut erasures = ProjectionErasures {
-        scope: scope.clone(),
-        through,
-        purged: Vec::new(),
-        redacted: Vec::new(),
-    };
-    let rows: Vec<(String, i64, i64)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(ERASURES)
+    let inc = scope.incarnation.as_bytes().as_slice();
+    let (purge_seq, redact_seq): (i64, i64) = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(ERASURE_FLOORS_SQL)
             .bind(sid)
-            .bind(after)
-            .bind(through.get() as i64)
-            .fetch_all(&mut **conn)
+            .bind(inc)
+            .fetch_one(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_projection_erasures", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(ERASURES)
+            .map_err(|err| internal_not_committed("sqlite_erasure_floors", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(ERASURE_FLOORS_SQL)
             .bind(sid)
-            .bind(after)
-            .bind(through.get() as i64)
-            .fetch_all(&mut **conn)
+            .bind(inc)
+            .fetch_one(&mut **conn)
             .await
-            .map_err(|err| pg_read_error("pg_projection_erasures", err))?,
+            .map_err(|err| pg_read_error("pg_erasure_floors", err))?,
     };
-    for (id, entry, seq) in rows {
-        if entry == 0 {
-            erasures.purged.push(NoteId::parse(&id)?);
-        } else {
-            erasures.redacted.push(ProjectionRedactedEntry {
-                thread: ChatThreadId::parse(&id)?,
-                entry: ThreadEntrySeq::new(u64::try_from(entry).map_err(|_| not_ready())?)?,
-                redacted_at: crate::codec::i64_to_space_seq(seq)?,
-            });
-        }
-    }
-    Ok(erasures)
+    Ok((
+        crate::codec::i64_to_space_seq(purge_seq)?,
+        crate::codec::i64_to_space_seq(redact_seq)?,
+    ))
 }
 
-pub(super) async fn erase_window(
+pub(super) async fn read_erasure_floors(
     store: &CanonicalStore,
-    cleanup: &dyn ProjectionVisibilityCleanup,
-    window: &VisibilityWindow,
-) -> Result<bool, PortError> {
-    let window = window.clone();
-    let budget = internal_budget();
-    let erasures = store
+    scope: &HistoryScope,
+    budget: &CallBudget,
+    deadline: tokio::time::Instant,
+) -> Result<(SpaceSeq, SpaceSeq), PortError> {
+    let scope = scope.clone();
+    let budget = page_budget(budget, deadline);
+    store
         .with_read_tx_budget(Some(&budget), move |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &window.scope.space_id).await?;
-                if record.scope != window.scope {
-                    // The old history has already been revoked by restore.
-                    return Ok(None);
-                }
-                if record.last_seq < window.through {
-                    return Err(not_ready());
-                }
-                Ok(Some(
-                    load_erasures(tx, &window.scope, window.after, window.through).await?,
-                ))
-            })
+            Box::pin(async move { read_erasure_floors_tx(tx, &scope).await })
         })
-        .await?;
-    let Some(erasures) = erasures else {
-        return Ok(false);
-    };
-    let purged = !erasures.purged.is_empty();
-    if purged || !erasures.redacted.is_empty() {
-        cleanup.erase_visibility(store, &erasures).await?;
-    }
-    Ok(purged)
-}
-
-pub(super) enum RefreshError {
-    Visibility(PortError),
-    Cleanup(PortError),
-}
-
-pub(super) struct CheckedRefresh {
-    pub(super) through: SpaceSeq,
-    pub(super) visibility: Result<(), PortError>,
+        .await
 }
 
 pub(super) async fn refresh(
@@ -301,10 +249,9 @@ pub(super) async fn refresh(
     state: &mut LiveState,
     budget: &CallBudget,
     changes: crate::projection_fence::VisibilityChanges,
-) -> Result<CheckedRefresh, RefreshError> {
+    check_db_erasures: bool,
+) -> Result<(), PortError> {
     let previous = state.record.clone();
-    let cleanup = store.inner.live_visibility.cleanup();
-    let read_erasures = cleanup.is_some() && changes.erasures;
     let read_folders = changes.folders;
     let read_notes = changes.notes;
     let patch = store
@@ -320,15 +267,10 @@ pub(super) async fn refresh(
                     return Err(not_ready());
                 }
                 let mut patch = Patch {
-                    erasures: ProjectionErasures {
-                        scope: next.scope.clone(),
-                        through: next.last_seq,
-                        purged: Vec::new(),
-                        redacted: Vec::new(),
-                    },
                     record: next,
                     notes: Vec::new(),
                     folders: Vec::new(),
+                    erasure_floors: None,
                     can_refresh: through - from <= MAX_DELTA_NOTES as i64,
                 };
                 if from == through {
@@ -360,14 +302,9 @@ pub(super) async fn refresh(
                         }
                     }};
                 }
-                if read_erasures {
-                    patch.erasures = load_erasures(
-                        tx,
-                        &patch.record.scope,
-                        previous.last_seq,
-                        patch.record.last_seq,
-                    )
-                    .await?;
+                if check_db_erasures {
+                    patch.erasure_floors =
+                        Some(read_erasure_floors_tx(tx, &patch.record.scope).await?);
                 }
                 if patch.can_refresh {
                     if read_folders {
@@ -380,33 +317,18 @@ pub(super) async fn refresh(
                 Ok(Some(patch))
             })
         })
-        .await
-        .map_err(|error| {
-            if read_erasures {
-                RefreshError::Cleanup(error)
-            } else {
-                RefreshError::Visibility(error)
-            }
-        })?
-        .ok_or_else(|| RefreshError::Visibility(not_ready()))?;
-    if !patch.erasures.purged.is_empty() {
-        // Retire the dense lookup handle BEFORE running physical file erasure
-        // so the checkpoint file is no longer pinned by LiveState.
-        state.retire_lookup_before(patch.erasures.through);
+        .await?
+        .ok_or_else(not_ready)?;
+    if let Some((purge_floor, redact_floor)) = patch.erasure_floors {
+        if purge_floor > SpaceSeq::ZERO {
+            state.retire_lookup_before(purge_floor);
+        }
+        state.required_erasure_seq = state
+            .required_erasure_seq
+            .max(purge_floor)
+            .max(redact_floor);
     }
-    if let Some(cleanup) = cleanup
-        && (!patch.erasures.purged.is_empty() || !patch.erasures.redacted.is_empty())
-    {
-        cleanup
-            .erase_visibility(store, &patch.erasures)
-            .await
-            .map_err(RefreshError::Cleanup)?;
-    }
-    // Erasure is complete even when the visibility delta is too large to apply.
-    Ok(CheckedRefresh {
-        through: patch.record.last_seq,
-        visibility: apply_visibility_patch(state, patch),
-    })
+    apply_visibility_patch(state, patch)
 }
 
 fn apply_visibility_patch(state: &mut LiveState, patch: Patch) -> Result<(), PortError> {
@@ -440,16 +362,9 @@ pub(crate) async fn ensure_postgres_owner_table(conn: &mut PgConnection) -> Resu
             phase TEXT NOT NULL CHECK(phase IN ('active','draining','drained'))
         )",
     )
-    .execute(&mut *conn)
-    .await
-    .map_err(|err| internal_not_committed("pg_projection_owner_registry", err.to_string()))?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS projection_cleanup_registration (
-        singleton BOOLEAN PRIMARY KEY CHECK(singleton), deployment_id TEXT NOT NULL)",
-    )
     .execute(conn)
     .await
-    .map_err(|err| internal_not_committed("pg_projection_cleanup_registry", err.to_string()))?;
+    .map_err(|err| internal_not_committed("pg_projection_owner_registry", err.to_string()))?;
     Ok(())
 }
 

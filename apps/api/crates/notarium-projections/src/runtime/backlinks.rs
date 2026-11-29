@@ -310,11 +310,12 @@ impl ProjectionEngine {
                 }
             }
         }
-        let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
-        {
+        let required = {
             let permit = self.live_handle(target)?.try_read()?;
+            let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
             check_causal_head(&permit, required)?;
-        }
+            required.max(permit.required_erasure_seq())
+        };
         let remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
         let target_cut = self
             .wait_for_cut(target, required, &ctx.budget, remaining)
@@ -323,7 +324,7 @@ impl ProjectionEngine {
             let mut projection = self.projection_context_for(ctx);
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let owner = self.backlink_owner(&projection, &scope).await?;
-            {
+            let source_required = {
                 let read = owner.admit(self, &scope)?;
                 if read.permit.space().lifecycle != SpaceLifecycle::Active {
                     continue;
@@ -331,7 +332,8 @@ impl ProjectionEngine {
                 // Observing a foreign Space's causal state taints a pinned run.
                 ctx.auth().mark_chat_read_taint(read.permit.space(), false);
                 check_causal_head(&read.permit, seq)?;
-            }
+                seq.max(read.permit.required_erasure_seq())
+            };
             // A shared generation may already contain the required source cut,
             // including when the peer projector is stopped.
             if target_cut
@@ -339,14 +341,16 @@ impl ProjectionEngine {
                 .watermarks(&scope.space_id)
                 .await?
                 .is_some_and(|row| {
-                    row.scope == scope && !row.seed_in_progress && row.projected_seq >= seq
+                    row.scope == scope
+                        && !row.seed_in_progress
+                        && row.projected_seq >= source_required
                 })
             {
                 continue;
             }
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let source = owner
-                .wait_for_projected(self, &scope, seq, &projection.budget)
+                .wait_for_projected(self, &scope, source_required, &projection.budget)
                 .await?;
             if source.generation != target_cut.cut.generation {
                 return Err(owner_unavailable());

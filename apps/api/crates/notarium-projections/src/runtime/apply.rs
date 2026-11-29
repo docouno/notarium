@@ -1223,6 +1223,12 @@ pub(super) async fn command_with_folders(
         }
         cut = checkpoint(engine, &cut, !purged.is_empty(), stop).await?;
     }
+    if !purged.is_empty() {
+        engine
+            .erase_purged_checkpoints(store, scope, cutoff)
+            .await?;
+        engine.scrub_space_events(scope, cutoff);
+    }
     let mut events = Vec::new();
     if !purged.is_empty() && cut.watermark.graph_settled_seq > current.watermark.graph_settled_seq {
         events.push(SpaceEventKind::GraphSettled {

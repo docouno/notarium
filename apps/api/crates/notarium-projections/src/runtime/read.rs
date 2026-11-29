@@ -355,10 +355,14 @@ impl ProjectionEngine {
         }
         let mut apply_overlay = query.is_some();
         loop {
+            let erasure_floor = self
+                .canonical
+                .live_visibility_fence()
+                .required_erasure_seq(scope);
             let base = match self.published_cut(scope) {
                 Ok(cut) => cut,
                 Err(error) if registration_gap(&error) => {
-                    self.wait_for_cut(scope, SpaceSeq::ZERO, &ctx.budget, ctx.budget.remaining)
+                    self.wait_for_cut(scope, erasure_floor, &ctx.budget, ctx.budget.remaining)
                         .await?
                 }
                 Err(error) => return Err(error),
@@ -367,7 +371,7 @@ impl ProjectionEngine {
             let mut pending = None;
             let cut = match causal {
                 CausalBasis::Await(watermarks) => {
-                    let target = watermarks.required(scope)?;
+                    let target = watermarks.required(scope)?.max(erasure_floor);
                     if target <= base.cut.projected_seq {
                         base
                     } else if query.is_none() {
@@ -382,7 +386,7 @@ impl ProjectionEngine {
                                 let cut = self
                                     .wait_for_cut(
                                         scope,
-                                        SpaceSeq::ZERO,
+                                        erasure_floor,
                                         &ctx.budget,
                                         ctx.budget.remaining,
                                     )
@@ -400,7 +404,8 @@ impl ProjectionEngine {
                         .into_iter()
                         .map(|receipt| receipt.seq())
                         .max()
-                        .unwrap_or(SpaceSeq::ZERO);
+                        .unwrap_or(SpaceSeq::ZERO)
+                        .max(erasure_floor);
                     if required <= base.cut.projected_seq {
                         base
                     } else if apply_overlay {
@@ -411,7 +416,7 @@ impl ProjectionEngine {
                                 let cut = self
                                     .wait_for_cut(
                                         scope,
-                                        SpaceSeq::ZERO,
+                                        erasure_floor,
                                         &ctx.budget,
                                         ctx.budget.remaining,
                                     )
@@ -1795,6 +1800,9 @@ pub(super) async fn current_bitmap(
     plain_only: bool,
 ) -> Result<(Bitmap, LiveReadPermit), PortError> {
     let head = permit.head();
+    if cut.cut.projected_seq < permit.required_erasure_seq() {
+        return Err(stale());
+    }
     if head == cut.cut.projected_seq {
         return Ok((bitmap, permit));
     }
@@ -1854,7 +1862,7 @@ async fn next_visibility_batch(
     if permit.space().lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if permit.head() != head {
+    if permit.head() != head || cut.cut.projected_seq < permit.required_erasure_seq() {
         return Err(stale());
     }
     Ok(permit)
@@ -2986,6 +2994,9 @@ impl StructuralReadPort for ProjectionEngine {
                         let permit = live.read(&ctx.budget).await?;
                         if permit.space().lifecycle != SpaceLifecycle::Active {
                             return Err(DomainError::ResourceNotFound.into());
+                        }
+                        if current.cut.projected_seq < permit.required_erasure_seq() {
+                            return Err(stale());
                         }
                         if permit.head() != head {
                             authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;

@@ -136,12 +136,15 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     };
     let control = GenerationControl::open_sqlite(&root).await.unwrap();
     let old_descriptor = control.active().await.unwrap().unwrap();
+    assert_eq!(
+        canonical
+            .live_visibility_fence()
+            .required_erasure_seq(&scope),
+        head,
+        "offline SQLite purge immediately advances required_erasure_seq on the fence"
+    );
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        assert!(
-            !contains_victim(&db),
-            "offline SQLite purge removes purged rows even after ProjectorRuntime stops"
-        );
         db.execute("UPDATE derived_schema_meta SET schema_version = 999", [])
             .unwrap();
     }

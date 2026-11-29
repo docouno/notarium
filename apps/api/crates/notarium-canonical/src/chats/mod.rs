@@ -5032,22 +5032,6 @@ async fn wait_for_redaction_gc(
     }
 }
 
-async fn finish_redacted_projection_replay(
-    store: &CanonicalStore,
-    committed: &Committed<RedactedChat>,
-    budget: &notarium_core::ports::CallBudget,
-    deadline: &crate::domain::common::CommandDeadline,
-) -> Result<(), PortError> {
-    deadline
-        .wait(budget, || {
-            store.retry_redacted_chat_cleanup(committed, budget)
-        })
-        .await
-        .map_err(|error| {
-            crate::codec::unknown_commit_outcome("redaction_projection_cleanup", error.to_string())
-        })?
-}
-
 async fn redact_chat_entry_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -5091,7 +5075,11 @@ async fn redact_chat_entry_impl(
             .await?
     {
         let (committed, zero_refs) = replayed.into_committed();
-        finish_redacted_projection_replay(store, &committed, &ctx.budget, &deadline).await?;
+        store.inner.live_visibility.record_erasure(
+            committed.receipt.scope(),
+            committed.receipt.seq(),
+            false,
+        );
         if !zero_refs.is_empty() {
             // A receipt from an older writer can refer to bytes released before
             // it gained transactional GC. Reconciliation on open/lease also covers these.
@@ -5435,7 +5423,11 @@ async fn redact_chat_entry_impl(
     let stored: StoredCommittedRedactedChatV1 = deadline.submit(store, &ctx.budget, intent).await?;
     let (committed, zero_refs) = stored.into_committed();
     if !committed_in_writer.load(Ordering::Acquire) {
-        finish_redacted_projection_replay(store, &committed, &ctx.budget, &deadline).await?;
+        store.inner.live_visibility.record_erasure(
+            committed.receipt.scope(),
+            committed.receipt.seq(),
+            false,
+        );
     }
     if !zero_refs.is_empty() {
         wait_for_redaction_gc(

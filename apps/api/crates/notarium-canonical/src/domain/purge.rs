@@ -131,15 +131,7 @@ impl CanonicalStore {
             })
             .await?;
         if has_purges {
-            let budget = crate::projection_fence::internal_budget();
-            // Registration restarts the drain. Standalone stores can finish purge retirements.
-            if self.projection_cleanup_missing(&budget).await? {
-                return self
-                    .resume_blob_retirements(scope, epoch, recovery, RetirementSelection::GcOnly)
-                    .await;
-            }
-            self.drain_pending_purges(scope, epoch, through, &budget)
-                .await?;
+            self.drain_pending_purges(scope, epoch, through).await?;
         }
         self.resume_blob_retirements(scope, epoch, recovery, RetirementSelection::All)
             .await
@@ -150,7 +142,6 @@ impl CanonicalStore {
         scope: &HistoryScope,
         epoch: LeaseEpoch,
         through: SpaceSeq,
-        budget: &notarium_core::ports::CallBudget,
     ) -> Result<(), PortError> {
         // Completion removes each item from the phase index range. The fixed head
         // keeps concurrent commands from extending this recovery indefinitely.
@@ -216,13 +207,9 @@ impl CanonicalStore {
                             internal_not_committed("corrupt_purge_ret_ids", err.to_string())
                         })?,
                     };
-                    self.retry_purged_note_cleanup(
-                        scope,
-                        exec.canonical_seq,
-                        &exec.old_note_id,
-                        budget,
-                    )
-                    .await?;
+                    self.inner
+                        .live_visibility
+                        .record_erasure(scope, exec.canonical_seq, true);
                     drive_pending_purge_steps_2_and_3(self, &exec).await?;
                 }
             }
@@ -549,18 +536,15 @@ async fn purge_note_inner(
             let captured = step1_capture.lock().expect("step1 capture mutex").take();
             let replayed = captured.is_none();
             if run_steps_2_and_3 && let Some(exec) = captured {
-                finish_committed_purge(store, &exec, &ctx.budget, &deadline, false).await?;
+                finish_committed_purge(store, &exec, &ctx.budget, &deadline).await?;
             }
             let committed = stored.into_committed();
             if replayed {
-                finish_replayed_projection_cleanup(
-                    store,
-                    &committed.receipt,
-                    &committed.value.note,
-                    &ctx.budget,
-                    &deadline,
-                )
-                .await?;
+                store.inner.live_visibility.record_erasure(
+                    committed.receipt.scope(),
+                    committed.receipt.seq(),
+                    true,
+                );
             }
             Ok(committed)
         }
@@ -573,7 +557,12 @@ async fn purge_note_inner(
                 })
                 .await?
             {
-                finish_committed_purge(store, &pending, &ctx.budget, &deadline, true).await?;
+                store.inner.live_visibility.record_erasure(
+                    &pending.scope,
+                    pending.canonical_seq,
+                    true,
+                );
+                finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
                 let stored: StoredCommittedNoteRevV1 =
                     rmp_serde::from_slice(&response).map_err(|err| {
                         unknown_commit_outcome("decode_resumed_purge_resp", err.to_string())
@@ -591,14 +580,11 @@ async fn purge_note_inner(
                         unknown_commit_outcome("decode_completed_purge_resp", err.to_string())
                     })?;
                 let committed = stored.into_committed();
-                finish_replayed_projection_cleanup(
-                    store,
-                    &committed.receipt,
-                    &committed.value.note,
-                    &ctx.budget,
-                    &deadline,
-                )
-                .await?;
+                store.inner.live_visibility.record_erasure(
+                    committed.receipt.scope(),
+                    committed.receipt.seq(),
+                    true,
+                );
                 return Ok(committed);
             }
             Err(unavailable_retryable(
@@ -776,7 +762,12 @@ pub(crate) async fn mint_and_purge_impl(
                     unknown_commit_outcome("lookup_pending_mint_purge", err.to_string())
                 })?
             {
-                finish_committed_purge(store, &pending, &ctx.budget, &deadline, true).await?;
+                store.inner.live_visibility.record_erasure(
+                    &pending.scope,
+                    pending.canonical_seq,
+                    true,
+                );
+                finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
             } else if let Some(completed) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
@@ -800,14 +791,11 @@ pub(crate) async fn mint_and_purge_impl(
         })?;
         let committed = stored.into_committed();
         if receipt.status == "completed" {
-            finish_replayed_projection_cleanup(
-                store,
-                &committed.receipt,
-                &committed.value.old_note,
-                &ctx.budget,
-                &deadline,
-            )
-            .await?;
+            store.inner.live_visibility.record_erasure(
+                committed.receipt.scope(),
+                committed.receipt.seq(),
+                true,
+            );
         }
         return Ok(committed);
     }
@@ -1233,16 +1221,13 @@ pub(crate) async fn mint_and_purge_impl(
             let captured = step1_capture.lock().expect("step1 capture mutex").take();
             let committed = stored.into_committed();
             if let Some(exec) = captured {
-                finish_committed_purge(store, &exec, &ctx.budget, &deadline, false).await?;
+                finish_committed_purge(store, &exec, &ctx.budget, &deadline).await?;
             } else {
-                finish_replayed_projection_cleanup(
-                    store,
-                    &committed.receipt,
-                    &committed.value.old_note,
-                    &ctx.budget,
-                    &deadline,
-                )
-                .await?;
+                store.inner.live_visibility.record_erasure(
+                    committed.receipt.scope(),
+                    committed.receipt.seq(),
+                    true,
+                );
             }
             Ok(committed)
         }
@@ -1255,7 +1240,12 @@ pub(crate) async fn mint_and_purge_impl(
                 })
                 .await?
             {
-                finish_committed_purge(store, &pending, &ctx.budget, &deadline, true).await?;
+                store.inner.live_visibility.record_erasure(
+                    &pending.scope,
+                    pending.canonical_seq,
+                    true,
+                );
+                finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
                 let stored: StoredCommittedMintAndPurgeV1 = rmp_serde::from_slice(&response)
                     .map_err(|err| {
                         unknown_commit_outcome("decode_resumed_mint_purge_resp", err.to_string())
@@ -1273,14 +1263,11 @@ pub(crate) async fn mint_and_purge_impl(
                         unknown_commit_outcome("decode_completed_mint_purge_resp", err.to_string())
                     })?;
                 let committed = stored.into_committed();
-                finish_replayed_projection_cleanup(
-                    store,
-                    &committed.receipt,
-                    &committed.value.old_note,
-                    &ctx.budget,
-                    &deadline,
-                )
-                .await?;
+                store.inner.live_visibility.record_erasure(
+                    committed.receipt.scope(),
+                    committed.receipt.seq(),
+                    true,
+                );
                 return Ok(committed);
             }
             Err(unavailable_retryable(
@@ -1293,43 +1280,12 @@ pub(crate) async fn mint_and_purge_impl(
     }
 }
 
-// Step 1 and its durable recovery record are already committed. A retry or startup
-// recovery resumes the same retirement if the caller leaves during steps 2 and 3.
-async fn finish_replayed_projection_cleanup(
-    store: &CanonicalStore,
-    receipt: &MutationReceiptToken,
-    note: &NoteId,
-    budget: &notarium_core::ports::CallBudget,
-    deadline: &super::common::CommandDeadline,
-) -> Result<(), PortError> {
-    deadline
-        .wait(budget, || {
-            store.retry_purged_note_cleanup(receipt.scope(), receipt.seq(), note, budget)
-        })
-        .await
-        .map_err(|error| unknown_commit_outcome("purge_projection_cleanup", error.to_string()))?
-}
-
 async fn finish_committed_purge(
     store: &CanonicalStore,
     pending: &PendingPurgeExecution,
     budget: &notarium_core::ports::CallBudget,
     deadline: &super::common::CommandDeadline,
-    recovered: bool,
 ) -> Result<(), PortError> {
-    if recovered {
-        deadline
-            .wait(budget, || {
-                store.retry_purged_note_cleanup(
-                    &pending.scope,
-                    pending.canonical_seq,
-                    &pending.old_note_id,
-                    budget,
-                )
-            })
-            .await
-            .map_err(|err| unknown_commit_outcome("purge_projection_cleanup", err.to_string()))??;
-    }
     deadline
         .wait(budget, || drive_pending_purge_steps_2_and_3(store, pending))
         .await

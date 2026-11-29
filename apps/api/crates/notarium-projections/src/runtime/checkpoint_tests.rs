@@ -609,7 +609,7 @@ async fn exercise(
             path_p.with_file_name(format!(".fast-index-{}.tmp", hex::encode(entropy())));
         std::fs::write(&path_p, &bytes[..bytes.len() - 1]).unwrap();
         std::fs::write(&abandoned, &bytes).unwrap();
-        canonical
+        let purged = canonical
             .delete_note(
                 ctx.clone(),
                 Mutation {
@@ -626,15 +626,23 @@ async fn exercise(
             )
             .await
             .unwrap();
+        let recovered = start(canonical, derived, root).await;
+        let cut = recovered
+            .engine()
+            .wait_for_projected(scope, SpaceSeq::ZERO, &budget())
+            .await
+            .unwrap();
+        assert!(cut.projected_seq >= purged.receipt.seq());
         assert!(
             !path_p.exists(),
-            "offline purge must reclaim a truncated named checkpoint"
+            "projector restart after offline purge must reclaim a truncated named checkpoint"
         );
         assert!(
             !abandoned.exists(),
-            "offline purge must finish its filesystem sweep"
+            "projector restart after offline purge must finish its filesystem sweep"
         );
         assert!(held.lookup(&survivor.value.note).unwrap().is_some());
+        recovered.shutdown().await.unwrap();
     }
 }
 
@@ -773,6 +781,15 @@ async fn exercise_purge_publication(
         .await
         .unwrap();
     assert!(purged.receipt.seq() > q);
+    // Restarting the projector reconciles offline purges asynchronously and sweeps
+    // pre-purge checkpoints, orphans, and matching staging temps.
+    let recovered = start(canonical, derived, root).await;
+    let recovered_engine = recovered.engine();
+    let recovered_cut = recovered_engine
+        .wait_for_projected(scope, SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+    assert!(recovered_cut.projected_seq >= purged.receipt.seq());
     assert!(
         !path.exists(),
         "purge must unlink even a held pending vnode"
@@ -791,9 +808,9 @@ async fn exercise_purge_publication(
     assert!(pending.finish_publication().is_err());
 
     // The same pre-purge checkpoint cannot materialize at the physical name
-    // after the erasure callback and its durable floor have completed.
+    // after async erasure and its durable floor have completed.
     let late = FastIndexBuilder::default().prepare(identity).unwrap();
-    let error = apply::publish_checkpoint_file(&engine, store, late)
+    let error = apply::publish_checkpoint_file(&recovered_engine, store, late)
         .await
         .unwrap_err();
     assert!(
@@ -802,6 +819,8 @@ async fn exercise_purge_publication(
     );
     assert!(!path.exists());
     assert!(find_checkpoint_file(root, generation, &scope.space_id, q).is_none());
+    drop(recovered_engine);
+    recovered.shutdown().await.unwrap();
 }
 
 #[tokio::test]

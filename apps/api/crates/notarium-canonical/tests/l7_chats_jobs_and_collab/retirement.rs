@@ -1395,17 +1395,8 @@ async fn cloud_reopen_retires_an_interrupted_current_epoch_upload() {
         observed = tokio::time::timeout(Duration::from_secs(10), uploaded) => observed.unwrap().unwrap(),
     };
     let version = version.expect("versioned PUT");
-    drop(
-        store
-            .prepare_projection_visibility_cleanup(
-                &support::maintenance_ctx(ServicePurpose::Projection),
-                "eaeaeaeaeaeaeaeaeaeaeaeaeaeaeaea",
-            )
-            .await
-            .unwrap(),
-    );
     store
-        .delete_note(
+        .simulate_interrupted_purge_step1_for_test(
             ctx,
             next_mutation(
                 &scope,
@@ -1417,7 +1408,7 @@ async fn cloud_reopen_retires_an_interrupted_current_epoch_upload() {
             ),
         )
         .await
-        .unwrap_err();
+        .unwrap();
     const PENDING_PURGE: &str = "SELECT COUNT(*) FROM pending_purges WHERE phase='sql_erased'";
     assert_eq!(
         store
@@ -1486,7 +1477,7 @@ async fn cloud_reopen_retires_an_interrupted_current_epoch_upload() {
             .execute_diagnostic_read_sql_for_test(None, PENDING_PURGE)
             .await
             .unwrap(),
-        1
+        0
     );
     assert_eq!(
         audit.origin.send(get(Some(version))).await.unwrap().status,

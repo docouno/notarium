@@ -494,12 +494,59 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
         .await
         .unwrap();
     assert_eq!(peer.cut().generation, initial);
-    a.redact_chat_entry(
-        chat_writer.clone(),
-        mutation(&chat_writer, detached_redaction),
+    let redacted = a
+        .redact_chat_entry(
+            chat_writer.clone(),
+            mutation(&chat_writer, detached_redaction),
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.live_visibility_fence().required_erasure_seq(&scope_a) >= redacted.receipt.seq(),
+        "offline redaction immediately advances required_erasure_seq on the fence"
+    );
+    let abandoned_in_serving_generation =
+        source_file.with_file_name(".fast-index-abcdef0123456789abcdef0123456789.tmp");
+    std::fs::copy(&source_file, &abandoned_in_serving_generation).unwrap();
+    assert!(abandoned_in_serving_generation.is_file());
+    let purged = a
+        .delete_note(
+            owner_a.clone(),
+            mutation(
+                &owner_a,
+                DeleteNote {
+                    note: ca.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.live_visibility_fence().required_erasure_seq(&scope_a) >= purged.receipt.seq(),
+        "offline purge immediately advances required_erasure_seq on the fence"
+    );
+    assert!(!matches!(held.lookup(&ca.note), Ok(Some(_))));
+
+    // Restarting projector A reconciles offline redaction & purge asynchronously
+    // and sweeps pre-purge checkpoints, orphans, and staging temps on node A.
+    let runtime_a2 = ProjectorRuntime::start_postgres(
+        a.clone(),
+        projection_context(),
+        pool_a.clone(),
+        &derived_schema,
+        local_a,
+        initial,
+        ProjectionConfig::default(),
     )
     .await
     .unwrap();
+    let recovered_cut = runtime_a2
+        .engine()
+        .wait_for_projected(&scope_a, notarium_core::ids::SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+    assert!(recovered_cut.projected_seq >= purged.receipt.seq());
     assert!(
         serving
             .chat_ref_page(&scope_b, &cb.note, None, limit)
@@ -507,30 +554,13 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
             .unwrap()
             .is_empty()
     );
-    let abandoned_in_serving_generation =
-        source_file.with_file_name(".fast-index-abcdef0123456789abcdef0123456789.tmp");
-    std::fs::copy(&source_file, &abandoned_in_serving_generation).unwrap();
-    assert!(abandoned_in_serving_generation.is_file());
-    a.delete_note(
-        owner_a.clone(),
-        mutation(
-            &owner_a,
-            DeleteNote {
-                note: ca.note.clone(),
-                disposition: DeleteDisposition::Purge,
-            },
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(!matches!(held.lookup(&ca.note), Ok(Some(_))));
     assert!(
         !abandoned_in_serving_generation.exists(),
-        "detached purge scrubs a temporary checkpoint in the serving generation"
+        "async purge recovery scrubs a temporary checkpoint in the serving generation"
     );
     assert!(
         !orphan_file.exists(),
-        "detached purge scrubs the orphan from an earlier cut in the serving generation"
+        "async purge recovery scrubs the orphan from an earlier cut in the serving generation"
     );
     assert!(
         serving
@@ -542,23 +572,23 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
     #[cfg(unix)]
     assert!(
         !source_file.exists(),
-        "on Unix, purge unlinks registered checkpoint files immediately even while a snapshot is held"
+        "on Unix, purge unlinks registered checkpoint files even while a snapshot is held"
     );
     drop(held);
+    runtime_a2.shutdown().await.unwrap();
+    a.suspend_projection_space(&projection_context(), &scope_a)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while source_file.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the detached purge removes the checkpoint file");
-    assert!(
-        matches!(
-            open_cache_lock(&cache_a).try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ),
-        "the detached canonical eraser holds the cache without a snapshot"
-    );
+    .expect("the async purge removes the checkpoint file");
+    open_cache_lock(&cache_a)
+        .try_lock()
+        .expect("stopping runtime A and suspending its fence lookup unlocks cache A");
     assert!(peer.lookup(&cb.note).unwrap().is_some());
 
     let independent = open_cache_lock(&cache_b);

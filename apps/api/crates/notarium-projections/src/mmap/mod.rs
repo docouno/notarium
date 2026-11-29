@@ -91,14 +91,6 @@ impl CheckpointRange {
         }
     }
 
-    pub(crate) fn current(scope: &HistoryScope, through: SpaceSeq) -> Self {
-        Self {
-            scope: scope.clone(),
-            through,
-            include_replaced: true,
-        }
-    }
-
     fn includes(&self, history: &[u8], seq: SpaceSeq) -> bool {
         if history == self.scope.incarnation.as_bytes() {
             seq < self.through

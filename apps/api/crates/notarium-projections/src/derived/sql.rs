@@ -640,37 +640,22 @@ impl Database {
     }
 
     pub(super) async fn open_sqlite(path: PathBuf) -> Result<Self, PortError> {
-        Self::open_sqlite_file(path, true).await
-    }
-
-    pub(super) async fn open_existing_sqlite(path: PathBuf) -> Result<Self, PortError> {
-        Self::open_sqlite_file(path, false).await
-    }
-
-    async fn open_sqlite_file(path: PathBuf, create: bool) -> Result<Self, PortError> {
         tokio::task::spawn_blocking(move || {
-            if !sqlite_main_present(&path)? && !create {
-                return Err(super::not_ready());
-            }
             let directory = path.parent().ok_or_else(invalid_row)?;
-            if create {
-                std::fs::create_dir_all(directory)
-                    .map_err(|_| internal("projection_sqlite_directory"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|_| internal("projection_sqlite_permissions"))?;
-                }
-                #[cfg(target_os = "linux")]
-                suppress_access_times(directory);
+            std::fs::create_dir_all(directory)
+                .map_err(|_| internal("projection_sqlite_directory"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| internal("projection_sqlite_permissions"))?;
             }
-            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            #[cfg(target_os = "linux")]
+            suppress_access_times(directory);
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-            if create {
-                flags |= OpenFlags::SQLITE_OPEN_CREATE;
-            }
             let writer = Connection::open_with_flags(&path, flags).map_err(sqlite_error)?;
             #[cfg(unix)]
             {
@@ -702,9 +687,8 @@ impl Database {
             if mode != "wal" || secure_delete != 1 {
                 return Err(internal("projection_sqlite_pragmas"));
             }
-            let reader_count = if create { READERS } else { 0 };
-            let mut readers = Vec::with_capacity(reader_count);
-            for _ in 0..reader_count {
+            let mut readers = Vec::with_capacity(READERS);
+            for _ in 0..READERS {
                 readers.push(open_reader(&path)?);
             }
             let wal = sqlite_sidecar(&path, "-wal");
@@ -749,51 +733,6 @@ impl Database {
             .map_err(postgres_error)?;
         tx.commit().await.map_err(commit_error)?;
         Ok(Self(Backend::Postgres { pool, schema }))
-    }
-
-    /// Serializes erasure with schema reclamation without opening or creating
-    /// a generation. Initialization and compatibility checks belong to the caller.
-    pub(super) async fn write_existing_postgres<T, F>(
-        pool: &PgPool,
-        schema: &str,
-        operation: F,
-    ) -> Result<Option<T>, PortError>
-    where
-        F: for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let schema = validate_identifier(schema)?;
-        let mut tx = pool.begin().await.map_err(postgres_error)?;
-        configure_postgres(&mut tx, schema, false).await?;
-        sqlx::query("SET LOCAL lock_timeout = '225ms'")
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 251850))")
-            .bind(schema)
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        // Once the generation lifecycle lock is held, reset lock_timeout so
-        // physical erasure rows do not fail prematurely under concurrent writes.
-        sqlx::query("SET LOCAL lock_timeout = DEFAULT")
-            .execute(&mut *tx)
-            .await
-            .map_err(postgres_error)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
-        )
-        .bind(schema)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(postgres_error)?;
-        if !exists {
-            tx.rollback().await.map_err(postgres_error)?;
-            return Ok(None);
-        }
-        let result = operation(SqlTransaction::Postgres(&mut tx)).await?;
-        tx.commit().await.map_err(commit_error)?;
-        Ok(Some(result))
     }
 
     pub(super) async fn write<T, F>(

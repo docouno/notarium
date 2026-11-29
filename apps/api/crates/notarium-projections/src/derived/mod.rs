@@ -30,7 +30,6 @@ mod write;
 
 pub(crate) use card::ListCardRow;
 pub use control::{GenerationControl, GenerationDescriptor};
-pub(crate) use erasure::{ErasureOutcome, PostgresEraser};
 pub(crate) use lookup::{LinkAddress, LinkPosition};
 pub(crate) use maintenance::{GenerationFiles, PostgresCacheOwner, PostgresRuntimeGuard};
 pub(crate) use read::GroupRankRange;

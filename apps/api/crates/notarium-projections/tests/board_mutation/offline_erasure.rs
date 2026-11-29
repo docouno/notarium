@@ -1,4 +1,3 @@
-use notarium_canonical::{ProjectionErasures, ProjectionVisibilityCleanup};
 use notarium_core::{
     error::ValidationReason,
     model::NoteRef,
@@ -14,25 +13,6 @@ use notarium_projections::derived::{DerivedMutation, ProjectedChatRef, StageKey}
 use super::*;
 
 const CARRIER: &str = "# Doomed while offline\n";
-
-/// Inject a missed physical cleanup to exercise recovery of stale derived data.
-pub(super) fn disable_cleanup(store: &CanonicalStore) {
-    struct NoProjector;
-
-    impl ProjectionVisibilityCleanup for NoProjector {
-        fn erase_visibility<'a>(
-            &'a self,
-            _canonical: &'a CanonicalStore,
-            _: &'a ProjectionErasures,
-        ) -> PortFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    store
-        .set_projection_visibility_cleanup(&projection_context(), Arc::new(NoProjector))
-        .unwrap();
-}
 
 pub(super) struct OfflineErasures {
     source: SpaceContext,

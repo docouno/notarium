@@ -141,7 +141,11 @@ impl BoardCut {
         };
         let view_notes: BTreeSet<_> = views.iter().map(|view| &view.note).collect();
         let additional: BTreeSet<_> = additional_notes.into_iter().cloned().collect();
+        let required_erasure = canonical
+            .live_visibility_fence()
+            .required_erasure_seq(&cut.scope);
         if published.cut.projected_seq <= cut.cutoff
+            && published.cut.projected_seq >= required_erasure
             && cut.cutoff.get() - published.cut.projected_seq.get() <= MAX_REPLAY_EVENTS
         {
             match cut

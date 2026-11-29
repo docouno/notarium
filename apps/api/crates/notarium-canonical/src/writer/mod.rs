@@ -2141,29 +2141,19 @@ async fn flush_standalone_entry(inner: &Arc<CanonicalInner>, entry: StandaloneWr
                 drop(clean_pg_connection.take());
                 store.pause_after_visibility_commit_for_test().await;
             }
-            let visibility_result = if let Some(v) = visibility {
-                if v.needs_storage_read(&store, &[]) {
+            if let Some(v) = visibility {
+                if v.needs_storage_read(&[]) {
                     drop(clean_pg_connection.take());
                 }
-                v.published(&store, &[]).await.map_err(|error| {
-                    unknown_commit_non_idempotent(
-                        "projection_erase_after_commit",
-                        error.to_string(),
-                    )
-                })
-            } else {
-                Ok(())
-            };
+                v.published(&store, &[]).await;
+            }
             if let Some(connection) = clean_pg_connection
                 && let SqlDriverState::Postgres { pool, .. } = &inner.sql
             {
                 pool.park_writer(connection);
             }
-            // A projection publication failure withholds a successful reply, while
-            // the durable write still needs its local notification for repair.
-            let published = after_commit(value);
+            let final_res = after_commit(value);
             drop(reservation);
-            let final_res = visibility_result.and(published);
             let _ = reply_tx.send(final_res);
         }
     }
@@ -2411,21 +2401,12 @@ async fn flush_single_batch(
                 drop(clean_pg_connection.take());
                 store.pause_after_visibility_commit_for_test().await;
             }
-            if visibility.needs_storage_read(&store, visibility_windows) {
+            if visibility.needs_storage_read(visibility_windows) {
                 // Release any retained writer socket before visibility refreshes
                 // so concurrent per-Space workers cannot exhaust the PG pool.
                 drop(clean_pg_connection.take());
             }
-            if let Err(error) = visibility.published(&store, visibility_windows).await {
-                let BatchExecOutcome::Committed { slots, .. } = exec_result else {
-                    unreachable!("checking a committed batch");
-                };
-                exec_result = BatchExecOutcome::UnknownCommit {
-                    slots,
-                    diag_reason: format!("projection erasure pending: {error:?}"),
-                    pg_barrier: None,
-                };
-            }
+            visibility.published(&store, visibility_windows).await;
         }
         BatchExecOutcome::AbortedBeforeCommit(_) => visibility.aborted(),
         BatchExecOutcome::UnknownCommit { .. } => visibility.invalidate(),
