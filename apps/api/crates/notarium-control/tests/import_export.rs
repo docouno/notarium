@@ -607,6 +607,16 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     observer.snapshot_released().await;
+    // Dropping an in-flight page future must also release the single export slot
+    // immediately even while `cut` is still retained.
+    let immediate_replacement = export(
+        &store,
+        &observer,
+        ctx(ServicePurpose::Backup),
+        Duration::from_secs(1),
+    )
+    .await;
+    immediate_replacement.close().await.unwrap();
     assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
     cut.close().await.unwrap();
     for cancel in [true, false] {

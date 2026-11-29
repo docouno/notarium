@@ -5,7 +5,6 @@ use std::{
         Arc, Mutex, RwLock as StdRwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
 };
 
 use cap_fs_ext::{
@@ -324,6 +323,7 @@ pub struct LocalBlobStore {
     free_staging_slots: Arc<Mutex<Vec<u32>>>,
     dir_cache: StdRwLock<HashMap<String, Arc<PinnedDir>>>,
     next_staging_seq: AtomicU64,
+    staging_nonce: String,
 }
 
 impl std::fmt::Debug for LocalBlobStore {
@@ -338,6 +338,7 @@ impl LocalBlobStore {
             .map_err(|err| internal_not_committed("local_cas_open_root_mkdir", err.to_string()))?;
         let root_dir = Dir::open_ambient_dir(data_root.root(), ambient_authority())
             .map_err(|err| internal_not_committed("local_cas_open_ambient_dir", err.to_string()))?;
+        let staging_nonce = crate::codec::new_prefixed_hex_id("s_")?;
 
         let store = Self {
             root_dir: Arc::new(
@@ -347,6 +348,7 @@ impl LocalBlobStore {
             free_staging_slots: Arc::new(Mutex::new(Vec::with_capacity(64))),
             dir_cache: StdRwLock::new(HashMap::new()),
             next_staging_seq: AtomicU64::new(0),
+            staging_nonce,
         };
 
         let staging = store.resolve_dir("blobs/.staging", true)?;
@@ -497,7 +499,7 @@ impl LocalBlobStore {
 
     /// Enumerates physical `.zst` publication files present under `blobs/<space>/<aa>/<pub_id>.zst`
     /// without following symlinks, returning `(space_id, publication_id, modified_time)` for lazy orphan GC.
-    pub fn list_all_publications(&self) -> Vec<(SpaceId, String, Option<SystemTime>)> {
+    pub fn list_all_publications(&self) -> Vec<(SpaceId, String)> {
         let Ok(blobs_dir) = self.open_dir("blobs", false) else {
             return Vec::new();
         };
@@ -550,11 +552,7 @@ impl LocalBlobStore {
                     if !meta.is_file() {
                         continue;
                     }
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .map(cap_std::time::SystemTime::into_std);
-                    out.push((space_id.clone(), pub_id.to_owned(), mtime));
+                    out.push((space_id.clone(), pub_id.to_owned()));
                 }
             }
         }
@@ -619,7 +617,7 @@ impl LocalBlobStore {
 
         let staging_dir = self.resolve_dir("blobs/.staging", true)?;
         let mut slot = self.alloc_staging_slot();
-        let mut tmp_name = format!("p{slot:x}.tmp");
+        let mut tmp_name = format!("{}_{slot:x}.tmp", self.staging_nonce);
 
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.write(true).create_new(true).follow(FollowSymlinks::No);
@@ -627,7 +625,7 @@ impl LocalBlobStore {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 slot = self.next_staging_seq.fetch_add(1, Ordering::Relaxed) as u32;
-                tmp_name = format!("p{slot:x}.tmp");
+                tmp_name = format!("{}_{slot:x}.tmp", self.staging_nonce);
                 staging_dir
                     .dir
                     .open_with(&tmp_name, &opts)

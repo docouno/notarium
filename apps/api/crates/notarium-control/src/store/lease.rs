@@ -156,10 +156,34 @@ impl LeaseCheck {
     }
 }
 
+/// Active in-flight operation ownership moved out of `TransactionLease`.
+/// Field drop order is significant: `tx` drops before `_slot` so a dropped
+/// future begins rolling back its transaction and immediately releases any
+/// export semaphore permit; explicit `rollback()` awaits rollback completion
+/// strictly before dropping `_slot`.
+pub(super) struct InFlightLease {
+    pub tx: LeasedTransaction,
+    slot: Option<OwnedSemaphorePermit>,
+}
+impl InFlightLease {
+    pub async fn rollback(self) -> Result<(), PortError> {
+        let Self { tx, slot } = self;
+        let result = tx.rollback().await;
+        drop(slot);
+        result
+    }
+    pub fn into_tx(self) -> LeasedTransaction {
+        let Self { tx, slot } = self;
+        drop(slot);
+        tx
+    }
+}
+
 /// Single-owner transaction lease for multi-page export/import cuts. Taking the
-/// transaction for an in-flight operation guarantees that dropping that future
-/// immediately rolls back the database transaction and poisons the handle so
-/// subsequent calls cannot continue or commit a partial cut.
+/// transaction and slot together for an in-flight operation guarantees that
+/// dropping that future immediately rolls back the database transaction,
+/// releases any export slot, and poisons the handle so subsequent calls cannot
+/// continue or commit a partial cut.
 pub(super) struct TransactionLease {
     tx: Option<LeasedTransaction>,
     pub budget: OperationBudget,
@@ -190,30 +214,33 @@ impl TransactionLease {
         self.budget.check(CommitEffect::NotCommitted)?;
         (self.retention)()
     }
-    pub async fn take_for_operation(&mut self) -> Result<LeasedTransaction, PortError> {
+    pub async fn take_for_operation(&mut self) -> Result<InFlightLease, PortError> {
         if let Err(err) = self.check() {
             let _ = self.close().await;
             return Err(err);
         }
         match self.tx.take() {
-            Some(tx) => Ok(tx),
+            Some(tx) => Ok(InFlightLease {
+                tx,
+                slot: self.slot.take(),
+            }),
             None => {
                 self.slot = None;
                 Err(invalid(ValidationReason::InvalidState))
             }
         }
     }
-    pub fn restore(&mut self, tx: LeasedTransaction) {
-        self.tx = Some(tx);
-    }
-    pub fn release_slot(&mut self) {
-        self.slot = None;
+    pub fn restore(&mut self, active: InFlightLease) {
+        self.tx = Some(active.tx);
+        self.slot = active.slot;
     }
     pub async fn close(&mut self) -> Result<(), PortError> {
+        let result = if let Some(tx) = self.tx.take() {
+            tx.rollback().await
+        } else {
+            Ok(())
+        };
         self.slot = None;
-        if let Some(tx) = self.tx.take() {
-            tx.rollback().await?;
-        }
-        Ok(())
+        result
     }
 }

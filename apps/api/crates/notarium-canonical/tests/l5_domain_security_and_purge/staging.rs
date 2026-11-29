@@ -59,7 +59,7 @@ pub(super) async fn verify_write_admission(
         let remaining: Vec<_> = local_store
             .list_all_publications()
             .into_iter()
-            .filter(|(sp, _, _)| sp == &scope.space_id)
+            .filter(|(sp, _)| sp == &scope.space_id)
             .collect();
         for text in [create(0xbd).carrier, create(0xbe).carrier] {
             let digest = notarium_syntax::content_digest(&text);
@@ -70,7 +70,7 @@ pub(super) async fn verify_write_admission(
                     .unwrap()
                     .is_none()
             );
-            for (_, pub_id, _) in &remaining {
+            for (_, pub_id) in &remaining {
                 assert!(
                     local_store
                         .read_verified(&scope.space_id, pub_id, digest, text.len() as u64)

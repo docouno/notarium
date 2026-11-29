@@ -156,14 +156,14 @@ impl TargetExport {
         after: Option<target::TargetPosition>,
         limit: u16,
     ) -> Result<target::TargetPage, PortError> {
-        let mut tx = self.lease.take_for_operation().await?;
+        let mut active = self.lease.take_for_operation().await?;
         let budget = self.lease.budget.clone();
         let checker = self.lease.checker();
         let exported_bytes = self.exported_bytes.clone();
         let result = budget
             .run(
                 async {
-                    let page = target::read_page(tx.inner(), table, after, limit).await?;
+                    let page = target::read_page(active.tx.inner(), table, after, limit).await?;
                     let bytes = page.records.iter().try_fold(0u64, |total, record| {
                         encoded_size(record).map(|size| total.saturating_add(size as u64))
                     })?;
@@ -179,10 +179,9 @@ impl TargetExport {
             )
             .await;
         if result.is_err() {
-            self.lease.release_slot();
-            let _ = tx.rollback().await;
+            let _ = active.rollback().await;
         } else {
-            self.lease.restore(tx);
+            self.lease.restore(active);
         }
         result
     }

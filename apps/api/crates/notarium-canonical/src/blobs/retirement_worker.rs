@@ -103,12 +103,9 @@ impl crate::CanonicalStore {
                 });
             }
         }
-        if !pending.is_empty() && !self.inner.backup_shutdown.is_cancelled() {
+        if !pending.is_empty() {
             let shutdown = self.inner.backup_shutdown.clone();
-            let handle = self.inner.backup_executor.spawn(async move {
-                tokio::select! { biased; () = shutdown.cancelled() => {}, () = run(pending) => {} }
-            });
-            crate::backup::register_cleanup_task(&self.inner, handle);
+            let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, run(pending, shutdown));
         }
         attempts
     }
@@ -134,12 +131,15 @@ impl crate::CanonicalStore {
     }
 }
 
-async fn run(mut pending: Vec<Work>) {
+async fn run(mut pending: Vec<Work>, shutdown: notarium_core::ports::Cancellation) {
     let mut backoff = Duration::from_millis(25);
-    while !pending.is_empty() {
+    while !pending.is_empty() && !shutdown.is_cancelled() {
         let mut retry = Vec::new();
         let mut delay = backoff;
         for work in pending {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let (scope, epoch, id) = &work.key;
             let result = match work
                 .store
@@ -149,6 +149,9 @@ async fn run(mut pending: Vec<Work>) {
                 Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
                 result => result,
             };
+            if shutdown.is_cancelled() {
+                return;
+            }
             if let Some(minimum) = result.as_ref().err().and_then(retry_after) {
                 delay = delay.max(minimum);
                 work.outcome.send_replace(Some(result));
@@ -165,7 +168,11 @@ async fn run(mut pending: Vec<Work>) {
         }
         pending = retry;
         if !pending.is_empty() {
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }

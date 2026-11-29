@@ -77,7 +77,7 @@ impl ControlStore {
 }
 impl TargetImport {
     pub async fn append(&mut self, records: &[TargetRecord]) -> Result<(), PortError> {
-        let mut tx = self.lease.take_for_operation().await?;
+        let mut active = self.lease.take_for_operation().await?;
         let budget = self.lease.budget.clone();
         let checker = self.lease.checker();
         let has_epoch = self.has_epoch;
@@ -114,7 +114,7 @@ impl TargetImport {
                     }
                     for record in records {
                         checker.check()?;
-                        record.insert(tx.inner()).await?;
+                        record.insert(active.tx.inner()).await?;
                     }
                     checker.check()
                 },
@@ -122,20 +122,20 @@ impl TargetImport {
             )
             .await;
         if result.is_err() {
-            let _ = tx.rollback().await;
+            let _ = active.rollback().await;
         } else {
             self.has_epoch = true;
-            self.lease.restore(tx);
+            self.lease.restore(active);
         }
         result
     }
     pub async fn finish(mut self) -> Result<(), PortError> {
-        let tx = self.lease.take_for_operation().await?;
+        let active = self.lease.take_for_operation().await?;
         if !self.has_epoch {
-            let _ = tx.rollback().await;
+            let _ = active.rollback().await;
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let LeasedTransaction::Write(tx) = tx else {
+        let LeasedTransaction::Write(tx) = active.into_tx() else {
             return Err(invalid(ValidationReason::InvalidState));
         };
         self.lease.budget.commit_tx(tx).await

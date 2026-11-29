@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use notarium_core::{
@@ -670,16 +670,11 @@ impl crate::CanonicalStore {
         }
     }
 
-    /// Lock-free lazy orphan GC for `LocalZstdV1`: scans `blobs/<space>/<aa>/<pub_id>.zst`
-    /// and unlinks files that have no non-retired `blob_publications` row.
-    ///
-    /// At startup (`min_age == Duration::ZERO`), no writers or backup holds exist under the
-    /// exclusive `DataRootOwnerLock`, so every uncatalogued file is safely removed.
-    /// Online sweeps require a non-zero `min_age` grace window and skip Spaces with active `backup_holds`.
-    pub(crate) async fn sweep_local_cas_orphans(
-        &self,
-        min_age: Duration,
-    ) -> Result<usize, PortError> {
+    /// Startup-only lock-free orphan GC for `LocalZstdV1`: scans
+    /// `blobs/<space>/<shard>/<pub_id>.zst` under the exclusive `DataRootOwnerLock`
+    /// (before any writers or backup holds exist) and unlinks files that have no
+    /// non-retired `blob_publications` row.
+    pub(crate) async fn sweep_local_cas_orphans_on_startup(&self) -> Result<usize, PortError> {
         let BlobBackendDriver::Local(local) = &self.inner.blobs else {
             return Ok(0);
         };
@@ -691,33 +686,13 @@ impl crate::CanonicalStore {
             return Ok(0);
         }
 
-        let now = SystemTime::now();
         let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
-        for (space_id, pub_id, mtime) in entries {
-            if !min_age.is_zero() {
-                let Some(modified) = mtime else {
-                    continue;
-                };
-                if now.duration_since(modified).unwrap_or(Duration::ZERO) < min_age {
-                    continue;
-                }
-            }
+        for (space_id, pub_id) in entries {
             by_space.entry(space_id).or_default().push(pub_id);
         }
 
         let mut to_delete: Vec<(SpaceId, String)> = Vec::new();
         for (space_id, pub_ids) in by_space {
-            if !min_age.is_zero() {
-                let space_chk = space_id.clone();
-                let has_holds = self
-                    .with_read_tx(|tx| {
-                        Box::pin(async move { has_backup_holds_tx(tx, &space_chk).await })
-                    })
-                    .await?;
-                if has_holds {
-                    continue;
-                }
-            }
             for chunk in pub_ids.chunks(512) {
                 let space_chk = space_id.clone();
                 let chunk_vec: Vec<String> = chunk.to_vec();
@@ -787,12 +762,39 @@ impl crate::CanonicalStore {
         Ok(removed)
     }
 
-    #[cfg(feature = "test-support")]
-    pub async fn sweep_local_cas_orphans_for_test(
+    /// Immediately unlinks freshly-renamed local CAS `<pub_id>.zst` files after a
+    /// guaranteed SQL rollback (e.g. Wave A/B failure or late credential revocation).
+    /// Safe without locks because each fresh `publication_id` was minted solely for
+    /// this rolled-back batch and never committed to `blob_publications`.
+    pub(crate) async fn unlink_uncommitted_local_publications_async(
         &self,
-        min_age: Duration,
-    ) -> Result<usize, PortError> {
-        self.sweep_local_cas_orphans(min_age).await
+        publications: Vec<(SpaceId, String)>,
+    ) {
+        if publications.is_empty() {
+            return;
+        }
+        let BlobBackendDriver::Local(local) = &self.inner.blobs else {
+            return;
+        };
+        let local_del = Arc::clone(local);
+        let _ = tokio::task::spawn_blocking(move || {
+            for (space_id, pub_id) in publications {
+                if let Err(err) = local_del.delete_physical_file(&space_id, &pub_id) {
+                    tracing::warn!(
+                        space_id = space_id.as_str(),
+                        publication_id = pub_id.as_str(),
+                        ?err,
+                        "uncommitted local CAS rollback unlink skipped"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn sweep_local_cas_orphans_for_test(&self) -> Result<usize, PortError> {
+        self.sweep_local_cas_orphans_on_startup().await
     }
 
     #[cfg(feature = "test-support")]
@@ -1813,6 +1815,13 @@ impl crate::CanonicalStore {
                         continue;
                     }
 
+                    if self.inner.backup_shutdown.is_cancelled() {
+                        return Err(unavailable_retryable(
+                            "gc_worker_stopped",
+                            "storage closed before local CAS unlink",
+                            Duration::from_millis(50),
+                        ));
+                    }
                     let local_cl = Arc::clone(local);
                     let space_del = scope.space_id.clone();
                     let pub_del = target.publication_id.clone();
@@ -1851,15 +1860,24 @@ impl crate::CanonicalStore {
                         retirement_id: retirement_id.to_owned(),
                         reason,
                     };
-                    s3.execute_target_retirement(
-                        self,
-                        scope,
-                        active_epoch,
-                        retirement_id,
-                        &target,
-                        &marker,
-                    )
-                    .await?;
+                    tokio::select! {
+                        biased;
+                        () = self.inner.backup_shutdown.cancelled() => {
+                            return Err(unavailable_retryable(
+                                "gc_worker_stopped",
+                                "storage closed during S3 retirement",
+                                Duration::from_millis(50),
+                            ));
+                        }
+                        res = s3.execute_target_retirement(
+                            self,
+                            scope,
+                            active_epoch,
+                            retirement_id,
+                            &target,
+                            &marker,
+                        ) => res?,
+                    }
                 }
                 _ => {
                     return Err(internal_not_committed(

@@ -1831,14 +1831,31 @@ async fn flush_standalone_entry(inner: &Arc<CanonicalInner>, entry: StandaloneWr
 
     let sql_outcome = match &inner.sql {
         SqlDriverState::Sqlite { writer, .. } => {
-            let mut guard = writer.lock().await;
-            match guard.as_mut() {
-                None => StandaloneSqlOutcome::AbortedBeforeCommit(unavailable_retryable(
+            let mut guard = {
+                let cancel_notified = cancel_notify.notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
+                if !commit_permission.load(Ordering::Acquire) {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = cancel_notified => None,
+                        g = writer.lock() => Some(g),
+                    }
+                }
+            };
+            match guard.as_deref_mut() {
+                None => StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )),
+                Some(None) => StandaloneSqlOutcome::AbortedBeforeCommit(unavailable_retryable(
                     "sqlite_writer_closed",
                     "SQLite writer connection closed",
                     Duration::from_millis(100),
                 )),
-                Some(conn) => {
+                Some(Some(conn)) => {
                     if let Err(err) = inner.drain_pending_sqlite_commit_if_needed(conn).await {
                         StandaloneSqlOutcome::AbortedBeforeCommit(err)
                     } else if let Err(err) = check_timing() {
@@ -1906,8 +1923,21 @@ async fn flush_standalone_entry(inner: &Arc<CanonicalInner>, entry: StandaloneWr
         }
         SqlDriverState::Postgres { pool, .. } => {
             let conn_res = match pool.take_idle_writer() {
-                Some(c) => Ok(c),
-                None => pool.acquire().await,
+                Some(c) => Ok(Some(c)),
+                None => {
+                    let cancel_notified = cancel_notify.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    if !commit_permission.load(Ordering::Acquire) {
+                        Ok(None)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancel_notified => Ok(None),
+                            res = pool.acquire() => res.map(Some),
+                        }
+                    }
+                }
             };
             match conn_res {
                 Err(err) => StandaloneSqlOutcome::AbortedBeforeCommit(unavailable_retryable(
@@ -1915,7 +1945,11 @@ async fn flush_standalone_entry(inner: &Arc<CanonicalInner>, entry: StandaloneWr
                     err.to_string(),
                     Duration::from_millis(50),
                 )),
-                Ok(mut pooled) => {
+                Ok(None) => StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )),
+                Ok(Some(mut pooled)) => {
                     if let Err(err) = check_timing() {
                         clean_pg_connection = Some(pooled);
                         StandaloneSqlOutcome::AbortedBeforeCommit(err)
@@ -1930,7 +1964,27 @@ async fn flush_standalone_entry(inner: &Arc<CanonicalInner>, entry: StandaloneWr
                             let mut lease = PgTransactionLease::new(&mut pooled);
                             let (outcome, conn_clean) = {
                                 let mut backend = BackendConn::Postgres(lease.conn());
-                                match WriteTransaction::begin(&mut backend).await {
+                                let begin_res = {
+                                    let cancel_notified = cancel_notify.notified();
+                                    tokio::pin!(cancel_notified);
+                                    cancel_notified.as_mut().enable();
+                                    if !commit_permission.load(Ordering::Acquire) {
+                                        Err(cancelled_not_committed(
+                                            "standalone_write_revoked",
+                                            "caller left before SQL begin",
+                                        ))
+                                    } else {
+                                        tokio::select! {
+                                            biased;
+                                            () = cancel_notified => Err(cancelled_not_committed(
+                                                "standalone_write_revoked",
+                                                "caller left before SQL begin",
+                                            )),
+                                            res = WriteTransaction::begin(&mut backend) => res,
+                                        }
+                                    }
+                                };
+                                match begin_res {
                                     Err(err) => {
                                         (StandaloneSqlOutcome::AbortedBeforeCommit(err), false)
                                     }
@@ -2834,7 +2888,18 @@ async fn execute_batch_on_conn(
     // Fail fast before publishing local CAS payloads into live `blobs/` if any
     // guarded slot was already revoked during SQL execution.
     let pre_publish_revoked = collect_revoked(&active_effects);
+    let mut newly_published_local: Vec<(SpaceId, String)> = Vec::new();
     if pre_publish_revoked.is_empty() {
+        let mut seen_pubs = std::collections::HashSet::new();
+        for ticket in &batch_retained_tickets {
+            if !ticket.is_local_reused()
+                && ticket.deferred_local_key.is_some()
+                && seen_pubs.insert((ticket.space_id.clone(), ticket.publication_id.clone()))
+            {
+                newly_published_local
+                    .push((ticket.space_id.clone(), ticket.publication_id.clone()));
+            }
+        }
         // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
         // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
         match store
@@ -2846,6 +2911,9 @@ async fn execute_batch_on_conn(
             }
             Err(pub_err) => {
                 transaction.rollback().await;
+                store
+                    .unlink_uncommitted_local_publications_async(newly_published_local)
+                    .await;
                 drop(active_effects);
                 drop(batch_retained_tickets);
                 drop(batch_retained_guards);
@@ -2856,6 +2924,9 @@ async fn execute_batch_on_conn(
         // Coalesced Wave B: local CAS directory fsync BEFORE SQL COMMIT!
         if let Err(sync_err) = store.flush_pending_local_dirs_async(&batch_dir_syncs).await {
             transaction.rollback().await;
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
             drop(active_effects);
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
@@ -2870,6 +2941,11 @@ async fn execute_batch_on_conn(
     };
     if !revoked_effects.is_empty() {
         let conn_clean = transaction.rollback().await;
+        if !newly_published_local.is_empty() {
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+        }
         drop(active_effects);
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
@@ -4335,7 +4411,7 @@ mod tests {
             .await
             .unwrap();
         assert!(orphan_blob_path.exists());
-        let removed = store.sweep_local_cas_orphans(Duration::ZERO).await.unwrap();
+        let removed = store.sweep_local_cas_orphans_on_startup().await.unwrap();
         assert_eq!(removed, 1);
         assert!(
             live_blob_path.exists(),

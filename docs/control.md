@@ -57,11 +57,10 @@ fence through migration connection close. Arbitrary external SQL does not
 participate in these fences.
 
 All text is NUL-free. Each declared primary, unique or secondary index key has a
-shared 2 KiB data budget (with a 2,088-byte allowance on
-`provider_call_log(run_id, call_id)` well within PostgreSQL's B-tree tuple
-ceiling): UTF-8 bytes for text, bytes for blobs, and eight bytes per numeric
-column. The importer and both SQL schemas enforce the same bound, so values
-accepted by SQLite remain representable in PostgreSQL B-tree indexes.
+shared 2 KiB data budget well within PostgreSQL's B-tree tuple ceiling: UTF-8
+bytes for text, bytes for blobs, and eight bytes per numeric column. The importer
+and both SQL schemas enforce the same bound, so values accepted by SQLite remain
+representable in PostgreSQL B-tree indexes.
 Optional retrieval scores accept only finite floating-point values or null;
 NaN and infinities are rejected before binding, preserving JSON export semantics.
 

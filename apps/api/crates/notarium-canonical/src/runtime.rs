@@ -623,7 +623,7 @@ impl CanonicalRuntime {
             crate::backup::recover_backup_state(&store).await?;
             crate::peers::reconcile_collab_fences_on_startup(&store).await?;
             crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
-            let _ = store.sweep_local_cas_orphans(Duration::ZERO).await?;
+            let _ = store.sweep_local_cas_orphans_on_startup().await?;
             Ok::<(), PortError>(())
         }
         .await;

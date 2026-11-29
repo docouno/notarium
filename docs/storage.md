@@ -43,8 +43,8 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
 local storage is used, verifies or bootstraps the schema transactionally and
 reconciles interrupted collaboration room fences. SQLite resumes pending blob
 retirements and sweeps uncommitted local CAS orphan files on open. Shutdown
-drains in three phases (stop writers and background checkpoints, drain active
-backup/retirement cleanups, close SQL pools and release `DataRootOwnerLock`),
+drains in three phases (stop writers, drain active backup/retirement cleanups,
+stop WAL background checkpoints, close SQL pools and release `DataRootOwnerLock`),
 so retained staging tickets never deadlock shutdown. If the installation
 has used projections, a purge that still requires derived cleanup stays pending
 until its handler is available. In the Cloud profile, lease takeover reclaims
@@ -274,9 +274,11 @@ digest lock table or `.quarantine` directory. Reads resolve the active
 compressed frame integrity, uncompressed byte length and full `BLAKE3` digest
 (failing closed on corruption or missing active files). Security `Purge` and
 explicit zero-ref retirement immediately unlink retired publication files and
-sync their shard directory; uncommitted orphan files left by aborted staging
-are swept lazily at startup and during maintenance. A directory enters the shard
-cache only after its parent directory has been synced.
+sync their shard directory; freshly-renamed uncommitted files from rolled-back
+batches or late revocations are unlinked immediately after SQL rollback, and any
+crash-leftover uncatalogued files are swept at startup under
+`DataRootOwnerLock`. A directory enters the shard cache only after its parent
+directory has been synced.
 
 ### `S3ChunkedV1`
 
@@ -519,7 +521,7 @@ same example against an isolated prefix.
   Direct reads, history windows and command replay suppress stale summaries.
   An independent entry that owns the same digest keeps its content. Removing the
   last owner closes peer reads and records retirement in the redaction transaction.
-  An active backup hold or local staging ticket can retain the physical bytes.
+  An active backup hold can retain the physical bytes.
   The committed receipt remains available within the caller's remaining budget.
   Retries share the same retirement worker for a given history, lease epoch and
   retirement ID. The store recovers outstanding work after restart or takeover.
