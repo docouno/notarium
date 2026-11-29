@@ -7,7 +7,11 @@ use notarium_core::{
     model::{FolderRef, HistoryScope},
     ports::{control::*, *},
 };
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    time::Duration,
+};
 
 pub(super) struct Runtime {
     pub budget: OperationBudget,
@@ -231,18 +235,10 @@ impl Job {
             _ => &[],
         }
     }
-    pub fn egress(
-        &self,
-        parts: &[ProviderMessage],
-        dependencies: ProviderEgressDependencies,
-    ) -> Result<ProviderEgressRequest, PortError> {
-        if dependencies.origins.len() > MAX_PROVIDER_ORIGINS
-            || dependencies.projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS + 1
-        {
-            return Err(invalid(ValidationReason::InvalidLimit));
-        }
+    pub fn egress(&self, parts: &[ProviderMessage]) -> Result<ProviderEgressRequest, PortError> {
         let mut origins = BTreeMap::new();
         let mut projects = BTreeMap::new();
+        let mut extra_spaces = BTreeSet::new();
         let primary = self
             .scope
             .clone()
@@ -266,35 +262,27 @@ impl Job {
             }
             for project in &request.secondary_projects {
                 add_project(project);
+                extra_spaces.insert(project.space_id.clone());
             }
         }
         for part in parts {
             let origin = part.origin();
             origins.insert(json(&origin)?, origin);
-            if let Some(proof) = part.provenance() {
-                if proof.origins.len() > MAX_PROVIDER_ORIGINS
-                    || proof.projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
-                {
-                    return Err(invalid(ValidationReason::InvalidLimit));
-                }
-                for origin in &proof.origins {
-                    origins.insert(json(origin)?, origin.clone());
-                    if origins.len() > MAX_PROVIDER_ORIGINS {
-                        return Err(invalid(ValidationReason::InvalidLimit));
+            if let Some(scope) = part.egress_scope() {
+                scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+                for space in scope.spaces() {
+                    if space != primary.space_id {
+                        extra_spaces.insert(space);
                     }
                 }
-                for project in &proof.projects {
-                    add_project(project);
+                for project in scope.secondary_projects(&primary.space_id) {
+                    add_project(&project);
                 }
             }
         }
-        for dependency in dependencies.origins {
-            origins.insert(json(&dependency)?, dependency);
-        }
-        for project in &dependencies.projects {
-            add_project(project);
-        }
-        if origins.len() > MAX_PROVIDER_ORIGINS || projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
+        if origins.len() > MAX_PROVIDER_ORIGINS
+            || projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
+            || extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
         {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
@@ -303,6 +291,7 @@ impl Job {
             primary,
             project: self.project().cloned(),
             secondary_projects: projects.into_values().collect(),
+            extra_spaces,
             project_folders: self
                 .embedding_inputs()
                 .iter()

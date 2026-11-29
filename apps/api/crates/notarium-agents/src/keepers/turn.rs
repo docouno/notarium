@@ -5,8 +5,8 @@ use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ids::{AgentRunId, ChatThreadId, CommandKey, ThreadEntrySeq},
     ports::{
-        AccountContext, AgentSchedule, AppendChat, CanonicalEffect, ChatBody, ChatEntry,
-        ChatEntryKind, ChatInputBody, ChatProvenance, ChatRead, ChatThread, ChatThreadKind,
+        AccountContext, AgentSchedule, AppendChat, BranchEgressScope, CanonicalEffect, ChatBody,
+        ChatEntry, ChatEntryKind, ChatInputBody, ChatRead, ChatThread, ChatThreadKind,
         CompletionBudget, CompletionMessage, CompletionRequest, CompletionRole, CreateChat,
         Mutation, PageLimit, Preconditions, PreferenceModelKind, ProviderInstruction,
         ProviderSelection, ProviderToolCall, RevocationLease, SelectProvider, SpaceContext,
@@ -125,8 +125,9 @@ pub(super) async fn run_keeper_turn(
         };
         let fixed_tokens =
             notarium_control::service::provider::completion_input_estimate(&request)?;
-        let (branch, request, proof) = history.plan(request, budget.input_ceiling())?;
-        let compacting = proof.compacts_through.is_some();
+        let (branch, request, compacts_through) = history.plan(request, budget.input_ceiling())?;
+        let egress_delta = prompt::prompt_egress_delta(&request, &turn.context.scope().space_id);
+        let compacting = compacts_through.is_some();
         let target_tokens = request.budget.max_output_tokens;
         let step_ctx = turn.context(&budget)?;
         let settled = complete_step(
@@ -171,7 +172,8 @@ pub(super) async fn run_keeper_turn(
                     },
                     body: ChatInputBody::Text(settled.text),
                     tool_calls: calls.clone(),
-                    provenance: Some(proof),
+                    compacts_through,
+                    egress_delta,
                     interruption: settled.finish.interruption(),
                     proposed_diff: None,
                     proposed_effect: None,
@@ -193,7 +195,7 @@ pub(super) async fn run_keeper_turn(
             if current.head != head {
                 return Err(conflict(&current));
             }
-            let (display, proof) = turn
+            let (display, egress) = turn
                 .invoke(&budget, &selection, call, key.clone(), tool_display_budget)
                 .await?;
             head = turn
@@ -210,7 +212,8 @@ pub(super) async fn run_keeper_turn(
                         },
                         body: ChatInputBody::Text(display),
                         tool_calls: vec![],
-                        provenance: Some(proof),
+                        compacts_through: None,
+                        egress_delta: (!egress.is_empty()).then_some(egress),
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -465,7 +468,7 @@ impl KeeperTurn<'_> {
         call: ProviderToolCall,
         key: CommandKey,
         display_budget: (usize, u64),
-    ) -> Result<(String, ChatProvenance), PortError> {
+    ) -> Result<(String, BranchEgressScope), PortError> {
         let ctx = self.context(budget)?;
         let result = self
             .registry
@@ -496,7 +499,7 @@ impl KeeperTurn<'_> {
                     display_budget.0,
                     display_budget.1,
                 ),
-                result.provenance,
+                result.egress,
             )),
             Ok(_) => Err(invalid(ValidationReason::InvalidAuthority)),
             Err(failure) => Ok((
@@ -505,7 +508,7 @@ impl KeeperTurn<'_> {
                     display_budget.0,
                     display_budget.1,
                 ),
-                failure.provenance,
+                failure.egress,
             )),
         }
     }

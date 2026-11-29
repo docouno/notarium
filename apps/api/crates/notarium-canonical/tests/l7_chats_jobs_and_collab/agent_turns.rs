@@ -5,7 +5,7 @@ use notarium_core::{
     error::CommitEffect,
     model::FolderRef,
     ports::{
-        ChatContentRead, ChatProposalRead, ChatProvenance, ControlCatalogPort, DismissPending,
+        BranchEgressScope, ChatContentRead, ChatProposalRead, ControlCatalogPort, DismissPending,
         ProviderToolCall, ProviderToolCallId, SubmitUserChatInput, SubmitUserChatOutcome,
     },
     receipt::AccountCommandIdentity,
@@ -139,7 +139,8 @@ async fn original_human_classifier(store: &CanonicalStore) {
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("A model answer".into()),
                     tool_calls: Vec::new(),
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -339,7 +340,8 @@ async fn model_payloads(store: &CanonicalStore) {
                         kind: ChatEntryKind::Model,
                         body: ChatInputBody::Text(text.clone()),
                         tool_calls,
-                        provenance: Some(ChatProvenance::default()),
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -588,7 +590,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
 async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
     let (scope, owner, thread) =
         setup(store, 0xe6, SpaceKind::Personal, ChatThreadKind::Personal).await;
-    let post = |parent, kind, provenance, tainted| {
+    let post = |parent, kind, egress_delta, tainted| {
         next_mutation(
             &scope,
             &owner,
@@ -598,7 +600,8 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
                 kind,
                 body: ChatInputBody::Text("A selected branch".into()),
                 tool_calls: Vec::new(),
-                provenance,
+                compacts_through: None,
+                egress_delta,
                 interruption: None,
                 proposed_diff: None,
                 proposed_effect: None,
@@ -644,12 +647,7 @@ async fn clean_leaf_retains_audit_taint(store: &CanonicalStore) {
     let fresh = store
         .append_chat(
             active.clone(),
-            post(
-                ThreadEntrySeq::ZERO,
-                ChatEntryKind::Model,
-                Some(ChatProvenance::default()),
-                false,
-            ),
+            post(ThreadEntrySeq::ZERO, ChatEntryKind::Model, None, false),
         )
         .await
         .unwrap()
@@ -716,7 +714,8 @@ async fn submitted_input_replays_across_route_changes(store: &CanonicalStore) {
                         body: ChatInputBody::Text(String::new()),
                         tool_calls: vec![],
                         interruption: None,
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         proposed_diff: None,
                         proposed_effect: None,
                         referenced_notes: vec![],
@@ -906,7 +905,8 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
                         name: "create_note".into(),
                         arguments: BTreeMap::new(),
                     }],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -930,7 +930,8 @@ async fn confirmed_source_fence(store: &CanonicalStore) {
                     kind: ChatEntryKind::Tool { call_id },
                     body: ChatInputBody::Text("Confirmation is required".into()),
                     tool_calls: Vec::new(),
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: Some("Opaque confirmed action".into()),
                     proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
@@ -1221,7 +1222,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
     )
     .await;
 
-    let append = |parent, kind, text: &str, provenance| {
+    let append = |parent, kind, text: &str, compacts_through, egress_delta| {
         next_mutation(
             &scope,
             &owner,
@@ -1230,7 +1231,8 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
                 parent,
                 kind,
                 body: ChatInputBody::Text(text.into()),
-                provenance,
+                compacts_through,
+                egress_delta,
                 interruption: None,
                 proposed_diff: None,
                 proposed_effect: None,
@@ -1248,6 +1250,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
                 ChatEntryKind::Human,
                 "Human source",
                 None,
+                None,
             ),
         )
         .await
@@ -1258,50 +1261,35 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         leaf: entry,
         entries: vec![entry],
     };
-    let source_origin = store
-        .read_chat_contents(agent.clone(), read(source.seq))
-        .await
-        .unwrap()[0]
-        .content
-        .origin();
     let account = || AccountContext::new(agent.auth().clone(), agent.budget.clone());
-    let metadata = store
-        .disclosure(
-            account(),
-            notarium_core::ports::CatalogDisclosure::Space(scope.clone()),
-        )
-        .await
-        .unwrap()
-        .current()
-        .origin();
+    let mut space_scope = BranchEgressScope::default();
+    space_scope.space_metadata.insert(scope.space_id.clone());
     let mut model_request = append(
         source.seq,
         ChatEntryKind::Model,
         "Derived model",
-        Some(ChatProvenance {
-            origins: vec![source_origin.clone(), metadata.clone()],
-            projects: vec![],
-            compacts_through: None,
-        }),
+        None,
+        Some(space_scope.clone()),
     );
     let model = race_prepared_append(store, &agent, &mut model_request).await;
-    let model_origin = store
+    let model_content = store
         .read_chat_contents(agent.clone(), read(model.seq))
         .await
-        .unwrap()[0]
-        .content
-        .origin();
+        .unwrap()
+        .pop()
+        .unwrap()
+        .content;
+    assert_eq!(model_content.egress_scope(), Some(&space_scope));
+    let model_origin = model_content.origin();
     let mut checkpoint_request = append(
         model.seq,
         ChatEntryKind::Compaction,
         "First human input",
-        Some(ChatProvenance {
-            origins: vec![source_origin],
-            projects: vec![],
-            compacts_through: Some(source.seq),
-        }),
+        Some(source.seq),
+        None,
     );
     let checkpoint = race_prepared_append(store, &agent, &mut checkpoint_request).await;
+    assert_eq!(checkpoint.compacts_through, Some(source.seq));
     let compaction = store
         .append_chat(
             agent.clone(),
@@ -1309,27 +1297,23 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
                 checkpoint.seq,
                 ChatEntryKind::Compaction,
                 "Compacted model",
-                Some(ChatProvenance {
-                    origins: vec![model_origin.clone()],
-                    projects: vec![],
-                    compacts_through: None,
-                }),
+                Some(model.seq),
+                None,
             ),
         )
         .await
         .unwrap()
         .value;
-    let compact_origin = store
+    let compact_content = store
         .read_chat_contents(agent.clone(), read(compaction.seq))
         .await
-        .unwrap()[0]
-        .content
-        .origin();
-    let proof = store
-        .chat_dependencies(account(), vec![compact_origin.clone()])
-        .await
-        .unwrap();
-    assert_eq!(proof.origins, vec![metadata.clone()]);
+        .unwrap()
+        .pop()
+        .unwrap()
+        .content;
+    // Monotonic branch scope inherited through compaction in O(1) via egress_anchor_seq.
+    assert_eq!(compact_content.egress_scope(), Some(&space_scope));
+    let compact_origin = compact_content.origin();
     assert_eq!(
         store
             .append_chat(agent.clone(), model_request)
@@ -1339,15 +1323,15 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
             .seq,
         model.seq
     );
-    legacy_proof_chain(store, &agent, &model_origin, &metadata).await;
     let request = ProviderEgressRequest {
-        origins: [vec![compact_origin], proof.origins].concat(),
+        origins: vec![compact_origin.clone()],
         primary: scope.clone(),
         project: None,
+        extra_spaces: BTreeSet::new(),
         project_folders: BTreeSet::new(),
-        secondary_projects: proof.projects,
+        secondary_projects: vec![],
     };
-    let first = store
+    let mut first = store
         .acquire_egress(account(), request.clone(), Cancellation::default())
         .await
         .unwrap();
@@ -1359,7 +1343,8 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
             .collect::<Vec<_>>(),
         request.origins
     );
-    drop(first);
+    assert_eq!(first.current()[0].egress_scope(), Some(&space_scope));
+    first.close().await.unwrap();
 
     let branch = store
         .read_chat(
@@ -1388,99 +1373,29 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         )
         .await
         .unwrap();
+    // Redacting an ancestor after model creation must invalidate derived model via temporal check.
+    let model_req = ProviderEgressRequest {
+        origins: vec![model_origin],
+        primary: scope.clone(),
+        project: None,
+        extra_spaces: BTreeSet::new(),
+        project_folders: BTreeSet::new(),
+        secondary_projects: vec![],
+    };
     assert!(
         matches!(
-            store.chat_dependencies(account(), vec![model_origin]).await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            store
+                .acquire_egress(account(), model_req, Cancellation::default())
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::SourceMismatch
         ),
-        "redacting the original source invalidates the stored model proof"
+        "redacting the original source must invalidate derived model egress"
     );
     assert!(
         store
             .acquire_egress(account(), request, Cancellation::default())
             .await
             .is_err()
-    );
-}
-
-/// Older entries carried only their direct proof. Seed a long chain in one
-/// insert, then use normal discovery and admission on its tail.
-async fn legacy_proof_chain(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    model: &notarium_core::classes::ProviderOrigin,
-    metadata: &notarium_core::classes::ProviderOrigin,
-) {
-    use notarium_core::{
-        classes::ProviderOrigin,
-        ports::{
-            AccountContext, Cancellation, MAX_PROVIDER_ORIGINS, ProviderEgressCatalogPort,
-            ProviderEgressRequest,
-        },
-    };
-    let ProviderOrigin::Chat {
-        space,
-        thread,
-        entry,
-        ..
-    } = model
-    else {
-        unreachable!()
-    };
-    let mut edge = model.clone();
-    let ProviderOrigin::Chat { entry: prior, .. } = &mut edge else {
-        unreachable!()
-    };
-    *prior = ThreadEntrySeq::MAX;
-    let proof = serde_json::to_string(&ChatProvenance {
-        origins: vec![edge],
-        ..Default::default()
-    })
-    .unwrap();
-    let (prefix, suffix) = proof
-        .split_once(&ThreadEntrySeq::MAX.get().to_string())
-        .unwrap();
-    let start = 100;
-    let end = start + MAX_PROVIDER_ORIGINS;
-    let first_parent = entry.get();
-    let count = store.execute_diagnostic_write_sql_for_test(&format!(
-        "WITH RECURSIVE chain(n) AS (SELECT {start} UNION ALL SELECT n+1 FROM chain WHERE n<{end})
-         INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,revision_id,kind,author_id,
-             agent_run_id,inline_text,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,
-             created_space_seq,body_format,provenance_json)
-         SELECT space_id,thread_id,n,CASE WHEN n={start} THEN {first_parent} ELSE n-1 END,
-             revision_id,kind,author_id,agent_run_id,inline_text,referenced_notes_json,0,1,
-             n-{start}+branch_depth+1,created_space_seq,body_format,
-             '{prefix}' || CAST(CASE WHEN n={start} THEN {first_parent} ELSE n-1 END AS TEXT) || '{suffix}'
-         FROM chain CROSS JOIN chat_entries WHERE space_id='{space}' AND thread_id='{thread}'
-             AND entry_seq={first_parent}"
-    )).await.unwrap();
-    assert_eq!(count, (end - start + 1) as u64);
-    let mut tail = model.clone();
-    let ProviderOrigin::Chat { entry, .. } = &mut tail else {
-        unreachable!()
-    };
-    *entry = ThreadEntrySeq::new(end as u64).unwrap();
-    let account = || AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
-    let deps = store
-        .chat_dependencies(account(), vec![tail.clone()])
-        .await
-        .unwrap();
-    assert_eq!(deps.origins.as_slice(), std::slice::from_ref(metadata));
-    let request = ProviderEgressRequest {
-        origins: vec![tail, metadata.clone()],
-        primary: ctx.scope().clone(),
-        project: None,
-        project_folders: BTreeSet::new(),
-        secondary_projects: vec![],
-    };
-    assert_eq!(
-        store
-            .acquire_egress(account(), request, Cancellation::default())
-            .await
-            .unwrap()
-            .current()
-            .len(),
-        2
     );
 }

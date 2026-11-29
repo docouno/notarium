@@ -19,8 +19,8 @@ use notarium_core::{
         },
         control::*,
         provider::{
-            MAX_PROVIDER_ORIGINS, ProviderEgressCatalogPort, ProviderEgressDependencies,
-            ProviderEgressLease, ProviderEgressRequest,
+            MAX_PROVIDER_ORIGINS, ProviderEgressCatalogPort, ProviderEgressLease,
+            ProviderEgressRequest,
         },
     },
 };
@@ -325,6 +325,10 @@ impl ProviderEgressLease for SystemEgressLease {
         self.inner.project_folders()
     }
 
+    fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
+        self.inner.verified_spaces()
+    }
+
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
         self.inner.mark_dispatched()
     }
@@ -339,14 +343,6 @@ impl ProviderEgressLease for SystemEgressLease {
 }
 
 impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for SystemAbilityCatalog<C> {
-    fn chat_dependencies(
-        &self,
-        ctx: AccountContext,
-        roots: Vec<ProviderOrigin>,
-    ) -> PortFuture<'_, ProviderEgressDependencies> {
-        self.owned.chat_dependencies(ctx, roots)
-    }
-
     fn acquire_egress(
         &self,
         ctx: AccountContext,

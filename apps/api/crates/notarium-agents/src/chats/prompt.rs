@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use notarium_control::service::provider::{
     MAX_COMPLETION_WIRE_BYTES, completion_input_estimate, completion_text_estimate,
@@ -6,11 +6,11 @@ use notarium_control::service::provider::{
 };
 use notarium_core::{
     DomainError,
-    classes::{ClassEgressFence, ProviderMessage, ProviderOrigin},
+    classes::{ClassEgressFence, ProviderMessage},
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ChatThreadId, ThreadEntrySeq},
     ports::{
-        ChatBranch, ChatContentRead, ChatEntryKind, ChatPort, ChatProvenance, ChatRead,
+        BranchEgressScope, ChatBranch, ChatContentRead, ChatEntryKind, ChatPort, ChatRead,
         CompletionFinish, CompletionMessage, CompletionRequest, CompletionRole, HydratedChatEntry,
         MAX_PROVIDER_SECONDARY_PROJECTS, PageLimit, ProviderInstruction, ProviderSelection,
         SpaceContext,
@@ -57,6 +57,91 @@ struct HistoryGroup {
     starts_with_tool: bool,
 }
 
+pub(crate) struct PricedGroup {
+    pub end: usize,
+    pub through: ThreadEntrySeq,
+    pub checkpoint: bool,
+    pub starts_with_tool: bool,
+    pub tokens: u32,
+    pub wire_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompactionCut {
+    pub compacts_through: ThreadEntrySeq,
+    pub message_end: usize,
+    pub max_summary_tokens: u32,
+}
+
+/// Pure selection of the longest safe prefix to compact while preserving
+/// recent context and never splitting a `Model(tool_calls) -> Tool*` group.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_compaction_cut(
+    groups: &[PricedGroup],
+    latest_message_group: usize,
+    summary_fixed_tokens: u32,
+    summary_fixed_bytes: usize,
+    normal_fixed_tokens: u32,
+    normal_fixed_bytes: usize,
+    input_ceiling: u32,
+    wire_ceiling_bytes: usize,
+    has_tail: bool,
+) -> Option<CompactionCut> {
+    if latest_message_group == 0 || latest_message_group >= groups.len() {
+        return None;
+    }
+    let latest_group_tokens = groups[latest_message_group].tokens;
+    let penultimate_summary_cap = input_ceiling
+        .saturating_sub(normal_fixed_tokens)
+        .saturating_sub(latest_group_tokens)
+        .saturating_sub(4);
+    if !has_tail && penultimate_summary_cap == 0 {
+        return None;
+    }
+    let mut selected = None;
+    let mut total_tokens = summary_fixed_tokens;
+    let mut total_bytes = summary_fixed_bytes;
+    let mut eligible = true;
+    for (index, group) in groups.iter().enumerate() {
+        if group
+            .tokens
+            .saturating_add(summary_fixed_tokens.min(normal_fixed_tokens))
+            > input_ceiling
+            || group
+                .wire_bytes
+                .saturating_add(summary_fixed_bytes.min(normal_fixed_bytes))
+                > wire_ceiling_bytes
+        {
+            // A single unsplittable group cannot fit even by itself.
+            return None;
+        }
+        total_tokens = total_tokens.saturating_add(group.tokens);
+        total_bytes = total_bytes.saturating_add(group.wire_bytes);
+        eligible &= total_tokens <= input_ceiling && total_bytes <= wire_ceiling_bytes;
+        if eligible
+            && index < latest_message_group
+            && !group.checkpoint
+            && !groups[index + 1].starts_with_tool
+        {
+            let mut cap = total_tokens
+                .saturating_sub(summary_fixed_tokens)
+                .saturating_sub(4)
+                / 2;
+            if !has_tail && index + 1 == latest_message_group {
+                cap = cap.min(penultimate_summary_cap);
+            }
+            if cap > 0 {
+                selected = Some(CompactionCut {
+                    compacts_through: group.through,
+                    message_end: group.end,
+                    max_summary_tokens: cap,
+                });
+            }
+        }
+    }
+    selected
+}
+
 impl History {
     /// Choose a completion or a bounded, oldest-prefix summary. A cut is
     /// always between whole provider groups, leaving the latest group intact.
@@ -64,7 +149,7 @@ impl History {
         self,
         mut request: CompletionRequest,
         run_input_ceiling: u32,
-    ) -> Result<(ChatBranch, CompletionRequest, ChatProvenance), PortError> {
+    ) -> Result<(ChatBranch, CompletionRequest, Option<ThreadEntrySeq>), PortError> {
         let Self {
             branch,
             messages,
@@ -100,14 +185,14 @@ impl History {
                 has_tail,
             )?
         {
-            let proof = provenance(&mut summary, Some(through))?;
-            return Ok((branch, summary, proof));
+            collect_secondary_projects(&mut summary, &branch.thread.space)?;
+            return Ok((branch, summary, Some(through)));
         }
         if has_tail || full > input_ceiling || full_bytes > WIRE_CEILING_BYTES {
             return Err(invalid(ValidationReason::TokenBudgetExceeded));
         }
-        let proof = provenance(&mut request, None)?;
-        Ok((branch, request, proof))
+        collect_secondary_projects(&mut request, &branch.thread.space)?;
+        Ok((branch, request, None))
     }
 
     fn prefix(
@@ -139,112 +224,99 @@ impl History {
         let fixed = summary.messages.len();
         let fixed_tokens = completion_input_estimate(summary)?;
         let fixed_bytes = completion_wire_bytes_estimate(summary)?;
-        let latest_start = groups[latest_message - 1].end;
-        summary.messages.truncate(fixed);
-        summary
-            .messages
-            .extend_from_slice(&messages[latest_start..groups[latest_message].end]);
-        let latest_group_tokens = completion_input_estimate(summary)?.saturating_sub(fixed_tokens);
-        let penultimate_summary_cap = input_ceiling
-            .saturating_sub(normal_fixed_tokens)
-            .saturating_sub(latest_group_tokens)
-            .saturating_sub(4);
-        if !has_tail && penultimate_summary_cap == 0 {
-            return Ok(None);
-        }
-        let mut selected = None;
+        let mut priced = Vec::with_capacity(groups.len());
         let mut from = 0;
-        let mut total = fixed_tokens;
-        let mut total_bytes = fixed_bytes;
-        let mut eligible = true;
-        for (index, group) in groups.iter().enumerate() {
-            // Estimation is additive across whole messages. Price each group
-            // once without keeping a second full copy of the history.
+        for group in groups {
             summary.messages.truncate(fixed);
             summary
                 .messages
                 .extend_from_slice(&messages[from..group.end]);
             let tokens = completion_input_estimate(summary)?.saturating_sub(fixed_tokens);
-            let group_bytes = completion_wire_bytes_estimate(summary)?.saturating_sub(fixed_bytes);
-            if tokens.saturating_add(fixed_tokens.min(normal_fixed_tokens)) > input_ceiling
-                || group_bytes.saturating_add(fixed_bytes.min(normal_fixed_bytes))
-                    > WIRE_CEILING_BYTES
-            {
-                // A single unsplittable group cannot fit even by itself.
-                return Ok(None);
-            }
+            let wire_bytes = completion_wire_bytes_estimate(summary)?.saturating_sub(fixed_bytes);
+            priced.push(PricedGroup {
+                end: group.end,
+                through: group.through,
+                checkpoint: group.checkpoint,
+                starts_with_tool: group.starts_with_tool,
+                tokens,
+                wire_bytes,
+            });
             from = group.end;
-            total = total.saturating_add(tokens);
-            total_bytes = total_bytes.saturating_add(group_bytes);
-            eligible &= total <= input_ceiling && total_bytes <= WIRE_CEILING_BYTES;
-            if eligible
-                && index < latest_message
-                && !group.checkpoint
-                && !groups[index + 1].starts_with_tool
-            {
-                let mut cap = total.saturating_sub(fixed_tokens).saturating_sub(4) / 2;
-                if !has_tail && index + 1 == latest_message {
-                    cap = cap.min(penultimate_summary_cap);
-                }
-                if cap > 0 {
-                    selected = Some((group.through, from, cap));
-                }
-            }
         }
-        let Some((through, length, max_summary_tokens)) = selected else {
+        let Some(cut) = select_compaction_cut(
+            &priced,
+            latest_message,
+            fixed_tokens,
+            fixed_bytes,
+            normal_fixed_tokens,
+            normal_fixed_bytes,
+            input_ceiling,
+            WIRE_CEILING_BYTES,
+            has_tail,
+        ) else {
             return Ok(None);
         };
         summary.messages.truncate(fixed);
-        summary.messages.extend_from_slice(&messages[..length]);
+        summary
+            .messages
+            .extend_from_slice(&messages[..cut.message_end]);
         summary.budget.max_output_tokens = summary
             .budget
             .max_output_tokens
             .min(MAX_SUMMARY_TOKENS)
-            .min(max_summary_tokens);
-        Ok(Some(through))
+            .min(cut.max_summary_tokens);
+        Ok(Some(cut.compacts_through))
     }
 }
 
-fn provenance(
+fn collect_secondary_projects(
     request: &mut CompletionRequest,
-    compacts_through: Option<ThreadEntrySeq>,
-) -> Result<ChatProvenance, PortError> {
-    let mut origins = Vec::new();
+    primary_space: &notarium_core::ids::SpaceId,
+) -> Result<(), PortError> {
     for part in request.messages.iter().flat_map(|message| &message.parts) {
-        let origin = part.origin();
-        if !origins.contains(&origin) {
-            if origins.len() == ChatProvenance::MAX_ORIGINS {
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            origins.push(origin);
-        }
         if let ProviderMessage::Chat(content) = part
-            && let Some(proof) = content.provenance().provenance()
+            && let Some(scope) = content.provenance().egress_scope()
         {
-            for project in &proof.projects {
-                if request.selection.project.as_ref() == Some(project)
-                    || request.secondary_projects.contains(project)
+            for project in scope.secondary_projects(primary_space) {
+                if request.selection.project.as_ref() == Some(&project)
+                    || request.secondary_projects.contains(&project)
                 {
                     continue;
                 }
                 if request.secondary_projects.len() == MAX_PROVIDER_SECONDARY_PROJECTS {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
-                request.secondary_projects.push(project.clone());
+                request.secondary_projects.push(project);
             }
         }
     }
-    let proof = ChatProvenance {
-        origins,
-        projects: request.secondary_projects.clone(),
-        compacts_through,
-    };
-    let encoded =
-        serde_json::to_vec(&proof).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if encoded.len() > ChatProvenance::MAX_BYTES {
-        return Err(invalid(ValidationReason::BudgetExceeded));
+    Ok(())
+}
+
+/// Extract the incremental egress disclosures introduced by non-chat prompt
+/// parts (e.g. system abilities and pinned notes) for durable persistence on
+/// `Model` and `Compaction` turns.
+pub(crate) fn prompt_egress_delta(
+    request: &CompletionRequest,
+    primary_space: &notarium_core::ids::SpaceId,
+) -> Option<BranchEgressScope> {
+    let mut delta = BranchEgressScope::default();
+    for part in request.messages.iter().flat_map(|message| &message.parts) {
+        if matches!(part, ProviderMessage::Chat(_)) {
+            continue;
+        }
+        let project_only = if part.origin().space_id() == Some(primary_space) {
+            request.selection.project_only.clone()
+        } else {
+            request
+                .secondary_projects
+                .iter()
+                .find(|project| part.in_project(project))
+                .cloned()
+        };
+        delta.record_provider_message(part, project_only);
     }
-    Ok(proof)
+    (!delta.is_empty()).then_some(delta)
 }
 
 pub(crate) async fn load_history(
@@ -454,12 +526,6 @@ async fn hydrate_and_assemble_bounded(
     branch: &mut ChatBranch,
     selection: &ProviderSelection,
 ) -> Result<(Vec<CompletionMessage>, Vec<HistoryGroup>, bool), PortError> {
-    let redacted: BTreeSet<_> = branch
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == ChatEntryKind::Redacted)
-        .map(|entry| entry.seq)
-        .collect();
     let group_ranges = partition_entry_groups(&branch.entries);
     if group_ranges.is_empty() {
         return Ok((Vec::new(), Vec::new(), false));
@@ -494,7 +560,7 @@ async fn hydrate_and_assemble_bounded(
                 },
             )
             .await?;
-        let mut content = collect_hydrated(branch, &redacted, hydrated)?;
+        let mut content = collect_hydrated(branch, hydrated)?;
         for (offset, range) in group_ranges[batch_start..group_idx].iter().enumerate() {
             let abs_group_idx = batch_start + offset;
             let before_len = output.len();
@@ -537,14 +603,8 @@ fn assemble_bounded(
     hydrated: Vec<HydratedChatEntry>,
     selection: &ProviderSelection,
 ) -> Result<(Vec<CompletionMessage>, Vec<HistoryGroup>, bool), PortError> {
-    let redacted: BTreeSet<_> = branch
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == ChatEntryKind::Redacted)
-        .map(|entry| entry.seq)
-        .collect();
     let group_ranges = partition_entry_groups(&branch.entries);
-    let mut content = collect_hydrated(branch, &redacted, hydrated)?;
+    let mut content = collect_hydrated(branch, hydrated)?;
     let mut output = Vec::new();
     let mut groups = Vec::new();
     let mut accumulated_wire_bytes = 0usize;
@@ -581,25 +641,10 @@ fn assemble_bounded(
 
 fn collect_hydrated(
     branch: &ChatBranch,
-    redacted: &BTreeSet<ThreadEntrySeq>,
     hydrated: Vec<HydratedChatEntry>,
 ) -> Result<BTreeMap<ThreadEntrySeq, HydratedChatEntry>, PortError> {
-    // A retained answer may still rely on an erased source. Check visible
-    // dependencies before choosing a prefix from only part of this history.
     let mut content = BTreeMap::new();
     for item in hydrated {
-        if !redacted.is_empty()
-            && item.content.provenance().is_some_and(|proof| {
-                proof.origins.iter().any(|origin| {
-                    matches!(origin, ProviderOrigin::Chat { space, thread, entry, .. }
-                        if space == &branch.thread.space
-                            && thread == &branch.thread.id
-                            && redacted.contains(entry))
-                })
-            })
-        {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
         if item.seq != item.content.entry
             || item.content.thread != branch.thread.id
             || item.content.space.id != branch.thread.space
@@ -849,9 +894,9 @@ mod tests {
                 max_tool_calls: 0,
             },
         };
-        let (_branch, planned, proof) = history.plan(request, 10_000_000).unwrap();
+        let (_branch, planned, compacts_through) = history.plan(request, 10_000_000).unwrap();
         assert!(
-            proof.compacts_through.is_some(),
+            compacts_through.is_some(),
             "history exceeding 8 MiB wire ceiling must trigger compaction"
         );
         assert!(
@@ -974,11 +1019,8 @@ mod tests {
                 max_tool_calls: 0,
             },
         };
-        let (_branch, planned, proof) = history.plan(request, ceiling).unwrap();
-        assert_eq!(
-            proof.compacts_through,
-            Some(ThreadEntrySeq::new(1).unwrap())
-        );
+        let (_branch, planned, compacts_through) = history.plan(request, ceiling).unwrap();
+        assert_eq!(compacts_through, Some(ThreadEntrySeq::new(1).unwrap()));
         assert!(
             planned.budget.max_output_tokens <= 596,
             "summary output budget must leave room for retained latest group (got {})",
@@ -1101,13 +1143,10 @@ mod tests {
                 max_tool_calls: 0,
             },
         };
-        let (_branch, planned, proof) = history.plan(request, ceiling).expect(
+        let (_branch, planned, compacts_through) = history.plan(request, ceiling).expect(
             "has_tail compaction must not be starved or rejected by penultimate_summary_cap",
         );
-        assert_eq!(
-            proof.compacts_through,
-            Some(ThreadEntrySeq::new(1).unwrap())
-        );
+        assert_eq!(compacts_through, Some(ThreadEntrySeq::new(1).unwrap()));
         assert!(
             planned.budget.max_output_tokens > 100,
             "has_tail compaction must retain a healthy summary budget (got {})",
@@ -1132,6 +1171,7 @@ mod tests {
             kind,
             body: notarium_core::ports::ChatBody::Inline(String::new()),
             tainted: false,
+            compacts_through: None,
             referenced_notes: Vec::new(),
         };
         let entries = vec![
@@ -1248,6 +1288,37 @@ mod tests {
             groups[0].through,
             ThreadEntrySeq::new(2).unwrap(),
             "Model->Redacted group must anchor `through` on the Model entry, not the Redacted tombstone"
+        );
+    }
+
+    #[test]
+    fn select_compaction_cut_preserves_tool_groups_and_skips_checkpoints() {
+        let g = |idx: u64, end: usize, checkpoint: bool, starts_with_tool: bool, tokens: u32| {
+            PricedGroup {
+                end,
+                through: ThreadEntrySeq::new(idx).unwrap(),
+                checkpoint,
+                starts_with_tool,
+                tokens,
+                wire_bytes: (tokens as usize) * 4,
+            }
+        };
+        let groups = vec![
+            g(1, 1, true, false, 100),  // prior checkpoint: cannot cut directly after
+            g(2, 2, false, false, 100), // model calling tool -> next starts with tool: cannot cut
+            g(3, 3, false, true, 100),  // unpaired tool output: safe cut after
+            g(4, 4, false, false, 100), // retained latest group
+        ];
+        let cut = select_compaction_cut(&groups, 3, 50, 200, 50, 200, 600, 100_000, false)
+            .expect("must select safe cut after group 3");
+        assert_eq!(cut.compacts_through, ThreadEntrySeq::new(3).unwrap());
+        assert_eq!(cut.message_end, 3);
+        assert!(cut.max_summary_tokens > 0);
+        // Oversized single group returns None.
+        let huge = vec![g(1, 1, false, false, 700), g(2, 2, false, false, 50)];
+        assert_eq!(
+            select_compaction_cut(&huge, 1, 50, 200, 50, 200, 600, 100_000, false),
+            None
         );
     }
 }

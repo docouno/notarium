@@ -91,7 +91,8 @@ async fn held_redactions(
                     &actor,
                     AppendChat {
                         tool_calls: Vec::new(),
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -274,7 +275,8 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
                     &actor,
                     AppendChat {
                         tool_calls: Vec::new(),
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -366,7 +368,8 @@ async fn committed_redaction_and_replay_return_while_republishing_same_digest() 
                 &actor,
                 AppendChat {
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -445,7 +448,8 @@ async fn committed_redaction_and_replay_return_while_republishing_same_digest() 
                 &actor,
                 AppendChat {
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -477,7 +481,8 @@ async fn committed_redaction_and_replay_return_while_republishing_same_digest() 
                 &actor,
                 AppendChat {
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -726,7 +731,8 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                         &actor,
                         AppendChat {
                             tool_calls: Vec::new(),
-                            provenance: None,
+                            compacts_through: None,
+                            egress_delta: None,
                             interruption: None,
                             proposed_diff: None,
                             proposed_effect: None,
@@ -1097,7 +1103,8 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
                     &actor,
                     AppendChat {
                         tool_calls: Vec::new(),
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -1234,7 +1241,8 @@ async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, Str
                 &actor,
                 AppendChat {
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,

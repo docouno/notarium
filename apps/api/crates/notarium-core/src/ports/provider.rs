@@ -643,6 +643,9 @@ pub trait ProviderEgressLease: Send {
     /// egress snapshot (and pinned against local mutations on SQLite until
     /// `mark_dispatched()` / `close()`).
     fn project_folders(&self) -> &BTreeSet<FolderId>;
+    /// Verified active Spaces pinned by this egress snapshot, including Spaces
+    /// referenced only through chat branch egress scopes.
+    fn verified_spaces(&self) -> &[crate::auth::Space];
     fn check(&self) -> DomainResult<()>;
 }
 #[derive(Clone, Debug)]
@@ -651,27 +654,14 @@ pub struct ProviderEgressRequest {
     pub primary: crate::model::HistoryScope,
     pub project: Option<FolderRef>,
     pub secondary_projects: Vec<FolderRef>,
+    pub extra_spaces: BTreeSet<SpaceId>,
     pub project_folders: BTreeSet<FolderId>,
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;
 pub const MAX_PROVIDER_SECONDARY_PROJECTS: usize = 64;
 pub const MAX_PROVIDER_SOURCE_SPACES: usize = 64;
 
-#[derive(Clone, Debug, Default)]
-pub struct ProviderEgressDependencies {
-    pub origins: Vec<ProviderOrigin>,
-    pub projects: Vec<FolderRef>,
-}
-
 pub trait ProviderEgressCatalogPort: Send + Sync {
-    /// Discover additional identities and projects reachable from exact chat
-    /// origins. The dispatch snapshot will revalidate every root and edge.
-    fn chat_dependencies(
-        &self,
-        ctx: AccountContext,
-        roots: Vec<ProviderOrigin>,
-    ) -> PortFuture<'_, ProviderEgressDependencies>;
-
     fn acquire_egress(
         &self,
         ctx: AccountContext,

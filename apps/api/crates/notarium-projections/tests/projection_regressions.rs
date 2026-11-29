@@ -1645,7 +1645,8 @@ async fn shared_space_personal_chat_does_not_leak_and_exact_number_board_parity(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -1995,7 +1996,8 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -2072,7 +2074,8 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: cross_thread,
@@ -2399,7 +2402,8 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -3168,7 +3172,8 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: local_thread,
@@ -3239,7 +3244,8 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: foreign_thread,
@@ -3395,7 +3401,8 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: private_in_shared,

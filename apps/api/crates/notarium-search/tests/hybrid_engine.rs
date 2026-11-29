@@ -675,7 +675,8 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -1340,7 +1341,8 @@ async fn reader_capacity(store: Arc<CanonicalStore>, root: DataRoot) {
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -1682,7 +1684,8 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
                     AppendChat {
                         tool_calls: Vec::new(),
                         interruption: None,
-                        provenance: keeper_entry.then(Default::default),
+                        compacts_through: None,
+                        egress_delta: None,
                         proposed_diff: None,
                         proposed_effect: None,
                         thread,
@@ -2050,7 +2053,8 @@ async fn tainted_chat_below_limit(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -2072,7 +2076,8 @@ async fn tainted_chat_below_limit(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: tainted_thread.clone(),
@@ -2359,7 +2364,8 @@ async fn writer_saturation_retires_redacted_chat_across_pages(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
@@ -2971,7 +2977,8 @@ async fn lexical_evidence_and_live_chat_pagination() {
                     AppendChat {
                         tool_calls: Vec::new(),
                         interruption: None,
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         proposed_diff: None,
                         proposed_effect: None,
                         thread: thread.clone(),
@@ -3086,7 +3093,8 @@ async fn lexical_evidence_and_live_chat_pagination() {
                     AppendChat {
                         tool_calls: Vec::new(),
                         interruption: None,
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         proposed_diff: None,
                         proposed_effect: None,
                         thread: thread.clone(),

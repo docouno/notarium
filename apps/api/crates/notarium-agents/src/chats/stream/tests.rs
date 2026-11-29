@@ -36,6 +36,7 @@ fn entry(buffer: &StepStreamBuffer, parent: u64, index: u64, kind: ChatEntryKind
         author: PrincipalId::from_bytes([3; 16]),
         run: (kind != ChatEntryKind::Human).then(|| buffer.run.clone()),
         kind,
+        compacts_through: None,
         body: ChatBody::Inline(String::new()),
         tainted: false,
         referenced_notes: Vec::new(),

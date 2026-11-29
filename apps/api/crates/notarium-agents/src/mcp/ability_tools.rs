@@ -775,7 +775,6 @@ async fn read_ability_body(
     match &summary.reference.identity {
         AbilityIdentity::System { .. } => {
             let builtin = read_system_ability(&call.account(), &summary.reference)?;
-            let origin = builtin.origin();
             let text = if matches!(call.target, EgressTarget::ExternalMcp) {
                 builtin.text().to_owned()
             } else {
@@ -794,7 +793,7 @@ async fn read_ability_body(
                     notarium_core::classes::ClassEgressFence::system_ability(builtin, &sel.policy)?;
                 fenced.text().to_owned()
             };
-            call.record_origin(origin, None)?;
+            call.record_system_ability()?;
             Ok((text, false))
         }
         AbilityIdentity::Note { note } => {
@@ -847,7 +846,6 @@ async fn record_omitted_skill_metadata(
                 return Ok(false);
             }
             let builtin = read_system_ability(&call.account(), &skill.reference)?;
-            let origin = builtin.origin();
             if !matches!(call.target, EgressTarget::ExternalMcp) {
                 let Some(iap) = call.auth.in_app_provider() else {
                     return Ok(false);
@@ -865,7 +863,7 @@ async fn record_omitted_skill_metadata(
                     return Ok(false);
                 }
             }
-            call.record_origin(origin, None)?;
+            call.record_system_ability()?;
             Ok(true)
         }
         AbilityIdentity::Note { note } => {
@@ -1171,7 +1169,7 @@ async fn use_ability(
         let mut loaded_skills = Vec::new();
         let mut omitted_skills = Vec::new();
         for skill in attached {
-            let checkpoint = call.provenance_checkpoint();
+            let checkpoint = call.egress_checkpoint();
             match read_ability_body(call, &skill).await {
                 Ok((skill_body, skill_foreign)) => {
                     let skill_tokens = estimate_conservative_tokens(&skill_body);
@@ -1187,7 +1185,7 @@ async fn use_ability(
                             "instructions": skill_body,
                         }));
                     } else {
-                        call.rollback_provenance(checkpoint);
+                        call.rollback_egress(checkpoint);
                         if record_omitted_skill_metadata(call, &skill).await? {
                             foreign_observed |= skill_foreign;
                             omitted_skills.push(json!({
@@ -1200,7 +1198,7 @@ async fn use_ability(
                     }
                 }
                 Err(err) if corpus::hidden(&err) => {
-                    call.rollback_provenance(checkpoint);
+                    call.rollback_egress(checkpoint);
                 }
                 Err(err) => return Err(err),
             }
@@ -1434,7 +1432,7 @@ pub(super) async fn activate_session_role(
         let mut loaded_skills = Vec::new();
         let mut omitted_skills = Vec::new();
         for skill in attached {
-            let checkpoint = call.provenance_checkpoint();
+            let checkpoint = call.egress_checkpoint();
             match read_ability_body(call, &skill).await {
                 Ok((skill_body, skill_foreign)) => {
                     let skill_tokens = estimate_conservative_tokens(&skill_body);
@@ -1450,7 +1448,7 @@ pub(super) async fn activate_session_role(
                             "instructions": skill_body,
                         }));
                     } else {
-                        call.rollback_provenance(checkpoint);
+                        call.rollback_egress(checkpoint);
                         if record_omitted_skill_metadata(call, &skill).await? {
                             foreign_observed |= skill_foreign;
                             omitted_skills.push(json!({
@@ -1463,7 +1461,7 @@ pub(super) async fn activate_session_role(
                     }
                 }
                 Err(err) if corpus::hidden(&err) => {
-                    call.rollback_provenance(checkpoint);
+                    call.rollback_egress(checkpoint);
                 }
                 Err(err) => return Err(err),
             }

@@ -461,7 +461,8 @@ async fn redaction_incomplete_cleanup_during_model_refresh_blocks_ack(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),

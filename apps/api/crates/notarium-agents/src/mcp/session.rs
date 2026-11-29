@@ -571,7 +571,7 @@ async fn project_metadata(
             };
         }
         if record_origin
-            && let Err(error) = call.record_origin(proof.current().origin(), selection.project_only)
+            && let Err(error) = call.record_current(proof.current(), selection.project_only)
         {
             if foreign_space {
                 call.commit_external_read();

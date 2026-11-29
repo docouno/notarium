@@ -89,7 +89,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             SELECT '{space}', '{thread}', g, CASE WHEN g = 1 THEN NULL ELSE g - 1 END,
                    'rev_' || lpad(to_hex(g), 32, '0'), 'human',
@@ -115,7 +115,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             SELECT '{space}', '{thread}', g, CASE WHEN g = 1 THEN NULL ELSE g - 1 END,
                    'rev_' || printf('%032x', g), 'human',
@@ -172,11 +172,10 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
 
     // Place a prefix compaction checkpoint at seq 25,500 covering through seq 200,
     // and verify the second pass resumes accurately at seq 201..=399.
-    let cp_prov = r#"{"origins":[],"projects":[],"compacts_through":200}"#;
     let updated = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_entries SET kind='compaction', provenance_json='{cp_prov}' WHERE space_id='{}' AND thread_id='{}' AND entry_seq=25500",
+            "UPDATE chat_entries SET kind='compaction', compacts_through=200 WHERE space_id='{}' AND thread_id='{}' AND entry_seq=25500",
             scope.space_id.as_str(),
             thread.as_str(),
         ))
@@ -215,11 +214,10 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
 
     // 65+ live compaction checkpoints on the same branch must keep using the
     // keyset-paged skip-list path instead of falling back to a full-branch scan.
-    let cp_prov_65 = r#"{"origins":[],"projects":[],"compacts_through":400}"#;
     let marked_65 = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_entries SET kind='compaction', provenance_json='{cp_prov_65}' \
+            "UPDATE chat_entries SET kind='compaction', compacts_through=400 \
              WHERE space_id='{}' AND thread_id='{}' \
                AND entry_seq BETWEEN 24800 AND 25440 AND (entry_seq % 10) = 0",
             scope.space_id.as_str(),
@@ -231,7 +229,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
     let updated_latest = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE chat_entries SET provenance_json='{cp_prov_65}' \
+            "UPDATE chat_entries SET compacts_through=400 \
              WHERE space_id='{}' AND thread_id='{}' AND entry_seq=25500",
             scope.space_id.as_str(),
             thread.as_str(),
@@ -281,17 +279,16 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             SELECT '{space}', '{thread}', g, 1, 'rev_' || lpad(to_hex(g), 32, '0'), 'compaction',
                    NULL, '{actor}', NULL, 'sibling cp', NULL,
                    '[]', 0, 1, 1,
-                   NULL, NULL, 1, NULL, 0, 0, 0, '{prov}'
+                   NULL, NULL, 1, NULL, 0, 0, 0, 1
             FROM generate_series(25601, 25665) AS g",
             space = scope.space_id.as_str(),
             thread = thread.as_str(),
             actor = actor.as_str(),
-            prov = cp_prov_65,
         )
     } else {
         format!(
@@ -305,17 +302,16 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             SELECT '{space}', '{thread}', g, 1, 'rev_' || printf('%032x', g), 'compaction',
                    NULL, '{actor}', NULL, 'sibling cp', NULL,
                    '[]', 0, 1, 1,
-                   NULL, NULL, 1, NULL, 0, 0, 0, '{prov}'
+                   NULL, NULL, 1, NULL, 0, 0, 0, 1
             FROM seq",
             space = scope.space_id.as_str(),
             thread = thread.as_str(),
             actor = actor.as_str(),
-            prov = cp_prov_65,
         )
     };
     assert_eq!(
@@ -333,7 +329,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             VALUES ('{space}', '{thread}', 25666, 25600, 'rev_' || lpad(to_hex(25666), 32, '0'), 'human',
                     NULL, '{actor}', NULL, 'main leaf after siblings', NULL,
@@ -349,7 +345,7 @@ async fn long_branch_compaction_prefix_stays_within_snapshot_budget(
                 tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
                 referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
                 anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
-                checkpoint_stale, human_origin, body_format, provenance_json
+                checkpoint_stale, human_origin, body_format, compacts_through
             )
             VALUES ('{space}', '{thread}', 25666, 25600, 'rev_' || printf('%032x', 25666), 'human',
                     NULL, '{actor}', NULL, 'main leaf after siblings', NULL,
@@ -584,30 +580,32 @@ async fn compact_prefix_preserving_recent_context(
             legacy_empty = Some(leaf);
         }
         if ordinal == 1 {
+            // Redact the opening human message BEFORE the subsequent model/tool
+            // turns are generated so those turns were never derived from it.
+            let before_tool_group = wait_for_idle(fixture, personal, &thread).await;
+            let independent_redaction = fixture
+                .canonical
+                .redact_chat_entry(
+                    personal.clone(),
+                    Mutation {
+                        identity: identity(11),
+                        preconditions: Preconditions::default(),
+                        input: RedactChatEntry {
+                            thread: thread.clone(),
+                            entry: entries[0].0,
+                            expected_thread_revision: before_tool_group.revision,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(independent_redaction.value.invalidated_contexts.is_empty());
             let interrupted =
                 interrupted_tool_group(fixture, personal, &thread, leaf, &identity).await;
             leaf = interrupted.last().unwrap().0;
             entries.extend(interrupted);
         }
     }
-    let before_compaction = wait_for_idle(fixture, personal, &thread).await;
-    let independent_redaction = fixture
-        .canonical
-        .redact_chat_entry(
-            personal.clone(),
-            Mutation {
-                identity: identity(11),
-                preconditions: Preconditions::default(),
-                input: RedactChatEntry {
-                    thread: thread.clone(),
-                    entry: entries[0].0,
-                    expected_thread_revision: before_compaction.revision,
-                },
-            },
-        )
-        .await
-        .unwrap();
-    assert!(independent_redaction.value.invalidated_contexts.is_empty());
     let legacy_empty = legacy_empty.unwrap();
     let live_entries: Vec<_> = entries[1..]
         .iter()
@@ -738,6 +736,10 @@ async fn compact_prefix_preserving_recent_context(
     let checkpoint = audit.entries[entries.len()].seq;
     assert_eq!(audit.entries[entries.len()].kind, ChatEntryKind::Compaction);
     assert_eq!(audit.entries[entries.len()].parent, Some(leaf));
+    assert_eq!(
+        audit.entries[entries.len()].compacts_through,
+        Some(live_entries[covered - 1].0)
+    );
     let summary = fixture
         .canonical
         .read_chat_contents(
@@ -750,14 +752,12 @@ async fn compact_prefix_preserving_recent_context(
         )
         .await
         .unwrap();
-    let proof = summary[0].content.provenance().unwrap();
-    assert_eq!(proof.compacts_through, Some(live_entries[covered - 1].0));
     assert!(
-        proof
-            .origins
-            .iter()
-            .all(|origin| !matches!(origin, notarium_core::classes::ProviderOrigin::Chat { .. })),
-        "the checkpoint covers its chat-only prefix without historical chat edges",
+        summary[0]
+            .content
+            .egress_scope()
+            .is_some_and(notarium_core::ports::BranchEgressScope::is_empty),
+        "the checkpoint covers its chat-only prefix without non-chat egress disclosures",
     );
     let context = fixture
         .canonical
@@ -883,7 +883,8 @@ async fn interrupted_tool_group(
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
-                        provenance: Some(ChatProvenance::default()),
+                        compacts_through: None,
+                        egress_delta: None,
                         referenced_notes: vec![],
                         tainted: false,
                     },

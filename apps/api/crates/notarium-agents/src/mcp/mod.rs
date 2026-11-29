@@ -22,7 +22,7 @@ pub use schema::{ToolAnnotations, ToolDescriptor};
 use notarium_core::{
     DomainError,
     auth::{BranchTaint, EngineAuthContext, PrincipalKind},
-    classes::ProviderOrigin,
+    classes::{ClassifiedDocument, ClassifiedMetadata, ProviderCurrentContent},
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
     model::{FolderRef, HistoryScope},
@@ -65,9 +65,9 @@ pub struct McpInvocationContext {
 pub struct McpToolResult {
     pub content: [ToolText; 1],
     pub structured_content: Value,
-    /// Canonical proof is consumed by the run supervisor, outside the wire result.
+    /// Incremental branch egress disclosures consumed by the run supervisor, outside the wire result.
     #[serde(skip)]
-    pub provenance: ChatProvenance,
+    pub egress: BranchEgressScope,
     #[serde(skip)]
     proposal: Option<RecordableProposedDiff>,
 }
@@ -109,7 +109,7 @@ impl McpToolResult {
         tool: ToolName,
         payload: Value,
         display: Option<Value>,
-        provenance: ChatProvenance,
+        egress: BranchEgressScope,
     ) -> Result<Self, PortError> {
         let mut text = format!("## {}\n\n", tool.name());
         let mut display = display.unwrap_or_else(|| payload.clone());
@@ -143,7 +143,7 @@ impl McpToolResult {
         Ok(Self {
             content: [ToolText { kind: "text", text }],
             structured_content: payload,
-            provenance,
+            egress,
             proposal: None,
         })
     }
@@ -151,15 +151,15 @@ impl McpToolResult {
     fn proposed(
         tool: ToolName,
         draft: proposals::Draft,
-        provenance: ChatProvenance,
+        egress: BranchEgressScope,
     ) -> Result<Self, PortError> {
-        let mut result = Self::new(tool, draft.payload, None, provenance)?;
+        let mut result = Self::new(tool, draft.payload, None, egress)?;
         if result.content[0].text.len() > proposals::MAX_DISPLAY_BYTES {
             let mut payload = result.structured_content;
             payload["unifiedPreview"] = Value::Null;
             payload["unifiedPreviewTruncated"] = Value::Bool(true);
             payload["previewTruncated"] = Value::Bool(true);
-            result = Self::new(tool, payload, None, result.provenance)?;
+            result = Self::new(tool, payload, None, result.egress)?;
         }
         if draft.envelope.len() > AppendChat::MAX_STRUCTURED_BODY_BYTES - 256 {
             return Err(invalid(ValidationReason::BudgetExceeded));
@@ -377,7 +377,7 @@ impl ToolRegistry {
         let pre = |error: PortError| {
             Box::new(ToolCallFailure {
                 error,
-                provenance: ChatProvenance::default(),
+                egress: BranchEgressScope::default(),
             })
         };
         let tool =
@@ -488,7 +488,7 @@ impl ToolRegistry {
             call_id,
             deadline,
             cancellation,
-            provenance: std::sync::Mutex::new(ChatProvenance::default()),
+            egress: std::sync::Mutex::new(BranchEgressScope::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: false,
         };
@@ -529,8 +529,8 @@ impl ToolRegistry {
                 let draft =
                     box_tool(|| proposals::prepare(&mut call, binding, &ctx.request_key, args))
                         .await?;
-                let proposed = McpToolResult::proposed(tool, draft, call.clone_provenance())?;
-                let _ = call.take_provenance();
+                let proposed = McpToolResult::proposed(tool, draft, call.clone_egress())?;
+                let _ = call.take_egress();
                 return Ok(proposed);
             }
             if tool.writes() {
@@ -585,8 +585,8 @@ impl ToolRegistry {
                     box_tool(|| organize::handle(&mut call, tool, args)).await?
                 }
             };
-            let output = McpToolResult::new(tool, payload, display, call.clone_provenance())?;
-            let _ = call.take_provenance();
+            let output = McpToolResult::new(tool, payload, display, call.clone_egress())?;
+            let _ = call.take_egress();
             Ok(output)
         }
         .await;
@@ -627,7 +627,7 @@ impl ToolRegistry {
         result.map_err(|error| {
             Box::new(ToolCallFailure {
                 error,
-                provenance: call.take_provenance(),
+                egress: call.take_egress(),
             })
         })
     }
@@ -635,7 +635,7 @@ impl ToolRegistry {
 
 pub(crate) struct ToolCallFailure {
     pub(crate) error: PortError,
-    pub(crate) provenance: ChatProvenance,
+    pub(crate) egress: BranchEgressScope,
 }
 
 fn check_target(auth: &EngineAuthContext, target: &EgressTarget) -> Result<(), PortError> {
@@ -696,7 +696,7 @@ struct ToolCallContext<'a> {
     call_id: RequestId,
     deadline: Instant,
     cancellation: Cancellation,
-    provenance: std::sync::Mutex<ChatProvenance>,
+    egress: std::sync::Mutex<BranchEgressScope>,
     policies: corpus::CandidatePolicies,
     confirmed_proposal: bool,
 }
@@ -731,7 +731,7 @@ impl<'a> ToolCallContext<'a> {
             call_id: self.call_id.clone(),
             deadline: self.deadline,
             cancellation: self.cancellation.clone(),
-            provenance: std::sync::Mutex::new(ChatProvenance::default()),
+            egress: std::sync::Mutex::new(BranchEgressScope::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: false,
         }
@@ -757,7 +757,7 @@ impl<'a> ToolCallContext<'a> {
             call_id: new_request_id()?,
             deadline: deadline_from(budget.remaining),
             cancellation: budget.cancellation,
-            provenance: std::sync::Mutex::new(ChatProvenance::default()),
+            egress: std::sync::Mutex::new(BranchEgressScope::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: true,
         })
@@ -993,89 +993,117 @@ impl<'a> ToolCallContext<'a> {
         Ok(Some(selection))
     }
 
-    fn take_provenance(&self) -> ChatProvenance {
-        let mut guard = self
-            .provenance
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+    fn take_egress(&self) -> BranchEgressScope {
+        let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut *guard)
     }
 
-    fn provenance_checkpoint(&self) -> (usize, usize) {
-        let guard = self
-            .provenance
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        (guard.origins.len(), guard.projects.len())
-    }
-
-    fn rollback_provenance(&self, checkpoint: (usize, usize)) {
-        let mut guard = self
-            .provenance
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        guard.origins.truncate(checkpoint.0);
-        guard.projects.truncate(checkpoint.1);
-    }
-
-    fn clone_provenance(&self) -> ChatProvenance {
-        self.provenance
+    fn egress_checkpoint(&self) -> BranchEgressScope {
+        self.egress
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
     }
 
-    fn record_origin(
+    fn rollback_egress(&self, checkpoint: BranchEgressScope) {
+        let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = checkpoint;
+    }
+
+    fn clone_egress(&self) -> BranchEgressScope {
+        self.egress
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn record_egress_with(
         &self,
-        origin: ProviderOrigin,
-        project: Option<FolderRef>,
+        space_id: Option<&SpaceId>,
+        project_only: Option<FolderRef>,
+        apply: impl FnOnce(&mut BranchEgressScope, Option<FolderRef>),
     ) -> Result<(), PortError> {
         if matches!(self.target, EgressTarget::ExternalMcp) {
             return Ok(());
         }
-        if project
+        if project_only
             .as_ref()
-            .is_some_and(|project| origin.space_id() != Some(&project.space_id))
+            .is_some_and(|project| space_id != Some(&project.space_id))
         {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
-        let is_foreign_origin = |candidate: &ProviderOrigin| {
-            self.auth.pinned_write_space().is_some_and(|pin| {
-                candidate
-                    .space_id()
-                    .is_some_and(|space| space != pin && !self.auth.is_instance_space(space))
-            })
+        let is_foreign = |space: &SpaceId| {
+            self.auth
+                .pinned_write_space()
+                .is_some_and(|pin| space != pin && !self.auth.is_instance_space(space))
         };
-        let mut provenance = self
-            .provenance
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         let has_foreign = self.auth.taint().is_tainted()
-            || is_foreign_origin(&origin)
-            || provenance.origins.iter().any(is_foreign_origin);
-        if !provenance.origins.contains(&origin) {
-            if provenance.origins.len() >= ChatProvenance::MAX_ORIGINS {
-                drop(provenance);
-                if has_foreign {
-                    self.commit_external_read();
-                }
-                return Err(invalid(ValidationReason::BudgetExceeded));
-            }
-            provenance.origins.push(origin);
-        }
-        if let Some(project) = project
-            && self.auth.pinned_write_space() != Some(&project.space_id)
-            && !self.auth.is_instance_space(&project.space_id)
-            && !provenance.projects.contains(&project)
+            || space_id.is_some_and(is_foreign)
+            || guard.spaces().iter().any(is_foreign);
+        let mut candidate = guard.clone();
+        apply(&mut candidate, project_only);
+        let secondary_count = match self.auth.pinned_write_space() {
+            Some(primary) => candidate.secondary_projects(primary).len(),
+            None => candidate.projects.len(),
+        };
+        if candidate.witness_count() > BranchEgressScope::MAX_TOOL_WITNESSES
+            || secondary_count > MAX_PROVIDER_SECONDARY_PROJECTS
+            || candidate.spaces().len() > MAX_PROVIDER_SOURCE_SPACES
         {
-            if provenance.projects.len() >= MAX_PROVIDER_SECONDARY_PROJECTS {
-                drop(provenance);
+            drop(guard);
+            if has_foreign {
                 self.commit_external_read();
-                return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            provenance.projects.push(project);
+            return Err(invalid(ValidationReason::BudgetExceeded));
         }
+        *guard = candidate;
         Ok(())
+    }
+
+    fn record_note_metadata(
+        &self,
+        meta: &ClassifiedMetadata,
+        project_only: Option<FolderRef>,
+    ) -> Result<(), PortError> {
+        self.record_egress_with(
+            Some(&meta.reference().space_id),
+            project_only,
+            |scope, po| {
+                scope.record_note_metadata(meta, po);
+            },
+        )
+    }
+
+    fn record_note_document(
+        &self,
+        doc: &ClassifiedDocument,
+        project_only: Option<FolderRef>,
+    ) -> Result<(), PortError> {
+        self.record_egress_with(
+            Some(&doc.reference().space_id),
+            project_only,
+            |scope, po| {
+                scope.record_note_document(doc, po);
+            },
+        )
+    }
+
+    fn record_current(
+        &self,
+        current: &ProviderCurrentContent,
+        project_only: Option<FolderRef>,
+    ) -> Result<(), PortError> {
+        let space_id = current.space().map(|space| &space.id);
+        self.record_egress_with(space_id, project_only, |scope, po| {
+            scope.record_current(current, po);
+        })
+    }
+
+    fn record_system_ability(&self) -> Result<(), PortError> {
+        self.record_egress_with(None, None, |scope, _| {
+            scope.system_ability = true;
+        })
     }
 }
 
@@ -1224,7 +1252,7 @@ mod tests {
             ToolName::GetAbility,
             payload,
             None,
-            ChatProvenance::default(),
+            BranchEgressScope::default(),
         )
         .unwrap();
         for key in [
@@ -1258,7 +1286,7 @@ mod tests {
             ToolName::StartSession,
             payload.clone(),
             None,
-            ChatProvenance::default(),
+            BranchEgressScope::default(),
         )
         .unwrap();
         assert_eq!(result.structured_content, payload);

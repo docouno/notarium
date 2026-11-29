@@ -179,6 +179,7 @@ pub(super) struct DispatchAuthority<'a> {
     pub embedding_inputs: &'a [EmbeddingInput],
     pub selection: Option<&'a EmbeddingSelection>,
     pub current: &'a [ProviderCurrentContent],
+    pub verified_spaces: &'a [Space],
     pub keeper: Option<&'a crate::service::schedules::PrecheckedKeeper>,
     pub allow_search_indexing: bool,
 }
@@ -264,6 +265,7 @@ impl ProviderService {
             embedding_inputs,
             selection,
             current,
+            verified_spaces,
             keeper,
             allow_search_indexing,
         } = authority;
@@ -338,7 +340,7 @@ impl ProviderService {
             }
         }
         let mut spaces: BTreeMap<SpaceId, Space> = BTreeMap::new();
-        let mut instance_space: Option<SpaceId> = None;
+        let mut instance_space: Option<Space> = None;
         if let Some(primary) = primary {
             if primary.space.kind == notarium_core::auth::SpaceKind::Instance {
                 return Err(DomainError::AccessDenied.into());
@@ -348,6 +350,24 @@ impl ProviderService {
         if current.len() > MAX_PROVIDER_ORIGINS || parts.len() > MAX_PROVIDER_ORIGINS {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
+        let mut register_space = |space: &Space| -> Result<(), PortError> {
+            if space.kind == notarium_core::auth::SpaceKind::Instance {
+                if primary.is_none() || !auth.is_instance_space(&space.id) {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                if let Some(prev) = &instance_space
+                    && prev != space
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                instance_space = Some(space.clone());
+            } else if let Some(old) = spaces.insert(space.id.clone(), space.clone())
+                && old != *space
+            {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            Ok(())
+        };
         let mut metadata = BTreeMap::new();
         for item in current {
             let origin = json(&item.origin())?;
@@ -355,29 +375,20 @@ impl ProviderService {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
             if let Some(space) = item.space() {
-                if space.kind == notarium_core::auth::SpaceKind::Instance {
-                    if primary.is_none()
-                        || !auth.is_instance_space(&space.id)
-                        || matches!(item, ProviderCurrentContent::Chat { .. })
+                if space.kind == notarium_core::auth::SpaceKind::Instance
+                    && (matches!(item, ProviderCurrentContent::Chat { .. })
                         || matches!(
                             item,
                             ProviderCurrentContent::Note(meta) if meta.class() != DocClass::Skill
-                        )
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    if let Some(prev) = &instance_space
-                        && prev != &space.id
-                    {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
-                    instance_space = Some(space.id.clone());
-                } else if let Some(old) = spaces.insert(space.id.clone(), space.clone())
-                    && old != *space
+                        ))
                 {
-                    return Err(invalid(ValidationReason::SourceMismatch));
+                    return Err(DomainError::AccessDenied.into());
                 }
+                register_space(space)?;
             }
+        }
+        for space in verified_spaces {
+            register_space(space)?;
         }
         if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
             return Err(invalid(ValidationReason::InvalidLimit));
@@ -568,8 +579,7 @@ impl ProviderService {
                 Ok(candidates)
             };
         let mut used = BTreeSet::new();
-        let mut checked_dependencies = BTreeSet::new();
-        let mut dependencies = Vec::new();
+        let mut chat_scopes = Vec::new();
         for part in parts {
             let origin = json(&part.origin())?;
             used.insert(origin.clone());
@@ -604,52 +614,121 @@ impl ProviderService {
             if !admitted_ok {
                 return Err(last_error.unwrap_or_else(selection::unavailable));
             }
-            dependencies.push(*metadata);
+            if let Some(scope) = metadata.egress_scope() {
+                chat_scopes.push(scope);
+            }
         }
-        while let Some(source) = dependencies.pop() {
-            if !checked_dependencies.insert(json(&source.origin())?) {
-                continue;
-            }
-            let Some(proof) = source.provenance() else {
-                continue;
+        if !chat_scopes.is_empty() {
+            let primary_space = &primary.ok_or_else(selection::unavailable)?.space;
+            let primary_policy = space_policies
+                .get(&primary_space.id)
+                .ok_or_else(selection::unavailable)?;
+            let lookup_space = |space_id: &SpaceId| -> Result<&Space, PortError> {
+                if let Some(inst) = &instance_space
+                    && &inst.id == space_id
+                {
+                    return Ok(inst);
+                }
+                spaces
+                    .get(space_id)
+                    .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
             };
-            for witnessed in &proof.projects {
-                if !secondary_projects.contains(witnessed) && Some(witnessed) != project {
-                    return Err(invalid(ValidationReason::SourceMismatch));
-                }
-            }
-            for origin in &proof.origins {
-                let key = json(origin)?;
-                let dependency = metadata
-                    .get(&key)
-                    .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-                let candidates = candidate_policies_for(dependency, None)?;
-                let mut last_error: Option<PortError> = None;
-                let mut admitted_ok = false;
-                for (admitted, _matched_project) in candidates {
-                    if admitted
-                        .project_only
-                        .as_ref()
-                        .is_some_and(|project| !dependency.in_project(project))
+            let check_scope_policies =
+                |space: &Space,
+                 allow_project_only: bool,
+                 matches_project: &dyn Fn(&FolderRef) -> bool,
+                 validate: &dyn Fn(&PolicyAdmission) -> notarium_core::DomainResult<()>|
+                 -> Result<(), PortError> {
+                    if space.kind == notarium_core::auth::SpaceKind::Instance {
+                        return validate(primary_policy).map_err(PortError::from);
+                    }
+                    if space.id == primary_space.id {
+                        if primary_policy
+                            .project_only
+                            .as_ref()
+                            .is_some_and(|req| !allow_project_only || !matches_project(req))
+                        {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        return validate(primary_policy).map_err(PortError::from);
+                    }
+                    let mut candidates: Vec<&PolicyAdmission> = Vec::new();
+                    if allow_project_only
+                        && let Some(sec_projects) = secondary_projects_by_space.get(&space.id)
                     {
-                        last_error = Some(DomainError::AccessDenied.into());
-                        continue;
-                    }
-                    match ClassEgressFence::revalidate_origin(&auth, &admitted.policy, dependency) {
-                        Ok(()) => {
-                            admitted_ok = true;
-                            break;
-                        }
-                        Err(err) => {
-                            last_error = Some(err.into());
+                        for &proj in sec_projects {
+                            if let Some(admitted) = secondary_project_policies
+                                .get(&(proj.space_id.clone(), proj.folder_id.clone()))
+                                && (admitted.project_only.is_none() || matches_project(proj))
+                            {
+                                candidates.push(admitted);
+                            }
                         }
                     }
+                    if let Some(wide) = space_policies.get(&space.id) {
+                        candidates.push(wide);
+                    }
+                    if candidates.is_empty() {
+                        if secondary_projects_by_space.contains_key(&space.id) {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        return Err(selection::unavailable());
+                    }
+                    let mut last_error: Option<PortError> = None;
+                    for admitted in candidates {
+                        match validate(admitted) {
+                            Ok(()) => return Ok(()),
+                            Err(err) => last_error = Some(err.into()),
+                        }
+                    }
+                    Err(last_error.unwrap_or_else(selection::unavailable))
+                };
+
+            for scope in chat_scopes {
+                for witnessed in scope.secondary_projects(&primary_space.id) {
+                    if !secondary_projects.contains(&witnessed) && Some(&witnessed) != project {
+                        return Err(invalid(ValidationReason::SourceMismatch));
+                    }
                 }
-                if !admitted_ok {
-                    return Err(last_error.unwrap_or_else(selection::unavailable));
+                if scope.system_ability {
+                    ClassEgressFence::validate_system_ability(&primary_policy.policy)?;
                 }
-                if used.insert(key) {
-                    dependencies.push(dependency);
+                for witness in &scope.notes {
+                    let space = lookup_space(&witness.reference.space_id)?;
+                    if space.kind == notarium_core::auth::SpaceKind::Instance
+                        && witness.class != DocClass::Skill
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    check_scope_policies(
+                        space,
+                        true,
+                        &|proj| witness.matches_project(proj),
+                        &|admitted| {
+                            ClassEgressFence::validate_scope_class(
+                                space,
+                                witness.class,
+                                &admitted.policy,
+                            )
+                        },
+                    )?;
+                }
+                for witness in &scope.folders {
+                    let space = lookup_space(&witness.reference.space_id)?;
+                    check_scope_policies(
+                        space,
+                        true,
+                        &|proj| witness.matches_project(proj),
+                        &|admitted| {
+                            ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
+                        },
+                    )?;
+                }
+                for space_id in scope.space_metadata.iter().chain(&scope.space_projects) {
+                    let space = lookup_space(space_id)?;
+                    check_scope_policies(space, false, &|_| false, &|admitted| {
+                        ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
+                    })?;
                 }
             }
         }
@@ -692,8 +771,11 @@ impl ProviderService {
                 }
             }
         }
-        let mut selectors =
-            auth.selectors_for_revocation(spaces.keys().chain(instance_space.as_ref()))?;
+        let mut selectors = auth.selectors_for_revocation(
+            spaces
+                .keys()
+                .chain(instance_space.as_ref().map(|space| &space.id)),
+        )?;
         if let Some(EmbeddingSelection::SearchDefault {
             project: selected_project,
         }) = selection

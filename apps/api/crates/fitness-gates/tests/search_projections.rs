@@ -330,7 +330,8 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread,

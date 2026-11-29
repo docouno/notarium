@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    chats::ProofFoldCache,
+    chats::DerivedChatEntryMeta,
     codec::{
         RevisionMetadataEnvelope, RevisionMetadataPayload, cancelled_not_committed,
         deadline_not_committed, i64_to_space_seq,
@@ -346,6 +346,7 @@ struct EgressLease {
     project: Option<FolderRef>,
     secondary_projects: Vec<FolderRef>,
     project_folders: BTreeSet<FolderId>,
+    verified_spaces: Vec<notarium_core::auth::Space>,
 }
 
 impl ProviderEgressLease for EgressLease {
@@ -363,6 +364,10 @@ impl ProviderEgressLease for EgressLease {
 
     fn project_folders(&self) -> &BTreeSet<FolderId> {
         &self.project_folders
+    }
+
+    fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
+        &self.verified_spaces
     }
 
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
@@ -396,19 +401,6 @@ impl ProviderEgressLease for EgressLease {
 }
 
 impl ProviderEgressCatalogPort for CanonicalStore {
-    fn chat_dependencies(
-        &self,
-        ctx: AccountContext,
-        roots: Vec<ProviderOrigin>,
-    ) -> PortFuture<'_, ProviderEgressDependencies> {
-        Box::pin(async move {
-            if roots.len() > MAX_PROVIDER_ORIGINS {
-                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-            }
-            discover_chat_dependencies(self, &ctx, roots).await
-        })
-    }
-
     fn acquire_egress(
         &self,
         ctx: AccountContext,
@@ -418,11 +410,12 @@ impl ProviderEgressCatalogPort for CanonicalStore {
         Box::pin(async move {
             if request.origins.len() > MAX_PROVIDER_ORIGINS
                 || request.secondary_projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
+                || request.extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
                 || request.project_folders.len() > MAX_PROVIDER_ORIGINS
             {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
-            let spaces = request
+            let mut spaces = request
                 .origins
                 .iter()
                 .map(|origin| {
@@ -433,6 +426,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 })
                 .chain(std::iter::once(Ok(request.primary.space_id.clone())))
                 .collect::<Result<BTreeSet<_>, _>>()?;
+            spaces.extend(request.extra_spaces.iter().cloned());
             if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
@@ -463,7 +457,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 )
                 .await?;
             let deadline = guard.snapshot_deadline;
-            let current = {
+            let snapshot_result = {
                 let mut connection = guard.connection();
                 tokio::select! {
                     biased;
@@ -473,8 +467,8 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                     rows = snapshot(&mut connection, &ctx, &request, spaces) => rows,
                 }
             };
-            let current = match current {
-                Ok(current) => current,
+            let (current, verified_spaces) = match snapshot_result {
+                Ok(ok) => ok,
                 Err(error) => {
                     guard.release_clean().await;
                     return Err(error);
@@ -488,144 +482,10 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 project: request.project,
                 secondary_projects: request.secondary_projects,
                 project_folders: request.project_folders,
+                verified_spaces,
             }) as Box<dyn ProviderEgressLease>)
         })
     }
-}
-
-// Discovery identifies graph keys. The egress lease revalidates them after
-// acquiring all participating Space locks. No authority is derived here.
-async fn discover_chat_dependencies(
-    store: &CanonicalStore,
-    ctx: &AccountContext,
-    roots: Vec<ProviderOrigin>,
-) -> Result<ProviderEgressDependencies, PortError> {
-    let mut work = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut spaces = BTreeSet::new();
-    let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "chat_dependencies");
-    let mut projects = BTreeMap::new();
-    for root in roots {
-        if !matches!(root, ProviderOrigin::Chat { .. }) {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
-        }
-        if seen.insert(origin_key(&root)?) {
-            work.push(root);
-        }
-    }
-    let mut origins = Vec::new();
-    let mut proof_memo = ProofFoldCache::new();
-    while !work.is_empty() {
-        let batch = work.split_off(work.len().saturating_sub(16));
-        let auth = ctx.auth().clone();
-        let mut budget = ctx.budget.clone();
-        budget.remaining = deadline.remaining(&ctx.budget)?;
-        let sources = store
-            .with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let mut records = BTreeMap::new();
-                    let mut sources = Vec::with_capacity(batch.len());
-                    for origin in batch {
-                        let ProviderOrigin::Chat {
-                            space,
-                            thread,
-                            entry,
-                            ..
-                        } = &origin
-                        else {
-                            return Err(
-                                DomainError::validation(ValidationReason::SourceMismatch).into()
-                            );
-                        };
-                        if !auth.spaces().contains_key(space) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        let record = match records.entry(space.clone()) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                entry.insert(load_space_record(tx, space).await?)
-                            }
-                        };
-                        let source =
-                            crate::chats::chat_source_tx(tx, &auth, record, thread, *entry).await?;
-                        sources.push((origin, source));
-                    }
-                    Ok(sources)
-                })
-            })
-            .await?;
-        for (origin, source) in sources {
-            let ProviderOrigin::Chat {
-                space,
-                thread,
-                entry,
-                ..
-            } = &origin
-            else {
-                unreachable!()
-            };
-            spaces.insert(space.clone());
-            if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
-                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-            }
-            let current = source
-                .discover(store, ctx.auth(), &ctx.budget, deadline, &mut proof_memo)
-                .await?;
-            if current.origin() != origin {
-                return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
-            }
-            let Some(proof) = current.provenance() else {
-                continue;
-            };
-            for project in &proof.projects {
-                projects.insert(
-                    (project.space_id.clone(), project.folder_id.clone()),
-                    project.clone(),
-                );
-                // A recorded proof may also name the primary project.
-                if projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS + 1 {
-                    return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-                }
-            }
-            for dependency in &proof.origins {
-                if let ProviderOrigin::Chat {
-                    space: child_space,
-                    thread: child_thread,
-                    entry: child_entry,
-                    ..
-                } = dependency
-                    && (child_space != space || child_thread != thread || child_entry >= entry)
-                {
-                    return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
-                }
-                if let Some(id) = dependency.space_id() {
-                    spaces.insert(id.clone());
-                    if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
-                        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-                    }
-                }
-                if seen.insert(origin_key(dependency)?) {
-                    if seen.len() > MAX_PROVIDER_ORIGINS {
-                        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-                    }
-                    origins.push(dependency.clone());
-                    if matches!(dependency, ProviderOrigin::Chat { .. }) {
-                        work.push(dependency.clone());
-                    }
-                }
-            }
-        }
-    }
-    deadline.remaining(&ctx.budget)?;
-    Ok(ProviderEgressDependencies {
-        origins,
-        projects: projects.into_values().collect(),
-    })
-}
-
-fn origin_key(origin: &ProviderOrigin) -> Result<String, PortError> {
-    serde_json::to_string(origin)
-        .map_err(|_| DomainError::validation(ValidationReason::InvalidState).into())
 }
 
 async fn snapshot(
@@ -633,7 +493,7 @@ async fn snapshot(
     ctx: &AccountContext,
     request: &ProviderEgressRequest,
     spaces: BTreeSet<SpaceId>,
-) -> Result<Vec<ProviderCurrentContent>, PortError> {
+) -> Result<(Vec<ProviderCurrentContent>, Vec<notarium_core::auth::Space>), PortError> {
     let mut records = BTreeMap::new();
     for id in spaces {
         let space = load_space_record(tx, &id).await?;
@@ -659,7 +519,6 @@ async fn snapshot(
 
     let mut live_ancestry = FolderAncestryCache::default();
     let mut historical_ancestry = crate::domain::common::HistoricalFolderCache::default();
-    let mut proof_memo = ProofFoldCache::new();
 
     if !request.project_folders.is_empty() {
         let project = request.project.as_ref().ok_or(DomainError::AccessDenied)?;
@@ -679,6 +538,7 @@ async fn snapshot(
     }
 
     let mut result = Vec::with_capacity(request.origins.len());
+    let mut derived_entries: Vec<DerivedChatEntryMeta> = Vec::new();
     for origin in &request.origins {
         let record = records
             .get(origin.space_id().ok_or(DomainError::ResourceNotFound)?)
@@ -701,15 +561,18 @@ async fn snapshot(
                 .await?
             }
             ProviderOrigin::Chat { thread, entry, .. } => {
-                crate::chats::load_current_chat_for_egress_tx(
+                let (current, derived) = crate::chats::load_current_chat_for_egress_tx(
                     tx,
                     ctx.auth(),
                     record,
                     thread,
                     *entry,
-                    &mut proof_memo,
                 )
-                .await?
+                .await?;
+                if let Some(meta) = derived {
+                    derived_entries.push(meta);
+                }
+                current
             }
             ProviderOrigin::Folder { reference, .. } => folder_content(
                 tx,
@@ -735,7 +598,255 @@ async fn snapshot(
         }
         result.push(current);
     }
-    Ok(result)
+
+    verify_chat_branch_egress_scopes_tx(
+        tx,
+        ctx.auth(),
+        request,
+        &records,
+        &result,
+        &mut live_ancestry,
+    )
+    .await?;
+    verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
+
+    let verified_spaces = records.into_values().map(|record| record.space).collect();
+    Ok((result, verified_spaces))
+}
+
+async fn verify_chat_branch_egress_scopes_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    request: &ProviderEgressRequest,
+    records: &BTreeMap<SpaceId, SpaceRecord>,
+    current: &[ProviderCurrentContent],
+    live_ancestry: &mut FolderAncestryCache,
+) -> Result<(), PortError> {
+    use notarium_core::{
+        auth::SpaceKind,
+        classes::DocClass,
+        ports::{FolderEgressWitness, NoteEgressWitness},
+    };
+    let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
+    let mut notes = BTreeSet::<&NoteEgressWitness>::new();
+    let mut folders = BTreeSet::<&FolderEgressWitness>::new();
+    let mut space_wide = BTreeSet::<&SpaceId>::new();
+    for item in current {
+        let Some(scope) = item.egress_scope() else {
+            continue;
+        };
+        scope.validate(notarium_core::ports::BranchEgressScope::MAX_WITNESSES)?;
+        for space_id in scope.spaces() {
+            if !records.contains_key(&space_id) {
+                return Err(mismatch());
+            }
+        }
+        for sec_project in scope.secondary_projects(&request.primary.space_id) {
+            if !request.secondary_projects.contains(&sec_project) {
+                return Err(mismatch());
+            }
+        }
+        notes.extend(scope.notes.iter());
+        folders.extend(scope.folders.iter());
+        space_wide.extend(scope.space_metadata.iter());
+        space_wide.extend(scope.space_projects.iter());
+    }
+
+    for space_id in space_wide {
+        let record = records.get(space_id).ok_or_else(mismatch)?;
+        auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
+    }
+
+    let mut note_facts_cache = BTreeMap::<&NoteRef, notarium_core::auth::ResourceFacts>::new();
+    for witness in notes {
+        let record = records
+            .get(&witness.reference.space_id)
+            .ok_or_else(mismatch)?;
+        let live_facts = if let Some(cached) = note_facts_cache.get(&witness.reference) {
+            cached
+        } else {
+            if crate::runtime::is_note_purge_fenced_tx(
+                tx,
+                &witness.reference.space_id,
+                witness.reference.note_id.as_str(),
+            )
+            .await?
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let live_row =
+                load_note_head_row_tx(tx, &witness.reference.space_id, &witness.reference.note_id)
+                    .await?;
+            if live_row.lifecycle != Lifecycle::Active {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if live_row.doc_class == DocClass::EncryptedNote {
+                return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
+            }
+            if record.space.kind == SpaceKind::Instance && live_row.doc_class != DocClass::Skill {
+                return Err(DomainError::AccessDenied.into());
+            }
+            let (facts, _) = live_ancestry
+                .build_resource_facts_tx(
+                    tx,
+                    &record.space,
+                    &live_row.parent_folder_id,
+                    live_row.doc_class,
+                    Some(witness.reference.note_id.clone()),
+                    true,
+                )
+                .await?;
+            auth.can_view_resource(&facts)?;
+            auth.authorize_read(&facts)?;
+            note_facts_cache.insert(&witness.reference, facts);
+            note_facts_cache
+                .get(&witness.reference)
+                .expect("inserted live facts")
+        };
+        if live_facts.class != witness.class
+            || live_facts.project != witness.project
+            || live_facts.in_space_abilities != witness.in_space_abilities
+        {
+            return Err(mismatch());
+        }
+        if let Some(po) = &witness.project_only {
+            let space_ability_in_proj = live_facts.class == DocClass::Skill
+                && live_facts.project.is_none()
+                && live_facts.in_space_abilities;
+            if !space_ability_in_proj && !live_facts.ancestor_folders.contains(po) {
+                return Err(mismatch());
+            }
+        }
+    }
+
+    let mut folder_cache = BTreeMap::<&FolderRef, (Option<FolderId>, Vec<FolderId>)>::new();
+    for witness in folders {
+        let record = records
+            .get(&witness.reference.space_id)
+            .ok_or_else(mismatch)?;
+        let (live_project, live_ancestors) =
+            if let Some(cached) = folder_cache.get(&witness.reference) {
+                cached
+            } else {
+                let row = load_folder_head_row(
+                    tx,
+                    &witness.reference.space_id,
+                    &witness.reference.folder_id,
+                )
+                .await?;
+                if row.lifecycle != Lifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                live_ancestry.insert_preloaded_row(record.space.id.clone(), row);
+                let ancestry = live_ancestry
+                    .load_ancestry_tx(
+                        tx,
+                        &witness.reference.space_id,
+                        &witness.reference.folder_id,
+                        true,
+                    )
+                    .await?;
+                auth.authorize_folder_read(
+                    &record.space,
+                    &witness.reference.folder_id,
+                    &ancestry.ancestors,
+                )?;
+                folder_cache.insert(&witness.reference, (ancestry.project, ancestry.ancestors));
+                folder_cache
+                    .get(&witness.reference)
+                    .expect("inserted folder ancestry")
+            };
+        if live_project != &witness.project {
+            return Err(mismatch());
+        }
+        if let Some(po) = &witness.project_only
+            && &witness.reference.folder_id != po
+            && !live_ancestors.contains(po)
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+async fn verify_derived_chat_redacted_ancestors_tx(
+    tx: &mut BackendConn<'_>,
+    derived_entries: &[DerivedChatEntryMeta],
+) -> Result<(), PortError> {
+    if derived_entries.is_empty() {
+        return Ok(());
+    }
+    let mut by_thread: BTreeMap<
+        (&SpaceId, &notarium_core::ids::ChatThreadId),
+        Vec<&DerivedChatEntryMeta>,
+    > = BTreeMap::new();
+    for entry in derived_entries {
+        by_thread
+            .entry((&entry.space_id, &entry.thread_id))
+            .or_default()
+            .push(entry);
+    }
+    for ((space_id, thread_id), entries) in by_thread {
+        let min_created = entries
+            .iter()
+            .map(|e| e.created_space_seq)
+            .min()
+            .unwrap_or(i64::MAX);
+        // Uses idx_chat_entries_redacted_change: returns 0 rows on the common non-redacted path.
+        let redacted: Vec<(i64, i32, i64)> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                 FROM chat_entries
+                 WHERE space_id = ? AND thread_id = ? AND redacted_at_seq > ?",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(min_created)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                crate::codec::internal_not_committed("sqlite_egress_redacted", err.to_string())
+            })?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND redacted_at_seq > $3",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(min_created)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| pg_read_error("pg_egress_redacted", err))?,
+        };
+        if redacted.is_empty() {
+            continue;
+        }
+        for (r_seq_raw, r_depth, r_redacted_at) in redacted {
+            if r_depth < 0 || r_seq_raw <= 0 {
+                continue;
+            }
+            let r_seq = notarium_core::ids::ThreadEntrySeq::new(r_seq_raw as u64)?;
+            for derived in &entries {
+                if r_seq < derived.entry_seq
+                    && r_redacted_at > derived.created_space_seq
+                    && r_depth < derived.branch_depth
+                    && crate::chats::jump_to_ancestor_at_depth_tx(
+                        tx,
+                        space_id,
+                        thread_id,
+                        derived.entry_seq,
+                        r_depth as u32,
+                    )
+                    .await?
+                        == Some(r_seq)
+                {
+                    return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn note_current(
@@ -933,6 +1044,7 @@ async fn folder_content(
         digest: ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes()),
         space: space.space.clone(),
         lifecycle: row.lifecycle,
+        project: ancestry.project,
         ancestor_folders: ancestry.ancestors,
     };
     Ok(CanonicalMetadataContent::from_canonical(current, text)?)

@@ -4,6 +4,7 @@ use notarium_core::{
     auth::{ChatAudience, SpaceKind},
     classes::{CanonicalChatContent, ClassEgressFence, DocClass, ProviderMessage, ProviderOrigin},
     error::ValidationReason,
+    ports::{BranchEgressScope, NoteEgressWitness},
     receipt::ReceiptSet,
 };
 use std::time::Duration;
@@ -159,6 +160,9 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
             ClassEgressFence::provider(note.document, scope.auth(), &selected.policy).unwrap(),
         )
     };
+    let mut first_scope = BranchEgressScope::default();
+    first_scope.record_note_document(&first.document, None);
+    let first_ref = first.document.reference().clone();
     let original = classified(first);
     send(
         &local.provider,
@@ -171,7 +175,7 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
     )
     .await;
 
-    let (previous_model, summary) = persist_summary(canonical, &scope, first_origin.clone()).await;
+    let (previous_model, summary) = persist_summary(canonical, &scope, 30, first_scope).await;
     let classified_chat = |content| {
         ProviderMessage::Chat(
             ClassEgressFence::chat(content, scope.auth(), &selected.policy).unwrap(),
@@ -189,16 +193,17 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
     )
     .await;
 
-    // Legacy chat proofs still decode and keep their original serialized identity.
-    let mut legacy = serde_json::to_value(first_origin.clone()).unwrap();
-    legacy["Note"]
-        .as_object_mut()
-        .unwrap()
-        .remove("placement")
-        .unwrap();
-    let legacy_origin: ProviderOrigin = serde_json::from_value(legacy.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&legacy_origin).unwrap(), legacy);
-    let (_, summary) = persist_summary(canonical, &scope, legacy_origin).await;
+    // A chat branch witness whose recorded project placement disagrees with the
+    // live note placement fails closed before reaching the provider wire.
+    let mut mismatched_scope = BranchEgressScope::default();
+    mismatched_scope.notes.insert(NoteEgressWitness {
+        reference: first_ref,
+        class: DocClass::UserDoc,
+        project: None,
+        project_only: None,
+        in_space_abilities: false,
+    });
+    let (_, summary) = persist_summary(canonical, &scope, 33, mismatched_scope).await;
     refuse(
         &local.provider,
         &scope,
@@ -275,16 +280,9 @@ fn mutation<T>(scope: &SpaceContext, tag: u8, input: T) -> Mutation<T> {
 async fn persist_summary(
     canonical: &CanonicalStore,
     scope: &SpaceContext,
-    origin: ProviderOrigin,
+    tag: u8,
+    egress_delta: BranchEgressScope,
 ) -> (CanonicalChatContent, CanonicalChatContent) {
-    let legacy = matches!(
-        origin,
-        ProviderOrigin::Note {
-            placement: None,
-            ..
-        }
-    );
-    let tag = if legacy { 33 } else { 30 };
     let thread = ChatThreadId::from_bytes([tag; 16]);
     let run = AgentRunId::from_bytes([tag; 16]);
     canonical
@@ -333,16 +331,18 @@ async fn persist_summary(
             .unwrap(),
         ClaimChatRunOutcome::Claimed,
     );
-    let append = |parent, kind, text: &str, origin| AppendChat {
+    let append = |parent,
+                  kind,
+                  text: &str,
+                  compacts_through: Option<ThreadEntrySeq>,
+                  egress_delta: Option<BranchEgressScope>| AppendChat {
         thread: thread.clone(),
         parent,
         kind,
         body: ChatInputBody::Text(text.into()),
         tool_calls: vec![],
-        provenance: Some(ChatProvenance {
-            origins: vec![origin],
-            ..Default::default()
-        }),
+        compacts_through,
+        egress_delta,
         interruption: None,
         proposed_diff: None,
         proposed_effect: None,
@@ -359,7 +359,8 @@ async fn persist_summary(
                     ThreadEntrySeq::ZERO,
                     ChatEntryKind::Model,
                     "I read the note.",
-                    origin,
+                    None,
+                    Some(egress_delta),
                 ),
             ),
         )
@@ -393,7 +394,8 @@ async fn persist_summary(
                     model.entry,
                     ChatEntryKind::Compaction,
                     "Prior note summary.",
-                    model.origin(),
+                    Some(model.entry),
+                    None,
                 ),
             ),
         )

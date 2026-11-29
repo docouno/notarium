@@ -296,11 +296,9 @@ async fn resolve(
             }
             let current =
                 metadata_snapshot(call, scope, &note, None, ReceiptSet::default(), false).await?;
-            let (origin, project) =
-                corpus::note_metadata_origin(check, &check_scope, &current.metadata)
-                    .await
-                    .map_err(collapse)?;
-            check.record_origin(origin, project).map_err(collapse)?;
+            corpus::note_metadata(check, &check_scope, &current.metadata)
+                .await
+                .map_err(collapse)?;
             let allow_alias = target_note.facts.class == source_class
                 && target_note.facts.project.as_ref() == source_project;
             let alias = if allow_alias {
@@ -562,9 +560,7 @@ async fn authorize(
                 current.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &current.metadata).await?;
             } else {
-                let (origin, project) =
-                    corpus::note_metadata_origin(call, scope, &current.metadata).await?;
-                call.record_origin(origin, project)?;
+                corpus::note_metadata(call, scope, &current.metadata).await?;
             }
         } else if !target_trashed {
             corpus::record_note_origin_by_id(call, scope, note).await?;
@@ -685,9 +681,7 @@ async fn render(
                 true,
             )
             .await?;
-            let (origin, project) =
-                corpus::note_metadata_origin(call, scope, &current.metadata).await?;
-            call.record_origin(origin, project)?;
+            corpus::note_metadata(call, scope, &current.metadata).await?;
             Ok(())
         }
         .await;

@@ -680,7 +680,8 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("forged human message".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -740,7 +741,8 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("pat forged human message".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -844,7 +846,8 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("human append to keeper log".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -896,7 +899,8 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("other keeper probe".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -959,7 +963,8 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("shared audience probe".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -5417,7 +5422,8 @@ async fn project_memory_proposal_preview_shows_destination(
                                 name: tool_name.into(),
                                 arguments: args.as_object().unwrap().clone().into_iter().collect(),
                             }],
-                            provenance: Some(ChatProvenance::default()),
+                            compacts_through: None,
+                            egress_delta: None,
                             interruption: None,
                             proposed_diff: None,
                             proposed_effect: None,
@@ -5466,7 +5472,8 @@ async fn project_memory_proposal_preview_shows_destination(
                             kind: ChatEntryKind::Tool { call_id: key },
                             body: ChatInputBody::Text(tool_res.content[0].text.clone()),
                             tool_calls: vec![],
-                            provenance: Some(tool_res.provenance.clone()),
+                            compacts_through: None,
+                            egress_delta: Some(tool_res.egress.clone()),
                             interruption: None,
                             proposed_diff: Some(proposal.envelope().to_owned()),
                             proposed_effect: Some(proposal.effect()),
@@ -6579,7 +6586,8 @@ async fn tainted_personal_chat_in_shared_space_releases_claim_cleanly(
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("Must be blocked".into()),
                     tool_calls: vec![],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -8783,7 +8791,8 @@ async fn space_group_role_isolation_and_ability_list_oracle_probes(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("Start group review".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -9155,7 +9164,8 @@ async fn space_group_role_isolation_and_ability_list_oracle_probes(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("Try unconsented S2 role".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -9550,7 +9560,8 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("Propose note change.".into()),
                     tool_calls: vec![],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -9774,7 +9785,8 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
                         kind: ChatEntryKind::Model,
                         body: ChatInputBody::Text("Positive control.".into()),
                         tool_calls: vec![],
-                        provenance: Some(ChatProvenance::default()),
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -10036,7 +10048,8 @@ async fn confirmed_link_many_trashed_target_and_project_move_note_replays(
                         name: "link_many".into(),
                         arguments: link_args.as_object().unwrap().clone().into_iter().collect(),
                     }],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -10084,7 +10097,8 @@ async fn confirmed_link_many_trashed_target_and_project_move_note_replays(
                     kind: ChatEntryKind::Tool { call_id: call_key },
                     body: ChatInputBody::Text(prop_res.content[0].text.clone()),
                     tool_calls: vec![],
-                    provenance: Some(prop_res.provenance.clone()),
+                    compacts_through: None,
+                    egress_delta: Some(prop_res.egress.clone()),
                     interruption: None,
                     proposed_diff: Some(proposal.envelope().to_owned()),
                     proposed_effect: Some(proposal.effect()),
@@ -10124,7 +10138,8 @@ async fn confirmed_link_many_trashed_target_and_project_move_note_replays(
                             .into_iter()
                             .collect(),
                     }],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -10174,7 +10189,8 @@ async fn confirmed_link_many_trashed_target_and_project_move_note_replays(
                     },
                     body: ChatInputBody::Text(fresh_prop_res.content[0].text.clone()),
                     tool_calls: vec![],
-                    provenance: Some(fresh_prop_res.provenance.clone()),
+                    compacts_through: None,
+                    egress_delta: Some(fresh_prop_res.egress.clone()),
                     interruption: None,
                     proposed_diff: Some(fresh_proposal.envelope().to_owned()),
                     proposed_effect: Some(fresh_proposal.effect()),
@@ -10699,7 +10715,8 @@ async fn runtime_skill_omission_project_only_shadowing_and_dedup_hygiene(
                         kind: ChatEntryKind::Human,
                         body: ChatInputBody::Text("Run mixed skill role".into()),
                         tool_calls: vec![],
-                        provenance: None,
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -11540,7 +11557,8 @@ async fn shared_chat_and_post_trash_seams(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("Hi in shared space".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -12980,7 +12998,8 @@ async fn authority_narrowing_chat_and_replay_seams(
                                 .into_iter()
                                 .collect(),
                         }],
-                        provenance: Some(ChatProvenance::default()),
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -13087,7 +13106,8 @@ async fn authority_narrowing_chat_and_replay_seams(
                         },
                         body: ChatInputBody::Text(prop_res.content[0].text.clone()),
                         tool_calls: vec![],
-                        provenance: Some(prop_res.provenance.clone()),
+                        compacts_through: None,
+                        egress_delta: Some(prop_res.egress.clone()),
                         interruption: None,
                         proposed_diff: Some(proposal.envelope().to_owned()),
                         proposed_effect: Some(proposal.effect()),
@@ -13788,7 +13808,8 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
                     body: ChatInputBody::Text("tainted note in personal chat".into()),
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     referenced_notes: Vec::new(),
@@ -15102,7 +15123,8 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                         kind: ChatEntryKind::Model,
                         body: ChatInputBody::Text("creating".into()),
                         tool_calls: vec![],
-                        provenance: Some(ChatProvenance::default()),
+                        compacts_through: None,
+                        egress_delta: None,
                         interruption: None,
                         proposed_diff: None,
                         proposed_effect: None,
@@ -16323,7 +16345,8 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("Check invalid args.".into()),
                     tool_calls: vec![],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -16562,16 +16585,12 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         .unwrap();
     assert!(
         recent_in_app
-            .provenance
-            .origins
+            .egress
+            .notes
             .iter()
-            .all(|origin| !matches!(
-                origin,
-                notarium_core::classes::ProviderOrigin::Note { reference, .. }
-                    if reference.note_id == child_note
-            )),
-        "InAppProvider recent_activity must not record trashed-folder descendant in provenance: {:?}",
-        recent_in_app.provenance
+            .all(|witness| witness.reference.note_id != child_note),
+        "InAppProvider recent_activity must not record trashed-folder descendant in egress scope: {:?}",
+        recent_in_app.egress
     );
 
     box_step(|| {
@@ -17141,7 +17160,8 @@ async fn shared_proposal_and_trashed_replay_edge_seams(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("hello".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -19144,7 +19164,8 @@ async fn folder_move_large_view_and_session_rotation_seams(
                         name: "move_note".into(),
                         arguments: move_args.as_object().unwrap().clone().into_iter().collect(),
                     }],
-                    provenance: Some(ChatProvenance::default()),
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -19207,7 +19228,8 @@ async fn folder_move_large_view_and_session_rotation_seams(
                     },
                     body: ChatInputBody::Text(prepared_move.content[0].text.clone()),
                     tool_calls: vec![],
-                    provenance: Some(prepared_move.provenance.clone()),
+                    compacts_through: None,
+                    egress_delta: Some(prepared_move.egress.clone()),
                     interruption: None,
                     proposed_diff: Some(draft.envelope().to_owned()),
                     proposed_effect: Some(draft.effect()),
@@ -20131,8 +20153,8 @@ async fn hardened_multi_project_secondary_space_seams(
     assert!(proj_ids.contains(&s1_p1.folder_id.as_str()));
     assert!(proj_ids.contains(&s1_p2.folder_id.as_str()));
     assert!(!proj_ids.contains(&s1_p3_id.as_str()));
-    assert!(projects_res.provenance.projects.contains(s1_p1));
-    assert!(projects_res.provenance.projects.contains(s1_p2));
+    assert!(projects_res.egress.projects.contains(s1_p1));
+    assert!(projects_res.egress.projects.contains(s1_p2));
 
     let primary_ctx = SpaceContext::new(run_auth.clone(), pscope.clone(), budget()).unwrap();
     let primary_sel = lp
@@ -22696,7 +22718,8 @@ async fn verify_part_i_contract_and_chat_hardening(
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("Check refs".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -23106,7 +23129,8 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                     referenced_notes: vec![s2_enc_ref.clone()],
                     tainted: true,
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -23152,7 +23176,8 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                     referenced_notes: vec![s2_plain_ref.clone(), s2_enc_ref.clone()],
                     tainted: true,
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -23263,7 +23288,8 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                     ],
                     tainted: true,
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -23462,7 +23488,6 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
     s2_history: &HistoryScope,
     s2_slug: &str,
 ) {
-    use notarium_core::classes::ProviderOrigin;
     let actor = owner.auth().principal().clone();
     let s2_sc = SpaceContext::new(owner.auth().clone(), s2_history.clone(), budget()).unwrap();
     let pers_sc =
@@ -23932,12 +23957,13 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
             .await
             .expect("cross-project / cross-class MCP link must succeed without alias");
         assert!(
-            link_res.provenance.origins.iter().any(|o| matches!(
-                o,
-                ProviderOrigin::Note { reference, .. } if reference.note_id == *target_note
-            )),
-            "MCP link must record target note ProviderOrigin, got {:?}",
-            link_res.provenance.origins
+            link_res
+                .egress
+                .notes
+                .iter()
+                .any(|witness| witness.reference.note_id == *target_note),
+            "MCP link must record target note witness, got {:?}",
+            link_res.egress.notes
         );
         let body = fixture
             .canonical
@@ -23983,19 +24009,21 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
         .unwrap();
     assert_eq!(del_res.structured_content["outcome"], "trashed");
     assert!(
-        del_res.provenance.origins.iter().any(|o| matches!(
-            o,
-            ProviderOrigin::Folder { reference, .. } if reference.folder_id == pers_proj_1
-        )),
-        "InAppProvider delete_note must record parent folder origin, got {:?}",
-        del_res.provenance.origins
+        del_res
+            .egress
+            .folders
+            .iter()
+            .any(|witness| witness.reference.folder_id == pers_proj_1),
+        "InAppProvider delete_note must record parent folder witness, got {:?}",
+        del_res.egress.folders
     );
     assert!(
-        !del_res.provenance.origins.iter().any(|o| matches!(
-            o,
-            ProviderOrigin::Note { reference, .. } if reference.note_id == p1_trash_note
-        )),
-        "InAppProvider delete_note must not record trashed Note origin that breaks Turn 2"
+        !del_res
+            .egress
+            .notes
+            .iter()
+            .any(|witness| witness.reference.note_id == p1_trash_note),
+        "InAppProvider delete_note must not record trashed Note witness that breaks Turn 2"
     );
 
     // 4c. Cross-Space non-EditNote proposals (`delete_note`, `move_note`, `create_note`) record
@@ -24039,13 +24067,9 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
             .expect("cross-space proposal must succeed");
         assert!(prop_res.proposal().is_some(), "{tool} must emit proposal");
         assert!(
-            prop_res
-                .provenance
-                .origins
-                .iter()
-                .any(|o| o.space_id() == Some(&s2_history.space_id)),
-            "cross-space {tool} proposal must record foreign-space ProviderOrigin, got {:?}",
-            prop_res.provenance.origins
+            prop_res.egress.spaces().contains(&s2_history.space_id),
+            "cross-space {tool} proposal must record foreign-space egress witness, got {:?}",
+            prop_res.egress
         );
     }
 
@@ -25038,7 +25062,8 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                     kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text("hello".into()),
                     tool_calls: vec![],
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
@@ -25234,28 +25259,39 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
             .map_or(0, std::vec::Vec::len)
     );
     assert_eq!(
-        in_app_projects_res.provenance.origins.len(),
-        1,
-        "Space-wide get_my_projects must fold 260+ projects into 1 SpaceProjects origin"
+        in_app_projects_res.egress.space_projects,
+        std::collections::BTreeSet::from([scope.space_id.clone()]),
+        "Space-wide get_my_projects must fold 260+ projects into 1 space_projects witness"
     );
     assert!(
-        matches!(
-            in_app_projects_res.provenance.origins[0],
-            notarium_core::classes::ProviderOrigin::SpaceProjects { .. }
-        ),
-        "expected ProviderOrigin::SpaceProjects, got {:?}",
-        in_app_projects_res.provenance.origins[0]
+        in_app_projects_res.egress.folders.is_empty(),
+        "Space-wide get_my_projects must not enumerate individual folder witnesses, got {:?}",
+        in_app_projects_res.egress.folders
     );
+    let space_projects_disclosure = fixture
+        .canonical
+        .disclosure(
+            AccountContext::new(in_app_agent_auth.clone(), budget()),
+            notarium_core::ports::CatalogDisclosure::SpaceProjects(scope.clone()),
+        )
+        .await
+        .expect("SpaceProjects disclosure must succeed");
+    let space_projects_origin = space_projects_disclosure.current().origin();
+    assert!(matches!(
+        space_projects_origin,
+        notarium_core::classes::ProviderOrigin::SpaceProjects { .. }
+    ));
     // Active SpaceProjects origin passes acquire_egress before any project changes.
     let mut active_lease = fixture
         .canonical
         .acquire_egress(
             AccountContext::new(in_app_agent_auth.clone(), budget()),
             ProviderEgressRequest {
-                origins: in_app_projects_res.provenance.origins.clone(),
+                origins: vec![space_projects_origin.clone()],
                 primary: scope.clone(),
                 project: None,
                 secondary_projects: vec![],
+                extra_spaces: Default::default(),
                 project_folders: Default::default(),
             },
             notarium_core::ports::Cancellation::default(),
@@ -25296,10 +25332,11 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
         .acquire_egress(
             AccountContext::new(in_app_agent_auth, budget()),
             ProviderEgressRequest {
-                origins: in_app_projects_res.provenance.origins.clone(),
+                origins: vec![space_projects_origin],
                 primary: scope.clone(),
                 project: None,
                 secondary_projects: vec![],
+                extra_spaces: Default::default(),
                 project_folders: Default::default(),
             },
             notarium_core::ports::Cancellation::default(),

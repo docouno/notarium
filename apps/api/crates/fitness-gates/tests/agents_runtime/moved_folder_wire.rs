@@ -4,7 +4,7 @@ use notarium_agents::chats::{AgentRunSupervisor, ChatRunOptions, ExclusiveDataRo
 use notarium_canonical::CreateFolderSpec;
 use notarium_core::{
     auth::{ChatAudience, SpaceKind},
-    classes::{DocClass, ProviderOrigin},
+    classes::DocClass,
     model::{FolderRef, NoteRef},
 };
 use tokio::{
@@ -257,9 +257,15 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
         )
         .await
         .unwrap();
-    assert!(saved[0].content.provenance().unwrap().origins.iter().any(
-        |origin| matches!(origin, ProviderOrigin::Folder { reference, .. } if reference == &folder)
-    ));
+    assert!(
+        saved[0]
+            .content
+            .egress_scope()
+            .unwrap()
+            .folders
+            .iter()
+            .any(|witness| witness.reference == folder)
+    );
     let shared_ctx = SpaceContext::new(human.auth().clone(), shared.history, budget()).unwrap();
     fixture
         .canonical
@@ -358,6 +364,15 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
         .unwrap()
         .pop()
         .unwrap();
+    assert!(
+        old_model
+            .content
+            .egress_scope()
+            .unwrap()
+            .folders
+            .iter()
+            .any(|witness| witness.reference == folder)
+    );
     let summary = fixture
         .canonical
         .append_chat(
@@ -371,11 +386,8 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
                     kind: ChatEntryKind::Compaction,
                     body: ChatInputBody::Text("Earlier folder listing.".into()),
                     tool_calls: vec![],
-                    provenance: Some(ChatProvenance {
-                        origins: vec![old_model.content.origin()],
-                        projects: vec![],
-                        compacts_through: None,
-                    }),
+                    compacts_through: Some(head),
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,

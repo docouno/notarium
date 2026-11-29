@@ -524,6 +524,7 @@ pub struct ChatEntry {
     pub kind: ChatEntryKind,
     pub body: ChatBody,
     pub tainted: bool,
+    pub compacts_through: Option<ThreadEntrySeq>,
     pub referenced_notes: Vec<NoteRef>,
 }
 #[derive(Clone, Debug)]
@@ -561,20 +562,176 @@ pub struct HydratedChatEntry {
     pub interruption: Option<super::CompletionFinish>,
     pub tool_calls: Vec<super::ProviderToolCall>,
 }
-/// Immutable sources of a derived chat entry. Missing provenance on a legacy
-/// derived entry cannot establish provider egress authority.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
-pub struct ChatProvenance {
-    pub origins: Vec<ProviderOrigin>,
-    pub projects: Vec<FolderRef>,
-    /// A prefix summary replaces history through this ancestor, inclusive.
-    /// Older compactions without a boundary replace their entire prior context.
+/// Live note witness recorded in a chat branch's monotonic egress scope.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct NoteEgressWitness {
+    pub reference: NoteRef,
+    pub class: DocClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compacts_through: Option<ThreadEntrySeq>,
+    pub project: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_only: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_space_abilities: bool,
 }
-impl ChatProvenance {
-    pub const MAX_ORIGINS: usize = 256;
+impl NoteEgressWitness {
+    pub fn matches_project(&self, project: &FolderRef) -> bool {
+        if self.reference.space_id != project.space_id {
+            return false;
+        }
+        if self.class == DocClass::Skill && self.project.is_none() && self.in_space_abilities {
+            return true;
+        }
+        self.project.as_ref() == Some(&project.folder_id)
+            || self.project_only.as_ref() == Some(&project.folder_id)
+    }
+}
+
+/// Live folder witness recorded in a chat branch's monotonic egress scope.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct FolderEgressWitness {
+    pub reference: FolderRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_only: Option<FolderId>,
+}
+impl FolderEgressWitness {
+    pub fn matches_project(&self, project: &FolderRef) -> bool {
+        self.reference.space_id == project.space_id
+            && (self.reference.folder_id == project.folder_id
+                || self.project.as_ref() == Some(&project.folder_id)
+                || self.project_only.as_ref() == Some(&project.folder_id))
+    }
+}
+
+/// Monotonic branch-level egress scope for derived chat entries.
+///
+/// Stores only opaque identifiers and document classes (never user text,
+/// titles, or digests). Canonical storage inherits and merges this scope
+/// monotonically along `parent_seq`, and `acquire_egress` revalidates every
+/// referenced Space, project, note, and folder live before dispatch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+pub struct BranchEgressScope {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub notes: BTreeSet<NoteEgressWitness>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub folders: BTreeSet<FolderEgressWitness>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub space_metadata: BTreeSet<SpaceId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub space_projects: BTreeSet<SpaceId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_ability: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub projects: BTreeSet<FolderRef>,
+}
+impl BranchEgressScope {
+    pub const MAX_WITNESSES: usize = super::MAX_PROVIDER_ORIGINS;
+    pub const MAX_TOOL_WITNESSES: usize = 256;
     pub const MAX_BYTES: usize = 256 * 1024;
+
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+            && self.folders.is_empty()
+            && self.space_metadata.is_empty()
+            && self.space_projects.is_empty()
+            && !self.system_ability
+            && self.projects.is_empty()
+    }
+
+    pub fn witness_count(&self) -> usize {
+        self.notes.len().saturating_add(self.folders.len())
+    }
+
+    pub fn spaces(&self) -> BTreeSet<SpaceId> {
+        let mut spaces = BTreeSet::new();
+        for note in &self.notes {
+            spaces.insert(note.reference.space_id.clone());
+        }
+        for folder in &self.folders {
+            spaces.insert(folder.reference.space_id.clone());
+        }
+        for space in &self.space_metadata {
+            spaces.insert(space.clone());
+        }
+        for space in &self.space_projects {
+            spaces.insert(space.clone());
+        }
+        for project in &self.projects {
+            spaces.insert(project.space_id.clone());
+        }
+        spaces
+    }
+
+    pub fn secondary_projects(&self, primary: &SpaceId) -> BTreeSet<FolderRef> {
+        let mut out = BTreeSet::new();
+        for project in &self.projects {
+            if &project.space_id != primary {
+                out.insert(project.clone());
+            }
+        }
+        for note in &self.notes {
+            if let Some(folder_id) = &note.project_only
+                && &note.reference.space_id != primary
+            {
+                out.insert(FolderRef {
+                    space_id: note.reference.space_id.clone(),
+                    folder_id: folder_id.clone(),
+                });
+            }
+        }
+        for folder in &self.folders {
+            if let Some(folder_id) = &folder.project_only
+                && &folder.reference.space_id != primary
+            {
+                out.insert(FolderRef {
+                    space_id: folder.reference.space_id.clone(),
+                    folder_id: folder_id.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn contains_all(&self, other: &Self) -> bool {
+        (!other.system_ability || self.system_ability)
+            && other.notes.is_subset(&self.notes)
+            && other.folders.is_subset(&self.folders)
+            && other.space_metadata.is_subset(&self.space_metadata)
+            && other.space_projects.is_subset(&self.space_projects)
+            && other.projects.is_subset(&self.projects)
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        self.notes.extend(other.notes.iter().cloned());
+        self.folders.extend(other.folders.iter().cloned());
+        self.space_metadata
+            .extend(other.space_metadata.iter().cloned());
+        self.space_projects
+            .extend(other.space_projects.iter().cloned());
+        self.system_ability |= other.system_ability;
+        self.projects.extend(other.projects.iter().cloned());
+    }
+
+    pub fn validate(&self, max_witnesses: usize) -> DomainResult<()> {
+        if self
+            .notes
+            .iter()
+            .any(|note| note.class == DocClass::EncryptedNote)
+        {
+            return Err(DomainError::validation(
+                ValidationReason::ClassEgressForbidden,
+            ));
+        }
+        if self.witness_count() > max_witnesses
+            || self.projects.len() > super::MAX_PROVIDER_SECONDARY_PROJECTS + 1
+            || self.spaces().len() > super::MAX_PROVIDER_SOURCE_SPACES
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit));
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug)]
 pub struct CreateChat {
@@ -596,7 +753,11 @@ pub struct AppendChat {
     pub kind: ChatEntryKind,
     pub body: ChatInputBody,
     pub tool_calls: Vec<super::ProviderToolCall>,
-    pub provenance: Option<ChatProvenance>,
+    /// Inclusive prefix boundary for `ChatEntryKind::Compaction` entries.
+    pub compacts_through: Option<ThreadEntrySeq>,
+    /// Incremental egress disclosures introduced by this turn; Canonical merges
+    /// it monotonically with the parent branch's egress scope.
+    pub egress_delta: Option<BranchEgressScope>,
     /// Provider interruption retained with a partial Model body.
     pub interruption: Option<super::CompletionFinish>,
     pub proposed_diff: Option<String>,

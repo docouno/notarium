@@ -492,16 +492,16 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             }
             let mut cstmt = conn
                 .prepare(
-                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format)
-                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,1,?2,NULL,NULL,?5,?2,0,0)",
+                    "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
+                     VALUES (?1,'thr_1',?2,?3,?4,NULL,'act_1',NULL,'hi',NULL,'[]',0,1,?2,NULL,NULL,?5,?2,0,0,?6)",
                 )
                 .unwrap();
             for i in 1..=1000i64 {
                 let parent = (i > 1).then_some(i - 1);
-                let kind = if i == 10 || i == 250 {
-                    "compaction"
+                let (kind, compacts_through) = if i == 10 || i == 250 {
+                    ("compaction", Some(i - 1))
                 } else {
-                    "human"
+                    ("human", None)
                 };
                 cstmt
                     .execute(rusqlite::params![
@@ -510,6 +510,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                         parent,
                         kind,
                         format!("rev_ch_{i:04}"),
+                        compacts_through,
                     ])
                     .unwrap();
             }
@@ -591,27 +592,6 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     && !mem_details.contains("SCAN creator")
                     && !mem_details.contains("SCAN rr"),
                 "{phase} memory undone slot query must drive from chain without scanning revisions or rollback_records:\n{mem_details}"
-            );
-
-            let mut taint_plan = conn
-                .prepare(&format!(
-                    "EXPLAIN QUERY PLAN {}",
-                    notarium_canonical::THREAD_TAINTED_RANGE_SQL
-                ))
-                .unwrap();
-            let taint_details = taint_plan
-                .query_map(
-                    rusqlite::params![scope.space_id.as_str(), "thr_1", 10i64, 900i64],
-                    |r| r.get::<_, String>(3),
-                )
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join("\n");
-            assert!(
-                taint_details.contains("idx_chat_entries_tainted")
-                    && !taint_details.contains("SCAN "),
-                "{phase} tainted chat entry range query must seek partial idx_chat_entries_tainted:\n{taint_details}"
             );
 
             let mut human_branch_plan = conn

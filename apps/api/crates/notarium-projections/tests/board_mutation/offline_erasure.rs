@@ -350,7 +350,8 @@ async fn append(
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
-                    provenance: None,
+                    compacts_through: (kind == ChatEntryKind::Compaction).then_some(parent),
+                    egress_delta: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),

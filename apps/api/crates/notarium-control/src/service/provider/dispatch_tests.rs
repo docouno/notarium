@@ -27,7 +27,7 @@ use std::{
 #[derive(Default)]
 struct Egress {
     current: Mutex<Vec<ProviderCurrentContent>>,
-    dependencies: Mutex<ProviderEgressDependencies>,
+    verified_spaces: Mutex<Vec<notarium_core::auth::Space>>,
     deny: AtomicBool,
     active: Arc<AtomicUsize>,
     admitted: Arc<AtomicUsize>,
@@ -36,6 +36,7 @@ struct Egress {
 struct EgressLease {
     project_folders: BTreeSet<FolderId>,
     current: Vec<ProviderCurrentContent>,
+    verified_spaces: Vec<notarium_core::auth::Space>,
     project: Option<FolderRef>,
     secondary_projects: Vec<FolderRef>,
     active: Arc<AtomicUsize>,
@@ -58,6 +59,9 @@ impl ProviderEgressLease for EgressLease {
     fn project_folders(&self) -> &BTreeSet<FolderId> {
         &self.project_folders
     }
+    fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
+        &self.verified_spaces
+    }
     fn secondary_projects(&self) -> &[FolderRef] {
         &self.secondary_projects
     }
@@ -78,14 +82,6 @@ impl ProviderEgressLease for EgressLease {
     }
 }
 impl ProviderEgressCatalogPort for Egress {
-    fn chat_dependencies(
-        &self,
-        _: AccountContext,
-        _: Vec<ProviderOrigin>,
-    ) -> PortFuture<'_, ProviderEgressDependencies> {
-        Box::pin(async move { Ok(self.dependencies.lock().unwrap().clone()) })
-    }
-
     fn acquire_egress(
         &self,
         _: AccountContext,
@@ -110,6 +106,7 @@ impl ProviderEgressCatalogPort for Egress {
                     })
                     .collect::<Result<_, _>>()?
             };
+            let verified_spaces = self.verified_spaces.lock().unwrap().clone();
             self.active.fetch_add(1, Ordering::SeqCst);
             self.cancellations
                 .lock()
@@ -118,6 +115,7 @@ impl ProviderEgressCatalogPort for Egress {
             Ok(Box::new(EgressLease {
                 project_folders: request.project_folders,
                 current,
+                verified_spaces,
                 project: request.project,
                 secondary_projects: request.secondary_projects,
                 active: self.active.clone(),
@@ -579,19 +577,29 @@ async fn complete(
 }
 
 async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Setup) {
-    let note = ProviderCurrentContent::Note(setup.document.metadata());
-    let space = note.space().unwrap().clone();
+    let note_meta = setup.document.metadata();
+    let space = note_meta.reference().space_id.clone();
+    let space_obj = ProviderCurrentContent::Note(note_meta.clone())
+        .space()
+        .unwrap()
+        .clone();
     let thread = ChatThreadId::from_bytes([11; 16]);
-    let entry = |seq, text: &str, dependency| {
-        let seq = ThreadEntrySeq::new(seq).unwrap();
-        let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
-        let proof = ChatProvenance {
-            origins: vec![dependency],
-            projects: vec![],
-            compacts_through: None,
-        };
+    let seq = ThreadEntrySeq::new(2).unwrap();
+    let text = "Current summary";
+    let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
+    let mut allowed_scope = BranchEgressScope::default();
+    allowed_scope.record_note_metadata(&note_meta, None);
+    let mut forbidden_scope = BranchEgressScope::default();
+    forbidden_scope.notes.insert(NoteEgressWitness {
+        reference: note_meta.reference().clone(),
+        class: DocClass::Skill,
+        project: None,
+        project_only: None,
+        in_space_abilities: false,
+    });
+    let make_pair = |scope: BranchEgressScope| {
         let current = ProviderCurrentContent::Chat {
-            space: space.clone(),
+            space: space_obj.clone(),
             thread: thread.clone(),
             entry: seq,
             digest,
@@ -599,10 +607,10 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             lifecycle: Lifecycle::Active,
             tainted: false,
             group_author: None,
-            provenance: Some(proof.clone()),
+            egress_scope: Some(scope.clone()),
         };
         let content = CanonicalChatContent::from_canonical(
-            space.clone(),
+            space_obj.clone(),
             thread.clone(),
             seq,
             false,
@@ -610,18 +618,19 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             digest,
             None,
         )
-        .with_provenance(Some(proof));
+        .with_egress_scope(Some(scope));
         (current, content)
     };
-    let (model, _) = entry(1, "Earlier model", note.origin());
-    let (compaction, summary) = entry(2, "Current summary", model.origin());
+    let (forbidden_current, forbidden_summary) = make_pair(forbidden_scope);
+    let (allowed_current, allowed_summary) = make_pair(allowed_scope);
     setup
         .egress
-        .current
+        .verified_spaces
         .lock()
         .unwrap()
-        .extend([model, compaction]);
-    let request = |key| {
+        .push(space_obj.clone());
+    assert_eq!(space, space_obj.id);
+    let request = |key, summary: &CanonicalChatContent| {
         let mut request = setup.completion(key);
         request.messages[0].parts = vec![ProviderMessage::Chat(
             ClassEgressFence::chat(summary.clone(), setup.ctx.auth(), &setup.selection.policy)
@@ -629,16 +638,31 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
         )];
         request
     };
+    // Unconsented class in branch scope must be rejected before upstream dispatch.
+    setup.egress.current.lock().unwrap().push(forbidden_current);
     assert!(
-        complete(&setup.provider, setup.space.clone(), request(31))
-            .await
-            .is_err()
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(31, &forbidden_summary),
+        )
+        .await
+        .is_err()
     );
-    setup.egress.dependencies.lock().unwrap().origins = vec![note.origin()];
+    // Consented class in branch scope dispatches without any extra chat_dependencies RPC.
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_current);
+    }
     assert!(
-        complete(&setup.provider, setup.space.clone(), request(32))
-            .await
-            .is_ok()
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(32, &allowed_summary),
+        )
+        .await
+        .is_ok()
     );
 }
 
@@ -1529,6 +1553,7 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
             current: Vec::new(),
             project: None,
             secondary_projects: Vec::new(),
+            verified_spaces: Vec::new(),
             active: Arc::new(AtomicUsize::new(1)),
             admitted: Arc::new(AtomicUsize::new(0)),
             dispatched: false,

@@ -217,7 +217,8 @@ pub(super) async fn check(store: &CanonicalStore) {
             &owner,
             AppendChat {
                 tool_calls: Vec::new(),
-                provenance: None,
+                compacts_through: None,
+                egress_delta: None,
                 interruption: None,
                 proposed_diff: None,
                 proposed_effect: None,

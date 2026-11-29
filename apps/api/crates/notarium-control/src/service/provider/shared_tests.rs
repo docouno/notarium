@@ -231,7 +231,7 @@ async fn shared(pg: bool, wire: ProviderWireKind) {
             lifecycle: Lifecycle::Active,
             tainted: false,
             group_author: Some(peer.clone()),
-            provenance: None,
+            egress_scope: None,
         });
     let mut request = setup.completion(91);
     request.messages[0].parts.push(ProviderMessage::Chat(

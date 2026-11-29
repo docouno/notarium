@@ -550,7 +550,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("updated_at_nsec", Int, false),
             col("active_run_epoch", Int, true),
             col("active_run_generation", Text, true),
-            col("redaction_epoch", Int, false),
         ],
         indexes: &[
             "idx_chat_threads_created_seq",
@@ -584,12 +583,13 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("checkpoint_stale", Int, false),
             col("human_origin", Int, true),
             col("body_format", Int, false),
-            col("provenance_json", Text, true),
+            col("compacts_through", Int, true),
+            col("branch_egress_json", Text, true),
+            col("egress_anchor_seq", Int, true),
         ],
         indexes: &[
             "idx_chat_entries_parent",
             "idx_chat_entries_compaction",
-            "idx_chat_entries_tainted",
             "idx_chat_entries_projection",
             "idx_chat_entries_created_change",
             "idx_chat_entries_redacted_change",

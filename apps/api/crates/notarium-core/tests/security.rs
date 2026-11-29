@@ -378,7 +378,7 @@ fn provider_wrappers_are_rechecked_against_current_class_lifecycle_and_provenanc
         lifecycle: Lifecycle::Active,
         tainted: true,
         project: None,
-        provenance: None,
+        egress_scope: None,
         group_author: None,
     };
     assert!(ClassEgressFence::revalidate(&chat, &auth, &policy, &current).is_err());

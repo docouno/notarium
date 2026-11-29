@@ -18,7 +18,7 @@ use http::{
 use notarium_core::{
     DomainError,
     auth::{AuthenticatedCredential, PrincipalKind},
-    classes::{DocClass, ProviderOrigin},
+    classes::DocClass,
     error::{BudgetKind, CommitEffect, PortError, ValidationReason},
     ids::*,
     model::{FolderRef, Lifecycle},
@@ -503,32 +503,13 @@ impl ProviderService {
             .await?;
         let parts = job.parts();
         let mut secondary_projects = Vec::new();
-        let current = if primary.is_some() {
+        let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
-            let chat_origins = parts
-                .iter()
-                .filter_map(|part| {
-                    let origin = part.origin();
-                    matches!(origin, ProviderOrigin::Chat { .. }).then_some(origin)
-                })
-                .collect::<Vec<_>>();
-            let dependencies = if chat_origins.is_empty() {
-                ProviderEgressDependencies::default()
-            } else {
-                runtime
-                    .run(
-                        self.egress.chat_dependencies(
-                            AccountContext::new(job.ctx.auth().clone(), runtime.context()),
-                            chat_origins,
-                        ),
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?
-            };
-            let egress = job.egress(&parts, dependencies)?;
+            let egress = job.egress(&parts)?;
             secondary_projects.clone_from(&egress.secondary_projects);
+            let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
             let lease = runtime
                 .run(
@@ -547,16 +528,21 @@ impl ProviderService {
                 .as_ref()
                 .expect("stored canonical lease");
             lease.check()?;
+            let verified_spaces = lease.verified_spaces().to_vec();
             if lease.project() != job.project()
                 || lease.project_folders() != &project_folders
                 || lease.secondary_projects() != secondary_projects
                 || lease.current().len() > MAX_PROVIDER_ORIGINS
+                || verified_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
+                || extra_spaces
+                    .iter()
+                    .any(|id| !verified_spaces.iter().any(|space| &space.id == id))
             {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            lease.current().to_vec()
+            (lease.current().to_vec(), verified_spaces)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let authority = || DispatchAuthority {
             snapshot: &snapshot,
@@ -571,6 +557,7 @@ impl ProviderService {
                 _ => None,
             },
             current: &current,
+            verified_spaces: &verified_spaces,
             keeper: keeper.as_ref(),
             allow_search_indexing,
         };

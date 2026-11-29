@@ -250,8 +250,10 @@ impl AgentRunSupervisor {
             };
             let fixed_tokens =
                 notarium_control::service::provider::completion_input_estimate(&request)?;
-            let (branch, request, proof) = history.plan(request, budget.input_ceiling())?;
-            if proof.compacts_through.is_some() {
+            let (branch, request, compacts_through) =
+                history.plan(request, budget.input_ceiling())?;
+            let egress_delta = prompt::prompt_egress_delta(&request, &run.scope.space_id);
+            if let Some(through) = compacts_through {
                 let target_tokens = request.budget.max_output_tokens;
                 let compact_ctx = run.context(budget.remaining())?;
                 let settled = complete_step(
@@ -281,7 +283,8 @@ impl AgentRunSupervisor {
                             kind: ChatEntryKind::Compaction,
                             body: ChatInputBody::Text(settled.text),
                             tool_calls: vec![],
-                            provenance: Some(proof),
+                            compacts_through: Some(through),
+                            egress_delta,
                             interruption: None,
                             proposed_diff: None,
                             proposed_effect: None,
@@ -333,7 +336,8 @@ impl AgentRunSupervisor {
                         kind: ChatEntryKind::Model,
                         body: ChatInputBody::Text(settled.text),
                         tool_calls: settled.calls.clone(),
-                        provenance: Some(proof),
+                        compacts_through: None,
+                        egress_delta,
                         interruption: settled.finish.interruption(),
                         proposed_diff: None,
                         proposed_effect: None,
@@ -386,7 +390,8 @@ impl AgentRunSupervisor {
                             },
                             body: ChatInputBody::Text(result.display.clone()),
                             tool_calls: vec![],
-                            provenance: Some(result.proof),
+                            compacts_through: None,
+                            egress_delta: (!result.egress.is_empty()).then_some(result.egress),
                             interruption: None,
                             proposed_diff: envelope,
                             proposed_effect,
@@ -574,7 +579,7 @@ impl AgentRunSupervisor {
                     envelope: draft.envelope().to_owned(),
                     effect: draft.effect(),
                 }),
-                proof: result.provenance,
+                egress: result.egress,
             }),
             Err(failure) => Ok(ToolReply {
                 display: crate::completion::bounded_tool_text_within(
@@ -582,7 +587,7 @@ impl AgentRunSupervisor {
                     display_budget.0,
                     display_budget.1,
                 ),
-                proof: failure.provenance,
+                egress: failure.egress,
                 proposal: None,
             }),
         }
@@ -597,6 +602,6 @@ struct ToolProposal {
 
 struct ToolReply {
     display: String,
-    proof: ChatProvenance,
+    egress: BranchEgressScope,
     proposal: Option<ToolProposal>,
 }

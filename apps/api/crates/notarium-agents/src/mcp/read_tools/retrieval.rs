@@ -480,7 +480,7 @@ pub(super) async fn retrieve(
                     truncated = true;
                     continue;
                 }
-                let provenance_checkpoint = call.provenance_checkpoint();
+                let egress_checkpoint = call.egress_checkpoint();
                 let selection = match corpus::note_metadata_selection(call, &scope, metadata).await
                 {
                     Ok(selection) => selection,
@@ -498,7 +498,7 @@ pub(super) async fn retrieve(
                     {
                         Ok(()) => {}
                         Err(error) if corpus::hidden(&error) => {
-                            call.rollback_provenance(provenance_checkpoint);
+                            call.rollback_egress(egress_checkpoint);
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -548,7 +548,7 @@ pub(super) async fn retrieve(
                     break;
                 }
                 let Some((first_idx, text, source_remaining)) = first_part else {
-                    call.rollback_provenance(provenance_checkpoint);
+                    call.rollback_egress(egress_checkpoint);
                     continue;
                 };
                 best.get_or_insert(hit.score);

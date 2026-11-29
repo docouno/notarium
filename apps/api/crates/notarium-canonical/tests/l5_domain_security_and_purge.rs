@@ -1829,6 +1829,7 @@ async fn check_ability_notes_and_instance_space(
                 project: Some(current_project.clone()),
                 project_folders: BTreeSet::new(),
                 secondary_projects: vec![],
+                extra_spaces: BTreeSet::new(),
             },
             Cancellation::default(),
         )

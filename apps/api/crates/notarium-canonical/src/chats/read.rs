@@ -39,6 +39,7 @@ pub(super) struct RawChatEntryRow {
     pub branch_depth: i64,
     pub anc_16_seq: Option<i64>,
     pub anc_256_seq: Option<i64>,
+    pub compacts_through: Option<i64>,
 }
 
 fn parse_space_header(
@@ -170,6 +171,11 @@ pub(super) fn decode_chat_entry(
         };
     let depth = u32::try_from(row.branch_depth)
         .map_err(|_| internal_not_committed("corrupt_chat_depth", "invalid depth"))?;
+    let compacts_through = if kind == ChatEntryKind::Compaction {
+        row.compacts_through.map(queue::seq_from_db).transpose()?
+    } else {
+        None
+    };
     Ok(ChatEntry {
         thread: thread_id.clone(),
         seq,
@@ -182,6 +188,7 @@ pub(super) fn decode_chat_entry(
         kind,
         body,
         tainted: row.ext_space_tainted != 0,
+        compacts_through,
         referenced_notes,
     })
 }
@@ -626,13 +633,15 @@ pub(super) async fn read_chat_impl(
                         "WITH RECURSIVE win(
                              entry_seq, parent_seq, kind, tool_call_id, author_id,
                              agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                             ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq, n
+                             ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                             compacts_through, n
                          ) AS (
                              SELECT entry_seq, parent_seq,
                                     CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, tool_call_id, author_id,
                                     agent_run_id, inline_text, payload_blake3, referenced_notes_json,
                                     ext_space_tainted::BIGINT, is_chain_node::BIGINT, branch_depth::BIGINT,
-                                    anc_16_seq, anc_256_seq, 1::BIGINT
+                                    anc_16_seq, anc_256_seq,
+                                    CASE WHEN checkpoint_stale <> 0 THEN NULL ELSE compacts_through END, 1::BIGINT
                              FROM chat_entries
                              WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
                              UNION ALL
@@ -640,12 +649,14 @@ pub(super) async fn read_chat_impl(
                                     CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, e.tool_call_id, e.author_id,
                                     e.agent_run_id, e.inline_text, e.payload_blake3, e.referenced_notes_json,
                                     e.ext_space_tainted::BIGINT, e.is_chain_node::BIGINT, e.branch_depth::BIGINT,
-                                    e.anc_16_seq, e.anc_256_seq, w.n + 1
+                                    e.anc_16_seq, e.anc_256_seq,
+                                    CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END, w.n + 1
                              FROM win w
                              CROSS JOIN LATERAL (
                                  SELECT entry_seq, parent_seq, kind, checkpoint_stale, tool_call_id, author_id,
                                         agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq
+                                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                                        compacts_through
                                  FROM chat_entries ce
                                  WHERE ce.space_id = $1 AND ce.thread_id = $2 AND ce.entry_seq = w.parent_seq
                                  LIMIT 1
@@ -654,7 +665,8 @@ pub(super) async fn read_chat_impl(
                          )
                          SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
                                 agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                                ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq
+                                ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                                compacts_through
                          FROM win
                          ORDER BY branch_depth ASC",
                     )
@@ -683,6 +695,7 @@ pub(super) async fn read_chat_impl(
                             branch_depth: r.get("branch_depth"),
                             anc_16_seq: r.get("anc_16_seq"),
                             anc_256_seq: r.get("anc_256_seq"),
+                            compacts_through: r.get("compacts_through"),
                         })
                         .collect();
 
@@ -734,7 +747,8 @@ async fn read_chat_pg_single_query(
             w.anc_16_seq,
             w.anc_256_seq,
             CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.title ELSE NULL END,
-            CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.active_run_id ELSE NULL END
+            CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.active_run_id ELSE NULL END,
+            w.compacts_through
          FROM spaces s
          LEFT JOIN chat_threads ct
            ON ct.space_id = s.space_id AND ct.thread_id = $2
@@ -744,7 +758,9 @@ async fn read_chat_pg_single_query(
                         CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
                         e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text,
                         e.payload_blake3, e.referenced_notes_json, e.ext_space_tainted,
-                        e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq, 1::BIGINT AS n
+                        e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
+                        CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
+                        1::BIGINT AS n
                  FROM chat_entries e
                  WHERE e.space_id = ct.space_id AND e.thread_id = ct.thread_id AND e.entry_seq = $3
                  UNION ALL
@@ -755,7 +771,8 @@ async fn read_chat_pg_single_query(
                             CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
                             e.tool_call_id, e.author_id, e.agent_run_id, e.inline_text,
                             e.payload_blake3, e.referenced_notes_json, e.ext_space_tainted,
-                            e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq
+                            e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
+                            CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through
                      FROM chat_entries e
                      WHERE e.space_id = ct.space_id AND e.thread_id = ct.thread_id AND e.entry_seq = w.parent_seq
                      LIMIT 1
@@ -813,7 +830,6 @@ async fn read_chat_pg_single_query(
             hdr.get::<Option<i32>, usize>(9).map(i64::from).unwrap_or(0),
             None,
             None,
-            0,
         ),
     )?;
     auth.can_view_chat_thread(
@@ -848,6 +864,7 @@ async fn read_chat_pg_single_query(
             branch_depth: i64::from(r.get::<i32, usize>(21)),
             anc_16_seq: r.get::<Option<i64>, usize>(22),
             anc_256_seq: r.get::<Option<i64>, usize>(23),
+            compacts_through: r.get::<Option<i64>, usize>(26),
         })
         .collect();
 
@@ -892,7 +909,6 @@ fn read_chat_rusqlite(
                         r.get::<_, i64>(8)?,
                         None,
                         None,
-                        0,
                     ))
                 },
             )
@@ -1034,19 +1050,22 @@ fn read_chat_rusqlite(
             "WITH RECURSIVE win(
                  entry_seq, parent_seq, kind, tool_call_id, author_id,
                  agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                 ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq, n
+                 ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                 compacts_through, n
              ) AS (
                  SELECT entry_seq, parent_seq,
                         CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, tool_call_id, author_id,
                         agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq, 1
+                        ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                        CASE WHEN checkpoint_stale <> 0 THEN NULL ELSE compacts_through END, 1
                  FROM chat_entries
                  WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
                  UNION ALL
                  SELECT e.entry_seq, e.parent_seq,
                         CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, e.tool_call_id, e.author_id,
                         e.agent_run_id, e.inline_text, e.payload_blake3, e.referenced_notes_json,
-                        e.ext_space_tainted, e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq, w.n + 1
+                        e.ext_space_tainted, e.is_chain_node, e.branch_depth, e.anc_16_seq, e.anc_256_seq,
+                        CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END, w.n + 1
                  FROM win w
                  CROSS JOIN chat_entries e
                  WHERE e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = w.parent_seq
@@ -1054,7 +1073,8 @@ fn read_chat_rusqlite(
              )
              SELECT entry_seq, parent_seq, kind, tool_call_id, author_id,
                     agent_run_id, inline_text, payload_blake3, referenced_notes_json,
-                    ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq
+                    ext_space_tainted, is_chain_node, branch_depth, anc_16_seq, anc_256_seq,
+                    compacts_through
              FROM win
              ORDER BY branch_depth ASC",
         )
@@ -1084,6 +1104,7 @@ fn read_chat_rusqlite(
                     branch_depth: r.get(11)?,
                     anc_16_seq: r.get(12)?,
                     anc_256_seq: r.get(13)?,
+                    compacts_through: r.get(14)?,
                 })
             },
         )

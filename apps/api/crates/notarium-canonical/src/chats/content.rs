@@ -1,19 +1,15 @@
-mod checkpoint;
-
 use std::collections::{BTreeSet, HashMap};
 
 use notarium_core::{
-    classes::{CanonicalChatContent, ProviderCurrentContent, ProviderOrigin},
+    classes::{CanonicalChatContent, DocClass, ProviderCurrentContent},
     ports::{
-        CallBudget, ChatProposalEntryWitness, ChatProposalWitness, ChatProvenance,
+        BranchEgressScope, CallBudget, ChatProposalEntryWitness, ChatProposalWitness,
         CompletionFinish, ConfirmedChatStep, ConfirmedEffectKind, ProviderToolCall,
     },
 };
 
 use super::*;
 use crate::{domain::common::CommandDeadline, runtime::SpaceRecord};
-use checkpoint::PageReader;
-pub(crate) use checkpoint::ProofFoldCache;
 
 pub(super) const MAX_TURN_BYTES: usize = ChatInputBody::MAX_ENTRY_BYTES;
 const MAX_TURN_CALLS: usize = 64;
@@ -54,19 +50,17 @@ pub(super) struct PreparedProposal {
 pub(super) fn prepare(
     input: &mut AppendChat,
 ) -> Result<(BodyFormat, Option<PreparedProposal>), PortError> {
-    if let Some(proof) = &input.provenance {
-        if proof.origins.len() > ChatProvenance::MAX_ORIGINS
-            || proof.projects.len() > notarium_core::ports::MAX_PROVIDER_SECONDARY_PROJECTS
-        {
-            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-        }
+    if input.compacts_through.is_some() != (input.kind == ChatEntryKind::Compaction) {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if let Some(delta) = &input.egress_delta {
         if !matches!(
             input.kind,
             ChatEntryKind::Model | ChatEntryKind::Tool { .. } | ChatEntryKind::Compaction
-        ) || (proof.compacts_through.is_some() && input.kind != ChatEntryKind::Compaction)
-        {
+        ) {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
+        delta.validate(BranchEgressScope::MAX_WITNESSES)?;
     }
     if input.interruption.is_some_and(|reason| {
         reason.interruption().is_none()
@@ -84,7 +78,6 @@ pub(super) fn prepare(
         };
         if !matches!(input.kind, ChatEntryKind::Tool { .. })
             || !input.tainted
-            || input.provenance.is_none()
             || envelope.is_empty()
             || envelope.len() > MAX_TURN_BYTES
             || envelope.contains('\0')
@@ -188,52 +181,44 @@ fn encode_bounded<T: Serialize>(
     Ok(format)
 }
 
-pub(super) fn proof_json(proof: Option<&ChatProvenance>) -> Result<Option<String>, PortError> {
-    proof
-        .map(|proof| {
-            let value = serde_json::to_string(proof)
-                .map_err(|error| internal_not_committed("encode_chat_proof", error.to_string()))?;
-            if value.len() > ChatProvenance::MAX_BYTES {
-                return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-            }
-            Ok(value)
-        })
-        .transpose()
+pub(super) fn encode_egress_scope(scope: &BranchEgressScope) -> Result<String, PortError> {
+    scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+    let value = serde_json::to_string(scope)
+        .map_err(|error| internal_not_committed("encode_branch_egress", error.to_string()))?;
+    if value.len() > BranchEgressScope::MAX_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    Ok(value)
 }
 
-pub(super) fn authorize_recorded_sources(
-    thread: &ChatThreadId,
-    parent: ThreadEntrySeq,
+pub(super) fn decode_egress_scope(raw: Option<&str>) -> Result<BranchEgressScope, PortError> {
+    match raw {
+        None => Ok(BranchEgressScope::default()),
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|error| internal_not_committed("decode_branch_egress", error.to_string())),
+    }
+}
+
+pub(super) fn authorize_recorded_egress_delta(
     space: &SpaceId,
     auth: &EngineAuthContext,
-    proof: &ChatProvenance,
+    delta: &BranchEgressScope,
 ) -> Result<(), PortError> {
-    for source in &proof.origins {
-        if let ProviderOrigin::Chat {
-            space: source_space,
-            thread: source_thread,
-            entry,
-            ..
-        } = source
-            && (source_space != space || source_thread != thread || *entry > parent)
-        {
-            return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+    delta.validate(BranchEgressScope::MAX_WITNESSES)?;
+    for note in &delta.notes {
+        if auth.is_instance_space(&note.reference.space_id) && note.class != DocClass::Skill {
+            return Err(DomainError::AccessDenied.into());
         }
     }
-    for source_space in proof
-        .origins
-        .iter()
-        .filter_map(ProviderOrigin::space_id)
-        .chain(proof.projects.iter().map(|folder| &folder.space_id))
-    {
+    for source_space in delta.spaces() {
         if auth
             .spaces()
-            .get(source_space)
+            .get(&source_space)
             .is_none_or(|g| g.read_classes.is_empty())
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if source_space != space && !auth.is_instance_space(source_space) {
+        if &source_space != space && !auth.is_instance_space(&source_space) {
             auth.taint().mark_external_read();
         }
     }
@@ -243,7 +228,6 @@ pub(super) fn authorize_recorded_sources(
 #[derive(sqlx::FromRow)]
 pub(super) struct PayloadRow {
     pub(super) entry_seq: i64,
-    pub(super) parent_seq: Option<i64>,
     pub(super) revision_id: String,
     pub(super) kind: String,
     pub(super) author_id: String,
@@ -253,7 +237,9 @@ pub(super) struct PayloadRow {
     pub(super) payload_blake3: Option<Vec<u8>>,
     pub(super) ext_space_tainted: i32,
     pub(super) body_format: i32,
-    pub(super) provenance_json: Option<String>,
+    pub(super) created_space_seq: i64,
+    pub(super) branch_depth: i32,
+    pub(super) branch_egress_json: Option<String>,
 }
 
 impl PayloadRow {
@@ -279,8 +265,14 @@ impl PayloadRow {
         ))
     }
 
-    fn provenance(&self, redaction_epoch: i64) -> Result<Option<ChatProvenance>, PortError> {
-        decode_proof(self.provenance_json.as_deref(), redaction_epoch)
+    fn egress_scope(&self) -> Result<Option<BranchEgressScope>, PortError> {
+        if self.kind == "human" {
+            Ok(None)
+        } else {
+            Ok(Some(decode_egress_scope(
+                self.branch_egress_json.as_deref(),
+            )?))
+        }
     }
 
     fn group_author(
@@ -302,185 +294,6 @@ impl PayloadRow {
     }
 }
 
-// Keep direct fields at the top level for existing readers. Deserializing
-// serde(flatten) buffers every origin and digest even for a plain legacy row.
-#[derive(Serialize, Deserialize)]
-struct StoredProvenance {
-    origins: Vec<ProviderOrigin>,
-    projects: Vec<notarium_core::model::FolderRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compacts_through: Option<ThreadEntrySeq>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folded: Option<ChatProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folded_epoch: Option<i64>,
-}
-
-pub(super) fn decode_proof(
-    raw: Option<&str>,
-    thread_redaction_epoch: i64,
-) -> Result<Option<ChatProvenance>, PortError> {
-    raw.map(|raw| {
-        let value: StoredProvenance = serde_json::from_str(raw)
-            .map_err(|e| internal_not_committed("decode_chat_proof", e.to_string()))?;
-        let folded = value
-            .folded
-            .filter(|_| value.folded_epoch.unwrap_or(0) == thread_redaction_epoch);
-        Ok(folded.unwrap_or(ChatProvenance {
-            origins: value.origins,
-            projects: value.projects,
-            compacts_through: value.compacts_through,
-        }))
-    })
-    .transpose()
-}
-
-/// The revision CAS makes the read cut valid through insertion. Requests without
-/// this precondition keep their direct proof. Their reader can still fold it.
-pub(super) async fn prepare_proof(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    request: &Mutation<AppendChat>,
-    direct_json: Option<String>,
-) -> Result<Option<String>, PortError> {
-    let (Some(proof), Some(expected)) =
-        (&request.input.provenance, &request.preconditions.revision)
-    else {
-        return Ok(direct_json);
-    };
-    if !proof
-        .origins
-        .iter()
-        .any(|origin| matches!(origin, ProviderOrigin::Chat { .. }))
-    {
-        return Ok(direct_json);
-    }
-    let deadline = CommandDeadline::start(&ctx.budget, "prepare_chat_proof");
-    let expected = expected.clone();
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let id = request.input.thread.clone();
-    let parent = request.input.parent;
-    let cut = store
-        .with_read_tx_budget(Some(&ctx.budget), move |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                scope.check(&space.scope)?;
-                let thread = load_thread_head_tx(tx, &scope.space_id, &id).await?;
-                authorize_thread_mutation(&auth, &space.space, &thread, false)?;
-                if thread.head_rev_id != expected {
-                    // The writer owns CAS and replay, including concurrent duplicate appends.
-                    return Ok(None);
-                }
-                let tainted = read_leaf_taint(tx, &scope.space_id, &id, parent).await?
-                    || auth.taint().is_tainted();
-                authorize_thread_mutation(&auth, &space.space, &thread, tainted)?;
-                Ok(Some((thread, tainted)))
-            })
-        })
-        .await?;
-    let Some((thread, tainted)) = cut else {
-        return Ok(direct_json);
-    };
-    #[cfg(feature = "test-support")]
-    super::preparation_test::pause().await;
-    let reader = PageReader::PrepareAppend(store, &ctx.budget, deadline);
-    let Some(folded) = checkpoint::fold(
-        reader,
-        ctx.scope(),
-        &thread,
-        None,
-        parent,
-        tainted,
-        proof,
-        None,
-    )
-    .await?
-    else {
-        return Ok(direct_json);
-    };
-    let proof = proof.clone();
-    serde_json::to_string(&StoredProvenance {
-        origins: proof.origins,
-        projects: proof.projects,
-        compacts_through: proof.compacts_through,
-        folded: Some(folded),
-        folded_epoch: Some(thread.redaction_epoch),
-    })
-    .map(Some)
-    .map_err(|e| internal_not_committed("encode_folded_chat_proof", e.to_string()))
-}
-
-/// Direct proofs from earlier versions or a redaction are resolved at the read
-/// cut. This only changes the in-memory row returned to the caller.
-async fn fold_stored_proof(
-    reader: PageReader<'_, '_>,
-    scope: &HistoryScope,
-    thread: &ThreadHeadRow,
-    row: &mut PayloadRow,
-    memo: Option<&mut ProofFoldCache>,
-) -> Result<(), PortError> {
-    if let Some(parent) = row.parent_seq
-        && let Some(proof) = row.provenance(thread.redaction_epoch)?
-        && let Some(folded) = checkpoint::fold(
-            reader,
-            scope,
-            thread,
-            Some((row.seq()?, row.digest()?)),
-            queue::seq_from_db(parent)?,
-            row.ext_space_tainted != 0,
-            &proof,
-            memo,
-        )
-        .await?
-    {
-        row.provenance_json = proof_json(Some(&folded))?;
-    }
-    Ok(())
-}
-
-pub(super) async fn checkpoint_boundary(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    thread: &ChatThread,
-    checkpoint: ThreadEntrySeq,
-) -> Result<Option<ThreadEntrySeq>, PortError> {
-    let budget = ctx.budget.clone();
-    let ctx = ctx.clone();
-    let thread = thread.clone();
-    store
-        .with_read_tx_budget(Some(&budget), move |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                ctx.check_current(&space.scope)?;
-                let head = load_thread_head_tx(tx, &space.scope.space_id, &thread.id).await?;
-                if head.head_rev_id != thread.revision {
-                    return Err(DomainError::RevisionConflict {
-                        current: head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                let row = load_payload(tx, &space.scope.space_id, &thread.id, checkpoint).await?;
-                if row.kind != "compaction" {
-                    return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
-                }
-                ctx.auth().authorize_chat_thread_read(
-                    &space.space,
-                    &thread.id,
-                    head.kind,
-                    &head.owner,
-                    head.project_folder.as_ref(),
-                    row.ext_space_tainted != 0,
-                )?;
-                Ok(row
-                    .provenance(head.redaction_epoch)?
-                    .and_then(|proof| proof.compacts_through))
-            })
-        })
-        .await
-}
-
 fn transcript(
     auth: &EngineAuthContext,
     space: &Space,
@@ -497,28 +310,31 @@ fn transcript(
         row.digest()?,
         thread.project_folder.clone(),
     );
-    content = content.with_provenance(row.provenance(thread.redaction_epoch)?);
+    content = content.with_egress_scope(row.egress_scope()?);
     if let Some(author) = row.group_author(auth, thread)? {
         content = content.with_group_author(author);
     }
     Ok(content)
 }
 
-pub(crate) struct ChatSource {
-    space: SpaceRecord,
-    thread: ThreadHeadRow,
-    row: PayloadRow,
+/// Causal metadata of a derived chat entry (`model`, `tool`, `compaction`)
+/// used by `acquire_egress` to reject entries whose ancestors were redacted
+/// after this entry was created.
+pub(crate) struct DerivedChatEntryMeta {
+    pub space_id: SpaceId,
+    pub thread_id: ChatThreadId,
+    pub entry_seq: ThreadEntrySeq,
+    pub created_space_seq: i64,
+    pub branch_depth: i32,
 }
 
-/// Load the source and its authorization facts at a single cut. Legacy proof
-/// traversal can then use short snapshots tied to that exact thread revision.
-pub(crate) async fn chat_source_tx(
+pub(crate) async fn load_current_chat_for_egress_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     thread_id: &ChatThreadId,
     entry: ThreadEntrySeq,
-) -> Result<ChatSource, PortError> {
+) -> Result<(ProviderCurrentContent, Option<DerivedChatEntryMeta>), PortError> {
     let thread = load_thread_head_tx(tx, &space.scope.space_id, thread_id).await?;
     auth.can_view_chat_thread(
         &space.space,
@@ -540,68 +356,27 @@ pub(crate) async fn chat_source_tx(
         thread.project_folder.as_ref(),
         row.ext_space_tainted != 0,
     )?;
-    Ok(ChatSource {
-        space: space.clone(),
-        thread,
-        row,
-    })
-}
-
-impl ChatSource {
-    pub(crate) async fn discover(
-        self,
-        store: &CanonicalStore,
-        auth: &EngineAuthContext,
-        budget: &CallBudget,
-        deadline: CommandDeadline,
-        memo: &mut ProofFoldCache,
-    ) -> Result<ProviderCurrentContent, PortError> {
-        self.current(
-            PageReader::Snapshots(store, budget, deadline),
-            auth,
-            Some(memo),
-        )
-        .await
-    }
-
-    async fn current(
-        mut self,
-        reader: PageReader<'_, '_>,
-        auth: &EngineAuthContext,
-        memo: Option<&mut ProofFoldCache>,
-    ) -> Result<ProviderCurrentContent, PortError> {
-        let Self { space, thread, row } = &mut self;
-        fold_stored_proof(reader, &space.scope, thread, row, memo).await?;
-        let provenance = row.provenance(thread.redaction_epoch)?;
-        if row.kind != "human" && provenance.is_none() {
-            return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
-        }
-        Ok(ProviderCurrentContent::Chat {
-            space: space.space.clone(),
-            thread: thread.thread_id.clone(),
-            entry: row.seq()?,
-            digest: row.digest()?,
-            project: thread.project_folder.clone(),
-            lifecycle: Lifecycle::Active,
-            tainted: row.ext_space_tainted != 0,
-            group_author: row.group_author(auth, thread)?,
-            provenance,
-        })
-    }
-}
-
-pub(crate) async fn load_current_chat_for_egress_tx(
-    tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
-    space: &SpaceRecord,
-    thread_id: &ChatThreadId,
-    entry: ThreadEntrySeq,
-    memo: &mut ProofFoldCache,
-) -> Result<ProviderCurrentContent, PortError> {
-    let source = chat_source_tx(tx, auth, space, thread_id, entry).await?;
-    source
-        .current(PageReader::Pinned(tx), auth, Some(memo))
-        .await
+    let seq = row.seq()?;
+    let egress_scope = row.egress_scope()?;
+    let derived = (row.kind != "human").then(|| DerivedChatEntryMeta {
+        space_id: space.space.id.clone(),
+        thread_id: thread.thread_id.clone(),
+        entry_seq: seq,
+        created_space_seq: row.created_space_seq,
+        branch_depth: row.branch_depth,
+    });
+    let current = ProviderCurrentContent::Chat {
+        space: space.space.clone(),
+        thread: thread.thread_id.clone(),
+        entry: seq,
+        digest: row.digest()?,
+        project: thread.project_folder.clone(),
+        lifecycle: Lifecycle::Active,
+        tainted: row.ext_space_tainted != 0,
+        group_author: row.group_author(auth, &thread)?,
+        egress_scope,
+    };
+    Ok((current, derived))
 }
 
 const MAX_CHAT_READ_HYDRATE_BYTES: usize = 16 * 1024 * 1024;
@@ -751,13 +526,12 @@ pub(super) async fn hydrate_payloads_bounded(
     max_bytes: Option<usize>,
 ) -> Result<(Vec<HydratedChatEntry>, Option<usize>), PortError> {
     let mut results = Vec::with_capacity(payloads.len().min(64));
-    let mut memo = ProofFoldCache::new();
     let mut hydrated_bytes = 0usize;
     let mut prev_group_non_cp = false;
     let mut has_valid_cut = false;
     let mut in_model_group = false;
     let mut truncated_len: Option<usize> = None;
-    for (idx, mut row) in payloads.into_iter().enumerate() {
+    for (idx, row) in payloads.into_iter().enumerate() {
         if let Some(limit) = max_bytes
             && hydrated_bytes >= limit
             && results.len() >= 2
@@ -777,8 +551,6 @@ pub(super) async fn hydrate_payloads_bounded(
         if row.kind == "redacted" {
             continue;
         }
-        let reader = PageReader::Snapshots(store, budget, deadline);
-        fold_stored_proof(reader, &space.scope, thread, &mut row, Some(&mut memo)).await?;
         let decode_cap = match max_bytes {
             Some(limit) => limit.saturating_add(2 * 1024 * 1024),
             None => MAX_CHAT_READ_HYDRATE_BYTES,
@@ -1233,7 +1005,6 @@ pub(super) async fn read_chat_proposal(
                     || tool.ext_space_tainted == 0
                     || tool.agent_run_id.is_none()
                     || tool.author_id != thread.owner.as_str()
-                    || tool.provenance_json.is_none()
                     || model.kind != "model"
                     || model.body_format != BodyFormat::Model.db()
                     || model.author_id != tool.author_id
@@ -1383,7 +1154,6 @@ pub(crate) async fn verify_confirmed_chat_step_tx(
         || tool.kind != "tool"
         || tool.body_format != BodyFormat::Plain.db()
         || tool.tool_call_id.as_deref() != Some(witness.call_id().as_str())
-        || tool.provenance_json.is_none()
         || tool.ext_space_tainted == 0
         || tool.author_id != witness.owner().as_str()
         || tool.agent_run_id.is_none()
@@ -1401,10 +1171,19 @@ pub(crate) async fn verify_confirmed_chat_step_tx(
     Ok(())
 }
 
-const COLUMNS: &str = "entry_seq, parent_seq, revision_id,
-    CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END AS kind,
-    author_id, agent_run_id, tool_call_id, inline_text, payload_blake3,
-    CAST(ext_space_tainted AS INTEGER) AS ext_space_tainted, body_format, provenance_json";
+const COLUMNS: &str = "e.entry_seq, e.revision_id,
+    CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
+    e.author_id, e.agent_run_id, e.tool_call_id, e.inline_text, e.payload_blake3,
+    CAST(e.ext_space_tainted AS INTEGER) AS ext_space_tainted, e.body_format,
+    e.created_space_seq, e.branch_depth,
+    CASE
+        WHEN e.branch_egress_json IS NOT NULL THEN e.branch_egress_json
+        WHEN e.egress_anchor_seq IS NOT NULL THEN (
+            SELECT a.branch_egress_json FROM chat_entries a
+            WHERE a.space_id = e.space_id AND a.thread_id = e.thread_id
+              AND a.entry_seq = e.egress_anchor_seq
+        )
+    END AS branch_egress_json";
 
 async fn load_payload(
     tx: &mut BackendConn<'_>,
@@ -1413,8 +1192,8 @@ async fn load_payload(
     entry: ThreadEntrySeq,
 ) -> Result<PayloadRow, PortError> {
     let query = format!(
-        "SELECT {COLUMNS} FROM chat_entries
-        WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3"
+        "SELECT {COLUMNS} FROM chat_entries e
+         WHERE e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = $3"
     );
     match tx {
         BackendConn::Sqlite(conn) => {
@@ -1464,8 +1243,8 @@ async fn load_branch_payloads(
             WHERE e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = p.parent_seq
               AND p.depth < 200
         )
-        SELECT {COLUMNS} FROM chat_entries
-        WHERE space_id = $1 AND thread_id = $2 AND entry_seq IN
+        SELECT {COLUMNS} FROM chat_entries e
+        WHERE e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq IN
             (SELECT entry_seq FROM path WHERE entry_seq IN ({{keys}}))"
     );
     let rows: Vec<PayloadRow> = match tx {

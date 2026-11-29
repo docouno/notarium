@@ -3,7 +3,7 @@ use notarium_core::{
     DomainError,
     classes::{
         ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, ProviderCurrentContent,
-        ProviderOrigin, SearchPart, authorize_field_key,
+        SearchPart, authorize_field_key,
     },
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, SpaceId},
@@ -380,16 +380,14 @@ async fn admit_metadata(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
-) -> Result<(ProviderOrigin, Option<FolderRef>), PortError> {
+) -> Result<Option<FolderRef>, PortError> {
     if let Some(selection) = note_policy(call, scope, metadata).await? {
-        let origin =
+        let _ =
             ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
-        Ok((origin, selection.project_only))
+        Ok(selection.project_only)
     } else {
-        Ok((
-            ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?,
-            None,
-        ))
+        let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
+        Ok(None)
     }
 }
 
@@ -410,21 +408,13 @@ pub(super) async fn note_metadata_visible_preflight(
     Ok(())
 }
 
-pub(super) async fn note_metadata_origin(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    metadata: &ClassifiedMetadata,
-) -> Result<(ProviderOrigin, Option<FolderRef>), PortError> {
-    admit_metadata(call, scope, metadata).await
-}
-
 pub(super) async fn note_metadata(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
 ) -> Result<(), PortError> {
-    let (origin, project) = admit_metadata(call, scope, metadata).await?;
-    call.record_origin(origin, project)
+    let project = admit_metadata(call, scope, metadata).await?;
+    call.record_note_metadata(metadata, project)
 }
 
 pub(super) async fn record_note_origin_by_id(
@@ -483,7 +473,7 @@ pub(super) async fn record_folder_origin(
     .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
-        call.record_origin(proof.current().origin(), selection.project_only)?;
+        call.record_current(proof.current(), selection.project_only)?;
     }
     Ok(())
 }
@@ -497,7 +487,7 @@ pub(super) async fn note_document(
     if let Some(selection) = note_policy(call, scope, &metadata).await? {
         let content =
             ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)?;
-        call.record_origin(document.origin(), selection.project_only)?;
+        call.record_note_document(document, selection.project_only)?;
         Ok(content.text().to_owned())
     } else {
         Ok(ClassEgressFence::mcp_note(document, scope.auth())?.to_owned())
@@ -519,9 +509,9 @@ pub(super) async fn admit_metadata_with_selection(
     selection: Option<&ProviderSelection>,
 ) -> Result<(), PortError> {
     if let Some(selection) = selection {
-        let origin =
+        let _ =
             ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
-        call.record_origin(origin, selection.project_only.clone())
+        call.record_note_metadata(metadata, selection.project_only.clone())
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
         Ok(())
@@ -544,12 +534,11 @@ pub(super) async fn search_part_with_selection(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let origin =
-            ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)?;
+        let _ = ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)?;
         let content =
             ClassEgressFence::provider_part(part.part().clone(), scope.auth(), &selection.policy)?;
-        call.record_origin(origin, selection.project_only.clone())?;
-        call.record_origin(document.origin(), selection.project_only.clone())?;
+        call.record_note_metadata(card, selection.project_only.clone())?;
+        call.record_note_metadata(document, selection.project_only.clone())?;
         Ok(content.text().to_owned())
     } else {
         ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
@@ -683,7 +672,7 @@ async fn admit_folder_disclosure(
     .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
-        call.record_origin(proof.current().origin(), selection.project_only)?;
+        call.record_current(proof.current(), selection.project_only)?;
     }
     let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?;
     serde_json::from_str(text).map_err(|_| invalid(ValidationReason::InvalidState))

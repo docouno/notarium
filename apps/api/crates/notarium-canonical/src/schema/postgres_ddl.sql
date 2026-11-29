@@ -561,7 +561,6 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     updated_at_nsec INTEGER NOT NULL CHECK (updated_at_nsec >= 0 AND updated_at_nsec < 1000000000),
     active_run_epoch BIGINT CHECK (active_run_epoch IS NULL OR active_run_epoch >= 0),
     active_run_generation TEXT,
-    redaction_epoch BIGINT NOT NULL DEFAULT 0 CHECK (redaction_epoch >= 0),
     PRIMARY KEY (space_id, thread_id),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id),
     FOREIGN KEY (space_id, project_folder_id) REFERENCES folder_heads (space_id, folder_id)
@@ -600,8 +599,14 @@ CREATE TABLE IF NOT EXISTS chat_entries (
     checkpoint_stale INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_stale IN (0, 1)),
     human_origin INTEGER CHECK (human_origin IN (0, 1)),
     body_format INTEGER NOT NULL DEFAULT 0 CHECK (body_format IN (0, 1)),
-    provenance_json TEXT,
+    compacts_through BIGINT CHECK (
+        (kind = 'compaction' AND compacts_through IS NOT NULL AND compacts_through >= 1 AND compacts_through < entry_seq)
+        OR (kind <> 'compaction' AND compacts_through IS NULL)
+    ),
+    branch_egress_json TEXT,
+    egress_anchor_seq BIGINT CHECK (egress_anchor_seq IS NULL OR (egress_anchor_seq >= 1 AND egress_anchor_seq <= entry_seq)),
     PRIMARY KEY (space_id, thread_id, entry_seq),
+    CONSTRAINT chat_entries_egress_anchor_check CHECK (branch_egress_json IS NULL OR egress_anchor_seq = entry_seq),
     CONSTRAINT chat_entries_body_check CHECK (
         (kind = 'redacted' AND inline_text IS NULL AND payload_blake3 IS NULL AND redacted_at_seq IS NOT NULL)
         OR (
@@ -616,7 +621,9 @@ CREATE TABLE IF NOT EXISTS chat_entries (
     FOREIGN KEY (space_id, thread_id) REFERENCES chat_threads (space_id, thread_id),
     FOREIGN KEY (space_id, thread_id, parent_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
     FOREIGN KEY (space_id, thread_id, anc_16_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
-    FOREIGN KEY (space_id, thread_id, anc_256_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq)
+    FOREIGN KEY (space_id, thread_id, anc_256_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, compacts_through) REFERENCES chat_entries (space_id, thread_id, entry_seq),
+    FOREIGN KEY (space_id, thread_id, egress_anchor_seq) REFERENCES chat_entries (space_id, thread_id, entry_seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_parent
@@ -626,10 +633,6 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_parent
 CREATE INDEX IF NOT EXISTS idx_chat_entries_compaction
     ON chat_entries (space_id, thread_id, entry_seq)
     WHERE kind = 'compaction';
-
-CREATE INDEX IF NOT EXISTS idx_chat_entries_tainted
-    ON chat_entries (space_id, thread_id, entry_seq)
-    WHERE ext_space_tainted <> 0;
 
 CREATE INDEX IF NOT EXISTS idx_chat_entries_projection
     ON chat_entries (space_id, thread_id, entry_seq)

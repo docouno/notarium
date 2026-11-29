@@ -45,7 +45,7 @@ pub use changes::{
     build_effect_payload_draft,
 };
 #[cfg(feature = "test-support")]
-pub use chats::{OTHER_HUMAN_ON_BRANCH_SQL, THREAD_TAINTED_RANGE_SQL};
+pub use chats::OTHER_HUMAN_ON_BRANCH_SQL;
 pub use config::{
     BlobBackendConfig, CanonicalConfig, PgConnectConfig, PgTransport, S3AddressingStyle,
     S3BucketMode, S3BucketModePolicy, S3Config, S3Credentials, SqlBackendConfig, WriterConfig,

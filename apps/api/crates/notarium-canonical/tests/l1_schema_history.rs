@@ -1329,6 +1329,34 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         .is_err(),
         "PG v1 must reject model_entry_seq >= entry_seq in chat_proposals"
     );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES ($1,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject compaction entry without compacts_through"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES ($1,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject compacts_through on non-compaction entry"
+    );
     let _ = raw.close().await;
     fixtures.drop_pg_schema(&schema).await;
 }

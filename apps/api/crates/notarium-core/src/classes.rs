@@ -9,7 +9,9 @@ use crate::{
         RevisionId, SpaceId, ThreadEntrySeq,
     },
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
-    ports::{ChatProvenance, ServiceAuthority, ServicePurpose},
+    ports::{
+        BranchEgressScope, FolderEgressWitness, NoteEgressWitness, ServiceAuthority, ServicePurpose,
+    },
     span::ByteSpan,
 };
 use serde::{Deserialize, Serialize};
@@ -617,7 +619,7 @@ pub struct CanonicalChatContent {
     text: String,
     digest: ContentDigest,
     project: Option<crate::ids::FolderId>,
-    provenance: Option<ChatProvenance>,
+    egress_scope: Option<BranchEgressScope>,
     group_author: Option<PrincipalId>,
 }
 impl CanonicalChatContent {
@@ -638,12 +640,12 @@ impl CanonicalChatContent {
             text,
             digest,
             project,
-            provenance: None,
+            egress_scope: None,
             group_author: None,
         }
     }
-    pub fn with_provenance(mut self, provenance: Option<ChatProvenance>) -> Self {
-        self.provenance = provenance;
+    pub fn with_egress_scope(mut self, egress_scope: Option<BranchEgressScope>) -> Self {
+        self.egress_scope = egress_scope;
         self
     }
     /// The canonical reader adds this only to a human message in a group chat.
@@ -663,8 +665,8 @@ impl CanonicalChatContent {
             project: self.project.clone(),
         }
     }
-    pub fn provenance(&self) -> Option<&ChatProvenance> {
-        self.provenance.as_ref()
+    pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
+        self.egress_scope.as_ref()
     }
 }
 impl fmt::Debug for CanonicalChatContent {
@@ -772,7 +774,7 @@ pub enum ProviderCurrentContent {
         project: Option<crate::ids::FolderId>,
         lifecycle: Lifecycle,
         tainted: bool,
-        provenance: Option<ChatProvenance>,
+        egress_scope: Option<BranchEgressScope>,
         group_author: Option<PrincipalId>,
     },
     SystemAbility {
@@ -787,6 +789,7 @@ pub enum ProviderCurrentContent {
         digest: ContentDigest,
         space: Space,
         lifecycle: Lifecycle,
+        project: Option<FolderId>,
         ancestor_folders: Vec<FolderId>,
     },
     Space {
@@ -890,9 +893,9 @@ impl ProviderCurrentContent {
             }
         }
     }
-    pub fn provenance(&self) -> Option<&ChatProvenance> {
+    pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
         match self {
-            Self::Chat { provenance, .. } => provenance.as_ref(),
+            Self::Chat { egress_scope, .. } => egress_scope.as_ref(),
             _ => None,
         }
     }
@@ -939,10 +942,111 @@ impl ProviderMessage {
             Self::Metadata(value) => &value.provider,
         }
     }
-    pub fn provenance(&self) -> Option<&ChatProvenance> {
+    pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
         match self {
-            Self::Chat(value) => value.entry.provenance(),
+            Self::Chat(value) => value.entry.egress_scope(),
             _ => None,
+        }
+    }
+}
+
+impl BranchEgressScope {
+    pub fn record_note_metadata(
+        &mut self,
+        meta: &ClassifiedMetadata,
+        project_only: Option<FolderRef>,
+    ) {
+        let current = meta.facts.current();
+        self.notes.insert(NoteEgressWitness {
+            reference: meta.reference().clone(),
+            class: current.class,
+            project: current.project.clone(),
+            project_only: project_only.as_ref().map(|p| p.folder_id.clone()),
+            in_space_abilities: current.in_space_abilities,
+        });
+        if let Some(project) = project_only
+            && current.space.kind != SpaceKind::Instance
+        {
+            self.projects.insert(project);
+        }
+    }
+
+    pub fn record_note_document(
+        &mut self,
+        doc: &ClassifiedDocument,
+        project_only: Option<FolderRef>,
+    ) {
+        let current = doc.facts.current();
+        self.notes.insert(NoteEgressWitness {
+            reference: doc.reference().clone(),
+            class: current.class,
+            project: current.project.clone(),
+            project_only: project_only.as_ref().map(|p| p.folder_id.clone()),
+            in_space_abilities: current.in_space_abilities,
+        });
+        if let Some(project) = project_only
+            && current.space.kind != SpaceKind::Instance
+        {
+            self.projects.insert(project);
+        }
+    }
+
+    pub fn record_current(
+        &mut self,
+        current: &ProviderCurrentContent,
+        project_only: Option<FolderRef>,
+    ) {
+        match current {
+            ProviderCurrentContent::Note(meta) => self.record_note_metadata(meta, project_only),
+            ProviderCurrentContent::Folder {
+                reference,
+                space,
+                project,
+                ..
+            } => {
+                self.folders.insert(FolderEgressWitness {
+                    reference: reference.clone(),
+                    project: project.clone(),
+                    project_only: project_only.as_ref().map(|p| p.folder_id.clone()),
+                });
+                if let Some(proj) = project_only
+                    && space.kind != SpaceKind::Instance
+                {
+                    self.projects.insert(proj);
+                }
+            }
+            ProviderCurrentContent::Space { history, .. } => {
+                self.space_metadata.insert(history.space_id.clone());
+            }
+            ProviderCurrentContent::SpaceProjects { history, .. } => {
+                self.space_projects.insert(history.space_id.clone());
+            }
+            ProviderCurrentContent::SystemAbility { .. } => {
+                self.system_ability = true;
+            }
+            ProviderCurrentContent::Chat { .. } => {}
+        }
+    }
+
+    pub fn record_provider_message(
+        &mut self,
+        message: &ProviderMessage,
+        project_only: Option<FolderRef>,
+    ) {
+        match message {
+            ProviderMessage::Document(doc) => {
+                self.record_note_document(doc.provenance(), project_only);
+            }
+            ProviderMessage::Part(part) => {
+                self.record_note_metadata(part.provenance(), project_only);
+            }
+            ProviderMessage::Metadata(meta) => {
+                self.record_current(meta.content.current(), project_only);
+            }
+            ProviderMessage::SystemAbility(_) => {
+                self.system_ability = true;
+            }
+            ProviderMessage::Chat(_) => {}
         }
     }
 }
@@ -1278,7 +1382,7 @@ impl ClassEgressFence {
                     lifecycle,
                     tainted,
                     group_author,
-                    provenance,
+                    egress_scope,
                     ..
                 },
             ) => {
@@ -1286,7 +1390,7 @@ impl ClassEgressFence {
                     return Err(DomainError::ResourceNotFound);
                 }
                 if &value.entry.group_author != group_author
-                    || &value.entry.provenance != provenance
+                    || &value.entry.egress_scope != egress_scope
                 {
                     return Err(DomainError::validation(ValidationReason::SourceMismatch));
                 }
@@ -1481,6 +1585,31 @@ impl ClassEgressFence {
             provider: policy.provider.clone(),
         })
     }
+    pub fn validate_system_ability(policy: &ProviderPolicy) -> DomainResult<()> {
+        Self::check_system_policy(policy)
+    }
+
+    pub fn validate_scope_class(
+        space: &Space,
+        class: DocClass,
+        policy: &ProviderPolicy,
+    ) -> DomainResult<()> {
+        if class == DocClass::EncryptedNote {
+            return Err(DomainError::validation(
+                ValidationReason::ClassEgressForbidden,
+            ));
+        }
+        Self::provider_policy(space, class, policy)
+    }
+
+    pub fn validate_scope_metadata(space: &Space, policy: &ProviderPolicy) -> DomainResult<()> {
+        if space.kind == SpaceKind::Instance {
+            Self::check_system_policy(policy)
+        } else {
+            Self::authorize_audience(Some(space), &policy.audience)
+        }
+    }
+
     fn provider_policy(
         space: &Space,
         class: DocClass,

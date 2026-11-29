@@ -98,7 +98,8 @@ async fn append_refs(
                 ctx.auth().principal(),
                 AppendChat {
                     tool_calls: Vec::new(),
-                    provenance: None,
+                    compacts_through: None,
+                    egress_delta: None,
                     interruption: None,
                     proposed_diff: None,
                     proposed_effect: None,
