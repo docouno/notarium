@@ -206,7 +206,7 @@ impl ItemExecCtx {
         Ok(next)
     }
 
-    /// Retains a Phase-1 `StagedBlobTicket` (and its local shared digest guard) through outer SQL commit/rollback
+    /// Retains a Phase-1 `StagedBlobTicket` through outer SQL commit/rollback
     /// and merges its directory `fsync` targets into the coalesced batch set.
     pub fn record_staged_ticket(&mut self, ticket: StagedBlobTicket) {
         self.pending_dir_syncs.merge(&ticket.local_pending_dirs);

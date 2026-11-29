@@ -105,7 +105,19 @@ impl crate::CanonicalStore {
         }
         if !pending.is_empty() {
             let shutdown = self.inner.backup_shutdown.clone();
-            let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, run(pending, shutdown));
+            let is_s3 = matches!(self.inner.blobs, BlobBackendDriver::S3(_));
+            let _ = crate::backup::spawn_cleanup_task_if_open(&self.inner, async move {
+                if is_s3 {
+                    let s = shutdown.clone();
+                    tokio::select! {
+                        biased;
+                        () = s.cancelled() => {},
+                        () = run(pending, shutdown) => {},
+                    }
+                } else {
+                    run(pending, shutdown).await;
+                }
+            });
         }
         attempts
     }

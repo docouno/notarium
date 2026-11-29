@@ -596,7 +596,17 @@ impl crate::CanonicalStore {
 
     pub(crate) async fn ensure_blob_backend_ready(&self) -> Result<(), PortError> {
         if let BlobBackendDriver::S3(s3) = &self.inner.blobs {
-            s3.verify_runtime_bucket_mode().await?;
+            tokio::select! {
+                biased;
+                () = self.inner.backup_shutdown.cancelled() => {
+                    return Err(unavailable_retryable(
+                        "gc_worker_stopped",
+                        "storage closed during S3 bucket mode verification",
+                        Duration::from_millis(50),
+                    ));
+                }
+                res = s3.verify_runtime_bucket_mode() => res?,
+            }
         }
         Ok(())
     }
@@ -1654,9 +1664,7 @@ impl crate::CanonicalStore {
             return Ok(Vec::new());
         }
 
-        if let BlobBackendDriver::S3(s3) = &self.inner.blobs {
-            s3.verify_runtime_bucket_mode().await?;
-        }
+        self.ensure_blob_backend_ready().await?;
 
         let scope_cl = scope.clone();
         let purge_opt = purge_id.map(str::to_owned);
@@ -1774,9 +1782,7 @@ impl crate::CanonicalStore {
         if targets.is_empty() {
             return Ok(());
         }
-        if let BlobBackendDriver::S3(s3) = &self.inner.blobs {
-            s3.verify_runtime_bucket_mode().await?;
-        }
+        self.ensure_blob_backend_ready().await?;
         for target in targets {
             if target.target_completed {
                 continue;
@@ -3869,8 +3875,8 @@ pub(crate) async fn initiate_digest_retirement_tx(
         }
     };
 
-    // Every committed local or S3 blob belongs to a registered publication; uncommitted local
-    // orphans are reclaimed by lazy orphan GC.
+    // Every committed local or S3 blob belongs to a registered publication; crash-leftover
+    // uncommitted local orphans are reclaimed at startup under DataRootOwnerLock.
     if pubs.is_empty() {
         return Ok(None);
     }

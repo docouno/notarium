@@ -498,7 +498,7 @@ impl LocalBlobStore {
     }
 
     /// Enumerates physical `.zst` publication files present under `blobs/<space>/<aa>/<pub_id>.zst`
-    /// without following symlinks, returning `(space_id, publication_id, modified_time)` for lazy orphan GC.
+    /// without following symlinks, returning `(space_id, publication_id)` for startup orphan sweep.
     pub fn list_all_publications(&self) -> Vec<(SpaceId, String)> {
         let Ok(blobs_dir) = self.open_dir("blobs", false) else {
             return Vec::new();

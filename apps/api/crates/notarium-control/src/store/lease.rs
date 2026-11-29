@@ -157,10 +157,10 @@ impl LeaseCheck {
 }
 
 /// Active in-flight operation ownership moved out of `TransactionLease`.
-/// Field drop order is significant: `tx` drops before `_slot` so a dropped
+/// Field drop order is significant: `tx` drops before `slot` so a dropped
 /// future begins rolling back its transaction and immediately releases any
 /// export semaphore permit; explicit `rollback()` awaits rollback completion
-/// strictly before dropping `_slot`.
+/// strictly before dropping `slot`.
 pub(super) struct InFlightLease {
     pub tx: LeasedTransaction,
     slot: Option<OwnedSemaphorePermit>,
@@ -235,12 +235,14 @@ impl TransactionLease {
         self.slot = active.slot;
     }
     pub async fn close(&mut self) -> Result<(), PortError> {
-        let result = if let Some(tx) = self.tx.take() {
+        let slot = self.slot.take();
+        let tx = self.tx.take();
+        let result = if let Some(tx) = tx {
             tx.rollback().await
         } else {
             Ok(())
         };
-        self.slot = None;
+        drop(slot);
         result
     }
 }

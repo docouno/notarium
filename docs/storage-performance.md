@@ -31,8 +31,8 @@ and `synchronous_commit=on` + local UDS MinIO `S3ChunkedV1`):
 | --- | ---: |
 | SQLite, 50 writers, 0 readers (4 s measured, unique 4 KiB edits) | 622.1 mut/s (0 errors, 0 busy) |
 | SQLite, 50 writers, 200 readers (4 s measured, 5,973 reads) | 606.5 mut/s (0 errors, 0 busy) |
-| SQLite chat window, 10k linear / branched DAG (200 reads) | p95 0.249 ms / 0.252 ms (0 writes) |
-| PostgreSQL chat window, 10k linear / branched DAG (200 reads) | p95 0.657 ms / 0.779 ms (0 writes) |
+| SQLite chat window, 512-turn linear / branched DAG (200 reads) | p95 0.249 ms / 0.252 ms (0 writes) |
+| PostgreSQL chat window, 512-turn linear / branched DAG (200 reads) | p95 0.657 ms / 0.779 ms (0 writes) |
 | SQLite rollback, 100 fresh commands (17 closed rooms each) | p50 10.94 ms / p95 16.92 ms |
 | PostgreSQL rollback, 100 fresh commands (17 closed rooms each) | p50 12.52 ms / p95 18.84 ms |
 | SQLite / PostgreSQL board first-slot moves (200 moves, max 12 B rank) | p95 8.93 ms / 16.29 ms |
