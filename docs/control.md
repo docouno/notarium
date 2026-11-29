@@ -216,17 +216,21 @@ Authority mutations commit their durable SQL state and `revocation_events`
 outbox row atomically (issuing `pg_notify('notarium_revocations', ...)` inside
 the same PostgreSQL transaction), then deliver post-commit
 `(selector, authority_version, reason)` notifications through the injected
-`SessionRevocationPort` (`CancellationRegistry`). `CancellationRegistry` tracks
-a bounded 65,536-entry per-selector monotonic `authority_version` high-water
-map, cancels matching live registrations (`observed_version < authority_version`)
-immediately without blocking cross-service locks, and fans out notices to
+`SessionRevocationPort` (`CancellationRegistry`). `CancellationRegistry` tracks separate 65,536-entry LRU high-water tiers for
+long-lived versus transient selectors with a 5-minute fail-closed retention
+floor, cancels matching live registrations (`observed_version < authority_version`)
+immediately without blocking cross-service locks, and fans out notices to all
 registered subscribers (such as `CollabHub` for versioned room settlement and
-`RevocationHub` for pending sender cleanup). Multi-instance PostgreSQL
-deployments also run `spawn_pg_revocation_listener` (`LISTEN notarium_revocations`
-with a 2 s fallback poll on `v1_control.revocation_events`). Guarded canonical
+`RevocationHub` for pending sender cleanup), returning the first error only
+after all subscribers run. Multi-instance PostgreSQL deployments also run
+`spawn_pg_revocation_listener` (`LISTEN notarium_revocations` with a 30 s
+overlap-window 2 s fallback poll indexed on `revocation_events(committed_at, event_id)`
+that fails closed via `mark_authority_lost` on disconnect or poll failure until
+catch-up recovers). Guarded canonical
 operations revalidate live SQL authority to capture per-selector versions,
 register with `CancellationRegistry`, and carry a synchronous `AuthorityGuard`
-checked at mailbox admission, receipt replay and pre-commit savepoints. A
+checked at mailbox admission, receipt replay, savepoints and immediately before
+outer SQL commit. A
 public mutation returns success after `SessionRevocationPort::revoke` confirms
 delivery; delivery uses a stable event request ID across retries, and failed
 delivery returns an unknown commit outcome while fresh admissions already see

@@ -132,9 +132,11 @@ emits an approval event without applying the action.
 
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
-Proposal payloads live in the typed `chat_proposals` SQL table and are returned
-alongside entries through the unified `ChatPort::read_chat` reader without
-sentinel framing inside message text.
+Proposal payloads live in the typed `chat_proposals` SQL table without
+sentinel framing inside message text, are read via `ChatPort::read_chat_proposal`
+under interactive `DirectHuman` personal-owner authority (separate from
+`ChatPort::read_chat`, which reads chat entries), and are verified at commit by
+canonical storage.
 Confirmation identifies its thread, entry and digest, and enforces the typed
 canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted
@@ -162,8 +164,9 @@ classification needed for this rule. Repeating a committed redaction preserves
 streams opened against the updated history. Peer messages reach the model with their
 canonical author and an untrusted-content marker. The initiating principal
 can stop its run. Stopping another participant's run requires current Owner
-or Editor access to the Space. The supervisor checks the caller's `AuthorityGuard`
-before cancelling and draining that specific run.
+or Editor access to the Space. `stop` checks the caller's `AuthorityGuard`
+before cancelling that specific run, while `rollback_run` performs
+stop-and-drain for an authorized local active run.
 
 Provider dispatch rechecks every canonical source referenced by the prompt
 alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
@@ -172,10 +175,11 @@ Admission uses current membership, document classes, source projects and the
 selected provider's consent. A note disclosure binds the note class and nearest
 project at disclosure; moving a note can invalidate its prior disclosures even
 when its revision and bytes stay the same. If admission fails, choose an
-authorized provider or an earlier clean branch. Redaction advances the thread's
-`redaction_epoch`, invalidating any later `Compaction` summary whose
-`compacts_through` cut covers the redacted ancestor through a temporal
-redaction check rather than per-edge provenance traversal.
+authorized provider or an earlier clean branch. Redaction stamps
+`chat_entries.redacted_at_seq` and invalidates all descendant `Compaction`
+summaries on the branch, while provider egress verifies that no derived entry
+has an ancestor redacted after its `created_space_seq` rather than traversing
+per-edge provenance proofs.
 Automatic compaction records `compacts_through` on the `Compaction` entry and
 keeps newer turns in the next prompt using a pure `select_compaction_cut`
 selector that preserves tool-call/result groups and skips prior checkpoints.

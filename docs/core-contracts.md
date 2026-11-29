@@ -78,7 +78,8 @@ remains authoritative. Folder and Space metadata carry their own canonical
 revision or digest. Each derived chat entry records its branch's monotonic
 `BranchEgressScope` (disclosed classes, project confinement and bounded
 note/folder egress witnesses) alongside `compacts_through` on compaction
-summaries and temporal checks against the thread's `redaction_epoch`.
+summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
+against each derived entry's `created_space_seq`.
 `ClassEgressFence::revalidate` checks the exact source and current provider
 disclosure before dispatch. The metadata port carries identities, placement,
 lifecycle and proofs.

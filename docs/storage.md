@@ -148,12 +148,14 @@ Key schema invariants enforced directly in the v1 baseline:
   job-to-note lookups.
 - `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
   and enforce the `64 MiB` verified CAS decode cap; `chat_entries` also stores
-  `compacts_through` for compaction cuts and `egress_scope_json` for branch
-  disclosure proofs; `chat_proposals` stores typed tool proposals in SQL rather
-  than sentinel-framed message text; `chat_threads` records `active_run_epoch`,
-  `active_run_generation`, and `redaction_epoch`; `chat_entry_note_refs`
-  indexes each note reference's source creation sequence for fixed-cut scans;
-  `COLLATE "C"` aligns keyset pagination across SQLite and PostgreSQL.
+  `compacts_through` for compaction cuts, `branch_egress_json` and
+  `egress_anchor_seq` for branch disclosure proofs, and `redacted_at_seq`
+  (indexed by `idx_chat_entries_redacted_change`) for temporal redaction checks;
+  `chat_proposals` stores typed tool proposals in SQL rather than
+  sentinel-framed message text; `chat_threads` records `active_run_epoch` and
+  `active_run_generation`; `chat_entry_note_refs` indexes each note reference's
+  source creation sequence for fixed-cut scans; `COLLATE "C"` aligns keyset
+  pagination across SQLite and PostgreSQL.
 - `collab_checkpoints` tracks per-note collaboration watermarks alongside
   `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
 - Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
@@ -327,7 +329,10 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
 
 1. Commit durable `revision_purge_fences` and `pending_purges` (plus the atomic
    encrypted replacement note in `MintAndPurge`) while rejecting active backup
-   holds in the same Space lock.
+   holds in the same Space lock, and immediately advance `LiveLifecycleFence`'s
+   `required_erasure_seq` (as well as on replay and recovery) so derived
+   projection readers fail closed until asynchronous catch-up passes the
+   erasure cut.
 2. Physically erase owned rows and blobs across `revisions`, `note_aliases`,
    `collab_sessions`, `collab_update_log`, note-derived `content_jobs`,
    `materialized_observations`, `change_payloads` (`erased_by_purge = 1`, which
@@ -335,9 +340,7 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
    continuity), sanitize `command_receipts`, and complete local unlink +
    `secure_delete = ON` overwrite or S3 retirement fencing.
 3. Mark `pending_purges` completed (`revision_purge_fences` remain permanently
-   enforced ahead of historical reads, cold seeds and card hydration) and
-   advance `LiveLifecycleFence`'s `required_erasure_seq` so derived projection
-   readers fail closed until asynchronous catch-up passes the erasure cut.
+   enforced ahead of historical reads, cold seeds and card hydration).
    SQLite startup resumes pending purges and standalone blob retirements. For an
    existing PostgreSQL Space, the incoming writer must acquire a higher epoch
    with `advance_space_lease`.
@@ -512,17 +515,18 @@ same example against an isolated prefix.
   older private uploads. Retrying the same lease leaves that generation's
   active uploads with their owners.
   Tool proposals are stored in the typed `chat_proposals` SQL table and read
-  alongside entries through the unified `ChatPort::read_chat` reader. Proposal
+  via `ChatPort::read_chat_proposal` under interactive `DirectHuman`
+  personal-owner authority (separate from `ChatPort::read_chat`, which reads
+  chat entries). Proposal
   application rechecks the matching model/tool records and proposal row in the
   target writer transaction. A queued input keeps its original author. If a peer intervened
   on the selected branch, the transaction records that fact along with the
   consumed entry. Log and seed listings apply live and historical thread
   visibility, including owner and Keeper log checks.
   `redact_chat_entry` applies the same thread and taint checks on first execution
-  and replay. It erases target entry content, preserves DAG ancestry, advances
-  `redaction_epoch`, and clears the stored bodies and CAS references of
-  dependent `Compaction` entries whose `compacts_through` cut covers the
-  redacted entry.
+  and replay. It erases target entry content, preserves DAG ancestry, stamps
+  `chat_entries.redacted_at_seq`, and invalidates and clears the stored bodies
+  and CAS references of all descendant `Compaction` entries.
   Direct reads, history windows and command replay suppress stale summaries.
   An independent entry that owns the same digest keeps its content. Removing the
   last owner closes peer reads and records retirement in the redaction transaction.
