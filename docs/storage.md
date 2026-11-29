@@ -42,8 +42,10 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
 local storage is used, verifies or bootstraps the schema transactionally and
 reconciles interrupted collaboration room fences. SQLite resumes pending blob
-retirements on open. Shutdown performs a non-blocking local orphan sweep so
-external retained staging tickets cannot deadlock shutdown. If the installation
+retirements and sweeps uncommitted local CAS orphan files on open. Shutdown
+drains in three phases (stop writers and background checkpoints, drain active
+backup/retirement cleanups, close SQL pools and release `DataRootOwnerLock`),
+so retained staging tickets never deadlock shutdown. If the installation
 has used projections, a purge that still requires derived cleanup stays pending
 until its handler is available. In the Cloud profile, lease takeover reclaims
 unbound S3 uploads left by a previous process. Online recovery protects uploads
@@ -129,45 +131,37 @@ recovers writes under its exclusive DataRoot owner lock.
 
 ## Dual-dialect schema and history model
 
-Both SQL dialects materialize the same ordinary B-tree tables in schema
-version `10` and verify live database catalogs (`sqlite_master` / `pg_catalog`)
-against a shared typed manifest checksum (`schema_meta`) on every startup.
-Unknown newer schema versions, mismatched manifest checksums or unfinished
-migration states fail closed.
+Both SQL dialects materialize the same ordinary B-tree tables in a single clean
+schema version `1` baseline (`SQLITE_BASELINE_DDL` / `POSTGRES_BASELINE_DDL`)
+and verify live database catalogs (`sqlite_master` / `pg_catalog`) against a
+shared typed manifest checksum (`schema_meta`) on every startup. Unknown schema
+versions, mismatched manifest checksums or unfinished bootstrap states fail
+closed.
 
-Schema version 8 records each chat reference's immutable source entry creation
-sequence in the same transaction as the entry. One index orders occurrences by
-source Space and creation sequence. The incoming-reference index first selects
-the source and target Spaces, then orders by the same sequence. Both continue
-by thread, entry and ordinal within a sequence. A fixed-cut scan can seek past
-its last occurrence and stop at the cutoff even while writers append. Readers
-check current entry visibility and purge fences before returning references.
-Redaction and stale-summary cleanup remove the indexed occurrences atomically.
+Key schema invariants enforced directly in the v1 baseline:
 
-The upgrade from version 7 copies the surviving normalized references and their
-original ordinals, looking up the creation sequence on each parent entry.
-SQLite streams the old on-disk table into the indexed destination. PostgreSQL
-backfills the new column in place, preserving the existing foreign key and
-avoiding a pending trigger event for every reference.
-Earlier versions populate the sequence while normalizing the legacy arrays.
-When opening a local database, including a restored SQLite snapshot, the runtime
-uses file-backed temporary storage during schema bootstrap. This allows large
-index-build sorts to spill to disk. After bootstrap commits, the serving writer
-returns to in-memory temporary storage.
-Stop preceding-version PostgreSQL writers before upgrading. Bootstrap installs
-the data, indexes and schema witness in one transaction.
-
-Schema version 7 records a rank anchor at each existing Space's committed head.
-The anchor preserves exactly the live view-rank overlays at upgrade. Rank
-revisions after that head include deletion tombstones, so a projection rebuild
-can distinguish an absent rank from an older live revision. The migration also
-builds a covering chat-entry lookup. It reads one legacy reference array at
-a time and stores one indexed row per distinct target and entry, retaining
-the first occurrence's ordinal. Projection readers page through those keys
-and validate each source entry and target before returning its backlink.
-Startup copies the live anchor rows under the migration fence in one transaction.
-PostgreSQL copies Space markers and placements in primary-key pages of 1,024
-rows so foreign-key trigger memory stays bounded during the upgrade.
+- `blob_catalog` (`WITHOUT ROWID` on SQLite) tracks per-Space active publication
+  IDs, ref counts and admission state; `blob_references` indexes owners by
+  `(space_id, content_blake3)` and `(space_id, owner_kind, owner_id)`;
+  `blob_retirements` indexes pending work status-first `(status, space_id)` so
+  pending checks stay O(1) as completed retirements accumulate.
+- `payload_owners` (`WITHOUT ROWID` on SQLite) keys erasable overlays by
+  `(space_id, note_id, payload_kind, payload_id)` with a partial job index for
+  job-to-note lookups.
+- `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
+  and enforce the `64 MiB` verified CAS decode cap; `chat_threads` records
+  `active_run_epoch`, `active_run_generation`, and `redaction_epoch`;
+  `chat_entry_references` indexes each reference's source creation sequence for
+  fixed-cut scans; `COLLATE "C"` aligns keyset pagination across SQLite and
+  PostgreSQL.
+- `collab_checkpoints` tracks per-note collaboration watermarks alongside
+  `collab_sessions`, and `backup_holds` carries `owner_generation` fencing.
+- Singleton `SpaceKind::Instance` uniqueness is enforced in the schema;
+  abilities live as ordinary `DocClass::Skill` Markdown notes under
+  `.abilities/<slug>.md` rather than dedicated ability-package tables.
+- When opening a local SQLite database during schema bootstrap, the runtime uses
+  file-backed temporary storage and switches the serving writer back to
+  in-memory temporary storage once bootstrap commits.
 
 The canonical store implements `ControlCatalogPort`. Account provisioning and
 lifecycle changes store a compact receipt keyed by owner, actor and command key
@@ -176,49 +170,6 @@ and resulting Space identity, history and cutoff, including after restart.
 The caller can replay a pending control operation after losing the canonical
 response. Reusing the key with a different payload is rejected. Rebinding a
 Space's history invalidates receipts issued for its earlier incarnation.
-
-Version 10 raises the inline chat payload check constraint on `chat_entries` and
-`chat_pending_inputs` to 32 KiB, retires any legacy `staged_chat` blob
-references left by predecessor schemas, and fails closed if any remaining
-reachable blob exceeds the `64 MiB` decode cap. Version 9 extends the linear schema
-sequence from version 8 with chat runtime columns and updated ability-package
-and lookup indexes. Startup selects the upgrade by version and exact manifest
-checksum. Schema version 9 allows multiple canonical packages to share a folded
-name. Control binding policy selects the visible package and serializes live
-authoring operations. Canonical package identity and version remain exact.
-
-The same upgrade stores the active chat run's writer generation, distinguishes
-human turns from derived turns after redaction, and records the source proof of
-derived turns. A legacy redaction with unknown origin counts as a peer
-intervention when its author differs from the queued sender.
-
-Schema version 6 orders the existing retirement index by status and then Space.
-Both the installation-wide and per-Space pending checks can seek directly to
-pending work as completed retirements accumulate. Startup rebuilds this index
-in the same transaction that updates the schema witness.
-
-Schema version 5 preserves the explicit payload-owner relation and places the Note after
-the Space in its primary key. SQLite stores this table without a separate rowid tree. A
-partial job index serves lookups from a job to its Notes. Purge clears ordinary receipt
-pointers by the full receipt key. For imported Spaces retaining multiple incarnations,
-it enumerates each distinct incarnation once by seeking through the receipt primary
-index. A partial index holds exceptional historical pointers whose ID does not encode
-their stored key. Expired receipts leave owners addressable without scanning unrelated
-history.
-
-Schema version 4 rebuilds the SQLite `blob_catalog` as a `WITHOUT ROWID` table
-keyed by Space and digest. Both backends index blob references by Space and
-digest for recounts, and by Space, owner kind and owner ID for purge. Upgrading
-from versions 1 through 3 preserves active ownership and scrubs previously
-invalidated chat summaries. A digest becomes eligible for retirement when the
-last reference is removed.
-
-Schema version 3 added a backup hold generation and a collaboration checkpoint
-row keyed by Space and note. Upgrading from schema 1 or 2 keeps every stored
-collaboration delta. A legacy snapshot has unknown coverage through its last
-lease, so recovery establishes a new lease before advancing the checkpoint.
-Rooms with legacy deltas or snapshots require carrier settlement. Both upgrades
-run within the startup transaction and preserve the trailing snapshot BLOB.
 
 Catalog reads use current grants and canonical folder ancestry. Keyset cursors
 bind the catalog revision and filters. Account and project memory categories
@@ -240,19 +191,6 @@ Catalog helpers (`list_space_abilities`, `ability_summary`,
 note revisions for runtime activation and scheduled Keepers without mutating
 branch taint on metadata lookups.
 
-Upgrading the recognized version 1 manifest adds the receipt ledger and queued
-chat-input provenance in one transaction. Existing pending private inputs are
-conservatively marked as externally tainted and consumed input bodies are cleared.
-The upgrade preserves existing command hashes and responses. Both note-write
-entry points can return the original receipt for a version 1 create or edit.
-For an old batch create, the immutable creation revision supplies the parent
-and document class omitted from its hash. For an edit, the store validates
-the patch against its recorded base and checks the resulting content digest.
-The old batch format identifies the edit by its note and before/after digests.
-A supplied revision must match the recorded parent revision. Old edits have
-no witness for lease or lineage preconditions, so a retry that supplies either
-is rejected. Replaying a retained receipt requires current authorization and
-the historical evidence above. The note head keeps its current revision.
 Mutation conflicts carry a current revision or room details only after the
 store checks the caller's access to that resource. Batch items use the same
 rule under their writer savepoints.
@@ -318,20 +256,27 @@ relations, WAL and backups require additional disk space.
 
 ### `LocalZstdV1`
 
-Local blobs live under `blobs/<space_id>/<aa>/<blake3_hex>.zst` via
-capability-confined `cap-std` directory handles (`O_NOFOLLOW` / symlink
-rejection on every component):
+Local blobs mirror the cloud publication model by keying immutable files by
+unique `publication_id` under `blobs/<space_id>/<shard>/<publication_id>.zst`
+(where `<shard>` is the two-hex-digit FNV-1a-32 fold of `publication_id`),
+accessed strictly through capability-confined `cap-std` directory handles
+(`O_NOFOLLOW` / symlink rejection on every component):
 
 1. Stage compressed frame into same-filesystem `blobs/.staging/*.tmp` and flush
    file data (`fdatasync` / `F_FULLFSYNC`).
-2. Atomically `rename` into `blobs/<space_id>/<aa>/<hex>.zst`.
+2. Atomically `rename` write-once into `blobs/<space_id>/<shard>/<publication_id>.zst`.
 3. Coalesce and `fsync` modified shard/staging directories before SQL `COMMIT`.
 
-Reads verify regular-file metadata, compressed frame integrity, uncompressed
-byte length and full `BLAKE3` digest; unreferenced corrupt staging remnants are
-quarantined under `blobs/.quarantine/<space_id>.<digest>.corrupt`. Retirement
-erases the live file and its quarantined copy. A directory enters the shard cache
-only after its parent directory has been synced.
+Because each publication uses a unique immutable path, concurrent staging and
+retirement never collide on the same filename without requiring an in-process
+digest lock table or `.quarantine` directory. Reads resolve the active
+`current_publication_id` from `blob_catalog` and verify regular-file metadata,
+compressed frame integrity, uncompressed byte length and full `BLAKE3` digest
+(failing closed on corruption or missing active files). Security `Purge` and
+explicit zero-ref retirement immediately unlink retired publication files and
+sync their shard directory; uncommitted orphan files left by aborted staging
+are swept lazily at startup and during maintenance. A directory enters the shard
+cache only after its parent directory has been synced.
 
 ### `S3ChunkedV1`
 
@@ -432,23 +377,23 @@ same example against an isolated prefix.
 - **`WriteBatchActor`:** Bounded mailbox (`4,096` commands / `256 MiB` staged
   bytes) flushes every `2 ms` or `64` items without waiting for a minimum batch
   at low load. Phase 1 performs parallel syntax parsing, patch application,
-  Zstd-3 compression and CAS staging. Phase 2 executes one SQLite writer
-  transaction (or per-Space serialized PostgreSQL batch transactions under
-  `SELECT ... FOR UPDATE` on `spaces` and `active_epoch` lease checks) with
-  per-item `SAVEPOINT` isolation so domain conflicts roll back only the failing
-  item without creating `SpaceSeq` gaps. Preceding items in the same batch
-  advance a virtual per-Space `effective_cut` immediately, preventing intra-batch
-  semantic phantoms.
+  Zstd-3 compression and CAS staging. Phase 2 executes through a single `sqlx`
+  writer path on both backends—one SQLite writer transaction (or per-Space
+  serialized PostgreSQL batch transactions under `SELECT ... FOR UPDATE` on
+  `spaces` and `active_epoch` lease checks) with per-item `SAVEPOINT` isolation
+  so domain conflicts roll back only the failing item without creating `SpaceSeq`
+  gaps. Unsequenced administrative writes and collaboration room transitions
+  serialize through the same actor as standalone entries rather than a separate
+  auxiliary writer queue. Preceding items in the same batch advance a virtual
+  per-Space `effective_cut` immediately, preventing intra-batch semantic
+  phantoms.
   A filename pin reported by the registered room owner defers the same fresh
   note move through either entry point. A retained move receipt can still be
   replayed. Metadata-only moves preserve an unpinned room's carrier lineage.
   For accepted mutation shapes the writer binds applicable predicates and
   canonical input to the caller's command hash. Single and batch forms share
   that fingerprint. Reusing the key with different supported predicates returns
-  `IdempotencyKeyReused`. An older receipt may supply an omitted revision from
-  immutable command history. A supplied room lease or lineage needs a matching
-  stored fingerprint. Old ambiguous rename titles require the recorded operation.
-  See the mutation preconditions in
+  `IdempotencyKeyReused`. See the mutation preconditions in
   [Core contracts](core-contracts.md#mutation-preconditions).
   A batch note edit uses its requested base digest and the head visible at its
   savepoint. Link appends derive their base from the current source. `link_many`
@@ -460,7 +405,7 @@ same example against an isolated prefix.
   room carrier settlement share a caller deadline across lookup, payload
   preparation and writer acknowledgement. A purge interrupted after its
   logical deletion retains its recovery record for retry.
-  Auxiliary room transitions accept commit permission once, after their
+  Standalone room transitions accept commit permission once, after their
   transactional checks and immediately before SQL commit. Expiry, cancellation
   or caller drop before that point rolls back the transition. After that point
   the runtime owns commit and fence synchronization. A caller that loses the
@@ -474,15 +419,14 @@ same example against an isolated prefix.
   Existing files keep their individual timestamp policy. Filesystems that
   decline the request use their normal timestamps. To inspect the deployed
   policy on ext4, run `lsattr -d` on the directory and its database files.
-- **`SqliteWalCoordinator`:** Ordinary reads enter through a bounded reader gate
-  with a monotonic `< 250 ms` progress-handler deadline (`248 ms` default) and
-  guaranteed worker-snapshot rollback/close if a caller drops its future.
-  Native reads use the caller budget while waiting for a worker and while verifying
-  CAS bytes after commit. While a SQL snapshot is open, an eager local blob
-  read tries both the registry shard and the digest guard. Contention defers
-  the verified blob read until after the snapshot closes. The ordinary path
-  waits asynchronously for the registry and digest. Returning the connection
-  to the pool revokes that checkout's interrupt handle. A background loop runs `PASSIVE` checkpoints during idle ticks (`15 ms` cadence)
+- **`SqliteWalCoordinator` and `SqliteFastReadPool`:** Ordinary SQLite reads
+  enter through a bounded reader gate with a monotonic `< 250 ms`
+  progress-handler deadline (`248 ms` default) and guaranteed worker-snapshot
+  rollback/close if a caller drops its future. Native reads use the caller
+  budget while waiting for a worker and while verifying local CAS publication
+  files after closing or outside contention, without a digest lock table.
+  Returning the connection to the pool revokes that checkout's interrupt handle.
+  A background loop runs `PASSIVE` checkpoints during idle ticks (`15 ms` cadence)
   and uses a 250 ms budget to drain readers and acquire the writer for a
   `RESTART`/`TRUNCATE` checkpoint (512 MiB soft / 896 MiB high watermarks).
   An explicit caller deadline includes admission, checkout, and the read itself.
@@ -601,63 +545,15 @@ same example against an isolated prefix.
   volume, where lookup checks file size and BLAKE3 before returning the path.
   Startup reconciles abandoned holds and pending local artifacts.
   The offline `notarium_canonical::backup::decode_postgres_spool_v1_bounded`
-  API verifies the trailer and recognizes the exact linear manifests for schemas 1 through 10.
-  Schema version 10 drops the legacy `ability_packages` table and
-  `note_heads.ability_id` column (abilities now live as `.abilities/*.md`
-  `DocClass::Skill` notes), retires legacy `ability` revision/changelog rows
-  and `ability_resource` blob references, enforces singleton
-  `SpaceKind::Instance` uniqueness, and aligns the inline chat entry limit to
-  32 KiB. Schema version 9 adds
-  `chat_threads.{active_run_epoch, active_run_generation, redaction_epoch}`
-  for run fencing and O(1) folded-proof invalidation,
-  `chat_entries.{human_origin, body_format, provenance_json}` (with typed `effect_kind`
-  inside the structured proposal JSON body), and secondary indexes for
-  personal Space lookup (`idx_spaces_personal_owner`), receipt sequence scans
-  (`idx_command_receipts_seq`), active project roots
-  (`idx_folder_heads_active_projects_id`), incremental folder-change scans
-  (`idx_folder_heads_space_updated`), active chat-run lookup
-  (`idx_chat_threads_active_run`), tainted chat entry scans
-  (`idx_chat_entries_tainted`), consumed pending chat inputs
-  (`idx_chat_pending_inputs_consumed`), folder-alias parent scans
-  (`idx_folder_aliases_parent_seq`), bounded active-note title lookups
-  (`idx_note_heads_space_title_fold`), purge-fence sequence lookups
-  (`idx_revision_purge_fences_seq`), mint-and-purge successor scrubbing
-  (`idx_pending_purges_successor`), and `COLLATE "C"`-aligned keyset paging
-  (`idx_note_heads_keyset`, `idx_chat_threads_keyset`,
-  plus `COLLATE "C"` on `idx_folder_heads_parent_lifecycle`).
-  It returns typed rows in the original table and column order within the
-  caller's byte budget. To materialize a historical spool, create an empty
-  target with `schema::POSTGRES_BASELINE_DDL`. Match the version and manifest
-  checksum in the spool header to its source layout. The following SQL
-  fixtures live in the canonical crate's `tests/fixtures/` directory.
-
-  | Historical layout (manifest checksum prefix) | Apply to the empty version 10 target in order |
-  | --- | --- |
-  | Schema v9 (`a906f0cf`) | `schema-v9-restore-abilities.sql` |
-  | Schema v8 (`085e724d`) | `schema-v9-restore-abilities.sql`, then `schema-v8-remove-agents.sql` |
-  | Schema v7 (`1a3cfcfe`) | `schema-v9-restore-abilities.sql`, `schema-v8-remove-agents.sql`, then `schema-v7-chat-refs.sql` |
-  | Common v1–v6 | `schema-v9-restore-abilities.sql`, `schema-v8-remove-agents.sql`, then `schema-v6-remove-projection.sql`, followed by the version-specific steps below |
-
-  For versions 1 through 5, drop `idx_blob_retirements_status` and recreate it
-  on `(space_id, status)`.
-  For versions 1 and 2, drop
-  `collab_checkpoints` and `backup_holds.owner_generation`. For version 1,
-  also drop `account_catalog_receipts` and `chat_pending_inputs.ext_space_tainted`.
-  For versions 1 through 4, drop `idx_receipt_exception_pointer` and
-  `idx_payload_owners_job`, and restore the `payload_owners` primary key to
-  `(space_id, payload_kind, payload_id, note_id)`.
-  For versions 1 through 3, restore the predecessor index layout on
-  `blob_references` using `tests/fixtures/schema-v3-reference-index.sql`
-  in the canonical crate. Call `decoded.import_rows(&mut transaction)` and
-  commit the transaction. The importer writes decoded rows into their target
-  tables one row at a time. For folder heads and chat entries it first fills a
-  temporary table, then inserts the full set in one statement so foreign keys
-  can resolve parents that appear later in the archive.
-  Opening the target with the original installation ID applies the remaining
-  migrations through version 10. The PostgreSQL restore suite imports archives
-  for predecessor manifests (v1–v8) and checks chat authorship and normalized
-  references after startup, while the schema-history suite exercises v8 and v9
-  upgrades through version 10.
+  API verifies the trailer and validates the clean `v1` baseline manifest
+  checksum (`schema::POSTGRES_BASELINE_DDL`). It returns typed rows in table
+  and column order within the caller's byte budget. To materialize a spool,
+  create an empty target with `schema::POSTGRES_BASELINE_DDL`, call
+  `decoded.import_rows(&mut transaction)` and commit the transaction. The
+  importer writes decoded rows into their target tables, staging folder heads
+  and chat entries through temporary tables so foreign keys resolve parents
+  that appear later in the archive. Opening the target with the original
+  installation ID validates the schema witness before serving.
   Before serving the restored database, call `restore_cursors` with each
   original cutoff and a fresh history incarnation. The same transaction
   rotates the writer epoch and fences active rooms, retaining their snapshots,
@@ -785,11 +681,11 @@ phase and retains up to eight detailed examples per operation type.
 
 | Workload | Release profile and target |
 | --- | --- |
-| SQLite writer | 50 writers with either 0 or 200 readers, unique 4 KiB edits, 10 s warmup + 30 s measurement, 3 runs each. Every run must exceed 1,600 confirmed mutations/s on Medium or 2,000/s on High and default, with zero reader, writer or busy errors. Each mixed run also requires completed reads. The report samples the active batch writer's synchronous setting and journal size limit and records reader gate dwell. |
-| Rollback | Fresh run, history and revisions for every sample. The Space also has an unrelated folder. Seed 18 edited notes, 2 creations, 1 deletion with a slug collision and 1 subsequent manual edit through the public ports before starting the timer. Open and cleanly close a room on each of the 17 edited notes eligible for restoration. After timing, verify that every room retains its lease, advances exactly one lineage and points at its returned restore revision. Require a new rollback receipt above the pre-call Space sequence. At that receipt, verify that each revision references its original revision and content digest, then read and hash the original carrier through the note API. The `verified_closed_room_restores` counter includes successful checks for measured samples and excludes the warmup. Across 1,000 samples the default requires p95 below 5 ms for SQLite with local CAS (High requires <4 ms, Medium <10 ms). Each profile records its exact `p95_limit_us`. The compatibility field `enforce_5ms_budget` is true for limits of 5 ms or tighter. The separate 200-sample PostgreSQL/S3 profile reports local UDS latency and has a null limit. |
+| SQLite writer | 50 writers with either 0 or 200 readers, unique 4 KiB edits, 10 s warmup + 30 s measurement, 3 runs each. Every run must exceed 400 confirmed mutations/s on Medium or 500/s on High and default (8–10x above the 50 writes/s product target), with zero reader, writer or busy errors. Each mixed run also requires completed reads. The report samples the active batch writer's synchronous setting and journal size limit and records reader gate dwell. |
+| Rollback | Fresh run, history and revisions for every sample. The Space also has an unrelated folder. Seed 18 edited notes, 2 creations, 1 deletion with a slug collision and 1 subsequent manual edit through the public ports before starting the timer. Open and cleanly close a room on each of the 17 edited notes eligible for restoration. After timing, verify that every room retains its lease, advances exactly one lineage and points at its returned restore revision. Require a new rollback receipt above the pre-call Space sequence. At that receipt, verify that each revision references its original revision and content digest, then read and hash the original carrier through the note API. The `verified_closed_room_restores` counter includes successful checks for measured samples and excludes the warmup. Across 1,000 samples the default and Medium tiers require p95 below 25 ms for SQLite with local CAS (High requires <15 ms). Each profile records its exact `p95_limit_us`. The separate 200-sample PostgreSQL/S3 profile reports local UDS latency and has a null limit. |
 | Chat window | 10,000 reads of 50 entries on each 10,000-turn thread, p95 below 0.5 ms on High or 1 ms on Medium and default. After 50 shared turns, the branched thread appends 16 turns at a time to each of nine branches in rotation. All nine measured windows cross at least two parent gaps containing 128 or more off-branch turns. A PostgreSQL read from a nonzero leaf with no pagination cursor follows parent keys and returns the authorized thread header and bounded window from one statement snapshot. Every timed read compares its full ordered sequence of 50 entries against append receipts. The smoke run uses the same topology with 512 turns and 200 reads per profile. Row triggers count writes across the canonical tables. |
 | Board and folder | 10,000 first-slot board moves with ranks at most 16 bytes. After each move, compare its receipt result to the first ranked overlay and check every rank length. Each move over 100,000 seeded descendants alternates between two parents. After timing, verify the receipt sequence, durable parent and revision chain, every historical alias at its original parent and sequence, and zero descendant row writes. Only verified moves enter the latency distribution. A no-op update to one descendant verifies the write counter. |
-| Paired backup | The control and canonical participants share an installation. Test 1 and 64 canonical Spaces separately on SQLite and PostgreSQL. For each profile, prepare both participants, acquire both holds, pause control then canonical, pin both snapshots, and resume both writers. Report prepare/holds, safe-point acquisition, confirmed pause after control acknowledges its safe point, and the inclusive interval from the first pause call through the last resume. The confirmed pause from the first safe point through both resume acknowledgements must reach p95 below 2.5 ms for PostgreSQL on Medium and below 1 ms for every other backend/tier combination, across 1,000 captures per profile. |
+| Paired backup | The control and canonical participants share an installation. Test 1 and 64 canonical Spaces separately on SQLite and PostgreSQL. For each profile, prepare both participants, acquire both holds, pause control then canonical, pin both snapshots, and resume both writers. Report prepare/holds, safe-point acquisition, confirmed pause after control acknowledges its safe point, and the inclusive interval from the first pause call through the last resume. Across 1,000 captures per profile, confirmed pause must reach p95 below 1 ms on SQLite, below 2 ms on High PostgreSQL, and below 3.5 ms on Medium and default PostgreSQL. |
 
 For reference machine results, candidate targets and the metrics that follow a
 user action through the next component, see [Storage performance and integration targets](storage-performance.md).

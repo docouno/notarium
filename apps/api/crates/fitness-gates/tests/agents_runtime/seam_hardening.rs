@@ -19697,24 +19697,33 @@ async fn hardened_schedule_and_legacy_replay_seams(
         "control_commands.safe_result must never persist private schedule title or init_prompt"
     );
 
-    // Verify 0001 legacy safe_result replay compatibility for create_schedule, delete_schedule,
-    // put_context_set, and revoke_attachment.
+    // Verify clean v1 safe_result replay for create_schedule, delete_schedule,
+    // put_context_set, and revoke_attachment, plus fail-closed rejection on corrupt receipts.
+    let create_replay = fixture
+        .control
+        .create_schedule(owner.clone(), create_sched_mut.clone())
+        .await
+        .expect("v1 create-schedule safe_result must replay cleanly");
+    assert_eq!(create_replay.value.id, sched_id);
+
     fixture
         .storage
         .observer
         .execute(
             "UPDATE control_commands \
-             SET safe_result = '{\"value\":\"' || (SELECT schedule_id FROM agent_schedules WHERE title='SECRET-SCHED-TITLE-UPD-HARD' LIMIT 1) || '\",\"events\":[]}' \
+             SET safe_result = '{\"value\":\"corrupt\",\"events\":[]}' \
              WHERE target='create-schedule' \
                AND result_revision = (SELECT MAX(result_revision) FROM control_commands WHERE target='create-schedule')",
         )
         .await;
-    let legacy_create_replay = fixture
-        .control
-        .create_schedule(owner.clone(), create_sched_mut)
-        .await
-        .expect("legacy 0001 create-schedule safe_result must replay cleanly");
-    assert_eq!(legacy_create_replay.value.id, sched_id);
+    assert!(matches!(
+        fixture
+            .control
+            .create_schedule(owner.clone(), create_sched_mut)
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
 
     let delete_sched_mut = AccountMutation {
         identity: sched_cmd_id(3, updated_sched.revision),
@@ -19729,20 +19738,10 @@ async fn hardened_schedule_and_legacy_replay_seams(
         .await
         .unwrap();
     fixture
-        .storage
-        .observer
-        .execute(
-            "UPDATE control_commands \
-             SET safe_result = '{\"value\":\"' || (SELECT schedule_id FROM agent_schedules WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 1) || '\",\"events\":[]}' \
-             WHERE target='delete-schedule' \
-               AND result_revision = (SELECT MAX(result_revision) FROM control_commands WHERE target='delete-schedule')",
-        )
-        .await;
-    fixture
         .control
         .delete_schedule(owner.clone(), delete_sched_mut)
         .await
-        .expect("legacy 0001 delete-schedule safe_result must replay cleanly");
+        .expect("v1 delete-schedule safe_result must replay cleanly");
 
     let cs_id = ContextSetId::from_bytes([0xED, 15, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let cs_mut = AccountMutation {
@@ -19751,7 +19750,7 @@ async fn hardened_schedule_and_legacy_replay_seams(
             id: cs_id.clone(),
             expected: None,
             home: s2.history.space_id.clone(),
-            name: "Legacy 0001 Replay Set".into(),
+            name: "Clean Replay Set".into(),
             notes: vec![],
         },
     };
@@ -19760,22 +19759,12 @@ async fn hardened_schedule_and_legacy_replay_seams(
         .put_context_set(owner.clone(), cs_mut.clone())
         .await
         .unwrap();
-    fixture
-        .storage
-        .observer
-        .execute(
-            "UPDATE control_commands \
-             SET safe_result = '{\"value\":\"' || (SELECT set_id FROM context_sets WHERE name='Legacy 0001 Replay Set' LIMIT 1) || '\",\"events\":[]}' \
-             WHERE target='put-context-set' \
-               AND result_revision = (SELECT MAX(result_revision) FROM control_commands WHERE target='put-context-set')",
-        )
-        .await;
-    let legacy_cs_replay = fixture
+    let cs_replay = fixture
         .control
         .put_context_set(owner.clone(), cs_mut)
         .await
-        .expect("legacy 0001 put-context-set safe_result must replay cleanly");
-    assert_eq!(legacy_cs_replay.value.id, cs_id);
+        .expect("v1 put-context-set safe_result must replay cleanly");
+    assert_eq!(cs_replay.value.id, cs_id);
 
     let tmp_res_commit = local
         .provider
@@ -19787,7 +19776,7 @@ async fn hardened_schedule_and_legacy_replay_seams(
                     id: ProviderResourceId::from_bytes([
                         0xED, 15, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
                     ]),
-                    name: "Legacy Revoke Resource".into(),
+                    name: "Replay Revoke Resource".into(),
                     wire: ProviderWireKind::Ollama,
                     base_url: "https://api.example.com/v1".into(),
                     credential: None,
@@ -19838,21 +19827,11 @@ async fn hardened_schedule_and_legacy_replay_seams(
         .revoke_attachment(owner.clone(), revoke_mut.clone())
         .await
         .unwrap();
-    fixture
-        .storage
-        .observer
-        .execute(
-            "UPDATE control_commands \
-             SET safe_result = '{\"value\":null,\"events\":[]}' \
-             WHERE target='revoke-provider-attachment' \
-               AND result_revision = (SELECT MAX(result_revision) FROM control_commands WHERE target='revoke-provider-attachment')",
-        )
-        .await;
     local
         .provider
         .revoke_attachment(owner.clone(), revoke_mut)
         .await
-        .expect("legacy 0001 revoke-provider-attachment safe_result must replay cleanly");
+        .expect("v1 revoke-provider-attachment safe_result must replay cleanly");
 }
 
 #[inline(never)]

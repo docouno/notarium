@@ -136,5 +136,7 @@ slow commits nor outliers. PostgreSQL uses an isolated local Unix socket, not a
 production network profile. The paired release benchmark uses both control
 and canonical participants. It reports the inclusive coordination interval
 and the interval from the first
-acknowledged safe point through both resume acknowledgements. The latter has
-a p95 target below one millisecond. See [Canonical storage and CAS](storage.md).
+acknowledged safe point through both resume acknowledgements. Target pause
+budgets are defined per backend and hardware tier in
+[Canonical storage and CAS](storage.md) and
+[Storage performance and integration targets](storage-performance.md).

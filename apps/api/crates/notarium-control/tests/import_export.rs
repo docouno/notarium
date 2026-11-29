@@ -528,16 +528,20 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     assert_eq!(worker.await.unwrap().unwrap_err().code(), "cancelled");
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
 
-    // An abandoned import also releases its transaction without finish/append.
+    // A cancelled import rejects subsequent operations and dropping it rolls back its transaction.
     let context = ctx(ServicePurpose::Restore);
     let cancellation = context.budget.cancellation.clone();
     let mut import = store.begin_target_import(context).await.unwrap();
     import.append(&[user(5)]).await.unwrap();
     cancellation.cancel();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        import.append(&[user(6)]).await.unwrap_err().code(),
+        "cancelled"
+    );
+    drop(import);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
     observer.snapshot_released().await;
-    drop(import);
 
     // Drop only an in-flight page future, keeping the import handle alive. A
     // later finish must never commit the prefix of the requested page.
@@ -608,7 +612,7 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     for cancel in [true, false] {
         let context = ctx(ServicePurpose::Backup);
         let cancellation = context.budget.cancellation.clone();
-        let cut = export(
+        let mut cut = export(
             &store,
             &observer,
             context,
@@ -624,9 +628,11 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             .await;
         if cancel {
             cancellation.cancel();
+        } else {
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Deliberately retain the handle and never call page or close first.
+        assert!(cut.page(TargetTable::Users, None, 1).await.is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
         observer.snapshot_released().await;
         let replacement = export(
             &store,
@@ -635,7 +641,9 @@ async fn verify(store: ControlStore, mut observer: Observer) {
             Duration::from_secs(1),
         )
         .await;
-        replacement.close().await.unwrap();
+        drop(replacement);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        observer.snapshot_released().await;
         cut.close().await.unwrap();
     }
     drop(observer);

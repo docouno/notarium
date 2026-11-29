@@ -194,14 +194,21 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                 ScheduleId::from_bytes([0x70 + u, s, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
                     .to_string();
             let deleted_at = (s >= 16).then_some(500 + i64::from(s));
+            let (title, init_prompt) = if deleted_at.is_some() {
+                ("", "")
+            } else {
+                ("k", "p")
+            };
             let next_slot = (s < 16).then_some(1000 + i64::from(s));
             sqlx::query(
                 "INSERT INTO agent_schedules(schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,cron_expr,timezone,approved_role,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,config_revision,revision,created_at,updated_at)
-                 VALUES (?1,?2,?3,NULL,'k','p','0 * * * *','UTC','r',NULL,1,'{}','coalesce_latest',?4,?5,1,1,1,1)",
+                 VALUES (?1,?2,?3,NULL,?4,?5,'0 * * * *','UTC','r',NULL,1,'{}','coalesce_latest',?6,?7,1,1,1,1)",
             )
             .bind(&sched_id)
             .bind(&uid)
             .bind(&space_id)
+            .bind(title)
+            .bind(init_prompt)
             .bind(next_slot)
             .bind(deleted_at)
             .execute(&mut conn)

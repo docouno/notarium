@@ -27,44 +27,41 @@ SQLite separates a 1-connection write pool from a 20-connection
 read-only pool; PostgreSQL separates a 6-connection write/export pool from a
 20-connection read pool, with 16 active reader slots, a bounded 512-waiter read
 queue, and per-operation `SET LOCAL statement_timeout` and
-`idle_in_transaction_session_timeout`. SQL migrations
-reject unknown migration versions. Both dialects preserve the baseline migration `0001` and evolve bearer,
-schedule, and lookup index authority in migration `0002`: adding bearer
-`ability_write` opt-in columns, making terminal schedule slots nullable
-(`next_slot_utc_ms`, `reserved_next_slot`), adding Keeper approval and log
-binding columns (`approved_skills`, `keeper_log_id`,
-`keeper_project_folder_id`), recreating `schedule_due`, `schedule_deleted`,
-and `schedule_run_retention` as partial indexes aligned to their scan orders,
-and adding `schedule_owner_live`, `schedule_owner_project_live`,
-`schedule_expired_run`, `session_owner_name`,
-`attachment_target_approved_id`, `attachment_target_project_approved_id`,
-`call_run`, `favorite_note_order`, and
-`context_order_lookup`, replacing legacy episode/cursor and ability-overlay
-tables with flat `agent_sessions` and `ability_mutes`. Existing bearers default to no
-ability-authoring opt-in. Existing schedules with unverified skill approvals
-require explicit review before a provider call.
+`idle_in_transaction_session_timeout`. SQL migrations reject unknown migration
+versions. Both dialects initialize a single clean `v1` baseline schema
+(`0001_control.sql`) covering account/session/bearer authority (`ability_write`
+opt-in, nullable terminal schedule slots, Keeper approval/log bindings), flat
+`agent_sessions`, `ability_mutes`, and aligned partial/composite indexes.
+Bearers default to no ability-authoring opt-in. Schedules with unverified skill
+approvals require explicit review before a provider call.
 
 Read-only queries and fast-path credential resolution (`ControlStore::read()`)
-use read-only transactions (`BEGIN DEFERRED` on SQLite read pool, `BEGIN READ ONLY`
-on PostgreSQL) without acquiring the backup writer fence or row locks, and
-`ControlCatalogPort` calls run outside all `controlDb` read and write transactions. All admitted
-mutations (`ControlStore::write()`) wait in a bounded 64-entry queue for an active
-writer slot (one serialized local writer on SQLite, up to four concurrent writers on
-PostgreSQL) within the caller's `OperationBudget` and retain the backup writer fence
-through actual commit or rollback completion. SQLite uses separate shared handles on the stable
-`control.sqlite.write.lock`; PostgreSQL uses a shared transaction advisory lock.
-SQLite bootstrap initializes WAL under an exclusive file fence before opening its
-request pool. PostgreSQL bootstrap holds a separate shared session fence through
-migration connection close. Caller cancellation does not release an owned writer
-or bootstrap task early. Arbitrary external SQL does not participate in these fences.
+use inline read-only transactions (`BEGIN DEFERRED` on SQLite read pool,
+`BEGIN TRANSACTION READ ONLY` on PostgreSQL) without acquiring the backup writer
+fence or row locks, and `ControlCatalogPort` calls run outside all `controlDb`
+read and write transactions. Admitted mutations (`ControlStore::write()`) wait in
+a bounded 64-entry queue for an active writer slot (one serialized local writer on
+SQLite, up to four concurrent writers on PostgreSQL) within the caller's
+`OperationBudget`. SQLite acquires a shared handle on the stable
+`control.sqlite.write.lock`; PostgreSQL acquires a shared transaction advisory lock
+(`pg_advisory_xact_lock_shared`). Ordinary `BEGIN`, `COMMIT`, `ROLLBACK` and
+uncommitted transaction drops run inline without per-operation spawned worker
+tasks; PostgreSQL transactions wrap pooled connections in a close-on-abort guard
+so cancelling mid-`BEGIN`, mid-query, or mid-`COMMIT`/`ROLLBACK` closes the socket
+instead of returning an open transaction to the pool. Startup bootstrap tasks and
+commits carrying active revocation fences or canonical schedule pins remain owned
+through database completion so fences and single-connection canonical pins settle
+cleanly. SQLite bootstrap initializes WAL under an exclusive file fence before
+opening its request pool; PostgreSQL bootstrap holds a separate shared session
+fence through migration connection close. Arbitrary external SQL does not
+participate in these fences.
 
 All text is NUL-free. Each declared primary, unique or secondary index key has a
 shared 2 KiB data budget (with a 2,088-byte allowance on
-`provider_call_log(run_id, call_id)` to preserve `0001 -> 0002` upgrades well
-within PostgreSQL's B-tree tuple ceiling): UTF-8 bytes for text, bytes for
-blobs, and eight bytes per numeric column. The importer and both SQL schemas
-enforce the same bound, so values accepted by SQLite remain representable in
-PostgreSQL B-tree indexes.
+`provider_call_log(run_id, call_id)` well within PostgreSQL's B-tree tuple
+ceiling): UTF-8 bytes for text, bytes for blobs, and eight bytes per numeric
+column. The importer and both SQL schemas enforce the same bound, so values
+accepted by SQLite remain representable in PostgreSQL B-tree indexes.
 Optional retrieval scores accept only finite floating-point values or null;
 NaN and infinities are rejected before binding, preserving JSON export semantics.
 
@@ -98,9 +95,11 @@ import and receipt projection: whole UTC seconds within the core Timestamp range
 Target export pins a real read transaction and returns keyset pages of at most
 200 records, bounded to 8 MiB including record envelopes. The source snapshot
 survives intervening commits. Deadline, backend retention and cancellation checks
-close an aborted snapshot. A watchdog releases idle imports and exports without
-requiring another consumer call; one active export is admitted per store owner.
-Dropping an active page future aborts its export even when the handle is retained.
+close an aborted snapshot on the next call, and one active export is admitted per
+store owner. `TargetExport` and `TargetImport` move the active database
+transaction into each in-flight `page`/`append` operation, so dropping an active
+operation future or dropping the handle rolls back the database transaction
+immediately and poisons any retained handle without a background polling task.
 The PostgreSQL idle timeout provides an additional finite process-failure fallback.
 Export counts encoded record bytes toward its budget;
 an archive writer must also account for its own framing and metadata. This is a
@@ -237,11 +236,13 @@ WebSocket/SSE disconnect delivery belongs to the transport adapter.
 
 Writers have one active slot on SQLite (four on PostgreSQL) and a bounded
 64-waiter queue per store owner; read transactions use an isolated read pool with
-16 active reader slots and a bounded 512-waiter queue. Owned workers retain
-the writer fence through BEGIN, COMMIT and ROLLBACK acknowledgement, releasing the
-file fence before dropping in-process admission guards even when the
-request future is dropped. This bounds cancelled-but-still-running database work
-and keeps it visible to the backup owner's write pause.
+16 active reader slots and a bounded 512-waiter queue. Ordinary write transactions
+run inline under SQLite's `FileFence` and PostgreSQL's shared transaction advisory
+lock, while backup pauses drain in-flight writers through the exclusive file lock
+and native SQLite barrier or PostgreSQL's exclusive advisory lock. Transactions
+carrying revocation fences or canonical schedule pins retain ownership through
+database commit completion so fences and pinned canonical connections settle
+cleanly even if the caller stops waiting.
 
 ## OAuth authorization server
 

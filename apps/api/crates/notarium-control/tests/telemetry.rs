@@ -656,7 +656,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     owner_id: owner.to_string(),
                     space_id: personal_id.to_string(),
                     project_folder_id: None,
-                    title: "Deleted tombstone".into(),
+                    title: String::new(),
                     init_prompt: String::new(),
                     cron_expr: "0 * * * * *".into(),
                     timezone: "UTC".into(),

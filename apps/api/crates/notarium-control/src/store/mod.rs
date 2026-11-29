@@ -24,7 +24,7 @@ use sqlx::{
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 pub use target::{TARGET_SCHEMA_VERSION, TargetPage, TargetPosition, TargetRecord, TargetTable};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore, oneshot};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 
 static SQLITE_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 static POSTGRES_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
@@ -421,14 +421,13 @@ impl ControlStore {
         };
         budget
             .run(
-                async {
+                Box::pin(async {
                     let mut inner = match &self.backend {
                         Backend::Sqlite { read_pool, .. } => Transaction::Sqlite(
                             read_pool.begin().await.map_err(database_not_committed)?,
                         ),
                         Backend::Postgres { read_pool, .. } => Transaction::Postgres(
-                            read_pool
-                                .begin_with("BEGIN TRANSACTION READ ONLY")
+                            PgTransaction::begin_pool(read_pool, "BEGIN TRANSACTION READ ONLY")
                                 .await
                                 .map_err(database_not_committed)?,
                         ),
@@ -440,7 +439,7 @@ impl ControlStore {
                             _admission: admission,
                         }),
                     })
-                },
+                }),
                 CommitEffect::NotCommitted,
             )
             .await
@@ -479,82 +478,63 @@ impl ControlStore {
                     .await?
             }
         };
-        let store = self.clone();
-        let worker_budget = budget.clone();
-        let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            // Once BEGIN reaches the driver, its owner waits for the reply even
-            // if the requesting future has gone. Admission bounds these owners.
-            let result = async {
-                let guard = worker_budget
-                    .run(
-                        async { Ok(store.writes.clone().read_owned().await) },
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?;
-                let file_fence = match &store.backend {
-                    Backend::Sqlite { path, .. } => Some(
-                        fence::FileFence::writer(
-                            fence::sqlite_writer_lock(path),
-                            worker_budget.clone(),
-                        )
-                        .await?,
-                    ),
-                    Backend::Postgres { .. } => None,
-                };
-                let inner = match &store.backend {
-                    Backend::Sqlite { pool, .. } => {
-                        match pool
-                            .begin_with("BEGIN IMMEDIATE")
-                            .await
-                            .map_err(database_not_committed)
-                        {
-                            Ok(tx) => Transaction::Sqlite(tx),
-                            Err(err) => {
-                                if let Some(fence) = file_fence {
-                                    let _ = fence.release();
-                                }
-                                return Err(err);
-                            }
-                        }
-                    }
-                    Backend::Postgres { pool, .. } => {
-                        Transaction::Postgres(pool.begin().await.map_err(database_not_committed)?)
-                    }
-                };
-                let mut tx = WriteTransaction {
-                    resources: Some(WriteResources {
-                        revocation_fences: Vec::new(),
-                        schedule_pin: None,
-                        inner,
-                        _guard: guard,
-                        _admission: admission,
-                        file_fence,
-                    }),
-                };
-                worker_budget.configure(tx.inner_mut()).await?;
-                if let Transaction::Postgres(inner) = tx.inner_mut() {
-                    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-                        .bind(BACKUP_LOCK)
-                        .execute(&mut **inner)
-                        .await
-                        .map_err(database_not_committed)?;
-                }
-                worker_budget.check(CommitEffect::NotCommitted)?;
-                Ok(tx)
-            }
-            .await;
-            // A value left in or rejected by the channel also has an owned
-            // rollback destructor; the writer fence survives until its ACK.
-            let _ = sender.send(result);
-        });
         budget
             .run(
-                async {
-                    receiver.await.map_err(|_| {
-                        unavailable("control writer worker", CommitEffect::NotCommitted)
-                    })?
-                },
+                Box::pin(async {
+                    let guard = self.writes.clone().read_owned().await;
+                    let file_fence = match &self.backend {
+                        Backend::Sqlite { path, .. } => Some(
+                            fence::FileFence::writer(
+                                fence::sqlite_writer_lock(path),
+                                budget.clone(),
+                            )
+                            .await?,
+                        ),
+                        Backend::Postgres { .. } => None,
+                    };
+                    let inner = match &self.backend {
+                        Backend::Sqlite { pool, .. } => {
+                            match pool
+                                .begin_with("BEGIN IMMEDIATE")
+                                .await
+                                .map_err(database_not_committed)
+                            {
+                                Ok(tx) => Transaction::Sqlite(tx),
+                                Err(err) => {
+                                    if let Some(fence) = file_fence {
+                                        let _ = fence.release();
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Backend::Postgres { pool, .. } => Transaction::Postgres(
+                            PgTransaction::begin_pool(pool, "BEGIN")
+                                .await
+                                .map_err(database_not_committed)?,
+                        ),
+                    };
+                    let mut tx = WriteTransaction {
+                        resources: Some(WriteResources {
+                            inner,
+                            file_fence,
+                            revocation_fences: Vec::new(),
+                            schedule_pin: None,
+                            _guard: guard,
+                            _admission: admission,
+                        }),
+                    };
+                    budget.configure(tx.inner_mut()).await?;
+                    if let Transaction::Postgres(inner) = tx.inner_mut() {
+                        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+                            .bind(BACKUP_LOCK)
+                            .execute(&mut **inner)
+                            .await
+                            .map_err(database_not_committed)?;
+                    }
+                    budget.check(CommitEffect::NotCommitted)?;
+                    Ok(tx)
+                }),
                 CommitEffect::NotCommitted,
             )
             .await
@@ -639,9 +619,89 @@ where
     })
 }
 
+struct CloseOnAbortPg(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+impl CloseOnAbortPg {
+    fn as_mut(&mut self) -> &mut sqlx::pool::PoolConnection<sqlx::Postgres> {
+        self.0.as_mut().expect("active PostgreSQL connection")
+    }
+    fn disarm(mut self) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+        self.0.take().expect("active PostgreSQL connection")
+    }
+}
+impl Drop for CloseOnAbortPg {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.0.take() {
+            conn.close_on_drop();
+        }
+    }
+}
+
+/// PostgreSQL transaction wrapper that closes the underlying pooled socket if
+/// dropped during `BEGIN`, mid-transaction, or during `COMMIT`/`ROLLBACK`.
+/// This closes the `sqlx-postgres` mid-`BEGIN` cancellation gap with zero extra
+/// SQL round-trips on the happy path.
+pub(crate) struct PgTransaction {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+impl PgTransaction {
+    pub(crate) async fn begin_pool(
+        pool: &PgPool,
+        statement: &'static str,
+    ) -> Result<Self, sqlx::Error> {
+        let conn = pool.acquire().await?;
+        Self::begin_conn(conn, statement).await
+    }
+    pub(crate) async fn begin_conn(
+        conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        statement: &'static str,
+    ) -> Result<Self, sqlx::Error> {
+        let mut guarded = CloseOnAbortPg(Some(conn));
+        sqlx::raw_sql(statement)
+            .execute(&mut **guarded.as_mut())
+            .await?;
+        Ok(Self {
+            conn: Some(guarded.disarm()),
+        })
+    }
+    pub(crate) async fn commit(mut self) -> Result<(), sqlx::Error> {
+        let mut guarded = CloseOnAbortPg(self.conn.take());
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut **guarded.as_mut())
+            .await?;
+        let _ = guarded.disarm();
+        Ok(())
+    }
+    pub(crate) async fn rollback(mut self) -> Result<(), sqlx::Error> {
+        let mut guarded = CloseOnAbortPg(self.conn.take());
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut **guarded.as_mut())
+            .await?;
+        let _ = guarded.disarm();
+        Ok(())
+    }
+}
+impl std::ops::Deref for PgTransaction {
+    type Target = sqlx::PgConnection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("live PostgreSQL transaction")
+    }
+}
+impl std::ops::DerefMut for PgTransaction {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("live PostgreSQL transaction")
+    }
+}
+impl Drop for PgTransaction {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            conn.close_on_drop();
+        }
+    }
+}
+
 pub(crate) enum Transaction {
     Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
-    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    Postgres(PgTransaction),
 }
 
 struct ReadResources {
@@ -674,33 +734,14 @@ impl ReadTransaction {
         self.finish().await
     }
 }
-impl Drop for ReadTransaction {
-    fn drop(&mut self) {
-        if let Some(ReadResources { inner, _admission }) = self.resources.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(async move {
-                match inner {
-                    Transaction::Sqlite(tx) => {
-                        let _ = tx.rollback().await;
-                    }
-                    Transaction::Postgres(tx) => {
-                        let _ = tx.rollback().await;
-                    }
-                }
-                drop(_admission);
-            });
-        }
-    }
-}
 
 struct WriteResources {
     inner: Transaction,
+    file_fence: Option<fence::FileFence>,
     revocation_fences: Vec<Box<dyn notarium_core::ports::RevocationLease>>,
     schedule_pin: Option<Box<dyn notarium_core::ports::ScheduleAbilityLease>>,
     _guard: OwnedRwLockReadGuard<()>,
     _admission: OwnedSemaphorePermit,
-    file_fence: Option<fence::FileFence>,
 }
 impl WriteResources {
     async fn rollback(self) -> Result<(), PortError> {
@@ -811,11 +852,14 @@ impl WriteTransaction {
             .expect("live write transaction")
             .inner
     }
+    pub(crate) fn has_attached_leases(&self) -> bool {
+        self.resources.as_ref().is_some_and(|resources| {
+            !resources.revocation_fences.is_empty() || resources.schedule_pin.is_some()
+        })
+    }
     pub(crate) async fn rollback(mut self) -> Result<(), PortError> {
         let resources = self.resources.take().expect("live write transaction");
-        tokio::spawn(resources.rollback())
-            .await
-            .map_err(|_| unavailable("control rollback worker", CommitEffect::Unknown))?
+        Box::pin(resources.rollback()).await
     }
     pub(crate) fn spawn_commit(mut self) -> tokio::task::JoinHandle<Result<(), PortError>> {
         let resources = self.resources.take().expect("live write transaction");
@@ -825,20 +869,10 @@ impl WriteTransaction {
         mut self,
     ) -> Result<Vec<Box<dyn notarium_core::ports::RevocationLease>>, PortError> {
         let resources = self.resources.take().expect("live write transaction");
-        resources.commit_keeping_fences().await
+        Box::pin(resources.commit_keeping_fences()).await
     }
-    pub(crate) async fn commit(self) -> Result<(), PortError> {
-        self.spawn_commit()
-            .await
-            .map_err(|_| unavailable("control commit worker", CommitEffect::Unknown))?
-    }
-}
-impl Drop for WriteTransaction {
-    fn drop(&mut self) {
-        if let Some(resources) = self.resources.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(resources.rollback());
-        }
+    pub(crate) async fn commit(mut self) -> Result<(), PortError> {
+        let resources = self.resources.take().expect("live write transaction");
+        Box::pin(resources.commit()).await
     }
 }

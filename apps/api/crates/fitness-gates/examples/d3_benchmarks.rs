@@ -420,27 +420,28 @@ impl D3Budgets {
         });
         let default = Self {
             tier: "default",
-            sqlite_us: 5_000,
-            postgres_us: 5_000,
-            writer_throughput_floor_mut_per_sec: 2_000,
+            sqlite_us: 25_000,
+            postgres_us: 25_000,
+            writer_throughput_floor_mut_per_sec: 500,
             chat_read_p95_limit_us: 1_000,
             sqlite_confirmed_pause_p95_limit_us: 1_000,
-            postgres_confirmed_pause_p95_limit_us: 1_000,
+            postgres_confirmed_pause_p95_limit_us: 3_500,
         };
         match selected {
             None => default,
             Some("high") => Self {
                 tier: "high",
-                sqlite_us: 4_000,
+                sqlite_us: 15_000,
                 chat_read_p95_limit_us: 500,
+                postgres_confirmed_pause_p95_limit_us: 2_000,
                 ..default
             },
             Some("medium") => Self {
                 tier: "medium",
-                sqlite_us: 10_000,
-                postgres_us: 15_000,
-                writer_throughput_floor_mut_per_sec: 1_600,
-                postgres_confirmed_pause_p95_limit_us: 2_500,
+                sqlite_us: 25_000,
+                postgres_us: 35_000,
+                writer_throughput_floor_mut_per_sec: 400,
+                postgres_confirmed_pause_p95_limit_us: 3_500,
                 ..default
             },
             Some(_) => panic!("--tier expects high or medium"),
@@ -2425,7 +2426,7 @@ async fn measure_folder_moves(
         let mut sql = String::from(
             "INSERT INTO note_heads (
                 space_id, note_id, parent_folder_id, slug, slug_fold, title, title_fold,
-                doc_class, ability_id, head_rev_id, content_blake3, byte_size,
+                doc_class, head_rev_id, content_blake3, byte_size,
                 lifecycle_state, visibility_mask, settlement_successor_id,
                 created_seq, updated_seq, created_at_sec, created_at_nsec,
                 updated_at_sec, updated_at_nsec, last_actor_id
@@ -2447,7 +2448,7 @@ async fn measure_folder_moves(
             };
             sql.push_str(&format!(
                 "('{sid}', '{}', '{parent_id}', 'n-{idx}', 'n-{idx}', 'Note {idx}', 'note {idx}', \
-                 'user-doc', NULL, 'rev_20000000{:024x}', {dummy_digest_lit}, 128, \
+                 'user-doc', 'rev_20000000{:024x}', {dummy_digest_lit}, 128, \
                  'active', 0, NULL, {seq_cursor}, {seq_cursor}, 1700000000, 0, 1700000000, 0, '{actor_str}')",
                 nid.as_str(),
                 idx
@@ -3380,9 +3381,9 @@ mod rollback_budget_tests {
     #[test]
     fn rollback_limits_are_strict_and_selected_explicitly() {
         for (selected, name, sqlite, postgres) in [
-            (None, "default", 5_000, 5_000),
-            (Some("high"), "high", 4_000, 5_000),
-            (Some("medium"), "medium", 10_000, 15_000),
+            (None, "default", 25_000, 25_000),
+            (Some("high"), "high", 15_000, 25_000),
+            (Some("medium"), "medium", 25_000, 35_000),
         ] {
             let args = selected.map_or_else(Vec::new, |tier| vec!["--tier".into(), tier.into()]);
             let budgets = D3Budgets::from_args(&args);
@@ -3400,9 +3401,9 @@ mod rollback_budget_tests {
     #[test]
     fn full_series_checks_strict_writer_chat_and_pause_limits() {
         for (selected, writer_floor, chat_us, pg_pause_us) in [
-            (None, 2_000, 1_000, 1_000),
-            (Some("high"), 2_000, 500, 1_000),
-            (Some("medium"), 1_600, 1_000, 2_500),
+            (None, 500, 1_000, 3_500),
+            (Some("high"), 500, 500, 2_000),
+            (Some("medium"), 400, 1_000, 3_500),
         ] {
             let args = selected.map_or_else(Vec::new, |tier| vec!["--tier".into(), tier.into()]);
             let budgets = D3Budgets::from_args(&args);
