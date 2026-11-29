@@ -158,7 +158,12 @@ async fn exercise(
         flag.store(true, Ordering::SeqCst);
         None
     } else {
-        let blob = root.blob(&scope.space_id, digest);
+        let pub_id = store
+            .active_blob_publication_id_for_test(&scope.space_id, digest)
+            .await
+            .unwrap()
+            .expect("active local publication id");
+        let blob = root.blob(&scope.space_id, &pub_id);
         let hidden = blob.with_extension("hidden-during-checkpoint-repair");
         fs::rename(&blob, &hidden).unwrap();
         Some((blob, hidden))

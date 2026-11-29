@@ -2834,12 +2834,11 @@ async fn execute_batch_on_conn(
     // Fail fast before publishing local CAS payloads into live `blobs/` if any
     // guarded slot was already revoked during SQL execution.
     let pre_publish_revoked = collect_revoked(&active_effects);
-    let mut newly_published = Vec::new();
     if pre_publish_revoked.is_empty() {
         // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
         // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
         match store
-            .publish_deferred_local_tickets_async(&batch_retained_tickets, &mut newly_published)
+            .publish_deferred_local_tickets_async(&batch_retained_tickets)
             .await
         {
             Ok(extra_dirs) => {
@@ -2850,7 +2849,6 @@ async fn execute_batch_on_conn(
                 drop(active_effects);
                 drop(batch_retained_tickets);
                 drop(batch_retained_guards);
-                store.schedule_unretained_local_files_cleanup(newly_published);
                 return BatchExecOutcome::AbortedBeforeCommit(pub_err);
             }
         }
@@ -2861,7 +2859,6 @@ async fn execute_batch_on_conn(
             drop(active_effects);
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
-            store.schedule_unretained_local_files_cleanup(newly_published);
             return BatchExecOutcome::AbortedBeforeCommit(sync_err);
         }
     }
@@ -2876,7 +2873,6 @@ async fn execute_batch_on_conn(
         drop(active_effects);
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
-        store.schedule_unretained_local_files_cleanup(newly_published);
         if slots.len() == 1 {
             return BatchExecOutcome::AbortedBeforeCommit(
                 revoked_effects.into_iter().next().unwrap().1,
@@ -3015,10 +3011,6 @@ async fn execute_batch_on_conn(
             }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
-            // Local CAS is only paired with SQLite; schedule immediate orphan cleanup there.
-            if !store.is_postgres() {
-                store.schedule_unretained_local_files_cleanup(newly_published);
-            }
             BatchExecOutcome::UnknownCommit {
                 slots,
                 diag_reason: format!("{commit_err:?}"),
@@ -4133,11 +4125,11 @@ mod tests {
         let staged_payload =
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
-        let staged_digest = staged_payload.digest;
         let staged_ticket = store
             .stage_blob_for_batch(&rec.scope, epoch, &staged_payload)
             .await
             .unwrap();
+        let staged_pub_id = staged_ticket.publication_id().to_owned();
         let slot1 = BatchWriteIntent {
             prepared: PreparedWriteIntent {
                 scope: rec.scope.clone(),
@@ -4267,24 +4259,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(persisted, 0, "rolled-back batch must persist zero rows");
-        store.drain_scheduled_cleanups_for_test().await;
-        let leaked_blob_path = DataRoot::new(&root).blob(&space_id, staged_digest);
+        let leaked_blob_path = DataRoot::new(&root).blob(&space_id, &staged_pub_id);
         assert!(
             !leaked_blob_path.exists(),
             "revoked batch must not leave uncatalogued local CAS file at {}",
             leaked_blob_path.display()
         );
 
-        // Synchronized orphan cleanup MUST NEVER delete a local CAS `.zst` file once a
-        // concurrent writer has committed a live catalog/reference row for that digest.
+        // Lazy orphan GC MUST preserve live committed `<pub_id>.zst` files and unlink
+        // uncommitted orphan `<pub_id>.zst` files without blocking on concurrent tickets.
         let live_payload =
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
-        let live_digest = live_payload.digest;
         let live_ticket = store
             .stage_blob_for_batch(&rec.scope, epoch, &live_payload)
             .await
             .unwrap();
+        let live_pub_id = live_ticket.publication_id().to_owned();
+        let live_blob_path = DataRoot::new(&root).blob(&space_id, &live_pub_id);
         let live_claim = crate::blobs::BlobReferenceClaim {
             ticket: live_ticket.clone(),
             owner_kind: crate::blobs::BlobOwnerKind::NoteRevision,
@@ -4308,12 +4300,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut live_published = Vec::new();
         let live_dirs = store
-            .publish_deferred_local_tickets_async(
-                std::slice::from_ref(&live_ticket),
-                &mut live_published,
-            )
+            .publish_deferred_local_tickets_async(std::slice::from_ref(&live_ticket))
             .await
             .unwrap();
         store
@@ -4322,58 +4310,44 @@ mod tests {
             .unwrap();
         drop(live_ticket);
         assert!(
-            leaked_blob_path.exists(),
+            live_blob_path.exists(),
             "committed live blob must exist at {}",
-            leaked_blob_path.display()
-        );
-        store
-            .cleanup_unretained_local_files_async(vec![(space_id.clone(), live_digest)])
-            .await;
-        assert!(
-            leaked_blob_path.exists(),
-            "cleanup_unretained_local_files_async must preserve live committed local CAS blob at {}",
-            leaked_blob_path.display()
+            live_blob_path.display()
         );
 
-        // Async orphan cleanup MUST NOT deadlock WriteBatchActor when a concurrent caller
-        // holds LocalSharedGuard on the exact same (space_id, digest) while a failed batch
-        // schedules orphan cleanup.
-        let deadlock_payload =
-            crate::blobs::PreparedBlobSource::prepare(b"concurrent-guard-blob", store.blob_codec())
-                .unwrap();
-        let deadlock_digest = deadlock_payload.digest;
-        let held_shared_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &deadlock_payload)
+        let orphan_payload = crate::blobs::PreparedBlobSource::prepare(
+            b"concurrent-orphan-blob",
+            store.blob_codec(),
+        )
+        .unwrap();
+        let orphan_ticket = store
+            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload)
             .await
             .unwrap();
-        let deadlock_blob_path = DataRoot::new(&root).blob(&space_id, deadlock_digest);
-        let mut deadlock_published = Vec::new();
-        let deadlock_dirs = store
-            .publish_deferred_local_tickets_async(
-                std::slice::from_ref(&held_shared_ticket),
-                &mut deadlock_published,
-            )
+        let orphan_pub_id = orphan_ticket.publication_id().to_owned();
+        let orphan_blob_path = DataRoot::new(&root).blob(&space_id, &orphan_pub_id);
+        let orphan_dirs = store
+            .publish_deferred_local_tickets_async(std::slice::from_ref(&orphan_ticket))
             .await
             .unwrap();
         store
-            .flush_pending_local_dirs_async(&deadlock_dirs)
+            .flush_pending_local_dirs_async(&orphan_dirs)
             .await
             .unwrap();
-        assert!(deadlock_blob_path.exists());
-        // Schedule cleanup while `held_shared_ticket` still holds LocalSharedGuard!
-        store.schedule_unretained_local_files_cleanup(deadlock_published);
-        // Must return immediately without blocking on `held_shared_ticket` and release on drop.
-        drop(held_shared_ticket);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            store.drain_scheduled_cleanups_for_test(),
-        )
-        .await
-        .expect("scheduled orphan cleanup must complete once LocalSharedGuard drops");
+        assert!(orphan_blob_path.exists());
+        let removed = store.sweep_local_cas_orphans(Duration::ZERO).await.unwrap();
+        assert_eq!(removed, 1);
         assert!(
-            !deadlock_blob_path.exists(),
-            "scheduled cleanup must unlink uncatalogued orphan blob once guard drops"
+            live_blob_path.exists(),
+            "lazy orphan GC must preserve live committed local CAS blob at {}",
+            live_blob_path.display()
         );
+        assert!(
+            !orphan_blob_path.exists(),
+            "lazy orphan GC must unlink uncatalogued orphan blob at {}",
+            orphan_blob_path.display()
+        );
+        drop(orphan_ticket);
 
         drop(store);
         runtime.shutdown().await.unwrap();

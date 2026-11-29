@@ -658,21 +658,15 @@ pub(crate) async fn get_note_sqlite_local_fast(
                         nm.evaluated_fields
                     };
 
-                let fast_local_read = if let Some(guard) =
-                    local_store.try_acquire_shared_guard(&scope.space_id, digest)
-                {
-                    let raw_size =
-                        load_active_blob_raw_size_rusqlite(conn, &scope.space_id, digest)?;
-                    Some(FastLocalBlobReadPlan::new(
-                        Arc::clone(&local_store),
-                        scope.space_id.clone(),
-                        digest,
-                        raw_size,
-                        guard,
-                    ))
-                } else {
-                    None
-                };
+                let (raw_size, pub_id) =
+                    load_active_blob_meta_rusqlite(conn, &scope.space_id, digest)?;
+                let fast_local_read = FastLocalBlobReadPlan::new(
+                    Arc::clone(&local_store),
+                    scope.space_id.clone(),
+                    pub_id,
+                    digest,
+                    raw_size,
+                );
 
                 Ok((
                     target_rev_id,
@@ -699,9 +693,14 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 provenance,
                 fast_local_read,
             )| {
-                let (eager_raw, deferred) = match fast_local_read {
-                    Some(plan) if byte_size <= 64 * 1024 => (Some(plan.read_verified()?), None),
-                    other => (None, other),
+                let (eager_raw, deferred) = if byte_size <= 64 * 1024 {
+                    let pub_id = fast_local_read.publication_id().to_owned();
+                    (
+                        Some((pub_id, fast_local_read.read_verified_or_not_found()?)),
+                        None,
+                    )
+                } else {
+                    (None, Some(fast_local_read))
                 };
                 Ok((
                     rev_id,
@@ -721,21 +720,38 @@ pub(crate) async fn get_note_sqlite_local_fast(
         .await?;
 
     let raw_bytes = match (eager_raw_bytes, deferred_plan) {
-        (Some(bytes), _) => bytes,
-        (None, plan) => {
-            let read = async {
-                match plan {
-                    Some(plan) => plan.read_verified_async().await,
-                    None => store.read_verified_blob(ctx.scope(), digest).await,
-                }
-            };
-            tokio::select! {
+        (Some((pub_id, outcome)), _) => {
+            ctx.budget.remaining =
+                caller_deadline.saturating_duration_since(tokio::time::Instant::now());
+            store
+                .resolve_local_read_outcome(
+                    &ctx.scope().space_id,
+                    &pub_id,
+                    outcome,
+                    Some(&ctx.budget),
+                )
+                .await?
+        }
+        (None, Some(plan)) => {
+            let pub_id = plan.publication_id().to_owned();
+            let outcome = tokio::select! {
                 biased;
                 _ = ctx.budget.cancellation.cancelled() => return Err(native_read_cancelled()),
                 _ = tokio::time::sleep_until(caller_deadline) => return Err(native_caller_deadline()),
-                bytes = read => bytes?,
-            }
+                res = plan.read_verified_or_not_found_async() => res?,
+            };
+            ctx.budget.remaining =
+                caller_deadline.saturating_duration_since(tokio::time::Instant::now());
+            store
+                .resolve_local_read_outcome(
+                    &ctx.scope().space_id,
+                    &pub_id,
+                    outcome,
+                    Some(&ctx.budget),
+                )
+                .await?
         }
+        (None, None) => unreachable!("local fast path always builds FastLocalBlobReadPlan"),
     };
     let content = String::from_utf8(raw_bytes)
         .map_err(|_| internal_not_committed("get_note_utf8", "note carrier is not valid UTF-8"))?;
@@ -1242,11 +1258,11 @@ pub(crate) fn build_resource_facts_rusqlite(
     Ok((facts, anc))
 }
 
-fn load_active_blob_raw_size_rusqlite(
+fn load_active_blob_meta_rusqlite(
     conn: &rusqlite::Connection,
     space_id: &SpaceId,
     digest: ContentDigest,
-) -> Result<u64, PortError> {
+) -> Result<(u64, String), PortError> {
     let row_opt = {
         let mut stmt = conn
             .prepare_cached(
@@ -1274,33 +1290,38 @@ fn load_active_blob_raw_size_rusqlite(
     if state != "active" {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(pub_id) = &pub_opt {
-        let mut pstmt = conn
-            .prepare_cached(
-                "SELECT state, part_count FROM blob_publications WHERE space_id = ?1 AND publication_id = ?2",
-            )
-            .map_err(|err| internal_not_committed("sqlite_load_pub_meta", err.to_string()))?;
-        let p_opt: Option<(String, i64)> = pstmt
-            .query_row(params![space_id.as_str(), pub_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_pub_meta"))?;
-        let Some((p_state, p_cnt)) = p_opt else {
-            return Err(internal_not_committed(
-                "corrupt_active_pub",
-                "active publication missing",
-            ));
-        };
-        if p_state != "active" {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let _ = u32::try_from(p_cnt)
-            .map_err(|_| internal_not_committed("corrupt_part_count", "negative part_count"))?;
+    let pub_id = pub_opt.ok_or_else(|| {
+        internal_not_committed(
+            "missing_local_publication_id",
+            "active local blob missing current_publication_id",
+        )
+    })?;
+    let mut pstmt = conn
+        .prepare_cached(
+            "SELECT state, part_count FROM blob_publications WHERE space_id = ?1 AND publication_id = ?2",
+        )
+        .map_err(|err| internal_not_committed("sqlite_load_pub_meta", err.to_string()))?;
+    let p_opt: Option<(String, i64)> = pstmt
+        .query_row(params![space_id.as_str(), &pub_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(|err| map_interrupt_or_internal(err, "sqlite_load_pub_meta"))?;
+    let Some((p_state, p_cnt)) = p_opt else {
+        return Err(internal_not_committed(
+            "corrupt_active_pub",
+            "active publication missing",
+        ));
+    };
+    if p_state != "active" {
+        return Err(DomainError::ResourceNotFound.into());
     }
+    let _ = u32::try_from(p_cnt)
+        .map_err(|_| internal_not_committed("corrupt_part_count", "negative part_count"))?;
 
-    u64::try_from(raw_size)
-        .map_err(|_| internal_not_committed("corrupt_raw_size", "negative raw_size"))
+    let raw_size = u64::try_from(raw_size)
+        .map_err(|_| internal_not_committed("corrupt_raw_size", "negative raw_size"))?;
+    Ok((raw_size, pub_id))
 }
 
 fn load_current_space_schema_rusqlite(

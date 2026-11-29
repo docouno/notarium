@@ -611,7 +611,6 @@ async fn cleanup_refs(
             digest,
             RetirementReason::Gc,
             None,
-            None,
         )
         .await?
         {

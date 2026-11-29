@@ -443,7 +443,12 @@ async fn live_join_reuses_memory_and_cold_open_recovers_the_closed_lease() {
     let note = create_note(&store, &owner, 41, text, None).await.note;
     let (writer, ready) = synced_client(&hub, &owner, &note, 901).await;
     let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
-    let blob = root.data_root().blob(&owner.scope().space_id, digest);
+    let pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, digest)
+        .await
+        .unwrap()
+        .expect("active local publication id");
+    let blob = root.data_root().blob(&owner.scope().space_id, &pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let (reader, _) = synced_client(&hub, &owner, &note, 902).await;
@@ -548,10 +553,13 @@ async fn stale_incarnation_rejected_raw_title_editable_lease_precondition_and_ro
 
     // 2. Open room on n1; verify max_active_rooms=1 closes n2 with 1013.
     let (mut c1, ready) = synced_client(&hub, &owner, &n1.note, 901).await;
-    let blob = root.data_root().blob(
-        &owner.scope().space_id,
-        ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes()),
-    );
+    let n2_digest = ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes());
+    let n2_pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, n2_digest)
+        .await
+        .unwrap()
+        .expect("active local publication id for n2");
+    let blob = root.data_root().blob(&owner.scope().space_id, &n2_pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let mut over_cap = open(&hub, &owner, &n2.note).await;

@@ -110,6 +110,11 @@ async fn held_redactions(
             .seq;
         leaves.push(next);
     }
+    let pub_id = store
+        .active_blob_publication_id_for_test(&scope.space_id, digest)
+        .await
+        .unwrap()
+        .expect("chat blob must have an active publication before redaction");
     let mut backup = store
         .prepare(
             support::maintenance_ctx(ServicePurpose::Backup),
@@ -179,7 +184,7 @@ async fn held_redactions(
     ));
     assert_eq!(pending(store).await, 1);
     match physical {
-        QueuePhysical::Local(root) => assert!(root.blob(&scope.space_id, digest).is_file()),
+        QueuePhysical::Local(root) => assert!(root.blob(&scope.space_id, &pub_id).is_file()),
         QueuePhysical::S3(audit) => {
             let prep = store.prepare_blob(text.as_bytes()).unwrap();
             let hash = blake3::hash(&prep.s3_parts()[0].compressed);
@@ -345,13 +350,13 @@ async fn redaction_with_backup_hold_preserves_shared_owners_and_reclaims_after_r
 }
 
 #[tokio::test]
-async fn committed_redaction_and_replay_return_while_local_stager_holds_bytes() {
-    let root = TempDataRoot::new("redaction-live-stager");
+async fn committed_redaction_and_replay_return_while_republishing_same_digest() {
+    let root = TempDataRoot::new("redaction-live-republish");
     let cfg = CanonicalConfig::local_default(sample_installation_id(0xe1), root.data_root());
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
     let (scope, actor, thread) = create_thread(&store, 0xe1).await;
     let ctx = owner_ctx(&scope, actor.clone());
-    let text = "local stage keeps this digest pinned ".repeat(1000);
+    let text = "local stage mints a fresh publication id ".repeat(1000);
     let prepared = store.prepare_blob(text.as_bytes()).unwrap();
     let appended = store
         .append_chat(
@@ -368,7 +373,7 @@ async fn committed_redaction_and_replay_return_while_local_stager_holds_bytes() 
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
-                    body: ChatInputBody::Text(text),
+                    body: ChatInputBody::Text(text.clone()),
                     referenced_notes: vec![],
                     tainted: false,
                 },
@@ -376,6 +381,11 @@ async fn committed_redaction_and_replay_return_while_local_stager_holds_bytes() 
         )
         .await
         .unwrap();
+    let pub_1 = store
+        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+        .await
+        .unwrap()
+        .expect("initial local publication id");
     let read = ChatRead {
         thread: thread.clone(),
         leaf: appended.value.seq,
@@ -383,15 +393,20 @@ async fn committed_redaction_and_replay_return_while_local_stager_holds_bytes() 
         max_entries: PageLimit::new(1).unwrap(),
     };
     let before = store.read_chat(ctx.clone(), read.clone()).await.unwrap();
-    let pin = store
-        .stage_blob(&scope, LeaseEpoch::new(1).unwrap(), &prepared)
+    let mut backup = store
+        .prepare(
+            support::maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([0xe1; 16]),
+            store.default_backup_budget(),
+        )
         .await
         .unwrap();
+    let hold = backup.acquire_hold().await.unwrap();
     let request = next_mutation(
         &scope,
         &actor,
         RedactChatEntry {
-            thread,
+            thread: thread.clone(),
             entry: appended.value.seq,
             expected_thread_revision: before.thread.revision,
         },
@@ -415,22 +430,81 @@ async fn committed_redaction_and_replay_return_while_local_stager_holds_bytes() 
     assert_eq!(committed.receipt, replay.receipt);
     assert_eq!(pending(&store).await, 1);
     assert_eq!(store.active_retirement_workers_for_test(), 1);
-    assert!(
-        root.data_root()
-            .blob(&scope.space_id, prepared.digest())
-            .is_file()
-    );
+    assert!(root.data_root().blob(&scope.space_id, &pub_1).is_file());
     assert_eq!(
-        store.read_chat(ctx, read).await.unwrap().entries[0].body,
+        store.read_chat(ctx.clone(), read).await.unwrap().entries[0].body,
         ChatBody::Redacted
     );
-    drop(pin);
+    // While pub_1 is pending retirement under the backup hold, admission for the
+    // retiring digest fails closed with a retryable Unavailable until cleanup finishes.
+    let while_retiring = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &actor,
+                AppendChat {
+                    tool_calls: Vec::new(),
+                    provenance: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    thread: thread.clone(),
+                    parent: appended.value.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text(text.clone()),
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        while_retiring,
+        Err(PortError::Unavailable(failure))
+            if failure.retry() == notarium_core::error::RetryAdvice::After(Duration::from_millis(25))
+    ));
+    hold.release().await.unwrap();
     wait_for_cleanup(&store).await;
-    assert!(
-        !root
-            .data_root()
-            .blob(&scope.space_id, prepared.digest())
-            .exists()
+    assert!(!root.data_root().blob(&scope.space_id, &pub_1).exists());
+
+    // Once pub_1 finishes retiring, republishing the identical digest mints a distinct pub_2.
+    store
+        .append_chat(
+            ctx,
+            next_mutation(
+                &scope,
+                &actor,
+                AppendChat {
+                    tool_calls: Vec::new(),
+                    provenance: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    thread,
+                    parent: appended.value.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text(text.clone()),
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let pub_2 = store
+        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+        .await
+        .unwrap()
+        .expect("republished local publication id");
+    assert_ne!(pub_1, pub_2);
+    assert!(root.data_root().blob(&scope.space_id, &pub_2).is_file());
+    assert_eq!(
+        store
+            .read_verified_blob(&scope, prepared.digest())
+            .await
+            .unwrap(),
+        text.as_bytes()
     );
     runtime.shutdown().await.unwrap();
 }
@@ -668,7 +742,11 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                 .await
                 .unwrap()
                 .value;
-            let pin = store.stage_blob(&scope, old, &prepared).await.unwrap();
+            let pub_id = store
+                .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+                .await
+                .unwrap()
+                .expect("active publication id before release");
             let released = store
                 .release_blob_owner_references(
                     &scope,
@@ -679,6 +757,20 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                 .await
                 .unwrap();
             assert_eq!(released, vec![prepared.digest()]);
+            let held_cleanup = if !pg {
+                let mut cleanup_backup = store
+                    .prepare(
+                        support::maintenance_ctx(ServicePurpose::Backup),
+                        BackupId::from_bytes(random_bytes_16()),
+                        store.default_backup_budget(),
+                    )
+                    .await
+                    .unwrap();
+                let cleanup_hold = cleanup_backup.acquire_hold().await.unwrap();
+                Some((cleanup_backup, cleanup_hold))
+            } else {
+                None
+            };
             let mut ctx = support::maintenance_ctx(ServicePurpose::Revocation);
             ctx.budget.remaining = if cancel {
                 Duration::from_secs(5)
@@ -717,21 +809,14 @@ async fn lease_turnover_respects_budget_and_recovers_beyond_a_local_pin() {
                 next
             );
             if !pg {
-                assert!(
-                    root.data_root()
-                        .blob(&scope.space_id, prepared.digest())
-                        .is_file()
-                );
+                assert!(root.data_root().blob(&scope.space_id, &pub_id).is_file());
             }
-            drop(pin);
+            if let Some((_cleanup_backup, cleanup_hold)) = held_cleanup {
+                cleanup_hold.release().await.unwrap();
+            }
             wait_for_cleanup(&store).await;
             if !pg {
-                assert!(
-                    !root
-                        .data_root()
-                        .blob(&scope.space_id, prepared.digest())
-                        .exists()
-                );
+                assert!(!root.data_root().blob(&scope.space_id, &pub_id).exists());
             }
             assert_validation_err(
                 &store.stage_blob(&scope, old, &prepared).await,
@@ -1028,6 +1113,11 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
             .await
             .unwrap()
             .value;
+        let pub_id = store
+            .active_blob_publication_id_for_test(&scope.space_id, digest)
+            .await
+            .unwrap()
+            .expect("active local publication id before release");
         let released = store
             .release_blob_owner_references(
                 &scope,
@@ -1038,7 +1128,7 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
             .await
             .unwrap();
         assert_eq!(released, vec![digest]);
-        let path = root.data_root().blob(&scope.space_id, digest);
+        let path = root.data_root().blob(&scope.space_id, &pub_id);
         assert!(path.is_file());
         let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
         let target = ChangeCursor {
@@ -1053,15 +1143,10 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
     // Restore schedules the sorted Spaces with four concurrent scanners.
     spaces.sort_by(|a, b| a.0.scope.space_id.cmp(&b.0.scope.space_id));
     let mut obstructions = Vec::new();
-    for (cut, path) in &spaces[..8] {
-        let digest = path.file_stem().unwrap().to_str().unwrap();
-        let blocker = root
-            .data_root()
-            .root()
-            .join("blobs/.quarantine")
-            .join(format!("{}.{digest}.corrupt", cut.scope.space_id.as_str()));
-        std::fs::create_dir_all(&blocker).unwrap();
-        obstructions.push(blocker);
+    for (_, path) in &spaces[..8] {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        obstructions.push(path.clone());
     }
     store
         .restore_cursors(
@@ -1074,9 +1159,7 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
     // Eight blocked physical objects must release the restore scan slots.
     // The ninth Space completes with every obstruction still in place.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while spaces.iter().any(|(_, path)| path.exists())
-            || store.active_retirement_workers_for_test() != 8
-        {
+        while spaces[8].1.exists() || store.active_retirement_workers_for_test() != 8 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1138,7 +1221,7 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
     runtime.shutdown().await.unwrap();
 }
 
-async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, ContentDigest) {
+async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, String) {
     let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
     let (scope, actor, thread) = create_thread(&store, 0xe9).await;
     let body = "last owner released before restart ".repeat(1100);
@@ -1167,6 +1250,11 @@ async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, Con
         .await
         .unwrap()
         .value;
+    let pub_id = store
+        .active_blob_publication_id_for_test(&scope.space_id, digest)
+        .await
+        .unwrap()
+        .expect("active local publication id before release");
     let released = store
         .release_blob_owner_references(
             &scope,
@@ -1178,7 +1266,7 @@ async fn seed_startup_retirement(config: &CanonicalConfig) -> (HistoryScope, Con
         .unwrap();
     assert_eq!(released, vec![digest]);
     runtime.shutdown().await.unwrap();
-    (scope, digest)
+    (scope, pub_id)
 }
 
 #[tokio::test]
@@ -1186,15 +1274,11 @@ async fn sqlite_startup_releases_ownership_after_recovery_failure() {
     let tmp = TempDataRoot::new("startup-recovery-failure");
     let root = tmp.data_root();
     let cfg = CanonicalConfig::local_default(sample_installation_id(0xe9), root.clone());
-    let (scope, digest) = seed_startup_retirement(&cfg).await;
-    let object = root.blob(&scope.space_id, digest);
+    let (scope, pub_id) = seed_startup_retirement(&cfg).await;
+    let object = root.blob(&scope.space_id, &pub_id);
     assert!(object.is_file());
-    let blocker = root.root().join("blobs/.quarantine").join(format!(
-        "{}.{}.corrupt",
-        scope.space_id.as_str(),
-        digest.to_hex()
-    ));
-    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::create_dir(&object).unwrap();
 
     let error = tokio::time::timeout(Duration::from_secs(5), CanonicalRuntime::open(cfg.clone()))
         .await
@@ -1205,11 +1289,10 @@ async fn sqlite_startup_releases_ownership_after_recovery_failure() {
     );
     let owner = notarium_canonical::DataRootOwnerLock::acquire(&root)
         .expect("failed opener released ownership");
-    assert!(!object.exists());
-    assert!(blocker.is_dir());
+    assert!(object.is_dir());
     drop(owner);
 
-    std::fs::remove_dir(blocker).unwrap();
+    std::fs::remove_dir(&object).unwrap();
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
     assert_eq!(pending(&store).await, 0);
     runtime.shutdown().await.unwrap();

@@ -5298,7 +5298,6 @@ async fn redact_chat_entry_impl(
                         *digest,
                         RetirementReason::Gc,
                         None,
-                        None,
                     )
                     .await?
                     {

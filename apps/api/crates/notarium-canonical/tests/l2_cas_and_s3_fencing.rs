@@ -458,7 +458,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
 }
 
 #[tokio::test]
-async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() {
+async fn l2_local_cas_sqlite_and_pg_parity_corruption_and_symlinks() {
     // 1. SQLite + Local CAS
     let sqlite_root = TempDataRoot::new("l2-sqlite-local");
     let sqlite_cfg =
@@ -466,11 +466,12 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
     let (sqlite_store, sqlite_rt) = CanonicalRuntime::open(sqlite_cfg.clone()).await.unwrap();
     run_cas_roundtrip_and_refcount_suite(&sqlite_store, 10).await;
 
-    // Test corruption detection, missing file detection, quarantine resurrection, and symlink rejection.
+    // Test corruption detection, missing file detection, write-once publication isolation, and symlink rejection.
     let (scope, epoch) = init_test_space(&sqlite_store, 11).await;
-    let payload = b"important canonical note payload for corruption & quarantine test".to_vec();
+    let payload = b"important canonical note payload for corruption & symlink test".to_vec();
     let prep = sqlite_store.prepare_blob(&payload).unwrap();
     let ticket = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
+    let pub_id = ticket.publication_id().to_owned();
     sqlite_store
         .commit_blob_reference_claim(
             &scope,
@@ -488,7 +489,7 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         .await
         .unwrap();
 
-    let physical_path = sqlite_root.data_root().blob(&scope.space_id, prep.digest());
+    let physical_path = sqlite_root.data_root().blob(&scope.space_id, &pub_id);
     assert!(physical_path.exists());
 
     // Tamper physical .zst bytes -> read_verified_blob MUST fail closed!
@@ -502,28 +503,15 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         "corrupted local .zst must fail verification"
     );
 
-    // Re-staging the same digest quarantines the corrupted file and restores a valid physical .zst!
-    let _restaged = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
-    assert_eq!(
-        sqlite_store
-            .read_verified_blob(&scope, prep.digest())
-            .await
-            .unwrap(),
-        payload
-    );
-    drop(_restaged);
-    let quarantine_dir = sqlite_root.path().join("blobs/.quarantine");
-    let quarantined = quarantine_dir.join(format!(
-        "{}.{}.corrupt",
-        scope.space_id,
-        prep.digest().to_hex()
-    ));
-    assert!(quarantined.is_file());
-    let quarantined_count = fs::read_dir(&quarantine_dir).unwrap().count();
-    assert!(
-        quarantined_count >= 1,
-        "corrupted file must be moved to blobs/.quarantine"
-    );
+    // Re-staging the same digest mints a fresh publication_id without mutating the active publication file.
+    let restaged = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
+    let restaged_pub_id = restaged.publication_id().to_owned();
+    assert_ne!(restaged_pub_id, pub_id);
+    let restaged_path = sqlite_root
+        .data_root()
+        .blob(&scope.space_id, &restaged_pub_id);
+    assert!(restaged_path.is_file());
+    drop(restaged);
 
     // Missing file -> fails closed!
     fs::remove_file(&physical_path).unwrap();
@@ -548,8 +536,13 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
                 .is_err(),
             "symlinked CAS blob must be rejected"
         );
+        let local_store =
+            notarium_canonical::blobs::local::LocalBlobStore::open(&sqlite_root.data_root())
+                .unwrap();
         assert!(
-            sqlite_store.stage_blob(&scope, epoch, &prep).await.is_err(),
+            local_store
+                .stage_physical_file(&scope.space_id, &pub_id, &good_compressed)
+                .is_err(),
             "staging over a planted symlink must fail closed"
         );
         fs::remove_file(&physical_path).unwrap();
@@ -587,7 +580,10 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         0
     );
     assert!(!physical_path.exists());
-    assert!(!quarantined.exists());
+    assert!(
+        !restaged_path.exists(),
+        "startup orphan GC must sweep uncommitted local CAS publications"
+    );
     runtime.shutdown().await.unwrap();
 
     // 2. PostgreSQL 16 + S3 CAS parity
@@ -1115,7 +1111,7 @@ async fn prepare_blob_rejects_raw_size_over_64mib() {
 async fn local_shutdown_does_not_deadlock_with_held_staged_blob_ticket() {
     let temp = TempDataRoot::new("l2-shutdown-held-ticket");
     let cfg = CanonicalConfig::local_default(sample_installation_id(0x93), temp.data_root());
-    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (store, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
     let scope = HistoryScope {
         space_id: sample_space_id(0x93),
         incarnation: sample_incarnation(0x93),
@@ -1141,34 +1137,25 @@ async fn local_shutdown_does_not_deadlock_with_held_staged_blob_ticket() {
         .stage_blob(&scope, LeaseEpoch::new(1).unwrap(), &prepared)
         .await
         .unwrap();
-
-    // Schedule unretained local CAS orphan cleanup for the exact digest pinned by
-    // `held_ticket` so the background cleanup task defers it into
-    // `deferred_local_orphan_cleanups`. A blocking final sweep during shutdown would
-    // deadlock forever waiting on `held_ticket`'s LocalSharedGuard.
-    store.schedule_unretained_local_files_cleanup_for_test(vec![(
-        scope.space_id.clone(),
-        prepared.digest(),
-    )]);
-
-    let mut deferred_observed = false;
-    for _ in 0..100 {
-        if store.deferred_local_orphan_count_for_test() > 0 {
-            deferred_observed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let orphan_path = temp
+        .data_root()
+        .blob(&scope.space_id, held_ticket.publication_id());
     assert!(
-        deferred_observed,
-        "scheduled local orphan cleanup while held_ticket is alive must populate deferred_local_orphan_cleanups"
+        orphan_path.is_file(),
+        "staged local publication must exist before shutdown"
     );
 
     tokio::time::timeout(std::time::Duration::from_secs(3), runtime.shutdown())
         .await
-        .expect(
-            "runtime.shutdown must not deadlock when deferred orphans are pinned by a live ticket",
-        )
+        .expect("runtime.shutdown must not deadlock when an uncommitted staging ticket is alive")
         .expect("clean shutdown");
     drop(held_ticket);
+    drop(store);
+
+    let (_reopened, reopened_rt) = CanonicalRuntime::open(cfg).await.unwrap();
+    assert!(
+        !orphan_path.exists(),
+        "startup orphan GC must sweep uncommitted local publications left across restart"
+    );
+    reopened_rt.shutdown().await.unwrap();
 }

@@ -365,7 +365,6 @@ async fn purge_note_inner(
     let active_epoch = space_rec.active_epoch;
     let idemp_cl = idemp.clone();
     let room_fences = Arc::clone(&store.inner.room_fences);
-    let local_store_opt = store.local_store_arc();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -449,7 +448,6 @@ async fn purge_note_inner(
                     &purge_id,
                     auth.principal(),
                     now_ts,
-                    local_store_opt.as_deref(),
                 )
                 .await?;
 
@@ -829,7 +827,6 @@ pub(crate) async fn mint_and_purge_impl(
     let active_epoch = space_rec.active_epoch;
     let idemp_cl = idemp.clone();
     let room_fences = Arc::clone(&store.inner.room_fences);
-    let local_store_opt = store.local_store_arc();
 
     let intent = PreparedWriteIntent {
         scope: scope.clone(),
@@ -977,7 +974,6 @@ pub(crate) async fn mint_and_purge_impl(
                     &purge_id,
                     auth.principal(),
                     now_ts,
-                    local_store_opt.as_deref(),
                 )
                 .await?;
 
@@ -1411,7 +1407,6 @@ async fn execute_sql_erasure_for_old_note_tx(
     purge_id: &str,
     actor_id: &PrincipalId,
     now_ts: notarium_core::value::Timestamp,
-    local_store: Option<&crate::blobs::local::LocalBlobStore>,
 ) -> Result<Vec<String>, PortError> {
     let (sec, nsec) = encode_timestamp_parts(now_ts);
     let pseq_i64 = purge_seq.get() as i64;
@@ -1856,7 +1851,6 @@ async fn execute_sql_erasure_for_old_note_tx(
             digest,
             RetirementReason::Purge,
             Some(purge_id),
-            local_store,
         )
         .await?
         {

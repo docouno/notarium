@@ -2578,7 +2578,12 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
         if row.metadata.note_id != victim.note
             && let Some(digest) = row.metadata.content_digest
         {
-            let path = root.blob(&scope.space_id, digest);
+            let pub_id = store
+                .active_blob_publication_id_for_test(&scope.space_id, digest)
+                .await
+                .unwrap()
+                .expect("active local publication id");
+            let path = root.blob(&scope.space_id, &pub_id);
             let backup = path.with_extension("hidden-during-incremental-purge");
             std::fs::rename(&path, &backup).unwrap();
             hidden_blobs.push((path, backup));

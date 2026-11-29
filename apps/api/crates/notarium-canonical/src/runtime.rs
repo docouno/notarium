@@ -166,7 +166,6 @@ pub(crate) struct CanonicalInner {
     >,
     pub retirement_workers: crate::blobs::retirement_worker::RetirementWorkers,
     pub backup_cleanups: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    pub deferred_local_orphan_cleanups: std::sync::Mutex<DeferredLocalOrphans>,
     pub backup_cleanups_closed: AtomicBool,
     pub backup_hold_workers: Arc<tokio::sync::RwLock<()>>,
     pub last_backup_memory_stats:
@@ -188,13 +187,6 @@ pub(crate) struct CanonicalInner {
     pub sqlite_auth_commit_drain_needed: AtomicBool,
     pub shutting_down: AtomicBool,
     pub owner_locks: Mutex<Vec<DataRootOwnerLock>>,
-}
-
-#[derive(Default)]
-pub(crate) struct DeferredLocalOrphans {
-    pub items: std::collections::BTreeSet<(SpaceId, ContentDigest)>,
-    pub overflow_spaces: std::collections::BTreeSet<SpaceId>,
-    pub release_gen: u64,
 }
 
 /// RAII seqlock guard around every SQLite `COMMIT`.
@@ -584,7 +576,6 @@ impl CanonicalRuntime {
             lease_recoveries: Default::default(),
             retirement_workers: Default::default(),
             backup_cleanups: std::sync::Mutex::new(Vec::new()),
-            deferred_local_orphan_cleanups: std::sync::Mutex::new(DeferredLocalOrphans::default()),
             backup_cleanups_closed: AtomicBool::new(false),
             backup_hold_workers: Arc::new(tokio::sync::RwLock::new(())),
             last_backup_memory_stats: std::sync::Mutex::new(None),
@@ -631,7 +622,9 @@ impl CanonicalRuntime {
         let recovered = async {
             crate::backup::recover_backup_state(&store).await?;
             crate::peers::reconcile_collab_fences_on_startup(&store).await?;
-            crate::domain::purge::resume_pending_purges_on_startup(&store).await
+            crate::domain::purge::resume_pending_purges_on_startup(&store).await?;
+            let _ = store.sweep_local_cas_orphans(Duration::ZERO).await?;
+            Ok::<(), PortError>(())
         }
         .await;
         if let Err(error) = recovered {
@@ -668,37 +661,15 @@ impl CanonicalRuntime {
     }
 
     async fn drain_shutdown(self) -> Result<(), PortError> {
+        // Phase 1: Stop admission and drain writers, visibility gates, and backup-hold workers.
         let _draining = self.inner.yield_pg_writer();
         self.inner.live_visibility.close_and_drain().await;
-        // Closing a backup phase can schedule a final join or artifact cleanup.
-        // Admission already closed when shutdown was requested.
-        loop {
-            let pending = {
-                let mut tasks = self
-                    .inner
-                    .backup_cleanups
-                    .lock()
-                    .expect("backup cleanups mutex");
-                std::mem::take(&mut *tasks)
-            };
-            if pending.is_empty() {
-                break;
-            }
-            for task in pending {
-                let _ = task.await;
-            }
-        }
         if let Some(coord) = self.inner.writer_coord.get() {
             coord.drain_and_shutdown().await;
         }
-        // Reject new backup-hold acquisitions and wait for in-flight hold tasks
-        // to finish before closing backup cleanup admission.
         let _holds_drained = self.inner.backup_hold_workers.write().await;
-        // Close cleanup admission under `backup_cleanups` lock and drain all pending
-        // local CAS orphan cleanup tasks BEFORE the final deferred orphan sweep and
-        // BEFORE shutting down WAL / SQL pools and releasing `DataRootOwnerLock`, so
-        // every cleanup task sees an open read gate and any item deferred by a drained
-        // task is swept before ownership ends.
+
+        // Phase 2: Drain all background backup/retirement cleanup tasks and atomically close admission.
         loop {
             let pending = {
                 let mut tasks = self
@@ -706,24 +677,20 @@ impl CanonicalRuntime {
                     .backup_cleanups
                     .lock()
                     .expect("backup cleanups mutex");
-                self.inner
-                    .backup_cleanups_closed
-                    .store(true, Ordering::SeqCst);
+                if tasks.is_empty() {
+                    self.inner
+                        .backup_cleanups_closed
+                        .store(true, Ordering::SeqCst);
+                    break;
+                }
                 std::mem::take(&mut *tasks)
             };
-            if pending.is_empty() {
-                break;
-            }
             for task in pending {
                 let _ = task.await;
             }
         }
-        // Non-blocking final sweep so external retained tickets never deadlock shutdown.
-        CanonicalStore {
-            inner: self.inner.clone(),
-        }
-        .sweep_deferred_local_orphans_async(false)
-        .await;
+
+        // Phase 3: Stop WAL maintenance, close SQL pools, and release data-root ownership.
         if let Some(wal) = self.inner.wal_coord.get() {
             wal.shutdown().await;
         }

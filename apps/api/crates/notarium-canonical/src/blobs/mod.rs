@@ -5,12 +5,16 @@ pub mod s3;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io::{Cursor, Read},
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
 };
 
 use notarium_core::{
     DomainError,
+    epoch::local_blob_shard,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, LeaseEpoch, SpaceId, SpaceSeq},
     model::HistoryScope,
@@ -23,7 +27,7 @@ pub use crate::blobs::local::PendingDirSyncs;
 use crate::{
     blobs::{
         local::{
-            DeferredLocalStaging, LocalBlobStore, LocalSharedGuard, PreparedLocalStagingEntry,
+            DeferredLocalStaging, LocalBlobReadOutcome, LocalBlobStore, PreparedLocalStagingEntry,
         },
         s3::{S3BlobStore, S3Transport},
     },
@@ -418,12 +422,12 @@ pub struct StagedBlobTicket {
     pub(crate) codec: BlobCodecTag,
     discard: Option<Arc<PublicationDiscard>>,
     pub(crate) local_pending_dirs: PendingDirSyncs,
-    /// Retains the shared per-`(SpaceId, ContentDigest)` guard until outer Phase-2 commit/rollback drops it.
-    pub(crate) _local_guard: Option<Arc<LocalSharedGuard>>,
-    /// Key `(space_id, digest)` when this ticket requires a Wave-A local CAS durability barrier before SQL `COMMIT`.
-    pub(crate) deferred_local_key: Option<(String, ContentDigest)>,
+    /// Key `(space_id, publication_id)` when this ticket requires a Wave-A local CAS durability barrier before SQL `COMMIT`.
+    pub(crate) deferred_local_key: Option<(String, String)>,
     /// Optional deferred local CAS staging descriptor materialized, synced, and renamed in `WriteBatchActor` Wave A.
     pub(crate) deferred_local_publish: Option<Arc<std::sync::Mutex<Option<DeferredLocalStaging>>>>,
+    /// Set by SQL Phase 2 when an existing active local publication was reused instead of this ticket's fresh `publication_id`.
+    pub(crate) local_reused: Arc<AtomicBool>,
 }
 
 impl StagedBlobTicket {
@@ -443,6 +447,14 @@ impl StagedBlobTicket {
 
     pub fn publication_id(&self) -> &str {
         &self.publication_id
+    }
+
+    pub(crate) fn mark_local_reused(&self) {
+        self.local_reused.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_local_reused(&self) -> bool {
+        self.local_reused.load(Ordering::Acquire)
     }
 
     pub(crate) fn check_authority(
@@ -513,36 +525,44 @@ impl BlobBackendDriver {
 pub(crate) struct FastLocalBlobReadPlan {
     local: Arc<LocalBlobStore>,
     space_id: SpaceId,
+    publication_id: String,
     digest: ContentDigest,
     raw_size: u64,
-    _guard: Arc<LocalSharedGuard>,
 }
 
 impl FastLocalBlobReadPlan {
     pub(crate) fn new(
         local: Arc<LocalBlobStore>,
         space_id: SpaceId,
+        publication_id: String,
         digest: ContentDigest,
         raw_size: u64,
-        guard: Arc<LocalSharedGuard>,
     ) -> Self {
         Self {
             local,
             space_id,
+            publication_id,
             digest,
             raw_size,
-            _guard: guard,
         }
     }
 
-    pub fn read_verified(&self) -> Result<Vec<u8>, PortError> {
-        self.local
-            .read_verified(&self.space_id, self.digest, self.raw_size)
+    pub(crate) fn publication_id(&self) -> &str {
+        &self.publication_id
     }
 
-    pub async fn read_verified_async(self) -> Result<Vec<u8>, PortError> {
-        // A queued job must not keep a digest alive after its caller leaves.
-        // A worker that has started the read keeps its own guard until verification ends.
+    pub(crate) fn read_verified_or_not_found(&self) -> Result<LocalBlobReadOutcome, PortError> {
+        self.local.read_verified_or_not_found(
+            &self.space_id,
+            &self.publication_id,
+            self.digest,
+            self.raw_size,
+        )
+    }
+
+    pub(crate) async fn read_verified_or_not_found_async(
+        self,
+    ) -> Result<LocalBlobReadOutcome, PortError> {
         let plan = Arc::new(self);
         let pending = Arc::downgrade(&plan);
         let read = tokio::task::spawn_blocking(move || {
@@ -552,7 +572,7 @@ impl FastLocalBlobReadPlan {
                     "caller left before the local blob read started",
                 )
             })?;
-            plan.read_verified()
+            plan.read_verified_or_not_found()
         })
         .await
         .map_err(|err| internal_not_committed("local_cas_fast_read_join", err.to_string()))?;
@@ -650,158 +670,74 @@ impl crate::CanonicalStore {
         }
     }
 
-    /// Schedules synchronized orphan local CAS cleanup asynchronously on `backup_executor`
-    /// so callers on `WriteBatchActor` or auxiliary writer paths NEVER block awaiting
-    /// `LocalExclusiveGuard` while holding `writer.lock()`, `live_visibility`, `commit_gate`,
-    /// or `ActiveCanonicalEffect`, or while sibling commands holding `LocalSharedGuard` wait
-    /// in `WriteBatchActor`'s mailbox.
-    pub(crate) fn schedule_unretained_local_files_cleanup(
+    /// Lock-free lazy orphan GC for `LocalZstdV1`: scans `blobs/<space>/<aa>/<pub_id>.zst`
+    /// and unlinks files that have no non-retired `blob_publications` row.
+    ///
+    /// At startup (`min_age == Duration::ZERO`), no writers or backup holds exist under the
+    /// exclusive `DataRootOwnerLock`, so every uncatalogued file is safely removed.
+    /// Online sweeps require a non-zero `min_age` grace window and skip Spaces with active `backup_holds`.
+    pub(crate) async fn sweep_local_cas_orphans(
         &self,
-        to_cleanup: Vec<(SpaceId, ContentDigest)>,
-    ) {
-        if to_cleanup.is_empty() {
-            return;
-        }
-        if !matches!(self.inner.blobs, BlobBackendDriver::Local(_)) {
-            return;
-        }
-        let store = self.clone();
-        if let Ok(mut tasks) = self.inner.backup_cleanups.lock() {
-            if self.inner.backup_cleanups_closed.load(Ordering::SeqCst) {
-                return;
-            }
-            tasks.retain(|t| !t.is_finished());
-            let handle = self.inner.backup_executor.spawn(async move {
-                store.cleanup_unretained_local_files_async(to_cleanup).await;
-            });
-            tasks.push(handle);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn drain_scheduled_cleanups_for_test(&self) {
-        loop {
-            let pending = {
-                let mut tasks = self
-                    .inner
-                    .backup_cleanups
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut *tasks)
-            };
-            if pending.is_empty() {
-                break;
-            }
-            for task in pending {
-                let _ = task.await;
-            }
-        }
-    }
-
-    /// Synchronized cleanup for local CAS `.zst` files that were newly renamed into `blobs/`
-    /// by a command or batch whose SQL transaction aborted/rolled back (or had an unknown commit
-    /// outcome). Callers MUST have dropped all their own `StagedBlobTicket`s (`LocalSharedGuard`s)
-    /// and finalized (rolled back or committed) their SQL transaction BEFORE calling this method.
-    /// Acquires `LocalExclusiveGuard` per `(space_id, digest)` and verifies zero backup holds,
-    /// zero live `blob_references`, and no `blob_catalog` row before deleting the physical file.
-    pub(crate) async fn cleanup_unretained_local_files_async(
-        &self,
-        to_cleanup: Vec<(SpaceId, ContentDigest)>,
-    ) {
-        self.cleanup_unretained_local_files_inner(to_cleanup, false)
-            .await;
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn schedule_unretained_local_files_cleanup_for_test(
-        &self,
-        to_cleanup: Vec<(SpaceId, ContentDigest)>,
-    ) {
-        self.schedule_unretained_local_files_cleanup(to_cleanup);
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn deferred_local_orphan_count_for_test(&self) -> usize {
-        self.inner
-            .deferred_local_orphan_cleanups
-            .lock()
-            .expect("deferred local orphan cleanups mutex")
-            .items
-            .len()
-    }
-
-    pub(crate) async fn sweep_deferred_local_orphans_async(&self, wait_for_lock: bool) {
+        min_age: Duration,
+    ) -> Result<usize, PortError> {
         let BlobBackendDriver::Local(local) = &self.inner.blobs else {
-            return;
+            return Ok(0);
         };
-        let (items, overflow_spaces) = {
-            let mut deferred = self
-                .inner
-                .deferred_local_orphan_cleanups
-                .lock()
-                .expect("deferred local orphan cleanups mutex");
-            deferred.release_gen = deferred.release_gen.wrapping_add(1);
-            let items: Vec<_> = std::mem::take(&mut deferred.items).into_iter().collect();
-            let overflow_spaces: Vec<_> = std::mem::take(&mut deferred.overflow_spaces)
-                .into_iter()
-                .collect();
-            (items, overflow_spaces)
-        };
-        if !items.is_empty() {
-            self.cleanup_unretained_local_files_inner(items, wait_for_lock)
-                .await;
+        let local_scan = Arc::clone(local);
+        let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
+            .await
+            .map_err(|err| internal_not_committed("local_cas_orphan_scan_join", err.to_string()))?;
+        if entries.is_empty() {
+            return Ok(0);
         }
-        for space_id in overflow_spaces {
-            let local_cl = Arc::clone(local);
-            let space_enum = space_id.clone();
-            let digests =
-                tokio::task::spawn_blocking(move || local_cl.list_space_digests(&space_enum))
-                    .await
-                    .unwrap_or_default();
-            if !digests.is_empty() {
-                let mut candidates = Vec::new();
-                for chunk in digests.chunks(512) {
-                    let uncataloged = self
-                        .filter_uncataloged_digests_async(&space_id, chunk)
-                        .await;
-                    for digest in uncataloged {
-                        candidates.push((space_id.clone(), digest));
-                    }
-                }
-                if !candidates.is_empty() {
-                    self.cleanup_unretained_local_files_inner(candidates, wait_for_lock)
-                        .await;
+
+        let now = SystemTime::now();
+        let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
+        for (space_id, pub_id, mtime) in entries {
+            if !min_age.is_zero() {
+                let Some(modified) = mtime else {
+                    continue;
+                };
+                if now.duration_since(modified).unwrap_or(Duration::ZERO) < min_age {
+                    continue;
                 }
             }
+            by_space.entry(space_id).or_default().push(pub_id);
         }
-    }
 
-    async fn filter_uncataloged_digests_async(
-        &self,
-        space_id: &SpaceId,
-        chunk: &[ContentDigest],
-    ) -> Vec<ContentDigest> {
-        let space_chk = space_id.clone();
-        let raw_digests: Vec<Vec<u8>> = chunk.iter().map(|d| d.as_bytes().to_vec()).collect();
-        let cataloged_set: Result<HashSet<[u8; 32]>, PortError> = self
-            .with_read_tx_during_shutdown(|tx| {
-                Box::pin(async move {
-                    let mut present = HashSet::new();
-                    match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let hex_list: Vec<String> =
-                                raw_digests.iter().map(hex::encode).collect();
-                            let encoded = serde_json::to_string(&hex_list).map_err(|err| {
+        let mut to_delete: Vec<(SpaceId, String)> = Vec::new();
+        for (space_id, pub_ids) in by_space {
+            if !min_age.is_zero() {
+                let space_chk = space_id.clone();
+                let has_holds = self
+                    .with_read_tx(|tx| {
+                        Box::pin(async move { has_backup_holds_tx(tx, &space_chk).await })
+                    })
+                    .await?;
+                if has_holds {
+                    continue;
+                }
+            }
+            for chunk in pub_ids.chunks(512) {
+                let space_chk = space_id.clone();
+                let chunk_vec: Vec<String> = chunk.to_vec();
+                let present: HashSet<String> = self
+                    .with_read_tx(|tx| {
+                        Box::pin(async move {
+                            let BackendConn::Sqlite(conn) = tx else {
+                                unreachable!("local orphan sweep requires LocalSqlite profile");
+                            };
+                            let encoded = serde_json::to_string(&chunk_vec).map_err(|err| {
                                 internal_not_committed(
-                                    "sqlite_encode_orphan_batch",
+                                    "sqlite_encode_orphan_pub_batch",
                                     err.to_string(),
                                 )
                             })?;
-                            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-                                "SELECT content_blake3 FROM blob_catalog
+                            let rows: Vec<String> = sqlx::query_scalar(
+                                "SELECT publication_id FROM blob_publications
                                  WHERE space_id = ?1
-                                   AND blob_state <> 'retired'
-                                   AND content_blake3 IN (SELECT unhex(value) FROM json_each(?2))",
+                                   AND state <> 'retired'
+                                   AND publication_id IN (SELECT value FROM json_each(?2))",
                             )
                             .bind(space_chk.as_str())
                             .bind(encoded)
@@ -809,154 +745,140 @@ impl crate::CanonicalStore {
                             .await
                             .map_err(|err| {
                                 internal_not_committed(
-                                    "sqlite_batch_orphan_catalog",
+                                    "sqlite_batch_orphan_publications",
                                     err.to_string(),
                                 )
                             })?;
-                            for bytes in rows {
-                                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                                    present.insert(arr);
-                                }
-                            }
-                        }
-                        BackendConn::Postgres(_) => {
-                            unreachable!("local orphan sweep requires LocalSqlite profile");
-                        }
+                            Ok(rows.into_iter().collect())
+                        })
+                    })
+                    .await?;
+                for pub_id in chunk {
+                    if !present.contains(pub_id) {
+                        to_delete.push((space_id.clone(), pub_id.clone()));
                     }
-                    Ok(present)
-                })
-            })
-            .await;
-        match cataloged_set {
-            Ok(present) => chunk
-                .iter()
-                .copied()
-                .filter(|d| !present.contains(d.as_bytes()))
-                .collect(),
-            Err(_) => Vec::new(),
+                }
+            }
         }
+
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+        let local_del = Arc::clone(local);
+        let removed = tokio::task::spawn_blocking(move || {
+            let mut count = 0usize;
+            for (space_id, pub_id) in to_delete {
+                match local_del.delete_physical_file(&space_id, &pub_id) {
+                    Ok(()) => count += 1,
+                    Err(err) => {
+                        tracing::warn!(
+                            space_id = space_id.as_str(),
+                            publication_id = pub_id.as_str(),
+                            ?err,
+                            "local CAS orphan unlink skipped"
+                        );
+                    }
+                }
+            }
+            count
+        })
+        .await
+        .map_err(|err| internal_not_committed("local_cas_orphan_delete_join", err.to_string()))?;
+        Ok(removed)
     }
 
-    async fn cleanup_unretained_local_files_inner(
+    #[cfg(feature = "test-support")]
+    pub async fn sweep_local_cas_orphans_for_test(
         &self,
-        to_cleanup: Vec<(SpaceId, ContentDigest)>,
-        wait_for_lock: bool,
-    ) {
-        if to_cleanup.is_empty() {
-            return;
-        }
-        let BlobBackendDriver::Local(local) = &self.inner.blobs else {
-            return;
-        };
-        let mut seen: HashSet<(SpaceId, ContentDigest)> = HashSet::with_capacity(to_cleanup.len());
-        for (space_id, digest) in to_cleanup {
-            if !seen.insert((space_id.clone(), digest)) {
-                continue;
-            }
-            let guard = if wait_for_lock {
-                local.acquire_exclusive_guard(&space_id, digest).await
-            } else {
-                let Some(guard) = local.try_acquire_exclusive_guard(&space_id, digest) else {
-                    // Retain the candidate when a concurrent shared guard or shard lock is
-                    // momentarily held so a later sweep or shutdown can still reconcile it.
-                    let mut deferred = self
-                        .inner
-                        .deferred_local_orphan_cleanups
-                        .lock()
-                        .expect("deferred local orphan cleanups mutex");
-                    if deferred.items.len() < 4096 {
-                        deferred.items.insert((space_id.clone(), digest));
-                    } else {
-                        deferred.overflow_spaces.insert(space_id.clone());
-                    }
-                    continue;
+        min_age: Duration,
+    ) -> Result<usize, PortError> {
+        self.sweep_local_cas_orphans(min_age).await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn active_blob_publication_id_for_test(
+        &self,
+        space_id: &SpaceId,
+        digest: ContentDigest,
+    ) -> Result<Option<String>, PortError> {
+        let space_cl = space_id.clone();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                let row: Option<Option<String>> = match tx {
+                    BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                        "SELECT current_publication_id FROM blob_catalog
+                         WHERE space_id = ?1 AND content_blake3 = ?2",
+                    )
+                    .bind(space_cl.as_str())
+                    .bind(digest.as_bytes().as_slice())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("test_blob_pub_lookup", err.to_string())
+                    })?,
+                    BackendConn::Postgres(conn) => sqlx::query_scalar(
+                        "SELECT current_publication_id FROM blob_catalog
+                         WHERE space_id = $1 AND content_blake3 = $2",
+                    )
+                    .bind(space_cl.as_str())
+                    .bind(digest.as_bytes().as_slice())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("test_blob_pub_lookup", err.to_string())
+                    })?,
                 };
-                guard
-            };
-            enum OrphanOutcome {
-                Delete,
-                Keep,
-                HoldActive,
-            }
-            let mut guard_opt = Some(guard);
-            for attempt in 0..4 {
-                let gen_before = self
-                    .inner
-                    .deferred_local_orphan_cleanups
-                    .lock()
-                    .expect("deferred local orphan cleanups mutex")
-                    .release_gen;
-                let space_chk = space_id.clone();
-                let outcome = self
-                    .with_read_tx_during_shutdown(|tx| {
+                Ok(row.flatten())
+            })
+        })
+        .await
+    }
+
+    /// Resolves a local CAS read outcome, distinguishing a concurrent Purge/GC retirement
+    /// (`ResourceNotFound`) from an unexpectedly missing file on an active publication (fail closed).
+    pub(crate) async fn resolve_local_read_outcome(
+        &self,
+        space_id: &SpaceId,
+        publication_id: &str,
+        outcome: LocalBlobReadOutcome,
+        budget: Option<&CallBudget>,
+    ) -> Result<Vec<u8>, PortError> {
+        match outcome {
+            LocalBlobReadOutcome::Bytes(bytes) => Ok(bytes),
+            LocalBlobReadOutcome::NotFound(detail) => {
+                let space_cl = space_id.clone();
+                let pub_cl = publication_id.to_owned();
+                let still_active: bool = self
+                    .with_read_tx_budget(budget, |tx| {
                         Box::pin(async move {
-                            let hold_active = has_backup_holds_tx(tx, &space_chk).await?;
-                            ensure_zero_reachable_refs_tx(tx, &space_chk, digest).await?;
-                            let cataloged: Option<i64> = match tx {
+                            let found: Option<i64> = match tx {
                                 BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                                    "SELECT 1 FROM blob_catalog WHERE space_id = ? AND content_blake3 = ? AND blob_state <> 'retired' LIMIT 1",
+                                    "SELECT 1 FROM blob_publications
+                                     WHERE space_id = ?1 AND publication_id = ?2 AND state = 'active'
+                                     LIMIT 1",
                                 )
-                                .bind(space_chk.as_str())
-                                .bind(digest.as_bytes().as_slice())
+                                .bind(space_cl.as_str())
+                                .bind(&pub_cl)
                                 .fetch_optional(&mut **conn)
                                 .await
                                 .map_err(|err| {
-                                    internal_not_committed("sqlite_check_orphan_catalog", err.to_string())
+                                    internal_not_committed("sqlite_recheck_blob_pub", err.to_string())
                                 })?,
                                 BackendConn::Postgres(_) => {
                                     return Err(internal_not_committed(
                                         "local_cas_on_postgres",
-                                        "local CAS cleanup is unsupported on PostgreSQL",
+                                        "local CAS read recheck is unsupported on PostgreSQL",
                                     ));
                                 }
                             };
-                            Ok(if cataloged.is_some() {
-                                OrphanOutcome::Keep
-                            } else if hold_active {
-                                OrphanOutcome::HoldActive
-                            } else {
-                                OrphanOutcome::Delete
-                            })
+                            Ok(found.is_some())
                         })
                     })
-                    .await
-                    .unwrap_or(OrphanOutcome::Keep);
-                match outcome {
-                    OrphanOutcome::Delete => {
-                        let local_cl = Arc::clone(local);
-                        let space_del = space_id.clone();
-                        let guard = guard_opt.take().expect("exclusive guard held");
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _guard = guard;
-                            let _ = local_cl.delete_physical_file(&space_del, digest);
-                        })
-                        .await;
-                        break;
-                    }
-                    OrphanOutcome::HoldActive => {
-                        let retry_now = {
-                            let mut deferred = self
-                                .inner
-                                .deferred_local_orphan_cleanups
-                                .lock()
-                                .expect("deferred local orphan cleanups mutex");
-                            if deferred.release_gen != gen_before && attempt < 3 {
-                                true
-                            } else {
-                                if deferred.items.len() < 4096 {
-                                    deferred.items.insert((space_id.clone(), digest));
-                                } else {
-                                    deferred.overflow_spaces.insert(space_id.clone());
-                                }
-                                false
-                            }
-                        };
-                        if retry_now {
-                            continue;
-                        }
-                        break;
-                    }
-                    OrphanOutcome::Keep => break,
+                    .await?;
+                if still_active {
+                    Err(internal_not_committed("local_cas_read_stat", detail))
+                } else {
+                    Err(DomainError::ResourceNotFound.into())
                 }
             }
         }
@@ -1096,35 +1018,27 @@ impl crate::CanonicalStore {
         Ok(synced_entries)
     }
 
-    /// Wave A2: atomically renames ONLY `.staging/*.part` files whose `(space_id, digest)` succeeded
-    /// in SQL Stage 1 (`retained_keys`) into `blobs/`, dropping and unlinking any rolled-back items.
-    /// Appends every `(space_id, digest)` newly renamed into `blobs/` to `published_out` (including
-    /// partial renames before an I/O error) so callers can run `cleanup_unretained_local_files_async`
-    /// AFTER SQL rollback and AFTER dropping their `StagedBlobTicket`s.
+    /// Wave A2: atomically renames ONLY `.staging/*.tmp` files whose `(space_id, publication_id)` succeeded
+    /// in SQL Stage 1 (`retained_keys`) into `blobs/`, dropping and unlinking any rolled-back or reused items.
     pub(crate) async fn rename_synced_local_entries_async(
         &self,
         synced_entries: Vec<PreparedLocalStagingEntry>,
-        retained_keys: &HashSet<(String, ContentDigest)>,
-        published_out: &mut Vec<(SpaceId, ContentDigest)>,
+        retained_keys: &HashSet<(String, String)>,
     ) -> Result<PendingDirSyncs, PortError> {
         let mut extra_dirs = PendingDirSyncs::default();
-        let mut to_rename: Vec<(
-            SpaceId,
-            ContentDigest,
-            local::DeferredLocalTempFile,
-            Option<Arc<local::LocalSharedGuard>>,
-        )> = Vec::with_capacity(synced_entries.len());
+        let mut to_rename: Vec<local::DeferredLocalTempFile> =
+            Vec::with_capacity(synced_entries.len());
         let mut to_unlink = Vec::new();
-        let mut seen_renamed: HashSet<(String, ContentDigest)> =
+        let mut seen_renamed: HashSet<(String, String)> =
             HashSet::with_capacity(synced_entries.len());
 
         for entry in synced_entries {
-            let key = (entry.space_id_str, entry.digest);
+            let key = (entry.space_id_str, entry.publication_id);
             if retained_keys.contains(&key) {
                 extra_dirs.merge(&entry.item_dirs);
                 if let Some(tf) = entry.temp_file {
                     if seen_renamed.insert(key) {
-                        to_rename.push((entry.space_id, entry.digest, tf, entry._guard));
+                        to_rename.push(tf);
                     } else {
                         to_unlink.push(tf);
                     }
@@ -1143,24 +1057,16 @@ impl crate::CanonicalStore {
         }
         if to_rename.len() <= 8 {
             if !to_rename.is_empty() {
-                let (published, err) = tokio::task::spawn_blocking(move || {
-                    let mut done = Vec::with_capacity(to_rename.len());
-                    for (space_id, digest, tf, _guard) in to_rename {
-                        if let Err(e) = tf.rename_into_place() {
-                            return (done, Some(e));
-                        }
-                        done.push((space_id, digest));
+                tokio::task::spawn_blocking(move || {
+                    for tf in to_rename {
+                        tf.rename_into_place()?;
                     }
-                    (done, None)
+                    Ok::<(), PortError>(())
                 })
                 .await
                 .map_err(|err| {
                     internal_not_committed("local_cas_rename_batch_join", err.to_string())
-                })?;
-                published_out.extend(published);
-                if let Some(err) = err {
-                    return Err(err);
-                }
+                })??;
             }
         } else {
             let chunk_size = to_rename.len().div_ceil(16);
@@ -1172,22 +1078,17 @@ impl crate::CanonicalStore {
                     break;
                 }
                 ren_set.spawn_blocking(move || {
-                    let mut done = Vec::with_capacity(chunk.len());
-                    for (space_id, digest, tf, _guard) in chunk {
-                        if let Err(e) = tf.rename_into_place() {
-                            return (done, Some(e));
-                        }
-                        done.push((space_id, digest));
+                    for tf in chunk {
+                        tf.rename_into_place()?;
                     }
-                    (done, None)
+                    Ok::<(), PortError>(())
                 });
             }
             let mut first_err: Option<PortError> = None;
             while let Some(res) = ren_set.join_next().await {
                 match res {
-                    Ok((done, None)) => published_out.extend(done),
-                    Ok((done, Some(e))) => {
-                        published_out.extend(done);
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
@@ -1214,11 +1115,20 @@ impl crate::CanonicalStore {
     pub(crate) async fn publish_deferred_local_tickets_async(
         &self,
         tickets: &[StagedBlobTicket],
-        published_out: &mut Vec<(SpaceId, ContentDigest)>,
     ) -> Result<PendingDirSyncs, PortError> {
         let mut pending_stagings = Vec::new();
         let mut retained_keys = HashSet::with_capacity(tickets.len());
+        let mut to_discard = Vec::new();
         for ticket in tickets {
+            if ticket.is_local_reused() {
+                if let Some(deferred) = ticket.take_deferred_local_staging()
+                    && let Some(pre) = deferred.take_presynced()
+                    && let Some(tf) = pre.temp_file
+                {
+                    to_discard.push(tf);
+                }
+                continue;
+            }
             if let Some(key) = &ticket.deferred_local_key {
                 retained_keys.insert(key.clone());
             }
@@ -1226,13 +1136,20 @@ impl crate::CanonicalStore {
                 pending_stagings.push(deferred);
             }
         }
+        if !to_discard.is_empty() {
+            tokio::task::spawn_blocking(move || drop(to_discard))
+                .await
+                .map_err(|err| {
+                    internal_not_committed("local_cas_discard_reused_join", err.to_string())
+                })?;
+        }
         if pending_stagings.is_empty() {
             return Ok(PendingDirSyncs::default());
         }
         let synced = self
             .prepare_and_sync_local_stagings_async(pending_stagings)
             .await?;
-        self.rename_synced_local_entries_async(synced, &retained_keys, published_out)
+        self.rename_synced_local_entries_async(synced, &retained_keys)
             .await
     }
 
@@ -1247,63 +1164,20 @@ impl crate::CanonicalStore {
         let BlobBackendDriver::Local(local) = &self.inner.blobs else {
             return Ok(None);
         };
-        let Some(guard) = local.try_acquire_shared_guard(space_id, digest) else {
-            return Ok(None);
-        };
         let meta = load_active_blob_meta_tx(tx, space_id, digest).await?;
-        Ok(Some(FastLocalBlobReadPlan {
-            local: Arc::clone(local),
-            space_id: space_id.clone(),
+        let publication_id = meta.publication_id.ok_or_else(|| {
+            internal_not_committed(
+                "missing_local_publication_id",
+                "active local blob missing current_publication_id",
+            )
+        })?;
+        Ok(Some(FastLocalBlobReadPlan::new(
+            Arc::clone(local),
+            space_id.clone(),
+            publication_id,
             digest,
-            raw_size: meta.raw_size,
-            _guard: guard,
-        }))
-    }
-
-    /// Stages multiple prepared blobs in canonical sorted `ContentDigest` lock order.
-    pub async fn stage_blobs_sorted(
-        &self,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
-        prepared_items: &[PreparedBlobSource],
-    ) -> Result<Vec<StagedBlobTicket>, PortError> {
-        self.inner
-            .check_writer_epoch(&scope.space_id, active_epoch)?;
-        for item in prepared_items {
-            if item.codec != self.blob_codec() {
-                return Err(internal_not_committed(
-                    "blob_codec_mismatch",
-                    "PreparedBlobSource codec does not match store backend",
-                ));
-            }
-        }
-
-        match &self.inner.blobs {
-            BlobBackendDriver::Local(local) => {
-                let digests: Vec<ContentDigest> = prepared_items.iter().map(|p| p.digest).collect();
-                let guards = local
-                    .acquire_shared_guards_sorted(&scope.space_id, &digests)
-                    .await;
-                let mut tickets = Vec::with_capacity(prepared_items.len());
-                for item in prepared_items {
-                    let guard = guards.get(&item.digest).cloned().ok_or_else(|| {
-                        internal_not_committed("missing_sorted_guard", "digest guard missing")
-                    })?;
-                    tickets.push(
-                        self.stage_local_blob_with_guard(local, scope, active_epoch, item, guard)
-                            .await?,
-                    );
-                }
-                Ok(tickets)
-            }
-            BlobBackendDriver::S3(s3) => {
-                let mut tickets = Vec::with_capacity(prepared_items.len());
-                for item in prepared_items {
-                    tickets.push(self.stage_s3_blob(s3, scope, active_epoch, item).await?);
-                }
-                Ok(tickets)
-            }
-        }
+            meta.raw_size,
+        )))
     }
 
     /// Stages a prepared CAS payload durably before metadata commit, honoring Space epoch & admission.
@@ -1324,135 +1198,11 @@ impl crate::CanonicalStore {
 
         match &self.inner.blobs {
             BlobBackendDriver::Local(local) => {
-                let guard = local
-                    .acquire_shared_guard(&scope.space_id, prepared.digest)
-                    .await;
-                self.stage_local_blob_with_guard(local, scope, active_epoch, prepared, guard)
+                self.stage_local_blob(local, scope, active_epoch, prepared)
                     .await
             }
             BlobBackendDriver::S3(s3) => {
                 self.stage_s3_blob(s3, scope, active_epoch, prepared).await
-            }
-        }
-    }
-
-    /// Stages multiple prepared CAS payloads for execution inside `WriteBatchActor` in canonical
-    /// sorted, deduplicated `ContentDigest` order so multi-blob batches (`accept_batch`,
-    /// `publish_ability_package`) never acquire `LocalSharedGuard` re-entrantly or out-of-order.
-    pub(crate) async fn stage_blobs_for_batch_sorted(
-        &self,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
-        prepared_items: &[&PreparedBlobSource],
-    ) -> Result<HashMap<ContentDigest, StagedBlobTicket>, PortError> {
-        self.inner
-            .check_writer_epoch(&scope.space_id, active_epoch)?;
-        if prepared_items.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut unique: Vec<&PreparedBlobSource> = Vec::with_capacity(prepared_items.len());
-        let mut seen: HashSet<ContentDigest> = HashSet::with_capacity(prepared_items.len());
-        for &item in prepared_items {
-            if item.codec != self.blob_codec() {
-                return Err(internal_not_committed(
-                    "blob_codec_mismatch",
-                    "PreparedBlobSource codec does not match store backend",
-                ));
-            }
-            if seen.insert(item.digest) {
-                unique.push(item);
-            }
-        }
-        unique.sort_unstable_by_key(|item| item.digest);
-
-        match &self.inner.blobs {
-            BlobBackendDriver::Local(local) => {
-                let digests: Vec<ContentDigest> = unique.iter().map(|p| p.digest).collect();
-                let guards = local
-                    .acquire_shared_guards_sorted(&scope.space_id, &digests)
-                    .await;
-                let scope_cl = scope.clone();
-                let digests_cl = digests.clone();
-                let existing_pubs: HashMap<ContentDigest, String> = self
-                    .with_read_tx(|tx| {
-                        Box::pin(async move {
-                            let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
-                            space_rec.scope.check(&scope_cl)?;
-                            if space_rec.active_epoch != active_epoch {
-                                return Err(DomainError::validation(
-                                    ValidationReason::InvalidAuthority,
-                                )
-                                .into());
-                            }
-                            let mut pubs = HashMap::new();
-                            for digest in digests_cl {
-                                if let Some(pub_id) =
-                                    check_local_catalog_open_read_tx(tx, &scope_cl.space_id, digest)
-                                        .await?
-                                {
-                                    pubs.insert(digest, pub_id);
-                                }
-                            }
-                            Ok(pubs)
-                        })
-                    })
-                    .await?;
-
-                let mut out = HashMap::with_capacity(unique.len());
-                for item in unique {
-                    let guard = guards.get(&item.digest).cloned().ok_or_else(|| {
-                        internal_not_committed("missing_sorted_guard", "digest guard missing")
-                    })?;
-                    let frame = Arc::clone(item.local_frame.as_ref().ok_or_else(|| {
-                        internal_not_committed("missing_local_frame", "local frame not prepared")
-                    })?);
-                    let deferred = DeferredLocalStaging::new(
-                        Arc::clone(local),
-                        scope.space_id.clone(),
-                        item.digest,
-                        item.raw_size,
-                        frame,
-                        Arc::clone(&guard),
-                    );
-                    let pub_id = match existing_pubs.get(&item.digest) {
-                        Some(id) => id.clone(),
-                        None => new_prefixed_hex_id("pub_")?,
-                    };
-                    out.insert(
-                        item.digest,
-                        StagedBlobTicket {
-                            space_id: scope.space_id.clone(),
-                            incarnation: scope.incarnation,
-                            epoch: active_epoch,
-                            digest: item.digest,
-                            raw_size: item.raw_size,
-                            compressed_size: item.total_compressed_size,
-                            publication_id: pub_id,
-                            codec: BlobCodecTag::LocalZstdV1,
-                            discard: None,
-                            local_pending_dirs: PendingDirSyncs::default(),
-                            _local_guard: Some(guard),
-                            deferred_local_key: Some((
-                                scope.space_id.as_str().to_owned(),
-                                item.digest,
-                            )),
-                            deferred_local_publish: Some(Arc::new(std::sync::Mutex::new(Some(
-                                deferred,
-                            )))),
-                        },
-                    );
-                }
-                Ok(out)
-            }
-            BlobBackendDriver::S3(s3) => {
-                let mut out = HashMap::with_capacity(unique.len());
-                for item in unique {
-                    let ticket = self
-                        .stage_owned_s3_blob(s3, scope, active_epoch, item)
-                        .await?;
-                    out.insert(item.digest, ticket);
-                }
-                Ok(out)
             }
         }
     }
@@ -1476,177 +1226,45 @@ impl crate::CanonicalStore {
 
         match &self.inner.blobs {
             BlobBackendDriver::Local(local) => {
-                let guard = local
-                    .acquire_shared_guard(&scope.space_id, prepared.digest)
-                    .await;
-                let scope_cl = scope.clone();
-                let digest = prepared.digest;
-                let raw_size = prepared.raw_size;
-                let comp_size = prepared.total_compressed_size;
-
-                let existing_pub: Option<String> = self
-                    .with_read_tx(|tx| {
-                        Box::pin(async move {
-                            let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
-                            space_rec.scope.check(&scope_cl)?;
-                            if space_rec.active_epoch != active_epoch {
-                                return Err(DomainError::validation(
-                                    ValidationReason::InvalidAuthority,
-                                )
-                                .into());
-                            }
-                            check_local_catalog_open_read_tx(tx, &scope_cl.space_id, digest).await
-                        })
-                    })
-                    .await?;
-
-                let frame = Arc::clone(prepared.local_frame.as_ref().ok_or_else(|| {
-                    internal_not_committed("missing_local_frame", "local frame not prepared")
-                })?);
-                let presync_in_phase1 = comp_size <= 64 * 1024
-                    && self
-                        .inner
-                        .writer_coord
-                        .get()
-                        .is_some_and(|w| w.active_sqlite_ops_count() >= 32);
-
-                let deferred = if presync_in_phase1 {
-                    let sp_str = scope.space_id.as_str().to_owned();
-                    let (item_dirs, temp_file) = local.stage_physical_file_deferred(
-                        &scope.space_id,
-                        digest,
-                        raw_size,
-                        &frame,
-                    )?;
-                    DeferredLocalStaging::new_presynced(
-                        Arc::clone(local),
-                        scope.space_id.clone(),
-                        digest,
-                        raw_size,
-                        frame,
-                        PreparedLocalStagingEntry {
-                            space_id: scope.space_id.clone(),
-                            space_id_str: sp_str,
-                            digest,
-                            item_dirs,
-                            temp_file,
-                            _guard: Some(Arc::clone(&guard)),
-                        },
-                        Arc::clone(&guard),
-                    )
-                } else {
-                    DeferredLocalStaging::new(
-                        Arc::clone(local),
-                        scope.space_id.clone(),
-                        digest,
-                        raw_size,
-                        frame,
-                        Arc::clone(&guard),
-                    )
-                };
-
-                let pub_id = match existing_pub {
-                    Some(id) => id,
-                    None => new_prefixed_hex_id("pub_")?,
-                };
-
-                Ok(StagedBlobTicket {
-                    space_id: scope.space_id.clone(),
-                    incarnation: scope.incarnation,
-                    epoch: active_epoch,
-                    digest,
-                    raw_size,
-                    compressed_size: comp_size,
-                    publication_id: pub_id,
-                    codec: BlobCodecTag::LocalZstdV1,
-                    discard: None,
-                    local_pending_dirs: PendingDirSyncs::default(),
-                    _local_guard: Some(guard),
-                    deferred_local_key: Some((scope.space_id.as_str().to_owned(), digest)),
-                    deferred_local_publish: Some(Arc::new(std::sync::Mutex::new(Some(deferred)))),
-                })
-            }
-            BlobBackendDriver::S3(s3) => {
-                self.stage_owned_s3_blob(s3, scope, active_epoch, prepared)
-                    .await
-            }
-        }
-    }
-
-    /// Stages a prepared CAS payload for `WriteBatchActor` when the caller has ALREADY validated
-    /// `SpaceRecord` (`scope` + `active_epoch`) in Phase 1. On `LocalZstdV1`, Phase 1 acquires
-    /// `LocalSharedGuard` in canonical lock order without blocking Tokio async worker threads on
-    /// filesystem `O_CREAT`, while Phase-2 SQL `activate_and_bind_blob_ref` authoritatively enforces
-    /// `active_epoch` and `admission_state = 'open'` before Wave A materializes, syncs, and renames `.part`.
-    pub(crate) async fn stage_blob_for_batch_prechecked(
-        &self,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
-        prepared: &PreparedBlobSource,
-    ) -> Result<StagedBlobTicket, PortError> {
-        self.inner
-            .check_writer_epoch(&scope.space_id, active_epoch)?;
-        if prepared.codec != self.blob_codec() {
-            return Err(internal_not_committed(
-                "blob_codec_mismatch",
-                "PreparedBlobSource codec does not match store backend",
-            ));
-        }
-
-        match &self.inner.blobs {
-            BlobBackendDriver::Local(local) => {
-                let guard = local
-                    .acquire_shared_guard(&scope.space_id, prepared.digest)
-                    .await;
                 let digest = prepared.digest;
                 let raw_size = prepared.raw_size;
                 let comp_size = prepared.total_compressed_size;
                 let frame = Arc::clone(prepared.local_frame.as_ref().ok_or_else(|| {
                     internal_not_committed("missing_local_frame", "local frame not prepared")
                 })?);
-                let presync_in_phase1 = comp_size <= 64 * 1024
-                    && self
-                        .inner
-                        .writer_coord
-                        .get()
-                        .is_some_and(|w| w.active_sqlite_ops_count() >= 32);
-
-                let deferred = if presync_in_phase1 {
-                    let sp_str = scope.space_id.as_str().to_owned();
-                    let (item_dirs, temp_file) = local.stage_physical_file_deferred(
-                        &scope.space_id,
-                        digest,
-                        raw_size,
-                        &frame,
-                    )?;
-                    DeferredLocalStaging::new_presynced(
-                        Arc::clone(local),
-                        scope.space_id.clone(),
-                        digest,
-                        raw_size,
-                        frame,
-                        PreparedLocalStagingEntry {
-                            space_id: scope.space_id.clone(),
-                            space_id_str: sp_str,
-                            digest,
-                            item_dirs,
-                            temp_file,
-                            _guard: Some(Arc::clone(&guard)),
-                        },
-                        Arc::clone(&guard),
-                    )
-                } else {
-                    DeferredLocalStaging::new(
-                        Arc::clone(local),
-                        scope.space_id.clone(),
-                        digest,
-                        raw_size,
-                        frame,
-                        Arc::clone(&guard),
-                    )
-                };
-
                 let pub_id = new_prefixed_hex_id("pub_")?;
+                let presync_in_phase1 = comp_size <= 64 * 1024
+                    && self
+                        .inner
+                        .writer_coord
+                        .get()
+                        .is_some_and(|w| w.active_sqlite_ops_count() >= 32);
+
+                let deferred = if presync_in_phase1 {
+                    let sp_str = scope.space_id.as_str().to_owned();
+                    let (item_dirs, temp_file) =
+                        local.stage_physical_file_deferred(&scope.space_id, &pub_id, &frame)?;
+                    DeferredLocalStaging::new_presynced(
+                        Arc::clone(local),
+                        scope.space_id.clone(),
+                        pub_id.clone(),
+                        frame,
+                        PreparedLocalStagingEntry {
+                            space_id_str: sp_str,
+                            publication_id: pub_id.clone(),
+                            item_dirs,
+                            temp_file,
+                        },
+                    )
+                } else {
+                    DeferredLocalStaging::new(
+                        Arc::clone(local),
+                        scope.space_id.clone(),
+                        pub_id.clone(),
+                        frame,
+                    )
+                };
+
                 Ok(StagedBlobTicket {
                     space_id: scope.space_id.clone(),
                     incarnation: scope.incarnation,
@@ -1654,13 +1272,13 @@ impl crate::CanonicalStore {
                     digest,
                     raw_size,
                     compressed_size: comp_size,
-                    publication_id: pub_id,
+                    publication_id: pub_id.clone(),
                     codec: BlobCodecTag::LocalZstdV1,
                     discard: None,
                     local_pending_dirs: PendingDirSyncs::default(),
-                    _local_guard: Some(guard),
-                    deferred_local_key: Some((scope.space_id.as_str().to_owned(), digest)),
+                    deferred_local_key: Some((scope.space_id.as_str().to_owned(), pub_id)),
                     deferred_local_publish: Some(Arc::new(std::sync::Mutex::new(Some(deferred)))),
+                    local_reused: Arc::new(AtomicBool::new(false)),
                 })
             }
             BlobBackendDriver::S3(s3) => {
@@ -1670,50 +1288,44 @@ impl crate::CanonicalStore {
         }
     }
 
-    async fn stage_local_blob_with_guard(
+    async fn stage_local_blob(
         &self,
         local: &Arc<LocalBlobStore>,
         scope: &HistoryScope,
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
-        guard: Arc<LocalSharedGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
         let scope_cl = scope.clone();
         let digest = prepared.digest;
         let raw_size = prepared.raw_size;
         let comp_size = prepared.total_compressed_size;
 
-        // Read-only Space authority + admission check in Phase 1 (allows full 50-writer parallel staging!).
-        let existing_pub: Option<String> = self
-            .with_read_tx(|tx| {
-                Box::pin(async move {
-                    let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
-                    space_rec.scope.check(&scope_cl)?;
-                    if space_rec.active_epoch != active_epoch {
-                        return Err(
-                            DomainError::validation(ValidationReason::InvalidAuthority).into()
-                        );
-                    }
-                    check_local_catalog_open_read_tx(tx, &scope_cl.space_id, digest).await
-                })
+        // Read-only Space authority + admission check in Phase 1.
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
+                space_rec.scope.check(&scope_cl)?;
+                if space_rec.active_epoch != active_epoch {
+                    return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+                }
+                let _ = check_local_catalog_open_read_tx(tx, &scope_cl.space_id, digest).await?;
+                Ok(())
             })
-            .await?;
+        })
+        .await?;
 
+        let pub_id = new_prefixed_hex_id("pub_")?;
         let frame = Arc::clone(prepared.local_frame.as_ref().ok_or_else(|| {
             internal_not_committed("missing_local_frame", "local frame not prepared")
         })?);
         let local_cl = Arc::clone(local);
         let space_id_cl = scope.space_id.clone();
+        let pub_id_cl = pub_id.clone();
         let pending_dirs = tokio::task::spawn_blocking(move || {
-            local_cl.stage_physical_file(&space_id_cl, digest, raw_size, &frame)
+            local_cl.stage_physical_file(&space_id_cl, &pub_id_cl, &frame)
         })
         .await
         .map_err(|err| internal_not_committed("local_cas_stage_join", err.to_string()))??;
-
-        let pub_id = match existing_pub {
-            Some(id) => id,
-            None => new_prefixed_hex_id("pub_")?,
-        };
 
         Ok(StagedBlobTicket {
             space_id: scope.space_id.clone(),
@@ -1726,9 +1338,9 @@ impl crate::CanonicalStore {
             codec: BlobCodecTag::LocalZstdV1,
             discard: None,
             local_pending_dirs: pending_dirs,
-            _local_guard: Some(guard),
             deferred_local_key: None,
             deferred_local_publish: None,
+            local_reused: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1869,9 +1481,9 @@ impl crate::CanonicalStore {
                     codec: BlobCodecTag::S3ChunkedV1,
                     discard: None,
                     local_pending_dirs: PendingDirSyncs::default(),
-                    _local_guard: None,
                     deferred_local_key: None,
                     deferred_local_publish: None,
+                    local_reused: Arc::new(AtomicBool::new(false)),
                 });
             }
             S3StageRegistration::NewStaging { parts } => parts,
@@ -1916,9 +1528,9 @@ impl crate::CanonicalStore {
             codec: BlobCodecTag::S3ChunkedV1,
             discard: None,
             local_pending_dirs: PendingDirSyncs::default(),
-            _local_guard: None,
             deferred_local_key: None,
             deferred_local_publish: None,
+            local_reused: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1952,15 +1564,9 @@ impl crate::CanonicalStore {
         let cap = max_raw_bytes.min(MAX_BLOB_DECODE_BYTES);
         match &self.inner.blobs {
             BlobBackendDriver::Local(local) => {
-                let started = tokio::time::Instant::now();
-                let guard = local.acquire_shared_guard(&scope.space_id, digest).await;
-                let budget = budget.cloned().map(|mut budget| {
-                    budget.remaining = budget.remaining.saturating_sub(started.elapsed());
-                    budget
-                });
                 let scope_cl = scope.clone();
                 let meta = self
-                    .with_read_tx_budget(budget.as_ref(), |tx| {
+                    .with_read_tx_budget(budget, |tx| {
                         Box::pin(async move {
                             let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
                             space_rec.scope.check(&scope_cl)?;
@@ -1971,15 +1577,23 @@ impl crate::CanonicalStore {
                 if meta.raw_size > cap {
                     return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
                 }
-                FastLocalBlobReadPlan::new(
+                let pub_id = meta.publication_id.ok_or_else(|| {
+                    internal_not_committed(
+                        "missing_local_publication_id",
+                        "active local blob missing current_publication_id",
+                    )
+                })?;
+                let outcome = FastLocalBlobReadPlan::new(
                     Arc::clone(local),
                     scope.space_id.clone(),
+                    pub_id.clone(),
                     digest,
                     meta.raw_size,
-                    guard,
                 )
-                .read_verified_async()
-                .await
+                .read_verified_or_not_found_async()
+                .await?;
+                self.resolve_local_read_outcome(&scope.space_id, &pub_id, outcome, budget)
+                    .await
             }
             BlobBackendDriver::S3(s3) => {
                 let scope_cl = scope.clone();
@@ -2046,11 +1660,6 @@ impl crate::CanonicalStore {
         let purge_opt = purge_id.map(str::to_owned);
         let digests_vec: Vec<ContentDigest> = unique_digests.into_iter().collect();
 
-        let local_opt = match &self.inner.blobs {
-            BlobBackendDriver::Local(l) => Some(Arc::clone(l)),
-            BlobBackendDriver::S3(_) => None,
-        };
-
         // Step 1: Under the Space lock and epoch, seal zero-ref publications into `retiring`
         // and create durable `blob_retirements` + `blob_retirement_targets`.
         let worker = self.clone();
@@ -2060,7 +1669,6 @@ impl crate::CanonicalStore {
                 let scope_in = scope_cl.clone();
                 let digests_in = digests_vec.clone();
                 let purge_in = purge_opt.clone();
-                let local_in = local_opt.clone();
                 Box::pin(async move {
                     lock_and_check_space_tx(tx, &scope_in, active_epoch).await?;
                     if reason == RetirementReason::Purge {
@@ -2076,7 +1684,6 @@ impl crate::CanonicalStore {
                             digest,
                             reason,
                             purge_in.as_deref(),
-                            local_in.as_deref(),
                         )
                         .await?
                         {
@@ -2174,10 +1781,7 @@ impl crate::CanonicalStore {
             }
             match (&self.inner.blobs, target.codec) {
                 (BlobBackendDriver::Local(local), BlobCodecTag::LocalZstdV1) => {
-                    let guard = local
-                        .acquire_exclusive_guard(&scope.space_id, target.digest)
-                        .await;
-                    // Re-verify zero refs & zero holds while holding exclusive local guard!
+                    // Re-verify zero refs & zero holds before unlinking the physical publication file.
                     let scope_chk = scope.clone();
                     let digest = target.digest;
                     let target_retirement = retirement_id.to_owned();
@@ -2209,8 +1813,16 @@ impl crate::CanonicalStore {
                         continue;
                     }
 
-                    local.delete_physical_file(&scope.space_id, target.digest)?;
-                    drop(guard);
+                    let local_cl = Arc::clone(local);
+                    let space_del = scope.space_id.clone();
+                    let pub_del = target.publication_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        local_cl.delete_physical_file(&space_del, &pub_del)
+                    })
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("local_cas_delete_join", err.to_string())
+                    })??;
 
                     let scope_done = scope.clone();
                     let ret_done = retirement_id.to_owned();
@@ -2248,27 +1860,6 @@ impl crate::CanonicalStore {
                         &marker,
                     )
                     .await?;
-                }
-                (BlobBackendDriver::S3(_), BlobCodecTag::LocalZstdV1)
-                    if target.publication_id == "local_unstaged" =>
-                {
-                    // Older duplicate GC attempts recorded a local placeholder after every S3
-                    // publication had already been retired. Accept only that proven empty case.
-                    let scope_done = scope.clone();
-                    let ret_done = retirement_id.to_owned();
-                    self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| Box::pin(async move {
-                        lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
-                        const OWNERS: &str = "SELECT COUNT(*), COUNT(*) FILTER (WHERE codec <> 's3_chunked_v1' OR state <> 'retired')
-                            FROM blob_publications WHERE space_id = $1 AND content_blake3 = $2";
-                        let (total, mismatches): (i64, i64) = match tx {
-                            BackendConn::Sqlite(conn) => sqlx::query_as(OWNERS).bind(scope_done.space_id.as_str()).bind(target.digest.as_bytes().as_slice()).fetch_one(&mut **conn).await,
-                            BackendConn::Postgres(conn) => sqlx::query_as(OWNERS).bind(scope_done.space_id.as_str()).bind(target.digest.as_bytes().as_slice()).fetch_one(&mut **conn).await,
-                        }.map_err(|err| internal_not_committed("verify_empty_retirement",err.to_string()))?;
-                        if total == 0 || mismatches != 0 {
-                            return Err(internal_not_committed("retirement_backend_mismatch", "local placeholder lacks a retired S3 publication history"));
-                        }
-                        mark_retirement_target_completed_tx(tx, &scope_done.space_id, &ret_done, &target.publication_id, target.part_index).await
-                    })).await?;
                 }
                 _ => {
                     return Err(internal_not_committed(
@@ -2910,6 +2501,9 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
     let effective_pub_id = match claim.ticket.codec {
         BlobCodecTag::LocalZstdV1 => {
             if let Some(active_pub) = current_pub_opt {
+                if active_pub != claim.ticket.publication_id {
+                    claim.ticket.mark_local_reused();
+                }
                 active_pub
             } else {
                 let pub_id = claim.ticket.publication_id.clone();
@@ -4185,17 +3779,10 @@ pub(crate) async fn plan_unowned_active_blobs_tx(
             let digest = ContentDigest::from_bytes(raw.try_into().map_err(|_| {
                 internal_not_committed("corrupt_blob_digest", "invalid digest length")
             })?);
-            planned |= initiate_digest_retirement_tx(
-                tx,
-                scope,
-                epoch,
-                digest,
-                RetirementReason::Gc,
-                None,
-                None,
-            )
-            .await?
-            .is_some();
+            planned |=
+                initiate_digest_retirement_tx(tx, scope, epoch, digest, RetirementReason::Gc, None)
+                    .await?
+                    .is_some();
         }
     }
 }
@@ -4207,7 +3794,6 @@ pub(crate) async fn initiate_digest_retirement_tx(
     digest: ContentDigest,
     reason: RetirementReason,
     purge_id: Option<&str>,
-    local_store: Option<&LocalBlobStore>,
 ) -> Result<Option<String>, PortError> {
     let reachable = count_reachable_refs_tx(tx, &scope.space_id, digest).await?;
     if reachable > 0 {
@@ -4265,47 +3851,10 @@ pub(crate) async fn initiate_digest_retirement_tx(
         }
     };
 
-    // A local staging operation may have published its file before allocating SQL metadata.
-    // In S3 every physical key belongs to a registered publication.
+    // Every committed local or S3 blob belongs to a registered publication; uncommitted local
+    // orphans are reclaimed by lazy orphan GC.
     if pubs.is_empty() {
-        let Some(local) = local_store else {
-            return Ok(None);
-        };
-        if !local.has_physical_file(&scope.space_id, digest)? {
-            return Ok(None);
-        }
-        match tx {
-            BackendConn::Sqlite(conn) => {
-                sqlx::query(
-                    "INSERT INTO blob_catalog (
-                        space_id, content_blake3, raw_size, compressed_size, ref_count,
-                        current_publication_id, admission_state, blob_state, touched_at_ms
-                    ) VALUES (?, ?, 0, 0, 0, NULL, 'retiring', 'staging', ?) ON CONFLICT (space_id, content_blake3) DO NOTHING",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .bind(now_ms)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_insert_retiring_cat", err.to_string())
-                })?;
-            }
-            BackendConn::Postgres(conn) => {
-                sqlx::query(
-                    "INSERT INTO blob_catalog (
-                        space_id, content_blake3, raw_size, compressed_size, ref_count,
-                        current_publication_id, admission_state, blob_state, touched_at_ms
-                    ) VALUES ($1, $2, 0, 0, 0, NULL, 'retiring', 'staging', $3) ON CONFLICT (space_id, content_blake3) DO NOTHING",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(digest.as_bytes().as_slice())
-                .bind(now_ms)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("pg_insert_retiring_cat", err.to_string()))?;
-            }
-        }
+        return Ok(None);
     }
 
     // Close admission on catalog and clear current_publication_id.
@@ -4406,101 +3955,75 @@ pub(crate) async fn initiate_digest_retirement_tx(
         }
     }
 
-    // If no publications were registered yet (e.g. local staged before Phase 2 commit), still add a local target!
-    if pubs.is_empty() {
-        let local_rel_key = format!(
-            "blobs/{}/{}/{}.zst",
-            scope.space_id.as_str(),
-            &digest.to_hex()[..2],
-            digest.to_hex()
-        );
-        insert_retirement_target_tx(
-            tx,
-            &scope.space_id,
-            &ret_id,
-            "local_unstaged",
-            0,
-            digest,
-            BlobCodecTag::LocalZstdV1,
-            &local_rel_key,
-        )
-        .await?;
-    } else {
-        for (pub_id, codec_raw) in pubs {
-            let codec = BlobCodecTag::from_db_str(&codec_raw)?;
-            match codec {
-                BlobCodecTag::LocalZstdV1 => {
-                    let local_rel_key = format!(
-                        "blobs/{}/{}/{}.zst",
-                        scope.space_id.as_str(),
-                        &digest.to_hex()[..2],
-                        digest.to_hex()
-                    );
+    for (pub_id, codec_raw) in pubs {
+        let codec = BlobCodecTag::from_db_str(&codec_raw)?;
+        match codec {
+            BlobCodecTag::LocalZstdV1 => {
+                let local_rel_key = format!(
+                    "blobs/{}/{}/{pub_id}.zst",
+                    scope.space_id.as_str(),
+                    local_blob_shard(&pub_id),
+                );
+                insert_retirement_target_tx(
+                    tx,
+                    &scope.space_id,
+                    &ret_id,
+                    &pub_id,
+                    0,
+                    digest,
+                    BlobCodecTag::LocalZstdV1,
+                    &local_rel_key,
+                )
+                .await?;
+            }
+            BlobCodecTag::S3ChunkedV1 => {
+                // Include EVERY registered part (including upload_confirmed = 0)!
+                let parts: Vec<(i32, String)> = match tx {
+                    BackendConn::Sqlite(conn) => {
+                        let rows = sqlx::query(
+                            "SELECT part_index, physical_key FROM blob_parts
+                             WHERE space_id = ? AND publication_id = ?
+                             ORDER BY part_index ASC",
+                        )
+                        .bind(scope.space_id.as_str())
+                        .bind(&pub_id)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_ret_parts", err.to_string())
+                        })?;
+                        rows.into_iter()
+                            .map(|r| (r.get::<i64, _>("part_index") as i32, r.get("physical_key")))
+                            .collect()
+                    }
+                    BackendConn::Postgres(conn) => {
+                        let rows = sqlx::query(
+                            "SELECT part_index, physical_key FROM blob_parts
+                             WHERE space_id = $1 AND publication_id = $2
+                             ORDER BY part_index ASC",
+                        )
+                        .bind(scope.space_id.as_str())
+                        .bind(&pub_id)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| internal_not_committed("pg_ret_parts", err.to_string()))?;
+                        rows.into_iter()
+                            .map(|r| (r.get("part_index"), r.get("physical_key")))
+                            .collect()
+                    }
+                };
+                for (part_idx, key) in parts {
                     insert_retirement_target_tx(
                         tx,
                         &scope.space_id,
                         &ret_id,
                         &pub_id,
-                        0,
+                        part_idx as u32,
                         digest,
-                        BlobCodecTag::LocalZstdV1,
-                        &local_rel_key,
+                        BlobCodecTag::S3ChunkedV1,
+                        &key,
                     )
                     .await?;
-                }
-                BlobCodecTag::S3ChunkedV1 => {
-                    // Include EVERY registered part (including upload_confirmed = 0)!
-                    let parts: Vec<(i32, String)> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT part_index, physical_key FROM blob_parts
-                                 WHERE space_id = ? AND publication_id = ?
-                                 ORDER BY part_index ASC",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&pub_id)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_ret_parts", err.to_string())
-                            })?;
-                            rows.into_iter()
-                                .map(|r| {
-                                    (r.get::<i64, _>("part_index") as i32, r.get("physical_key"))
-                                })
-                                .collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let rows = sqlx::query(
-                                "SELECT part_index, physical_key FROM blob_parts
-                                 WHERE space_id = $1 AND publication_id = $2
-                                 ORDER BY part_index ASC",
-                            )
-                            .bind(scope.space_id.as_str())
-                            .bind(&pub_id)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_ret_parts", err.to_string())
-                            })?;
-                            rows.into_iter()
-                                .map(|r| (r.get("part_index"), r.get("physical_key")))
-                                .collect()
-                        }
-                    };
-                    for (part_idx, key) in parts {
-                        insert_retirement_target_tx(
-                            tx,
-                            &scope.space_id,
-                            &ret_id,
-                            &pub_id,
-                            part_idx as u32,
-                            digest,
-                            BlobCodecTag::S3ChunkedV1,
-                            &key,
-                        )
-                        .await?;
-                    }
                 }
             }
         }

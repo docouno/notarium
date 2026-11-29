@@ -54,13 +54,30 @@ pub(super) async fn verify_write_admission(
     ));
     assert_eq!(put_count(), before);
     if let Some(root) = local {
+        let local_store =
+            notarium_canonical::blobs::local::LocalBlobStore::open(&root.data_root()).unwrap();
+        let remaining: Vec<_> = local_store
+            .list_all_publications()
+            .into_iter()
+            .filter(|(sp, _, _)| sp == &scope.space_id)
+            .collect();
         for text in [create(0xbd).carrier, create(0xbe).carrier] {
+            let digest = notarium_syntax::content_digest(&text);
             assert!(
-                !root
-                    .data_root()
-                    .blob(&scope.space_id, notarium_syntax::content_digest(&text))
-                    .exists()
+                store
+                    .active_blob_publication_id_for_test(&scope.space_id, digest)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
+            for (_, pub_id, _) in &remaining {
+                assert!(
+                    local_store
+                        .read_verified(&scope.space_id, pub_id, digest, text.len() as u64)
+                        .is_err(),
+                    "rejected payload must not be present in local CAS"
+                );
+            }
         }
     }
     if let Some(gate) = gate {

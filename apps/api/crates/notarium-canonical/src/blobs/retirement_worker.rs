@@ -103,7 +103,7 @@ impl crate::CanonicalStore {
                 });
             }
         }
-        if !pending.is_empty() {
+        if !pending.is_empty() && !self.inner.backup_shutdown.is_cancelled() {
             let shutdown = self.inner.backup_shutdown.clone();
             let handle = self.inner.backup_executor.spawn(async move {
                 tokio::select! { biased; () = shutdown.cancelled() => {}, () = run(pending) => {} }

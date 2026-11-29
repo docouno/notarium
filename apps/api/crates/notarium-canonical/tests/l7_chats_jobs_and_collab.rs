@@ -340,7 +340,28 @@ impl QueuePhysical<'_> {
     ) {
         let prepared = store.prepare_blob(body.as_bytes()).unwrap();
         match self {
-            Self::Local(root) => assert!(!root.blob(&scope.space_id, prepared.digest()).exists()),
+            Self::Local(root) => {
+                assert!(
+                    store
+                        .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "rejected input must not have an active local CAS publication"
+                );
+                let local_store =
+                    notarium_canonical::blobs::local::LocalBlobStore::open(root).unwrap();
+                for (sp, pub_id, _) in local_store.list_all_publications() {
+                    if sp == scope.space_id {
+                        assert!(
+                            local_store
+                                .read_verified(&sp, &pub_id, prepared.digest(), prepared.raw_size())
+                                .is_err(),
+                            "rejected input must not remain in local CAS"
+                        );
+                    }
+                }
+            }
             Self::S3(audit) => {
                 let hash = blake3::hash(&prepared.s3_parts()[0].compressed);
                 let keys: Vec<_> = audit

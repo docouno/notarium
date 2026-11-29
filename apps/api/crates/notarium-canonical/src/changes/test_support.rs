@@ -77,7 +77,7 @@ impl CanonicalStore {
             };
             let prep = self.prepare_blob(spec.carrier.as_bytes())?;
             let ticket = self
-                .stage_blob_for_batch_prechecked(scope, active_epoch, &prep)
+                .stage_blob_for_batch(scope, active_epoch, &prep)
                 .await?;
             total_staged_bytes = total_staged_bytes.saturating_add(ticket.compressed_size);
             staged_items.push((spec, prep.digest, ticket, raw_fields, diagnostics));

@@ -174,7 +174,7 @@ impl PreparedRoomCommand {
         )?;
         let ticket = deadline
             .prepare(budget, || {
-                store.stage_blob_for_batch_prechecked(
+                store.stage_blob_for_batch(
                     &self.space.scope,
                     self.space.active_epoch,
                     &info.prepared_blob,
@@ -704,7 +704,7 @@ pub(crate) async fn create_note_impl(
 
     let ticket = deadline
         .wait(&budget, || {
-            store.stage_blob_for_batch_prechecked(
+            store.stage_blob_for_batch(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
@@ -1269,7 +1269,7 @@ pub(crate) async fn create_note_at_impl(
 
     let ticket = deadline
         .wait(&budget, || {
-            store.stage_blob_for_batch_prechecked(
+            store.stage_blob_for_batch(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
@@ -1474,10 +1474,32 @@ pub(crate) async fn edit_note_impl(
     };
 
     let raw_bytes = match base_read {
-        EditBaseRead::Guarded(plan) if base_head.byte_size <= 64 * 1024 => plan.read_verified()?,
+        EditBaseRead::Guarded(plan) if base_head.byte_size <= 64 * 1024 => {
+            let pub_id = plan.publication_id().to_owned();
+            let outcome = plan.read_verified_or_not_found()?;
+            ctx.budget.remaining = deadline.remaining(&budget)?;
+            store
+                .resolve_local_read_outcome(
+                    &space_rec.scope.space_id,
+                    &pub_id,
+                    outcome,
+                    Some(&ctx.budget),
+                )
+                .await?
+        }
         EditBaseRead::Guarded(plan) => {
-            deadline
-                .prepare(&budget, || plan.read_verified_async())
+            let pub_id = plan.publication_id().to_owned();
+            let outcome = deadline
+                .prepare(&budget, || plan.read_verified_or_not_found_async())
+                .await?;
+            ctx.budget.remaining = deadline.remaining(&budget)?;
+            store
+                .resolve_local_read_outcome(
+                    &space_rec.scope.space_id,
+                    &pub_id,
+                    outcome,
+                    Some(&ctx.budget),
+                )
                 .await?
         }
         EditBaseRead::Lookup => {
@@ -1596,7 +1618,7 @@ pub(crate) async fn edit_note_impl(
     )?;
     let ticket = deadline
         .wait(&budget, || {
-            store.stage_blob_for_batch_prechecked(
+            store.stage_blob_for_batch(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
@@ -4214,8 +4236,7 @@ async fn prepare_batch_intents(
         }
     }
 
-    // Stage all unique Create/Edit blobs in canonical sorted ContentDigest order so
-    // LocalSharedGuard acquisition never self-deadlocks or inverts lock order.
+    // Stage each unique Create/Edit blob once for the batch.
     let mut batch_blobs: Vec<&PreparedBlobSource> = Vec::new();
     for slot in &slots {
         match slot {
@@ -4226,19 +4247,19 @@ async fn prepare_batch_intents(
             _ => {}
         }
     }
-    let staged_by_digest = if batch_blobs.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        deadline
-            .prepare(&ctx.budget, || {
-                store.stage_blobs_for_batch_sorted(
-                    &space_rec.scope,
-                    space_rec.active_epoch,
-                    &batch_blobs,
-                )
-            })
-            .await?
-    };
+    let mut staged_by_digest = std::collections::HashMap::new();
+    for blob in batch_blobs {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            staged_by_digest.entry(blob.digest)
+        {
+            let ticket = deadline
+                .prepare(&ctx.budget, || {
+                    store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, blob)
+                })
+                .await?;
+            entry.insert(ticket);
+        }
+    }
 
     let mut intents = Vec::with_capacity(slots.len());
     for slot in slots {
@@ -5015,21 +5036,21 @@ pub(crate) async fn link_many_impl(
                 PreparedLinkBatchStep::Immediate(_) => None,
             })
             .collect();
-        let mut staged_tickets = if blobs_to_stage.is_empty() {
-            HashMap::new()
-        } else {
-            deadline
-                .wait(&budget, || {
-                    store.stage_blobs_for_batch_sorted(
-                        &space.scope,
-                        space.active_epoch,
-                        &blobs_to_stage,
-                    )
-                })
-                .await
-                .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?
-                .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?
-        };
+        let mut staged_tickets = HashMap::new();
+        for blob in blobs_to_stage {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                staged_tickets.entry(blob.digest)
+            {
+                let ticket = deadline
+                    .wait(&budget, || {
+                        store.stage_blob_for_batch(&space.scope, space.active_epoch, blob)
+                    })
+                    .await
+                    .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?
+                    .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?;
+                entry.insert(ticket);
+            }
+        }
         let mut intents = Vec::with_capacity(prepared_steps.len());
         for step in prepared_steps {
             match step {
@@ -7240,7 +7261,23 @@ pub(super) async fn get_note_impl(
         .await.map_err(|err| record_failure("revision_and_authorization", err))?;
 
     let raw_bytes = match fast_local_read {
-        Some(plan) => plan.read_verified_async().await,
+        Some(plan) => {
+            let pub_id = plan.publication_id().to_owned();
+            let outcome = plan.read_verified_or_not_found_async().await;
+            match outcome {
+                Ok(out) => {
+                    store
+                        .resolve_local_read_outcome(
+                            &ctx.scope().space_id,
+                            &pub_id,
+                            out,
+                            Some(&ctx.budget),
+                        )
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        }
         None => store.read_verified_blob(ctx.scope(), digest).await,
     }
     .map_err(|err| record_failure("blob", err))?;

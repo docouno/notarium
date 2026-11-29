@@ -505,20 +505,19 @@ impl BackendCase {
         )
         .unwrap();
         let mut stmt = db
-            .prepare("SELECT space_id, content_blake3 FROM blob_catalog WHERE ref_count > 0")
+            .prepare(
+                "SELECT space_id, current_publication_id FROM blob_catalog WHERE ref_count > 0",
+            )
             .unwrap();
         let refs = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, [u8; 32]>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .unwrap();
         for row in refs {
-            let (space, hash) = row.unwrap();
+            let (space, pub_id) = row.unwrap();
             let space = notarium_core::ids::SpaceId::parse(&space).unwrap();
-            let digest = ContentDigest::from_bytes(hash);
-            let dst = target.blob(&space, digest);
+            let dst = target.blob(&space, &pub_id);
             fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            fs::copy(self.temp_root.data_root().blob(&space, digest), dst).unwrap();
+            fs::copy(self.temp_root.data_root().blob(&space, &pub_id), dst).unwrap();
         }
         CanonicalConfig::local_default(installation, target.clone())
     }
@@ -3138,18 +3137,17 @@ async fn l4_real_sigkill_crash_recovery_owner_lock_collab_fence_and_pending_purg
 
     let stdout = child.stdout.take().expect("child stdout");
     let mut lines = BufReader::new(stdout).lines();
-    let mut ready_digest_hex: Option<String> = None;
+    let mut ready_pub_id: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if let Some(Ok(line)) = lines.next()
-            && let Some(hex_digest) = line.strip_prefix("READY_FOR_SIGKILL:")
+            && let Some(pub_id) = line.strip_prefix("READY_FOR_SIGKILL:")
         {
-            ready_digest_hex = Some(hex_digest.trim().to_owned());
+            ready_pub_id = Some(pub_id.trim().to_owned());
             break;
         }
     }
-    let purged_digest_hex = ready_digest_hex.expect("victim child did not reach READY_FOR_SIGKILL");
-    let _purged_digest = ContentDigest::parse_hex(&purged_digest_hex).unwrap();
+    let purged_pub_id = ready_pub_id.expect("victim child did not reach READY_FOR_SIGKILL");
 
     // Verify `DataRootOwnerLock` is actively held by the live victim process (`DataRootBusy`)!
     let lock_probe = DataRootOwnerLock::acquire(&temp_root.data_root());
@@ -3160,11 +3158,7 @@ async fn l4_real_sigkill_crash_recovery_owner_lock_collab_fence_and_pending_purg
 
     // Verify the Step-1 purged note's `.zst` CAS blob is STILL on disk right before SIGKILL!
     let space_id = sample_space_id(0x81);
-    let cas_file = temp_root.path().join(format!(
-        "blobs/{}/{}/{purged_digest_hex}.zst",
-        space_id.as_str(),
-        &purged_digest_hex[..2]
-    ));
+    let cas_file = temp_root.data_root().blob(&space_id, &purged_pub_id);
     assert!(
         cas_file.exists(),
         "Step-1 interrupted purge should leave local CAS file on disk prior to Step 2/3: {}",
@@ -3319,6 +3313,12 @@ async fn run_sigkill_victim_child() {
         )
         .await
         .unwrap();
+    let purge_digest = ContentDigest::parse_hex(&purge_digest_hex).unwrap();
+    let purge_pub_id = store
+        .active_blob_publication_id_for_test(&space.scope.space_id, purge_digest)
+        .await
+        .unwrap()
+        .expect("purge note must have active local publication before step 1");
     store
         .simulate_interrupted_purge_step1_for_test(
             ctx,
@@ -3334,7 +3334,7 @@ async fn run_sigkill_victim_child() {
         .await
         .unwrap();
 
-    println!("READY_FOR_SIGKILL:{purge_digest_hex}");
+    println!("READY_FOR_SIGKILL:{purge_pub_id}");
     use std::io::Write;
     std::io::stdout().flush().unwrap();
 

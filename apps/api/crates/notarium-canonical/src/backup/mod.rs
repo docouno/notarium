@@ -3144,13 +3144,7 @@ impl PreparedBackup for CanonicalPreparedBackup {
                     )
                     .await;
                     drop(owner);
-                    let released_ok = result.is_ok();
-                    // Notify `hold.release().await` immediately once the SQL hold row is deleted
-                    // so releasing a hold never deadlocks on any caller holding a `StagedBlobTicket`.
                     let _ = done.send(result);
-                    if released_ok {
-                        cleanup_store.sweep_deferred_local_orphans_async(false).await;
-                    }
                 });
                 if !registered {
                     let mut owner = proof.owner.lock().await.take().expect("hold owns session");
