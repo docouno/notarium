@@ -168,7 +168,7 @@ impl CanonicalStore {
             .collect();
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
-        self.read_search_targets(ctx.budget, scope, targets, auth, Some(filter_cut))
+        self.read_search_targets(ctx.budget, scope, targets, auth, Some(filter_cut), None)
             .await?
             .into_iter()
             .map(|(key, row)| {
@@ -249,19 +249,36 @@ impl CanonicalStore {
         ctx: SpaceContext,
         targets: Vec<SearchDocumentTarget>,
     ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
+        self.read_authorized_documents_for_search_bounded(ctx, targets, None)
+            .await
+    }
+
+    pub async fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: Option<u64>,
+    ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
         if targets.len() > 200 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         let rows = self
-            .read_search_targets(ctx.budget, scope, targets, auth.clone(), None)
+            .read_search_targets(
+                ctx.budget,
+                scope,
+                targets,
+                auth.clone(),
+                None,
+                max_batch_bytes,
+            )
             .await?;
         Ok(rows
             .into_iter()
             .map(|(_, row)| {
                 row.and_then(|SearchTargetNote { note, .. }| {
-                    ClassEgressFence::search(note.document.clone(), &auth).ok()?;
+                    ClassEgressFence::check_search(&note.document, &auth).ok()?;
                     Some(Arc::new(note.document))
                 })
             })
@@ -275,6 +292,7 @@ impl CanonicalStore {
         targets: Vec<SearchDocumentTarget>,
         auth: EngineAuthContext,
         filter_cut: Option<SpaceSeq>,
+        max_batch_bytes: Option<u64>,
     ) -> Result<Vec<(NoteId, Option<SearchTargetNote>)>, PortError> {
         let deadline = CommandDeadline::start(&budget, "read_search_targets");
         let mut tx_budget = budget.clone();
@@ -366,18 +384,45 @@ impl CanonicalStore {
                 })
             })
             .await?;
+        let pending = if let Some(limit_bytes) = max_batch_bytes {
+            let mut bounded = Vec::with_capacity(pending.len());
+            let mut acc_bytes = 0u64;
+            for (key, row) in pending {
+                let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
+                if !bounded.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
+                    break;
+                }
+                acc_bytes = acc_bytes.saturating_add(sz);
+                bounded.push((key, row));
+            }
+            bounded
+        } else {
+            pending
+        };
         use futures_util::stream::{self, StreamExt};
         const BLOB_FETCH_CONCURRENCY: usize = 8;
+        const MAX_INFLIGHT_BLOB_KIB: u32 = 16 * 1024;
+        let byte_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BLOB_KIB as usize));
         let mut rows: Vec<(NoteId, Option<SearchTargetNote>)> = Vec::with_capacity(pending.len());
         let mut fetched = stream::iter(pending.into_iter().map(|(key, row)| {
             let scope_cl = scope.clone();
             let budget_cl = budget.clone();
             let deadline_ref = &deadline;
+            let limiter_cl = Arc::clone(&byte_limiter);
             async move {
                 let mut item_budget = budget_cl;
                 item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                 let loaded = match row {
                     Some((mut pending, path)) => {
+                        let permits = (pending.meta.byte_size.div_ceil(1024) as u32)
+                            .clamp(1, MAX_INFLIGHT_BLOB_KIB);
+                        let _permit =
+                            limiter_cl
+                                .acquire_many_owned(permits)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed("search_blob_byte_sem", err.to_string())
+                                })?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?

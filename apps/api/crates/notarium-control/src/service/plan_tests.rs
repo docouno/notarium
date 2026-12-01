@@ -1,25 +1,35 @@
 use super::{
-    abilities::ABILITY_MUTES_BY_OWNER_SQLITE_SQL,
+    abilities::{ABILITY_MUTES_BY_OWNER_POSTGRES_SQL, ABILITY_MUTES_BY_OWNER_SQLITE_SQL},
     context_state::{
         selection::{
-            BOOTSTRAP_FAVORITES_AFTER_SQLITE_SQL, BOOTSTRAP_FAVORITES_FIRST_SQLITE_SQL,
-            BOOTSTRAP_SCOPE_PINS_SQLITE_SQL, BOOTSTRAP_SCOPE_SETS_SQLITE_SQL,
+            BOOTSTRAP_FAVORITES_AFTER_POSTGRES_SQL, BOOTSTRAP_FAVORITES_AFTER_SQLITE_SQL,
+            BOOTSTRAP_FAVORITES_FIRST_POSTGRES_SQL, BOOTSTRAP_FAVORITES_FIRST_SQLITE_SQL,
+            BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL, BOOTSTRAP_SCOPE_PINS_SQLITE_SQL,
+            BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL, BOOTSTRAP_SCOPE_SETS_SQLITE_SQL,
         },
-        sets::LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL,
+        sets::{LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL},
     },
-    episodes::SESSION_BY_OWNER_NAME_SQLITE_SQL,
+    episodes::{SESSION_BY_OWNER_NAME_POSTGRES_SQL, SESSION_BY_OWNER_NAME_SQLITE_SQL},
     provider::{
-        admission::CALL_RUN_EPOCHS_SQLITE_SQL,
-        offers::{LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL, LIST_OFFERS_SPACE_SQLITE_SQL},
-        selection::LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
+        admission::{CALL_RUN_EPOCHS_POSTGRES_SQL, CALL_RUN_EPOCHS_SQLITE_SQL},
+        offers::{
+            LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL, LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
+            LIST_OFFERS_SPACE_POSTGRES_SQL, LIST_OFFERS_SPACE_SQLITE_SQL,
+        },
+        selection::{
+            LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL, LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
+        },
     },
     schedules::queries::{
-        DUE_SCHEDULES_SQLITE_SQL, EXPIRED_SCHEDULE_RUNS_SQLITE_SQL, LIST_SCHEDULES_LIVE_SQLITE_SQL,
+        DUE_SCHEDULES_POSTGRES_SQL, DUE_SCHEDULES_SQLITE_SQL, EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL,
+        EXPIRED_SCHEDULE_RUNS_SQLITE_SQL, LIST_SCHEDULES_LIVE_POSTGRES_SQL,
+        LIST_SCHEDULES_LIVE_SQLITE_SQL, LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL,
         LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL,
     },
-    spaces::WHOAMI_PROVIDER_SQLITE_SQL,
+    spaces::{WHOAMI_PROVIDER_POSTGRES_SQL, WHOAMI_PROVIDER_SQLITE_SQL},
     telemetry::cleanup::{
-        DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
+        DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL, DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL,
+        DELETE_SCHEDULES_RETENTION_POSTGRES_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
     },
 };
 use crate::store::ControlStore;
@@ -200,9 +210,10 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                 ("k", "p")
             };
             let next_slot = (s < 16).then_some(1000 + i64::from(s));
+            let proj_folder = (s < 8).then(|| format!("fld_{u:02x}_01"));
             sqlx::query(
                 "INSERT INTO agent_schedules(schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,cron_expr,timezone,approved_role,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,config_revision,revision,created_at,updated_at)
-                 VALUES (?1,?2,?3,NULL,?4,?5,'0 * * * *','UTC','r',NULL,1,'{}','coalesce_latest',?6,?7,1,1,1,1)",
+                 VALUES (?1,?2,?3,?8,?4,?5,'0 * * * *','UTC','r',NULL,1,'{}','coalesce_latest',?6,?7,1,1,1,1)",
             )
             .bind(&sched_id)
             .bind(&uid)
@@ -211,6 +222,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .bind(init_prompt)
             .bind(next_slot)
             .bind(deleted_at)
+            .bind(proj_folder)
             .execute(&mut conn)
             .await
             .unwrap();
@@ -618,7 +630,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         )))
         .bind(&first_uid)
         .bind(&first_space)
-        .bind("fld_proj_01")
+        .bind("fld_00_01")
         .bind("")
         .bind(32i64)
         .fetch_all(&mut conn)
@@ -1001,20 +1013,28 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
             .unwrap();
         }
     }
-    // Add enough bulk filler rows across the small lookup tables so PostgreSQL's
+    // Add enough bulk filler rows across every queried table so PostgreSQL's
     // real cost-based planner (with enable_seqscan=on) reflects realistic table
-    // sizes rather than choosing 2-page sequential scans.
+    // sizes rather than choosing small-table sequential scans.
     sqlx::query(
         "INSERT INTO v1_control.users(user_id,username,display_name,created_at)
          SELECT 'usr_bulk_' || g, 'bulk-user-' || g, 'Bulk', 1
-         FROM generate_series(1, 200) AS g",
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.credentials(id,owner_id,name,kind,secret,injection,consent_epoch,runtime_epoch,revision,created_at,updated_at)
+         SELECT 'cred_bulk_' || g, 'usr_bulk_' || g, 'k', 'provider-header-v1', 'cipher', 'header', 1, 1, 1, 1, 1
+         FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.agent_sessions(session_id,owner_id,name,updated_at)
-         SELECT 'ep_bulk_' || g, 'usr_bulk_' || ((g % 200) + 1), 'sess-' || g, 1000 + g
+         SELECT 'ep_bulk_' || g, 'usr_bulk_' || ((g % 2500) + 1), 'sess-' || g, 1000 + g
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1022,20 +1042,28 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision)
-         SELECT 'res_bulk_' || g, 'usr_bulk_' || g, 'res-' || g, 'openai', 'https://api.openai.com/v1', '{}', NULL, 1, 1, '{}', 1
-         FROM generate_series(1, 200) AS g",
+         SELECT 'res_bulk_' || g, 'usr_bulk_' || g, 'res-' || g, 'openai', 'https://api.openai.com/v1', '{}', 'cred_bulk_' || g, 1, 1, '{}', 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.provider_models(resource_id,model_id,wire_model_name,kind,tokenizer_profile,max_input,max_output,dimension,capabilities,revision)
+         SELECT 'res_bulk_' || g, 'mod_bulk_' || g, 'wire', 'completion', 'conservative_v1', 4096, 1024, NULL, '{}', 1
+         FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
-         SELECT 'att_bulk_' || g, 'res_bulk_' || ((g % 200) + 1),
-                CASE WHEN g <= 200 THEN 'space' ELSE 'project' END,
-                NULL,
-                'sp_bulk_' || ((g % 200) + 1),
-                CASE WHEN g <= 200 THEN NULL ELSE 'fld_bulk_' || g END,
-                1, NULL, 'approved', '{}', NULL, 1
+         SELECT 'att_bulk_' || g, 'res_bulk_' || ((g % 2500) + 1),
+                CASE WHEN g <= 500 THEN 'space' WHEN g <= 1000 THEN 'personal' ELSE 'project' END,
+                CASE WHEN g > 500 AND g <= 1000 THEN 'usr_bulk_' || ((g % 2500) + 1) ELSE NULL END,
+                'sp_bulk_' || ((g % 2500) + 1),
+                CASE WHEN g <= 1000 THEN NULL ELSE 'fld_bulk_' || g END,
+                1, 1, 'approved', '{}', NULL, 1
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1043,7 +1071,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.ability_mutes(owner_id,ability_id,muted_at)
-         SELECT 'usr_bulk_' || ((g % 200) + 1), 'note:sp_bulk_' || g || ':nt_' || g, 1
+         SELECT 'usr_bulk_' || ((g % 2500) + 1), 'note:sp_bulk_' || g || ':nt_' || g, 1
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1051,7 +1079,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.favorites(owner_id,space_id,entity_kind,entity_id,rank,created_at)
-         SELECT 'usr_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1),
+         SELECT 'usr_bulk_' || ((g % 2500) + 1), 'sp_bulk_' || ((g % 2500) + 1),
                 CASE WHEN g % 2 = 0 THEN 'note' ELSE 'folder' END,
                 'ent_bulk_' || g, g, 1
          FROM generate_series(1, 2500) AS g",
@@ -1061,8 +1089,8 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.context_scope_pins(owner_id,target_kind,target_id,target_space,note_space,note_id,revision,created_at)
-         SELECT 'usr_bulk_' || ((g % 200) + 1), 'space', 'sp_bulk_' || ((g % 200) + 1),
-                'sp_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1), 'nt_bulk_' || g, 1, 1
+         SELECT 'usr_bulk_' || ((g % 2500) + 1), 'space', 'sp_bulk_' || ((g % 2500) + 1),
+                'sp_bulk_' || ((g % 2500) + 1), 'sp_bulk_' || ((g % 2500) + 1), 'nt_bulk_' || g, 1, 1
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1070,7 +1098,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.context_sets(set_id,owner_id,home_space,name,note_refs,revision,created_at)
-         SELECT 'set_bulk_' || g, 'usr_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1),
+         SELECT 'set_bulk_' || g, 'usr_bulk_' || ((g % 2500) + 1), 'sp_bulk_' || ((g % 2500) + 1),
                 'bundle', '[]', 1, 1
          FROM generate_series(1, 2500) AS g",
     )
@@ -1079,8 +1107,31 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     sqlx::query(
         "INSERT INTO v1_control.context_set_attachments(set_id,target_kind,target_id,target_space,owner_id,revision)
-         SELECT 'set_bulk_' || g, 'space', 'sp_bulk_' || ((g % 200) + 1),
-                'sp_bulk_' || ((g % 200) + 1), 'usr_bulk_' || ((g % 200) + 1), 1
+         SELECT 'set_bulk_' || g,
+                CASE WHEN g % 2 = 0 THEN 'space' ELSE 'project' END,
+                CASE WHEN g % 2 = 0 THEN 'sp_bulk_' || ((g % 2500) + 1) ELSE '{\"space_id\":\"sp_bulk_' || ((g % 2500) + 1) || '\",\"folder_id\":\"fld_bulk_' || g || '\"}' END,
+                'sp_bulk_' || ((g % 2500) + 1), 'usr_bulk_' || ((g % 2500) + 1), 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.context_set_attachments(set_id,target_kind,target_id,target_space,owner_id,revision)
+         VALUES ('set_00_00','project','{\"space_id\":\"s\",\"folder_id\":\"f\"}',$1,$2,1)",
+    )
+    .bind(&first_space)
+    .bind(&first_uid)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.context_order(owner_id,target_kind,target_id,target_space,entry_kind,entry_ref,rank,revision)
+         SELECT 'usr_bulk_' || ((g % 2500) + 1), 'space', 'sp_bulk_' || ((g % 2500) + 1),
+                'sp_bulk_' || ((g % 2500) + 1),
+                CASE WHEN g % 2 = 0 THEN 'note' ELSE 'set' END,
+                CASE WHEN g % 2 = 0 THEN '{\"space_id\":\"sp_bulk_' || ((g % 2500) + 1) || '\",\"note_id\":\"nt_bulk_' || g || '\"}' ELSE 'set_bulk_' || g END,
+                g, 1
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1101,12 +1152,16 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
                 || joined.contains("Bitmap Index Scan"),
             "pg {name} must use an index scan, got:\n{joined}"
         );
+        assert!(
+            !joined.contains("Seq Scan"),
+            "pg {name} must avoid sequential scans, got:\n{joined}"
+        );
     }
 
     // 1. schedule_due
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms<=$1 AND (next_slot_utc_ms,schedule_id COLLATE \"C\")>($2,$3) ORDER BY next_slot_utc_ms,schedule_id COLLATE \"C\" LIMIT $4",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {DUE_SCHEDULES_POSTGRES_SQL}"
+    )))
     .bind(1050i64)
     .bind(i64::MIN)
     .bind("")
@@ -1117,9 +1172,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("schedule_due", "schedule_due", &rows);
 
     // 2. schedule_expired_run
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedule_runs WHERE status IN ('claimed','running') AND expires_at<=$1 AND (expires_at,run_id COLLATE \"C\")>($2,$3) ORDER BY expires_at,run_id COLLATE \"C\" LIMIT $4",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL}"
+    )))
     .bind(5050i64)
     .bind(i64::MIN)
     .bind("")
@@ -1131,9 +1186,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
 
     // 3. schedule_deleted retention (wrapped in ROLLBACK transaction)
     sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {DELETE_SCHEDULES_RETENTION_POSTGRES_SQL}"
+    )))
     .bind(550i64)
     .bind(200i64)
     .fetch_all(&mut conn)
@@ -1144,9 +1199,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
 
     // 4. schedule_run_retention (wrapped in ROLLBACK transaction)
     sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) DELETE FROM v1_control.agent_schedule_runs WHERE run_id IN (SELECT r.run_id FROM v1_control.agent_schedule_runs r WHERE r.status IN ('succeeded','failed','unknown') AND r.finished_at IS NOT NULL AND r.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedules s WHERE s.schedule_id=r.schedule_id AND s.deleted_at IS NULL AND r.finished_at>$3) ORDER BY r.finished_at,r.run_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL}"
+    )))
     .bind(2050i64)
     .bind(200i64)
     .bind(2 * 86_400_000i64)
@@ -1157,9 +1212,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("schedule_run_retention", "schedule_run_retention", &rows);
 
     // 5. session_owner_name
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {SESSION_BY_OWNER_NAME_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .bind("daily-0")
     .fetch_all(&mut conn)
@@ -1168,9 +1223,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("session_owner_name", "session_owner_name", &rows);
 
     // 6. list_offers_space (planner uses attachment_target_approved_id or BitmapOr over attachment_space + attachment_target_project_approved_id)
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_OFFERS_SPACE_POSTGRES_SQL}"
+    )))
     .bind(&first_space)
     .bind("fld_00_01")
     .bind("")
@@ -1189,9 +1244,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("list_offers_space", "attachment_", &rows);
 
     // 7. list_offers_project_pinned
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL}"
+    )))
     .bind(&first_space)
     .bind("fld_00_01")
     .bind("")
@@ -1207,9 +1262,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     );
 
     // 8. call_run
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {CALL_RUN_EPOCHS_POSTGRES_SQL}"
+    )))
     .bind(&first_run)
     .fetch_all(&mut conn)
     .await
@@ -1217,9 +1272,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("call_run", "call_run", &rows);
 
     // 9. ability_mutes_by_owner
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT ability_id FROM v1_control.ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {ABILITY_MUTES_BY_OWNER_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .fetch_all(&mut conn)
     .await
@@ -1227,9 +1282,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("ability_mutes_by_owner", "ability_mutes_pkey", &rows);
 
     // 10. bootstrap_favorites_first
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' ORDER BY rank,space_id,entity_id LIMIT $2",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {BOOTSTRAP_FAVORITES_FIRST_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .bind(32i64)
     .fetch_all(&mut conn)
@@ -1238,9 +1293,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("bootstrap_favorites_first", "favorite_note_order", &rows);
 
     // 11. bootstrap_favorites_after
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' AND (rank,space_id,entity_id)>($2,$3,$4) ORDER BY rank,space_id,entity_id LIMIT $5",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {BOOTSTRAP_FAVORITES_AFTER_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .bind(4i64)
     .bind(&first_space)
@@ -1252,9 +1307,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("bootstrap_favorites_after", "favorite_note_order", &rows);
 
     // 12. bootstrap_scope_pins (uses context_pin_target or tighter partial unique index context_shared_pin)
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT coalesce(o.rank,0) AS rank, p.note_space, p.note_id FROM v1_control.context_scope_pins p LEFT JOIN v1_control.context_order o ON o.target_kind=p.target_kind AND o.target_id=p.target_id AND o.entry_kind='note' AND o.entry_ref=('{\"space_id\":\"' || p.note_space || '\",\"note_id\":\"' || p.note_id || '\"}') WHERE p.target_kind=$1 AND p.target_id=$2 LIMIT 4097",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL}"
+    )))
     .bind("space")
     .bind(&first_space)
     .fetch_all(&mut conn)
@@ -1268,9 +1323,9 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     check_pg_plan("bootstrap_scope_pins", "context_", &rows);
 
     // 13. bootstrap_scope_sets
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT coalesce(o.rank,0) AS rank, a.target_space, s.set_id, s.owner_id, s.home_space, s.name, s.note_refs, s.revision FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id LEFT JOIN v1_control.context_order o ON o.target_kind=a.target_kind AND o.target_id=a.target_id AND o.entry_kind='set' AND o.entry_ref=a.set_id WHERE a.target_kind=$1 AND a.target_id=$2 LIMIT 4097",
-    )
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL}"
+    )))
     .bind("space")
     .bind(&first_space)
     .fetch_all(&mut conn)
@@ -1278,10 +1333,39 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     check_pg_plan("bootstrap_scope_sets", "context_attachment_target", &rows);
 
-    // 14. list_schedules_live
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4",
-    )
+    // 14. context_entries (real entries.postgres.sql)
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {}",
+        include_str!("context_state/entries.postgres.sql")
+    )))
+    .bind("space")
+    .bind(&first_space)
+    .bind(0i64)
+    .bind("")
+    .bind("")
+    .bind("")
+    .bind(32i64)
+    .bind(vec![first_space.clone()])
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("context_entries", "context_attachment_target", &rows);
+    let joined_entries = rows.join("\n");
+    assert!(
+        joined_entries.contains("context_pin_target")
+            || joined_entries.contains("context_shared_pin"),
+        "pg context_entries must use context_pin_target or context_shared_pin, got:\n{joined_entries}"
+    );
+    assert!(
+        joined_entries.contains("context_order_lookup")
+            && joined_entries.contains("context_sets_pkey"),
+        "pg context_entries must use context_order_lookup and context_sets_pkey, got:\n{joined_entries}"
+    );
+
+    // 15. list_schedules_live
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_SCHEDULES_LIVE_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .bind(&first_space)
     .bind("")
@@ -1291,13 +1375,13 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .unwrap();
     check_pg_plan("list_schedules_live", "schedule_owner_live", &rows);
 
-    // 15. list_schedules_project_live
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5",
-    )
+    // 16. list_schedules_project_live (seeded folder is fld_00_01)
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL}"
+    )))
     .bind(&first_uid)
     .bind(&first_space)
-    .bind("fld_proj_01")
+    .bind("fld_00_01")
     .bind("")
     .bind(32i64)
     .fetch_all(&mut conn)
@@ -1309,10 +1393,39 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         &rows,
     );
 
-    // 16. list_provider_project_targets
-    let rows: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN (ANALYZE, COSTS OFF) SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7",
-    )
+    // 17. whoami_provider_personal
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {WHOAMI_PROVIDER_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind(&first_space)
+    .bind(1i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("whoami_provider_personal", "attachment_", &rows);
+
+    // 18. list_context_sets_project
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL}"
+    )))
+    .bind(&first_space)
+    .bind("")
+    .bind("{\"space_id\":\"s\",\"folder_id\":\"f\"}")
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan(
+        "list_context_sets_project",
+        "context_attachment_target",
+        &rows,
+    );
+
+    // 19. list_provider_project_targets
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL}"
+    )))
     .bind(&first_res)
     .bind(&first_space)
     .bind("")

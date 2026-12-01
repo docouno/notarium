@@ -92,21 +92,12 @@ impl<'c> WriteTransaction<'c> {
     }
 }
 
-#[allow(dead_code)]
 impl BackendConn<'_> {
     pub fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))
     }
 
     pub async fn begin_read(&mut self, timeout_ms: Option<u64>) -> Result<(), PortError> {
-        self.begin_read_with_pg_local_sql(timeout_ms, None).await
-    }
-
-    pub async fn begin_read_with_pg_local_sql(
-        &mut self,
-        timeout_ms: Option<u64>,
-        extra_pg_sql: Option<&'static str>,
-    ) -> Result<(), PortError> {
         match self {
             Self::Sqlite(conn) => {
                 sqlx::query("BEGIN DEFERRED")
@@ -120,10 +111,6 @@ impl BackendConn<'_> {
                 if let Some(ms) = timeout_ms {
                     let ms_clamped = ms.max(1);
                     stmt.push_str(&format!("; SET LOCAL statement_timeout = '{ms_clamped}ms'"));
-                }
-                if let Some(extra) = extra_pg_sql {
-                    stmt.push_str("; ");
-                    stmt.push_str(extra);
                 }
                 sqlx::raw_sql(sqlx::AssertSqlSafe(stmt))
                     .execute(&mut **conn)
@@ -152,7 +139,7 @@ impl BackendConn<'_> {
         Ok(())
     }
 
-    pub async fn savepoint(&mut self, _idx: usize) -> Result<(), PortError> {
+    pub async fn savepoint(&mut self) -> Result<(), PortError> {
         match self {
             Self::Sqlite(conn) => {
                 sqlx::query("SAVEPOINT sp_item")
@@ -170,7 +157,7 @@ impl BackendConn<'_> {
         Ok(())
     }
 
-    pub async fn release_savepoint(&mut self, _idx: usize) -> Result<(), PortError> {
+    pub async fn release_savepoint(&mut self) -> Result<(), PortError> {
         match self {
             Self::Sqlite(conn) => {
                 sqlx::query("RELEASE SAVEPOINT sp_item")
@@ -192,7 +179,7 @@ impl BackendConn<'_> {
         Ok(())
     }
 
-    pub async fn rollback_to_savepoint(&mut self, _idx: usize) -> Result<(), PortError> {
+    pub async fn rollback_to_savepoint(&mut self) -> Result<(), PortError> {
         match self {
             Self::Sqlite(conn) => {
                 sqlx::query("ROLLBACK TO SAVEPOINT sp_item")

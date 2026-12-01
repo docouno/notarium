@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 
 pub(crate) const ABILITY_MUTES_BY_OWNER_SQLITE_SQL: &str =
     "SELECT ability_id FROM ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097";
+pub(crate) const ABILITY_MUTES_BY_OWNER_POSTGRES_SQL: &str = "SELECT ability_id FROM v1_control.ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097";
 
 pub(super) fn role_scope_matches_project(
     scope: &AbilityScope,
@@ -68,7 +69,7 @@ pub(super) async fn list_ability_mutes_db(
         (String,),
         fetch_all,
         ABILITY_MUTES_BY_OWNER_SQLITE_SQL,
-        "SELECT ability_id FROM v1_control.ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097";
+        ABILITY_MUTES_BY_OWNER_POSTGRES_SQL;
         owner.as_str()
     )?;
     if fetched.len() > 4096 {

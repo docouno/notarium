@@ -594,14 +594,28 @@ impl S3BlobStore {
         }
 
         // Full cryptographic verification: compressed length + bounded Zstd + raw length + BLAKE3.
-        decode_zstd_verified(
-            &resp.body,
-            Some(part.compressed.len() as u64),
-            part.raw_size,
-            part.part_blake3,
-        )?;
+        let version_id = resp.version_id();
+        const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
+        if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+            let body = resp.body;
+            let expected_compressed = Some(part.compressed.len() as u64);
+            let expected_raw = part.raw_size;
+            let expected_digest = part.part_blake3;
+            tokio::task::spawn_blocking(move || {
+                decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
+            })
+            .await
+            .map_err(|err| internal_not_committed("s3_reconcile_decode_join", err.to_string()))??;
+        } else {
+            decode_zstd_verified(
+                &resp.body,
+                Some(part.compressed.len() as u64),
+                part.raw_size,
+                part.part_blake3,
+            )?;
+        }
 
-        Ok(resp.version_id())
+        Ok(version_id)
     }
 
     /// Reads all ordered `S3ManifestPart`s, verifies each chunk + total raw length + total `BLAKE3`.

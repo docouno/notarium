@@ -655,6 +655,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             project: None,
             project_only: None,
             in_space_abilities: false,
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
         });
     let mut allowed_bucket_scope = BranchEgressScope::default();
     allowed_bucket_scope
@@ -665,6 +666,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             project: None,
             project_only: None,
             in_space_abilities: false,
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
         });
     let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
     let (allowed_b_cur, allowed_b_sum) = make_pair(allowed_bucket_scope);

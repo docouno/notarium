@@ -1233,4 +1233,38 @@ mod tests {
         handle.await.unwrap();
         assert!(registry.is_authority_lost());
     }
+
+    #[tokio::test]
+    async fn dropped_weak_subscribers_are_pruned_on_revoke() {
+        struct NoopSub;
+        impl RevocationSubscriber for NoopSub {
+            fn on_revocation<'a>(
+                &'a self,
+                _ctx: MaintenanceContext,
+                _notice: RevocationNotice,
+            ) -> PortFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let registry = CancellationRegistry::new();
+        for _ in 0..16 {
+            let sub: Arc<dyn RevocationSubscriber> = Arc::new(NoopSub);
+            registry.subscribe_weak(Arc::downgrade(&sub));
+            drop(sub);
+        }
+        assert!(!registry.inner.subscribers.read().unwrap().is_empty());
+        registry
+            .revoke(
+                ctx(9),
+                RevocationSelector::Space(SpaceId::from_bytes([0x55; 16])),
+                1,
+                RevocationReason::PermissionChanged,
+            )
+            .await
+            .unwrap();
+        assert!(
+            registry.inner.subscribers.read().unwrap().is_empty(),
+            "dead weak subscribers must be pruned on revoke"
+        );
+    }
 }

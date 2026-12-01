@@ -46,20 +46,23 @@ impl ControlService {
             let budget = OperationBudget::new(ctx.budget.clone());
             let prechecked = match &change {
                 Change::Create(input) => {
-                    validate(
-                        &input.definition,
-                        Some(input.next_slot),
-                        self.config.schedule_limits,
-                        false,
-                    )?;
-                    self.precheck_schedule_definition(
-                        &ctx,
-                        &budget,
-                        &input.definition,
-                        &input.approved_skills,
-                    )
+                    async {
+                        validate(
+                            &input.definition,
+                            Some(input.next_slot),
+                            self.config.schedule_limits,
+                            false,
+                        )?;
+                        self.precheck_schedule_definition(
+                            &ctx,
+                            &budget,
+                            &input.definition,
+                            &input.approved_skills,
+                        )
+                        .await
+                        .map(Some)
+                    }
                     .await
-                    .map(Some)
                 }
                 Change::Update(input) => {
                     async {

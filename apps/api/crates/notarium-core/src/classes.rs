@@ -466,6 +466,10 @@ macro_rules! content_wrapper {
 content_wrapper!(ProjectionContent);
 content_wrapper!(SearchContent);
 impl SearchContent {
+    pub fn document(&self) -> &ClassifiedDocument {
+        &self.0
+    }
+
     /// Keep the placement needed to validate an off-owner search update,
     /// releasing the document body before publication.
     pub fn into_recorded_ancestor_folders(self) -> Vec<FolderId> {
@@ -1381,6 +1385,17 @@ impl ClassEgressFence {
         policy: &ProviderPolicy,
         current: &ProviderCurrentContent,
     ) -> DomainResult<()> {
+        let mut verified = std::collections::HashSet::new();
+        Self::revalidate_memoized(message, auth, policy, current, &mut verified)
+    }
+
+    pub fn revalidate_memoized(
+        message: &ProviderMessage,
+        auth: &EngineAuthContext,
+        policy: &ProviderPolicy,
+        current: &ProviderCurrentContent,
+        verified_scope_pairs: &mut std::collections::HashSet<(usize, usize)>,
+    ) -> DomainResult<()> {
         if message.provider() != &policy.provider || message.origin() != current.origin() {
             return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
@@ -1406,10 +1421,23 @@ impl ClassEgressFence {
                 if *lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound);
                 }
-                if &value.entry.group_author != group_author
-                    || &value.entry.egress_scope != egress_scope
-                {
+                if &value.entry.group_author != group_author {
                     return Err(DomainError::validation(ValidationReason::SourceMismatch));
+                }
+                match (&value.entry.egress_scope, egress_scope) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) => {
+                        let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+                        if pair.0 != pair.1 && !verified_scope_pairs.contains(&pair) {
+                            if a != b {
+                                return Err(DomainError::validation(
+                                    ValidationReason::SourceMismatch,
+                                ));
+                            }
+                            verified_scope_pairs.insert(pair);
+                        }
+                    }
+                    _ => return Err(DomainError::validation(ValidationReason::SourceMismatch)),
                 }
                 Self::check_chat(
                     space,
@@ -1571,6 +1599,12 @@ impl ClassEgressFence {
     ) -> DomainResult<ProjectionContent> {
         Self::check(&document, auth)?;
         Ok(ProjectionContent(document))
+    }
+    pub fn check_search(
+        document: &ClassifiedDocument,
+        auth: &EngineAuthContext,
+    ) -> DomainResult<()> {
+        Self::check(document, auth)
     }
     pub fn search(
         document: ClassifiedDocument,

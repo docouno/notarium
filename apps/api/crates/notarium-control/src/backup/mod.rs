@@ -1,4 +1,4 @@
-//! Control snapshots, bounded stable spools, and offline cursor rebinding.
+//! Control snapshots and bounded stable spools.
 mod artifacts;
 mod postgres;
 mod protocol;

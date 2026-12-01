@@ -360,10 +360,61 @@ pub(super) async fn check(store: &CanonicalStore) {
             Err(PortError::Domain(DomainError::CrossSpaceTainted))
         ));
     }
+    // Restore `ConsumedPending::BranchChanged { queued, current }` defensive-path
+    // coverage (e.g., restored/pre-existing row whose `queued_base_leaf_seq` sits
+    // on sibling branch `a` while `head_leaf_seq == current_leaf`) and verify
+    // `CrossSpaceTainted` takes precedence BEFORE `BranchChanged` (both pre-commit
+    // and on idempotent replay).
+    let updated = store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE chat_pending_inputs SET queued_base_leaf_seq = {} WHERE space_id = '{}' AND thread_id = '{}' AND input_id = '{}'",
+            a.get(),
+            scope.space_id.as_str(),
+            thread.as_str(),
+            pending_c.as_str(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+    let branch_changed_req = consume(&pending_c, current_leaf);
+    let before_bc = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    assert!(matches!(
+        store
+            .consume_chat_input(tainted.clone(), branch_changed_req.clone())
+            .await,
+        Err(PortError::Domain(DomainError::CrossSpaceTainted))
+    ));
+    assert_eq!(
+        store.read_space(&scope.space_id).await.unwrap().last_seq,
+        before_bc
+    );
+    let bc_committed = store
+        .consume_chat_input(admitted.clone(), branch_changed_req.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        bc_committed.value,
+        ConsumedPending::BranchChanged { queued, current } if queued == a && current == current_leaf
+    ));
+    let bc_replay = store
+        .consume_chat_input(admitted.clone(), branch_changed_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(bc_replay.receipt, bc_committed.receipt);
+    assert!(matches!(
+        bc_replay.value,
+        ConsumedPending::BranchChanged { queued, current } if queued == a && current == current_leaf
+    ));
+    assert!(matches!(
+        store
+            .consume_chat_input(tainted.clone(), branch_changed_req)
+            .await,
+        Err(PortError::Domain(DomainError::CrossSpaceTainted))
+    ));
     assert!(
         store
             .dismiss_chat_input(
-                agent.clone(),
+                agent,
                 DismissPending {
                     thread: thread.clone(),
                     input: pending_c,

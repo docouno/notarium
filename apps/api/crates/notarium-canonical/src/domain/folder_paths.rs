@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
@@ -11,7 +11,6 @@ use notarium_core::{
         ChildFolders, CommandSeqRange, ConfirmedChatStep, EnsureFolderPath, FolderSnapshot,
         Mutation, PageLimit, SpaceContext,
     },
-    query::FieldSchema,
     receipt::MutationReceiptToken,
     value::Timestamp,
 };
@@ -562,13 +561,6 @@ pub(super) async fn resolve_note(
             })
         })
         .await
-}
-
-pub(super) async fn space_schema(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-) -> Result<BTreeMap<String, FieldSchema>, PortError> {
-    Ok(space_schema_snapshot(store, ctx, None).await?.fields)
 }
 
 pub(super) async fn space_schema_snapshot(

@@ -2631,7 +2631,7 @@ async fn execute_batch_on_conn(
     let wal_only = !intents.is_empty() && intents.iter().all(|it| it.room_wal.is_some());
     let use_savepoints = intents.len() > 1;
 
-    for (idx, intent) in intents.into_iter().enumerate() {
+    for intent in intents {
         let space_id = intent.prepared.scope.space_id.clone();
 
         // Lock Space row OUTSIDE item savepoint on first encounter in this batch so a rolled-back
@@ -2662,7 +2662,7 @@ async fn execute_batch_on_conn(
             }
         }
 
-        if use_savepoints && let Err(err) = tx.savepoint(idx).await {
+        if use_savepoints && let Err(err) = tx.savepoint().await {
             transaction.rollback().await;
             return BatchExecOutcome::AbortedBeforeCommit(err);
         }
@@ -2691,7 +2691,7 @@ async fn execute_batch_on_conn(
                 authority_guard,
                 after_commit: item_after_commit,
             }) => {
-                if use_savepoints && let Err(err) = tx.release_savepoint(idx).await {
+                if use_savepoints && let Err(err) = tx.release_savepoint().await {
                     transaction.rollback().await;
                     return BatchExecOutcome::AbortedBeforeCommit(err);
                 }
@@ -2740,7 +2740,7 @@ async fn execute_batch_on_conn(
                     };
                 }
                 // Rollback ONLY this item's savepoint; virtual `effective_cut` stays unchanged!
-                if let Err(rb_err) = tx.rollback_to_savepoint(idx).await {
+                if let Err(rb_err) = tx.rollback_to_savepoint().await {
                     transaction.rollback().await;
                     return BatchExecOutcome::AbortedBeforeCommit(rb_err);
                 }

@@ -1768,13 +1768,42 @@ pub(crate) async fn load_folder_heads_batch_tx(
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
+#[derive(Clone, Debug)]
+pub(crate) struct NoteRevisionMetaRow {
+    pub entity_key: String,
+    pub raw_metadata: Vec<u8>,
+    pub visibility_seq: i64,
+    pub actor_id: String,
+    pub created_at_sec: i64,
+    pub created_at_nsec: i32,
+}
+
+#[cfg(feature = "test-support")]
+pub const NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL: &str = NOTE_REVISIONS_BATCH_WITH_INC_SQLITE;
+#[cfg(feature = "test-support")]
+pub const NOTE_REVISIONS_BATCH_SQLITE_SQL: &str = NOTE_REVISIONS_BATCH_SQLITE;
+
+const NOTE_REVISIONS_BATCH_WITH_INC_SQLITE: &str =
+    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+            created_at_sec, created_at_nsec
+     FROM revisions
+     WHERE space_id = ?1 AND history_incarnation = ?2
+       AND +entity_type = 'note'
+       AND rev_id IN (SELECT value FROM json_each(?3))";
+
+const NOTE_REVISIONS_BATCH_SQLITE: &str =
+    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+            created_at_sec, created_at_nsec
+     FROM revisions
+     WHERE space_id = ?1 AND +entity_type = 'note'
+       AND rev_id IN (SELECT value FROM json_each(?2))";
+
 pub(crate) async fn load_note_revisions_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     rev_ids: &[RevisionId],
     incarnation: Option<&[u8]>,
-) -> Result<BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>, PortError> {
+) -> Result<BTreeMap<RevisionId, NoteRevisionMetaRow>, PortError> {
     let mut out = BTreeMap::new();
     if rev_ids.is_empty() {
         return Ok(out);
@@ -1786,37 +1815,28 @@ pub(crate) async fn load_note_revisions_batch_tx(
                 let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
                 let encoded = serde_json::to_string(&ids)
                     .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
-                sqlx::query_as(
-                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-                            created_at_sec, created_at_nsec
-                     FROM revisions
-                     WHERE space_id = ?1 AND history_incarnation = ?2
-                       AND entity_type = 'note'
-                       AND rev_id IN (SELECT value FROM json_each(?3))",
-                )
-                .bind(space_id.as_str())
-                .bind(inc)
-                .bind(encoded)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_note_revs_batch", err.to_string()))?
+                sqlx::query_as(NOTE_REVISIONS_BATCH_WITH_INC_SQLITE)
+                    .bind(space_id.as_str())
+                    .bind(inc)
+                    .bind(encoded)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_note_revs_batch", err.to_string())
+                    })?
             }
             (BackendConn::Sqlite(conn), None) => {
                 let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
                 let encoded = serde_json::to_string(&ids)
                     .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
-                sqlx::query_as(
-                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
-                            created_at_sec, created_at_nsec
-                     FROM revisions
-                     WHERE space_id = ?1 AND entity_type = 'note'
-                       AND rev_id IN (SELECT value FROM json_each(?2))",
-                )
-                .bind(space_id.as_str())
-                .bind(encoded)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_note_revs_batch", err.to_string()))?
+                sqlx::query_as(NOTE_REVISIONS_BATCH_SQLITE)
+                    .bind(space_id.as_str())
+                    .bind(encoded)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_note_revs_batch", err.to_string())
+                    })?
             }
             (BackendConn::Postgres(conn), Some(inc)) => {
                 let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
@@ -1851,10 +1871,29 @@ pub(crate) async fn load_note_revisions_batch_tx(
                 .map_err(|err| crate::runtime::pg_read_error("pg_note_revs_batch", err))?
             }
         };
-        for (rev_raw, entity_key, meta, vis, actor, sec, nsec) in rows {
+        for (
+            rev_raw,
+            entity_key,
+            raw_metadata,
+            visibility_seq,
+            actor_id,
+            created_at_sec,
+            created_at_nsec,
+        ) in rows
+        {
             let rev_id = RevisionId::parse(&rev_raw)
                 .map_err(|_| internal_not_committed("corrupt_note_rev_batch", "invalid rev_id"))?;
-            out.insert(rev_id, (entity_key, meta, vis, actor, sec, nsec));
+            out.insert(
+                rev_id,
+                NoteRevisionMetaRow {
+                    entity_key,
+                    raw_metadata,
+                    visibility_seq,
+                    actor_id,
+                    created_at_sec,
+                    created_at_nsec,
+                },
+            );
         }
     }
     Ok(out)

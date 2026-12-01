@@ -207,14 +207,12 @@ pub(super) fn authorize_recorded_egress_delta(
     auth: &EngineAuthContext,
     delta: &BranchEgressScope,
 ) -> Result<(), PortError> {
+    if !delta.note_buckets.is_empty() || !delta.folder_buckets.is_empty() {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+    }
     delta.validate(BranchEgressScope::MAX_WITNESSES)?;
     for note in &delta.notes {
         if auth.is_instance_space(&note.reference.space_id) && note.class != DocClass::Skill {
-            return Err(DomainError::AccessDenied.into());
-        }
-    }
-    for bucket in &delta.note_buckets {
-        if auth.is_instance_space(&bucket.space_id) && bucket.class != DocClass::Skill {
             return Err(DomainError::AccessDenied.into());
         }
     }

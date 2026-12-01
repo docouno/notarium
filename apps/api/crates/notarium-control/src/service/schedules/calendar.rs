@@ -199,11 +199,12 @@ mod tests {
             * 1000;
         assert!(cal.validate_slot(slot, true, true).is_ok());
 
-        // Degenerate spring-forward DST gap scan stays bounded (never spins).
-        let gap_cal = Calendar::parse("0 30 2 1-14 3 Sun *", "America/New_York").unwrap();
+        // Degenerate spring-forward DST gap scan stays bounded (hits MAX_CALENDAR_SCAN_CANDIDATES
+        // across 60 candidates/year x 75 years = 4500 > 4096 inside the 2nd-Sunday gap and stops).
+        let gap_cal = Calendar::parse("0 * 2 8-14 3 Sun *", "America/New_York").unwrap();
         let start = Timestamp::parse("2026-03-08T06:00:00Z").unwrap();
         let started = std::time::Instant::now();
-        let _ = gap_cal.next_ms(start).unwrap();
+        assert_eq!(gap_cal.next_ms(start).unwrap(), None);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "DST gap scan must remain bounded"

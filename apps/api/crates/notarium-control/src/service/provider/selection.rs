@@ -320,6 +320,7 @@ impl SearchDefaultWitness {
 }
 
 pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL: &str = "SELECT target_project FROM provider_attachments INDEXED BY attachment_project WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
+pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL: &str = "SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
 
 pub(super) async fn search_default(
     tx: &mut Transaction,
@@ -980,7 +981,7 @@ impl ProviderService {
                         (String,),
                         fetch_all,
                         LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
-                        "SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
+                        LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL;
                         resource.as_str(),
                         ctx.scope().space_id.as_str(),
                         after,

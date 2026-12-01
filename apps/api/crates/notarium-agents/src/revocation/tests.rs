@@ -715,11 +715,18 @@ async fn run_lease_fails_closed_on_authority_lost_and_weak_subscribers_prune_on_
     drop(run_lease);
     drop(hub);
 
-    // Repeated ephemeral hub generations over one shared registry must prune
-    // dropped weak subscribers on subsequent registrations/revocations.
+    // Repeated ephemeral hub generations over one shared registry must drop
+    // cleanly (no Arc cycle) and prune dead weak subscribers on revocation.
+    let mut dropped_hubs = Vec::with_capacity(32);
     for _ in 0..32 {
         let ephemeral = RevocationHub::from_registry(registry.clone());
+        let weak = Arc::downgrade(&ephemeral.inner);
         drop(ephemeral);
+        assert!(
+            weak.upgrade().is_none(),
+            "RevocationHub::inner must drop immediately without an Arc cycle"
+        );
+        dropped_hubs.push(weak);
     }
     registry
         .revoke(
@@ -730,4 +737,5 @@ async fn run_lease_fails_closed_on_authority_lost_and_weak_subscribers_prune_on_
         )
         .await
         .unwrap();
+    assert!(dropped_hubs.iter().all(|w| w.upgrade().is_none()));
 }

@@ -2271,7 +2271,6 @@ impl CanonicalStore {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FolderHeadRow {
-    #[allow(dead_code)]
     pub folder_id: FolderId,
     pub parent_folder_id: Option<FolderId>,
     pub is_root: bool,

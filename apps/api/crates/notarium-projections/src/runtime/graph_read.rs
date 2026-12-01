@@ -11,9 +11,9 @@ use notarium_core::{
     ids::{NoteId, SpaceSeq},
     model::LifecycleMask,
     ports::{
-        CallBudget, ChatBacklink, ChatBacklinkCursor, ChatBacklinkPage, GraphQuery, GraphResult,
-        GraphTier, LinkReadPort, NoteLink, NoteLinkCursor, NoteLinkDirection, NoteLinkPage,
-        PageLimit, PortFuture, SpaceContext,
+        CallBudget, ChatBacklinkCursor, ChatBacklinkPage, GraphQuery, GraphResult, GraphTier,
+        LinkReadPort, NoteLink, NoteLinkCursor, NoteLinkDirection, NoteLinkPage, PageLimit,
+        PortFuture, SpaceContext,
     },
     receipt::CausalBasis,
 };
@@ -44,19 +44,6 @@ impl LinkReadPort for ProjectionEngine {
     ) -> PortFuture<'_, NoteLinkPage> {
         Box::pin(async move {
             ProjectionEngine::note_links(self, ctx, &note, direction, after.as_ref(), limit).await
-        })
-    }
-
-    fn chat_backlinks(
-        &self,
-        ctx: SpaceContext,
-        note: NoteId,
-        causal: CausalBasis,
-    ) -> PortFuture<'_, Vec<ChatBacklink>> {
-        Box::pin(async move {
-            Ok(ProjectionEngine::chat_backlinks(self, ctx, &note, causal)
-                .await?
-                .links)
         })
     }
 

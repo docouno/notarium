@@ -1,5 +1,6 @@
 //! Reusable pre-send checks. These helpers never perform a provider request.
 pub(crate) const CALL_RUN_EPOCHS_SQLITE_SQL: &str = "SELECT policy_epochs FROM provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
+pub(crate) const CALL_RUN_EPOCHS_POSTGRES_SQL: &str = "SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
 use super::{
     ProviderService,
     accounting::BudgetLimit,
@@ -95,7 +96,7 @@ pub(super) async fn required_query_source_disclosure(
         (String,),
         fetch_all,
         CALL_RUN_EPOCHS_SQLITE_SQL,
-        "SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
+        CALL_RUN_EPOCHS_POSTGRES_SQL;
         run.as_str()
     )?;
     if prior_calls.is_empty() {
@@ -578,6 +579,7 @@ impl ProviderService {
             };
         let mut used = BTreeSet::new();
         let mut seen_scope_ptrs = std::collections::HashSet::new();
+        let mut verified_scope_pairs = std::collections::HashSet::new();
         let mut chat_scopes = Vec::new();
         for part in parts {
             let origin = json(&part.origin())?;
@@ -600,7 +602,13 @@ impl ProviderService {
                     last_error = Some(DomainError::AccessDenied.into());
                     continue;
                 }
-                match ClassEgressFence::revalidate(part, &auth, &admitted.policy, metadata) {
+                match ClassEgressFence::revalidate_memoized(
+                    part,
+                    &auth,
+                    &admitted.policy,
+                    metadata,
+                    &mut verified_scope_pairs,
+                ) {
                     Ok(()) => {
                         admitted_ok = true;
                         break;
@@ -685,83 +693,97 @@ impl ProviderService {
                     Err(last_error.unwrap_or_else(selection::unavailable))
                 };
 
+            // Union witnesses across all distinct chat branch anchors so each
+            // unique witness is policy-checked once (`O(W_unique)`) under the
+            // Control write lock rather than `O(K * W)`.
+            let mut any_system_ability = false;
+            let mut union_secondary_projects = BTreeSet::new();
+            let mut union_notes = BTreeSet::new();
+            let mut union_note_buckets = BTreeSet::new();
+            let mut union_folders = BTreeSet::new();
+            let mut union_folder_buckets = BTreeSet::new();
+            let mut union_space_wide = BTreeSet::new();
             for scope in chat_scopes {
-                for witnessed in scope.secondary_projects(&primary_space.id) {
-                    if !secondary_projects.contains(&witnessed) && Some(&witnessed) != project {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
+                any_system_ability |= scope.system_ability;
+                union_secondary_projects.extend(scope.secondary_projects(&primary_space.id));
+                union_notes.extend(scope.notes.iter());
+                union_note_buckets.extend(scope.note_buckets.iter());
+                union_folders.extend(scope.folders.iter());
+                union_folder_buckets.extend(scope.folder_buckets.iter());
+                union_space_wide.extend(scope.space_metadata.iter());
+                union_space_wide.extend(scope.space_projects.iter());
+            }
+            for witnessed in union_secondary_projects {
+                if !secondary_projects.contains(&witnessed) && Some(&witnessed) != project {
+                    return Err(invalid(ValidationReason::SourceMismatch));
                 }
-                if scope.system_ability {
-                    ClassEgressFence::validate_system_ability(&primary_policy.policy)?;
+            }
+            if any_system_ability {
+                ClassEgressFence::validate_system_ability(&primary_policy.policy)?;
+            }
+            for witness in union_notes {
+                let space = lookup_space(&witness.reference.space_id)?;
+                if space.kind == notarium_core::auth::SpaceKind::Instance
+                    && witness.class != DocClass::Skill
+                {
+                    return Err(DomainError::AccessDenied.into());
                 }
-                for witness in &scope.notes {
-                    let space = lookup_space(&witness.reference.space_id)?;
-                    if space.kind == notarium_core::auth::SpaceKind::Instance
-                        && witness.class != DocClass::Skill
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    check_scope_policies(
-                        space,
-                        true,
-                        &|proj| witness.matches_project(proj),
-                        &|admitted| {
-                            ClassEgressFence::validate_scope_class(
-                                space,
-                                witness.class,
-                                &admitted.policy,
-                            )
-                        },
-                    )?;
+                check_scope_policies(
+                    space,
+                    true,
+                    &|proj| witness.matches_project(proj),
+                    &|admitted| {
+                        ClassEgressFence::validate_scope_class(
+                            space,
+                            witness.class,
+                            &admitted.policy,
+                        )
+                    },
+                )?;
+            }
+            for bucket in union_note_buckets {
+                let space = lookup_space(&bucket.space_id)?;
+                if space.kind == notarium_core::auth::SpaceKind::Instance
+                    && bucket.class != DocClass::Skill
+                {
+                    return Err(DomainError::AccessDenied.into());
                 }
-                for bucket in &scope.note_buckets {
-                    let space = lookup_space(&bucket.space_id)?;
-                    if space.kind == notarium_core::auth::SpaceKind::Instance
-                        && bucket.class != DocClass::Skill
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    check_scope_policies(
-                        space,
-                        true,
-                        &|proj| bucket.matches_project(proj),
-                        &|admitted| {
-                            ClassEgressFence::validate_scope_class(
-                                space,
-                                bucket.class,
-                                &admitted.policy,
-                            )
-                        },
-                    )?;
-                }
-                for witness in &scope.folders {
-                    let space = lookup_space(&witness.reference.space_id)?;
-                    check_scope_policies(
-                        space,
-                        true,
-                        &|proj| witness.matches_project(proj),
-                        &|admitted| {
-                            ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
-                        },
-                    )?;
-                }
-                for bucket in &scope.folder_buckets {
-                    let space = lookup_space(&bucket.space_id)?;
-                    check_scope_policies(
-                        space,
-                        true,
-                        &|proj| bucket.matches_project(proj),
-                        &|admitted| {
-                            ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
-                        },
-                    )?;
-                }
-                for space_id in scope.space_metadata.iter().chain(&scope.space_projects) {
-                    let space = lookup_space(space_id)?;
-                    check_scope_policies(space, false, &|_| false, &|admitted| {
-                        ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
-                    })?;
-                }
+                check_scope_policies(
+                    space,
+                    true,
+                    &|proj| bucket.matches_project(proj),
+                    &|admitted| {
+                        ClassEgressFence::validate_scope_class(
+                            space,
+                            bucket.class,
+                            &admitted.policy,
+                        )
+                    },
+                )?;
+            }
+            for witness in union_folders {
+                let space = lookup_space(&witness.reference.space_id)?;
+                check_scope_policies(
+                    space,
+                    true,
+                    &|proj| witness.matches_project(proj),
+                    &|admitted| ClassEgressFence::validate_scope_metadata(space, &admitted.policy),
+                )?;
+            }
+            for bucket in union_folder_buckets {
+                let space = lookup_space(&bucket.space_id)?;
+                check_scope_policies(
+                    space,
+                    true,
+                    &|proj| bucket.matches_project(proj),
+                    &|admitted| ClassEgressFence::validate_scope_metadata(space, &admitted.policy),
+                )?;
+            }
+            for space_id in union_space_wide {
+                let space = lookup_space(space_id)?;
+                check_scope_policies(space, false, &|_| false, &|admitted| {
+                    ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
+                })?;
             }
         }
         if used.len() != metadata.len() {

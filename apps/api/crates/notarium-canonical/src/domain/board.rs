@@ -38,7 +38,7 @@ use crate::{
             validate_mutation_identity,
         },
         notes::{
-            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier,
+            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier_async,
             changed_revision_fields_tx, prepare_room_command, replay_command,
             try_replay_completed_receipt,
         },
@@ -940,13 +940,14 @@ pub(crate) async fn move_board_card_impl(
 
         let carrier_changed = new_carrier != base_carrier;
         let prepared_info_opt = if carrier_changed {
-            let info = analyze_and_prepare_carrier(
+            let info = analyze_and_prepare_carrier_async(
                 &new_carrier,
                 base_head.doc_class,
                 &request.input.note,
                 &base_head.slug,
                 store.blob_codec(),
-            )?;
+            )
+            .await?;
             let ticket = deadline
                 .wait(&ctx.budget, || {
                     store.stage_blob_for_batch(

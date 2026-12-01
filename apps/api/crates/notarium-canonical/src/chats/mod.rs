@@ -2157,7 +2157,7 @@ async fn validate_compaction_cut_tx(
                      SELECT eff_kind FROM chain
                      WHERE branch_depth >= ?4
                        AND eff_kind NOT IN ('redacted', 'compaction')
-                       AND NOT (eff_kind = 'human' AND inline_text = '')
+                       AND NOT (eff_kind = 'human' AND inline_text IS NOT NULL AND inline_text = '')
                      ORDER BY branch_depth ASC
                      LIMIT 1",
                 )
@@ -2189,7 +2189,7 @@ async fn validate_compaction_cut_tx(
                      SELECT eff_kind FROM chain
                      WHERE branch_depth >= $4
                        AND eff_kind NOT IN ('redacted', 'compaction')
-                       AND NOT (eff_kind = 'human' AND inline_text = '')
+                       AND NOT (eff_kind = 'human' AND inline_text IS NOT NULL AND inline_text = '')
                      ORDER BY branch_depth ASC
                      LIMIT 1",
                 )
@@ -2290,9 +2290,12 @@ async fn validate_compaction_cut_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn compute_entry_egress_tx(
     tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
     space_id: &SpaceId,
+    chat_space_seq: SpaceSeq,
     thread_id: &ChatThreadId,
     entry_seq: ThreadEntrySeq,
     inherited_anchor: Option<ThreadEntrySeq>,
@@ -2301,39 +2304,68 @@ async fn compute_entry_egress_tx(
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
         return Ok((None, inherited_anchor));
     };
-    let Some(anchor_seq) = inherited_anchor else {
-        let encoded = content::encode_egress_scope(delta)?;
-        return Ok((Some(encoded), Some(entry_seq)));
+    let mut merged = if let Some(anchor_seq) = inherited_anchor {
+        let anchor_raw: Option<String> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                "SELECT branch_egress_json FROM chat_entries
+                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(anchor_seq.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
+            .flatten(),
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "SELECT branch_egress_json FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(anchor_seq.get() as i64)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
+            .flatten(),
+        };
+        content::decode_egress_scope(anchor_raw.as_deref())?
+    } else {
+        notarium_core::ports::BranchEgressScope::default()
     };
-    let anchor_raw: Option<String> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT branch_egress_json FROM chat_entries
-             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(anchor_seq.get() as i64)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
-        .flatten(),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT branch_egress_json FROM chat_entries
-             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(anchor_seq.get() as i64)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
-        .flatten(),
-    };
-    let mut merged = content::decode_egress_scope(anchor_raw.as_deref())?;
-    if merged.contains_all(delta) {
-        return Ok((None, Some(anchor_seq)));
+
+    if inherited_anchor.is_some() && merged.contains_all(delta) {
+        let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
+        if !covered_notes.is_empty() || !covered_folders.is_empty() {
+            crate::catalog::egress::verify_witnesses_for_collapse_tx(
+                tx,
+                auth,
+                space_id,
+                chat_space_seq,
+                &covered_notes,
+                &covered_folders,
+                &std::collections::BTreeSet::new(),
+            )
+            .await?;
+        }
+        return Ok((None, inherited_anchor));
     }
+
     merged.merge_from(delta);
+    let (collapse_notes, collapse_folders, needed_spaces) = merged.plan_bucket_collapse();
+    if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
+        let watermarks = crate::catalog::egress::verify_witnesses_for_collapse_tx(
+            tx,
+            auth,
+            space_id,
+            chat_space_seq,
+            &collapse_notes,
+            &collapse_folders,
+            &needed_spaces,
+        )
+        .await?;
+        merged.collapse_oversized_buckets_with_watermarks(&watermarks)?;
+    }
     let encoded = content::encode_egress_scope(&merged)?;
     Ok((Some(encoded), Some(entry_seq)))
 }
@@ -2537,7 +2569,9 @@ async fn append_chat_tx(
     };
     let (branch_egress_json, egress_anchor_seq) = compute_entry_egress_tx(
         tx,
+        &auth,
         &scope.space_id,
+        seq,
         &input.thread,
         entry_seq,
         inherited_anchor,

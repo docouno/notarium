@@ -8,18 +8,17 @@ use notarium_core::{
     classes::{AbilityKind, ClassEgressFence, DocClass, ProviderAudience, ProviderMessage},
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, SpaceId},
-    model::{FolderRef, Lifecycle, NoteRef},
+    model::{FolderRef, Lifecycle},
     ports::{
-        AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, AccountContext, CallBudget,
-        EpisodeDiagnostic, GetNote, MAX_ATTACHED_SKILLS, MAX_PROVIDER_SECONDARY_PROJECTS,
-        PreferenceModelKind, ProviderSelection, SelectProvider, SpaceContext,
-        catalog::AbilitySummary,
+        AbilityIdentity, AbilityRef, AbilityScope, AccountContext, CallBudget, EpisodeDiagnostic,
+        GetNote, MAX_ATTACHED_SKILLS, MAX_PROVIDER_SECONDARY_PROJECTS, PreferenceModelKind,
+        ProviderSelection, SelectProvider, SpaceContext, catalog::AbilitySummary,
     },
     receipt::CausalBasis,
 };
 use tokio::time::Instant;
 
-use crate::abilities::{list_system_abilities, read_system_ability};
+use crate::abilities::read_system_ability;
 
 use super::{ToolRegistry, corpus, invalid};
 
@@ -323,189 +322,19 @@ impl<'a> Reader<'a> {
         role: &AbilitySummary,
         mutes: &BTreeSet<AbilityIdentity>,
     ) -> Result<Vec<AbilitySummary>, PortError> {
-        if role.skill_links.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut slug_pool: Option<Vec<AbilitySummary>> = None;
-        let mut out = Vec::with_capacity(role.skill_links.len());
-        let mut seen = BTreeSet::new();
-        for link in &role.skill_links {
-            let resolved = match link {
-                AbilitySkillLink::System(name) => {
-                    let identity = AbilityIdentity::System { name: name.clone() };
-                    if mutes.contains(&identity) {
-                        continue;
-                    }
-                    match self
-                        .registry
-                        .catalog
-                        .ability_summary(self.account(), identity)
-                        .await
-                    {
-                        Ok(summary) => Some(summary),
-                        Err(err) if corpus::hidden(&err) => None,
-                        Err(err) => return Err(err),
-                    }
-                }
-                AbilitySkillLink::Note { space_id, note_id } => {
-                    self.resolve_note_link(space_id.as_ref(), note_id, &role.reference.scope, mutes)
-                        .await?
-                }
-                AbilitySkillLink::Slug(slug) => {
-                    let pool = match &slug_pool {
-                        Some(pool) => pool,
-                        None => {
-                            let loaded = self
-                                .load_visible_skills(&role.reference.scope, mutes)
-                                .await?;
-                            slug_pool.insert(loaded)
-                        }
-                    };
-                    let pool_refs: Vec<&AbilitySummary> = pool.iter().collect();
-                    let winners =
-                        notarium_core::ports::select_best_slug_matches(role, slug, &pool_refs);
-                    let mut distinct = BTreeSet::new();
-                    let mut unique = Vec::new();
-                    for winner in winners {
-                        if distinct.insert(winner.reference.identity.clone()) {
-                            unique.push(winner.clone());
-                        }
-                    }
-                    if unique.len() > 1 {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    unique.into_iter().next()
-                }
-            };
-            let Some(skill) = resolved else {
-                continue;
-            };
-            if validate_summary(&skill, AbilityKind::Skill).is_err()
-                || !role.reference.scope.can_attach(&skill.reference.scope)
-                || mutes.contains(&skill.reference.identity)
-            {
-                continue;
-            }
-            if seen.insert(skill.reference.identity.clone()) {
-                out.push(skill);
-                if out.len() >= MAX_ATTACHED_SKILLS {
-                    break;
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    async fn resolve_note_link(
-        &self,
-        space_id: Option<&SpaceId>,
-        note_id: &notarium_core::ids::NoteId,
-        role_scope: &AbilityScope,
-        mutes: &BTreeSet<AbilityIdentity>,
-    ) -> Result<Option<AbilitySummary>, PortError> {
-        let mut spaces = Vec::new();
-        if let Some(space) = space_id {
-            spaces.push(space.clone());
-        } else {
-            match role_scope {
-                AbilityScope::Project(project) => spaces.push(project.space_id.clone()),
-                AbilityScope::Space(space) => spaces.push(space.clone()),
-                AbilityScope::Instance | AbilityScope::System => {}
-            }
-            if let Some(instance) = self.primary.auth().instance_space()
-                && !spaces.contains(instance)
-            {
-                spaces.push(instance.clone());
-            }
-        }
-        for space in spaces {
-            let identity = AbilityIdentity::Note {
-                note: NoteRef {
-                    space_id: space,
-                    note_id: note_id.clone(),
-                },
-            };
-            if mutes.contains(&identity) {
-                return Ok(None);
-            }
-            match self
-                .registry
-                .catalog
-                .ability_summary(self.account(), identity)
-                .await
-            {
-                Ok(summary) => return Ok(Some(summary)),
-                Err(err) if corpus::hidden(&err) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(None)
-    }
-
-    async fn load_visible_skills(
-        &self,
-        role_scope: &AbilityScope,
-        mutes: &BTreeSet<AbilityIdentity>,
-    ) -> Result<Vec<AbilitySummary>, PortError> {
-        let mut out = Vec::new();
-        for sys in list_system_abilities(&self.account()) {
-            if sys.kind == AbilityKind::Skill
-                && role_scope.can_attach(&sys.reference.scope)
-                && !mutes.contains(&sys.reference.identity)
-            {
-                out.push(sys);
-            }
-        }
-        if let Some(instance) = self.primary.auth().instance_space()
-            && role_scope.can_attach(&AbilityScope::Instance)
-        {
-            match self.source(instance).await {
-                Ok(ctx) => match self.registry.catalog.list_space_abilities(ctx, None).await {
-                    Ok(items) => out.extend(items.into_iter().filter(|item| {
-                        item.kind == AbilityKind::Skill
-                            && item.healthy
-                            && item.lifecycle == Lifecycle::Active
-                            && !mutes.contains(&item.reference.identity)
-                    })),
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                },
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        let space_and_project = match role_scope {
-            AbilityScope::Project(project) => {
-                Some((project.space_id.clone(), Some(project.folder_id.clone())))
-            }
-            // Space-scoped roles cannot attach Project-scoped skills, so avoid scanning
-            // any caller project's `.abilities/` folder unnecessarily.
-            AbilityScope::Space(space) => Some((space.clone(), None)),
-            AbilityScope::Instance | AbilityScope::System => None,
-        };
-        if let Some((space, project)) = space_and_project {
-            match self.source(&space).await {
-                Ok(ctx) => match self
-                    .registry
-                    .catalog
-                    .list_space_abilities(ctx, project)
-                    .await
-                {
-                    Ok(items) => out.extend(items.into_iter().filter(|item| {
-                        item.kind == AbilityKind::Skill
-                            && item.healthy
-                            && item.lifecycle == Lifecycle::Active
-                            && role_scope.can_attach(&item.reference.scope)
-                            && !mutes.contains(&item.reference.identity)
-                    })),
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                },
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(out)
+        super::ability_tools::resolve_attached_skills_with(
+            self.registry.catalog.as_ref(),
+            || self.account(),
+            self.primary.auth().instance_space(),
+            true,
+            |space_id| {
+                let space_id = space_id.clone();
+                async move { self.source(&space_id).await }
+            },
+            role,
+            mutes,
+        )
+        .await
     }
 
     async fn load(

@@ -234,14 +234,6 @@ async fn collect_candidates(
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
-    if system_only {
-        let items = if in_app_allows_system_abilities(call) {
-            list_system_abilities(&call.account())
-        } else {
-            Vec::new()
-        };
-        return Ok((items, project, None));
-    }
     let mut explicit_resolved_space = None;
     let mut target_spaces: Vec<(SpaceId, Option<FolderId>)> = Vec::new();
     if let Some(proj) = &project {
@@ -259,35 +251,46 @@ async fn collect_candidates(
         if !call.auth.is_instance_space(&resolved.scope().space_id) {
             target_spaces.push((resolved.scope().space_id.clone(), None));
         }
-    } else if call.auth.chat_audience() == Some(ChatAudience::Shared)
-        || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-    {
-        if let Some(pin) = call.auth.pinned_write_space() {
-            let project_root = if include_all_projects {
-                call.auth
-                    .spaces()
-                    .get(pin)
-                    .and_then(|g| g.project_root.clone())
-            } else {
-                None
-            };
-            target_spaces.push((pin.clone(), project_root));
-        }
-    } else {
-        let readable = session::readable_spaces(call).await?;
-        for card in readable.into_values() {
-            if card.space.kind == SpaceKind::Instance {
-                continue;
+    }
+    if system_only {
+        let items = if in_app_allows_system_abilities(call) {
+            list_system_abilities(&call.account())
+        } else {
+            Vec::new()
+        };
+        return Ok((items, project, explicit_resolved_space));
+    }
+    if target_spaces.is_empty() && explicit_resolved_space.is_none() {
+        if call.auth.chat_audience() == Some(ChatAudience::Shared)
+            || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+        {
+            if let Some(pin) = call.auth.pinned_write_space() {
+                let project_root = if include_all_projects {
+                    call.auth
+                        .spaces()
+                        .get(pin)
+                        .and_then(|g| g.project_root.clone())
+                } else {
+                    None
+                };
+                target_spaces.push((pin.clone(), project_root));
             }
-            let project_root = if include_all_projects {
-                call.auth
-                    .spaces()
-                    .get(&card.space.id)
-                    .and_then(|g| g.project_root.clone())
-            } else {
-                None
-            };
-            target_spaces.push((card.space.id, project_root));
+        } else {
+            let readable = session::readable_spaces(call).await?;
+            for card in readable.into_values() {
+                if card.space.kind == SpaceKind::Instance {
+                    continue;
+                }
+                let project_root = if include_all_projects {
+                    call.auth
+                        .spaces()
+                        .get(&card.space.id)
+                        .and_then(|g| g.project_root.clone())
+                } else {
+                    None
+                };
+                target_spaces.push((card.space.id, project_root));
+            }
         }
     }
 
@@ -444,23 +447,19 @@ async fn list_with_project(
             .as_ref()
             .is_some_and(|s| is_foreign_non_instance(call, s));
 
-    let items: Vec<(AbilitySummary, bool)> =
-        if view == View::Runtime {
-            // Resolve precedence (Project > Space > Instance > System) across ALL
-            // healthy active unmuted candidates FIRST, before applying `scope` and
-            // `q` filters so shadowed lower-scope abilities never resurface and
-            // muted higher-scope abilities never shadow active lower-scope winners.
-            let mut eligible: Vec<(AbilitySummary, bool)> = Vec::new();
-            let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
-            for item in candidates {
-                let muted = mutes.contains(&item.reference.identity);
-                if let Some(kind) = filter_kind
-                    && item.kind != kind
-                {
-                    continue;
-                }
+    let mut best_prec: BTreeMap<(u8, String), (u8, bool)> = BTreeMap::new();
+    let eligible: Vec<(AbilitySummary, bool)> = candidates
+        .into_iter()
+        .filter_map(|item| {
+            let muted = mutes.contains(&item.reference.identity);
+            if let Some(kind) = filter_kind
+                && item.kind != kind
+            {
+                return None;
+            }
+            if view == View::Runtime {
                 if !item.healthy || item.lifecycle != Lifecycle::Active {
-                    continue;
+                    return None;
                 }
                 if !muted {
                     let key = (
@@ -471,117 +470,89 @@ async fn list_with_project(
                         item.name.clone(),
                     );
                     let prec = item.reference.scope.precedence();
+                    let is_foreign = item.metadata.as_ref().is_some_and(|meta| {
+                        is_foreign_non_instance(call, &meta.reference().space_id)
+                    });
                     best_prec
                         .entry(key)
-                        .and_modify(|p| *p = (*p).min(prec))
-                        .or_insert(prec);
-                } else if !include_muted {
-                    continue;
-                }
-                eligible.push((item, muted));
-            }
-            let mut seen = BTreeSet::new();
-            let mut vec: Vec<(AbilitySummary, bool)> = Vec::new();
-            for (item, muted) in eligible {
-                if !muted {
-                    let key = (
-                        match item.kind {
-                            AbilityKind::Role => 0_u8,
-                            AbilityKind::Skill => 1_u8,
-                        },
-                        item.name.clone(),
-                    );
-                    if best_prec.get(&key).copied() != Some(item.reference.scope.precedence()) {
-                        continue;
-                    }
-                }
-                if let Some(scope_filter) = args.scope
-                    && !scope_matches_filter(&item.reference.scope, scope_filter)
-                {
-                    continue;
-                }
-                if let Some(q) = &needle {
-                    if item.metadata.as_ref().is_some_and(|meta| {
-                        is_foreign_non_instance(call, &meta.reference().space_id)
-                    }) {
-                        foreign_observed = true;
-                    }
-                    let name_match = item.name.to_lowercase().contains(q);
-                    let desc_match = item
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(q));
-                    if !name_match && !desc_match {
-                        continue;
-                    }
-                }
-                if seen.insert(item.reference.identity.clone()) {
-                    vec.push((item, muted));
+                        .and_modify(|(best, has_foreign)| {
+                            if prec < *best {
+                                *best = prec;
+                                *has_foreign = is_foreign;
+                            } else if prec == *best {
+                                *has_foreign |= is_foreign;
+                            }
+                        })
+                        .or_insert((prec, is_foreign));
                 }
             }
-            vec.sort_by(|(a, _), (b, _)| {
-                (
-                    a.reference.scope.precedence(),
-                    &a.name,
-                    a.reference.identity.mute_key(),
-                )
-                    .cmp(&(
-                        b.reference.scope.precedence(),
-                        &b.name,
-                        b.reference.identity.mute_key(),
-                    ))
-            });
-            vec.truncate(limit);
-            vec
-        } else {
-            let mut filtered: Vec<(AbilitySummary, bool)> = Vec::new();
-            for item in candidates {
-                let muted = mutes.contains(&item.reference.identity);
-                if let Some(kind) = filter_kind
-                    && item.kind != kind
-                {
-                    continue;
-                }
-                if let Some(scope_filter) = args.scope
-                    && !scope_matches_filter(&item.reference.scope, scope_filter)
-                {
-                    continue;
-                }
-                if muted && !include_muted {
-                    continue;
-                }
-                if let Some(q) = &needle {
-                    if item.metadata.as_ref().is_some_and(|meta| {
-                        is_foreign_non_instance(call, &meta.reference().space_id)
-                    }) {
-                        foreign_observed = true;
-                    }
-                    let name_match = item.name.to_lowercase().contains(q);
-                    let desc_match = item
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(q));
-                    if !name_match && !desc_match {
-                        continue;
-                    }
-                }
-                filtered.push((item, muted));
+            if muted && !include_muted {
+                return None;
             }
-            filtered.sort_by(|(a, _), (b, _)| {
-                (
-                    a.reference.scope.precedence(),
-                    &a.name,
-                    a.reference.identity.mute_key(),
-                )
-                    .cmp(&(
-                        b.reference.scope.precedence(),
-                        &b.name,
-                        b.reference.identity.mute_key(),
-                    ))
-            });
-            filtered.truncate(limit);
-            filtered
-        };
+            Some((item, muted))
+        })
+        .collect();
+
+    let mut seen = BTreeSet::new();
+    let mut items: Vec<(AbilitySummary, bool)> = Vec::new();
+    for (item, muted) in eligible {
+        let matches_scope = args
+            .scope
+            .is_none_or(|scope_filter| scope_matches_filter(&item.reference.scope, scope_filter));
+        if view == View::Runtime && !muted {
+            let key = (
+                match item.kind {
+                    AbilityKind::Role => 0_u8,
+                    AbilityKind::Skill => 1_u8,
+                },
+                item.name.clone(),
+            );
+            if let Some(&(best, has_foreign)) = best_prec.get(&key)
+                && best != item.reference.scope.precedence()
+            {
+                if matches_scope && has_foreign {
+                    foreign_observed = true;
+                }
+                continue;
+            }
+        }
+        if !matches_scope {
+            continue;
+        }
+        if let Some(q) = &needle {
+            if item
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| is_foreign_non_instance(call, &meta.reference().space_id))
+            {
+                foreign_observed = true;
+            }
+            let name_match = item.name.to_lowercase().contains(q);
+            let desc_match = item
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(q));
+            if !name_match && !desc_match {
+                continue;
+            }
+        }
+        if view != View::Runtime || seen.insert(item.reference.identity.clone()) {
+            items.push((item, muted));
+        }
+    }
+    items.sort_by(|(a, _), (b, _)| {
+        (
+            a.reference.scope.precedence(),
+            &a.name,
+            a.reference.identity.mute_key(),
+        )
+            .cmp(&(
+                b.reference.scope.precedence(),
+                &b.name,
+                b.reference.identity.mute_key(),
+            ))
+    });
+    items.truncate(limit);
 
     let outcome: Result<Value, PortError> = async {
         let mut rendered = Vec::with_capacity(items.len());
@@ -727,8 +698,7 @@ async fn resolve_ability(
                 let in_target_space = match &summary.reference.scope {
                     AbilityScope::Project(owner_project) => &owner_project.space_id == target_space,
                     AbilityScope::Space(owner_space) => owner_space == target_space,
-                    AbilityScope::Instance => call.auth.is_instance_space(target_space),
-                    AbilityScope::System => false,
+                    AbilityScope::Instance | AbilityScope::System => true,
                 };
                 if !in_target_space {
                     return Err(DomainError::ResourceNotFound.into());
@@ -994,11 +964,20 @@ async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, Por
     outcome
 }
 
-async fn resolve_attached_skills(
-    call: &ToolCallContext<'_>,
+pub(super) async fn resolve_attached_skills_with<A, F, Fut>(
+    catalog: &dyn notarium_core::ports::ControlCatalogPort,
+    account: A,
+    instance_space: Option<&SpaceId>,
+    allow_system: bool,
+    mut space_ctx: F,
     role: &AbilitySummary,
     mutes: &BTreeSet<AbilityIdentity>,
-) -> Result<Vec<AbilitySummary>, PortError> {
+) -> Result<Vec<AbilitySummary>, PortError>
+where
+    A: Fn() -> AccountContext,
+    F: FnMut(&SpaceId) -> Fut,
+    Fut: std::future::Future<Output = Result<SpaceContext, PortError>>,
+{
     if role.skill_links.is_empty() {
         return Ok(Vec::new());
     }
@@ -1012,12 +991,7 @@ async fn resolve_attached_skills(
                 if mutes.contains(&id) {
                     continue;
                 }
-                match call
-                    .registry
-                    .catalog
-                    .ability_summary(call.account(), id)
-                    .await
-                {
+                match catalog.ability_summary(account(), id).await {
                     Ok(summary) => Some(summary),
                     Err(err) if corpus::hidden(&err) => None,
                     Err(err) => return Err(err),
@@ -1033,7 +1007,7 @@ async fn resolve_attached_skills(
                         AbilityScope::Space(s) => spaces.push(s.clone()),
                         AbilityScope::Instance | AbilityScope::System => {}
                     }
-                    if let Some(inst) = call.auth.instance_space()
+                    if let Some(inst) = instance_space
                         && !spaces.contains(inst)
                     {
                         spaces.push(inst.clone());
@@ -1050,12 +1024,7 @@ async fn resolve_attached_skills(
                     if mutes.contains(&id) {
                         break;
                     }
-                    match call
-                        .registry
-                        .catalog
-                        .ability_summary(call.account(), id)
-                        .await
-                    {
+                    match catalog.ability_summary(account(), id).await {
                         Ok(summary) => {
                             found = Some(summary);
                             break;
@@ -1070,22 +1039,15 @@ async fn resolve_attached_skills(
                 let pool = match &slug_pool {
                     Some(pool) => pool,
                     None => {
-                        // Resolve slug candidates strictly from the role's own attachable scope
-                        // rather than arbitrary caller-supplied space/project filters.
                         let mut items = Vec::new();
-                        if in_app_allows_system_abilities(call) {
-                            items.extend(list_system_abilities(&call.account()));
+                        if allow_system {
+                            items.extend(list_system_abilities(&account()));
                         }
-                        if !matches!(&role.reference.scope, AbilityScope::System)
-                            && let Some(instance_id) = call.auth.instance_space().cloned()
+                        if role.reference.scope.can_attach(&AbilityScope::Instance)
+                            && let Some(instance_id) = instance_space
                         {
-                            match session::space(call, &instance_id).await {
-                                Ok(ctx) => match call
-                                    .registry
-                                    .catalog
-                                    .list_space_abilities(ctx.with_preflight_taint(), None)
-                                    .await
-                                {
+                            match space_ctx(instance_id).await {
+                                Ok(ctx) => match catalog.list_space_abilities(ctx, None).await {
                                     Ok(found) => items.extend(found),
                                     Err(err) if corpus::hidden(&err) => {}
                                     Err(err) => return Err(err),
@@ -1102,17 +1064,14 @@ async fn resolve_attached_skills(
                             AbilityScope::System | AbilityScope::Instance => None,
                         };
                         if let Some((space_id, proj_folder)) = role_target {
-                            match session::space(call, &space_id).await {
-                                Ok(ctx) => match call
-                                    .registry
-                                    .catalog
-                                    .list_space_abilities(ctx.with_preflight_taint(), proj_folder)
-                                    .await
-                                {
-                                    Ok(found) => items.extend(found),
-                                    Err(err) if corpus::hidden(&err) => {}
-                                    Err(err) => return Err(err),
-                                },
+                            match space_ctx(&space_id).await {
+                                Ok(ctx) => {
+                                    match catalog.list_space_abilities(ctx, proj_folder).await {
+                                        Ok(found) => items.extend(found),
+                                        Err(err) if corpus::hidden(&err) => {}
+                                        Err(err) => return Err(err),
+                                    }
+                                }
                                 Err(err) if corpus::hidden(&err) => {}
                                 Err(err) => return Err(err),
                             }
@@ -1126,17 +1085,10 @@ async fn resolve_attached_skills(
                     .collect();
                 let winners =
                     notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_refs);
-                let mut distinct = BTreeSet::new();
-                let mut unique = Vec::new();
-                for winner in winners {
-                    if distinct.insert(winner.reference.identity.clone()) {
-                        unique.push(winner.clone());
-                    }
-                }
-                if unique.len() > 1 {
+                if winners.len() > 1 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                unique.into_iter().next()
+                winners.into_iter().next().cloned()
             }
         };
         let Some(skill) = resolved else {
@@ -1156,6 +1108,30 @@ async fn resolve_attached_skills(
         }
     }
     Ok(out)
+}
+
+async fn resolve_attached_skills(
+    call: &ToolCallContext<'_>,
+    role: &AbilitySummary,
+    mutes: &BTreeSet<AbilityIdentity>,
+) -> Result<Vec<AbilitySummary>, PortError> {
+    resolve_attached_skills_with(
+        call.registry.catalog.as_ref(),
+        || call.account(),
+        call.auth.instance_space(),
+        in_app_allows_system_abilities(call),
+        |space_id| {
+            let space_id = space_id.clone();
+            async move {
+                Ok(session::space(call, &space_id)
+                    .await?
+                    .with_preflight_taint())
+            }
+        },
+        role,
+        mutes,
+    )
+    .await
 }
 
 async fn pack_attached_skills(

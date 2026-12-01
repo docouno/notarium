@@ -163,12 +163,14 @@ async fn exercise_encrypted_note_zero_leak(pg: bool) {
         assert!(
             !serialized.contains(&enc_id_str)
                 && !serialized.contains("BEGIN AGE ENCRYPTED FILE")
-                && !serialized.contains("secret-age-note"),
+                && !serialized.contains("secret-age-note")
+                && !serialized.contains("Secret Age Note"),
             "pg={pg}: {label} leaked encrypted note data: {serialized}"
         );
     };
 
-    // 1. All direct read/mutation MCP tools on EncryptedNote must fail closed.
+    // 1. All direct read/mutation MCP tools on EncryptedNote must fail closed
+    //    with valid tool schemas reaching EncryptedNote hiding (ResourceNotFound).
     for (tag, tool, args) in [
         (1u8, "get_note", json!({"ref": enc_id_str})),
         (
@@ -185,42 +187,57 @@ async fn exercise_encrypted_note_zero_leak(pg: bool) {
         (
             5,
             "rename_note",
-            json!({"ref": enc_id_str, "name": "renamed-enc"}),
+            json!({"ref": enc_id_str, "title": "renamed-enc"}),
         ),
-        (6, "link", json!({"from": enc_id_str, "to": plain_id_str})),
+        (
+            6,
+            "link",
+            json!({"from": enc_id_str, "to": plain_id_str, "relation": "references"}),
+        ),
+        (
+            7,
+            "link",
+            json!({"from": plain_id_str, "to": enc_id_str, "relation": "references"}),
+        ),
     ] {
         let res = call(&fixture, &fixture.human, tag, tool, args).await;
         assert!(
-            res.is_err(),
-            "pg={pg}: MCP `{tool}` on EncryptedNote must fail closed"
+            matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: MCP `{tool}` on EncryptedNote must fail closed with ResourceNotFound, got {:?}",
+            res.err()
         );
     }
 
-    // 2. Listing, activity, search, and recall must never expose EncryptedNote
-    //    metadata, IDs, or ciphertext.
+    // 2. Listing, activity, search, and recall must return the plain note
+    //    (positive control) while never exposing EncryptedNote metadata, IDs,
+    //    title, or ciphertext.
     let vault_ref = format!("{}/vault", space_rec.slug);
-    for (tag, tool, args) in [
-        (10u8, "list_notes", json!({"project": vault_ref})),
-        (11, "recent_activity", json!({"project": vault_ref})),
+    for (tag, tool, args, expect_plain) in [
+        (10u8, "list_notes", json!({"project": vault_ref}), true),
+        (11, "recent_activity", json!({"project": vault_ref}), true),
         (
             12,
             "search",
             json!({"query": "visible-sentinel-token", "project": vault_ref}),
+            true,
         ),
         (
             13,
             "search",
             json!({"query": "AGE ENCRYPTED", "project": vault_ref}),
+            false,
         ),
         (
             14,
             "recall",
             json!({"query": "visible-sentinel-token", "project": vault_ref, "budgetTokens": 1000}),
+            true,
         ),
         (
             15,
             "recall",
             json!({"query": "AGE ENCRYPTED", "project": vault_ref, "budgetTokens": 1000}),
+            false,
         ),
     ] {
         let out = call(&fixture, &fixture.human, tag, tool, args)
@@ -229,9 +246,17 @@ async fn exercise_encrypted_note_zero_leak(pg: bool) {
         assert_no_enc_leak(tool, &out.structured_content);
         assert!(
             !out.content[0].text.contains(&enc_id_str)
-                && !out.content[0].text.contains("BEGIN AGE ENCRYPTED FILE"),
+                && !out.content[0].text.contains("BEGIN AGE ENCRYPTED FILE")
+                && !out.content[0].text.contains("Secret Age Note"),
             "pg={pg}: {tool} rendered text leaked encrypted note"
         );
+        if expect_plain {
+            assert!(
+                out.structured_content.to_string().contains(&plain_id_str),
+                "pg={pg}: positive control `{tool}` must return visible plain note {plain_id_str}, got {}",
+                out.structured_content
+            );
+        }
     }
 
     // 3. Staged `edit_note` proposal on a plain note that is subsequently
@@ -1455,6 +1480,244 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             "pg={pg}: edit_note must reject invalid field key `{bad_key:?}` with InvalidQuery, got {err:?}"
         );
     }
+
+    // 7. Explicit `space` still admits System and Instance abilities, while an
+    //    inaccessible/unknown explicit `space` still fails closed even for `system:research`.
+    let inst_vis_skill = call(
+        &fixture,
+        &human,
+        100,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "inst-space-vis",
+            "instructions": "Visible with explicit space.",
+            "scope": {"kind": "instance"},
+        }),
+    )
+    .await
+    .unwrap();
+    let inst_vis_ref = inst_vis_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let got_sys_with_space = call(
+        &fixture,
+        &human,
+        101,
+        "get_ability",
+        json!({"ref": "system:research", "space": space_a.history.space_id}),
+    )
+    .await
+    .expect("explicit valid space must admit system:research");
+    assert_eq!(
+        got_sys_with_space.structured_content["ref"],
+        "system:research"
+    );
+    let got_inst_with_space = call(
+        &fixture,
+        &human,
+        102,
+        "get_ability",
+        json!({"ref": inst_vis_ref, "space": space_a.history.space_id}),
+    )
+    .await
+    .expect("explicit valid space must admit Instance ability");
+    assert_eq!(got_inst_with_space.structured_content["ref"], inst_vis_ref);
+    let bad_space_sys = call(
+        &fixture,
+        &human,
+        103,
+        "get_ability",
+        json!({"ref": "system:research", "space": "sp_nonexistent_space_999999999999999"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            bad_space_sys,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: unknown explicit space must fail closed even for system:research, got {:?}",
+        bad_space_sys.err()
+    );
+
+    // 8. Foreign-Space shadowing of an Instance ability under
+    //    `list_abilities(view="runtime", scope="instance")` must mark taint even when
+    //    the filtered response is empty.
+    call(
+        &fixture,
+        &human,
+        104,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "taint-shadow-skill",
+            "instructions": "Instance baseline.",
+            "scope": {"kind": "instance"},
+        }),
+    )
+    .await
+    .unwrap();
+    call(
+        &fixture,
+        &human,
+        105,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "taint-shadow-skill",
+            "instructions": "Foreign space shadow.",
+            "scope": {"kind": "space", "space": space_b.history.space_id},
+        }),
+    )
+    .await
+    .unwrap();
+    let taint_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let taint_provider = loopback_provider(&fixture, &human, &taint_listener, 111, true).await;
+    for (idx, sp) in [&space_a.history.space_id, &space_b.history.space_id]
+        .into_iter()
+        .enumerate()
+    {
+        let base = 130 + (idx as u8) * 10;
+        approve_disclosure(
+            &fixture,
+            &human,
+            &taint_provider,
+            base,
+            ProviderAttachmentTarget::Space(sp.clone()),
+            [DocClass::UserDoc, DocClass::Skill].into(),
+        )
+        .await;
+        approve_disclosure(
+            &fixture,
+            &human,
+            &taint_provider,
+            base + 5,
+            ProviderAttachmentTarget::Personal {
+                owner: owner_id.clone(),
+                space: sp.clone(),
+            },
+            [DocClass::UserDoc, DocClass::Skill].into(),
+        )
+        .await;
+    }
+    let taint_agent_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xF8; 16]),
+            space_a.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let taint_agent_ctx = AccountContext::new(taint_agent_auth, budget());
+    assert!(!taint_agent_ctx.auth().taint().is_tainted());
+    let shadowed_inst_list = taint_provider
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: taint_agent_ctx.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: taint_provider.resource.id.clone(),
+                    model: taint_provider.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([106; 16]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "space": space_b.history.space_id,
+                "scope": "instance",
+                "q": "taint-shadow-skill",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shadowed_inst_list.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "pg={pg}: space_b ability must shadow instance ability in runtime view"
+    );
+    assert!(
+        taint_agent_ctx.auth().taint().is_tainted(),
+        "pg={pg}: foreign-Space shadowing under scope=instance must taint caller"
+    );
+
+    // 9. Mute-only `edit_ability` with `versionToken` journals its plan so retrying
+    //    with the same requestKey replays cleanly even after a subsequent edit or delete.
+    let replay_ab = call(
+        &fixture,
+        &human,
+        107,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "mute-replay-skill",
+            "instructions": "Initial instructions.",
+            "scope": {"kind": "space", "space": space_a.history.space_id},
+        }),
+    )
+    .await
+    .unwrap();
+    let replay_ref = replay_ab.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replay_v1 = replay_ab.structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mute_args = json!({
+        "ref": replay_ref,
+        "versionToken": replay_v1,
+        "muted": true,
+    });
+    let first_mute = call(&fixture, &human, 108, "edit_ability", mute_args.clone())
+        .await
+        .unwrap();
+    assert_eq!(first_mute.structured_content["muted"], json!(true));
+    // Advance the ability revision via a separate content edit.
+    call(
+        &fixture,
+        &human,
+        109,
+        "edit_ability",
+        json!({"ref": replay_ref, "instructions": "Updated instructions v2."}),
+    )
+    .await
+    .unwrap();
+    let replay_after_edit = call(&fixture, &human, 108, "edit_ability", mute_args.clone())
+        .await
+        .expect("mute-only edit_ability must replay cleanly after subsequent edit");
+    assert_eq!(
+        replay_after_edit.structured_content["muted"],
+        first_mute.structured_content["muted"]
+    );
+    assert_eq!(
+        replay_after_edit.structured_content["versionToken"],
+        first_mute.structured_content["versionToken"]
+    );
+    // Delete the ability and verify the committed mute-only edit STILL replays cleanly.
+    call(
+        &fixture,
+        &human,
+        110,
+        "delete_ability",
+        json!({"ref": replay_ref}),
+    )
+    .await
+    .unwrap();
+    let replay_after_delete = call(&fixture, &human, 108, "edit_ability", mute_args)
+        .await
+        .expect("mute-only edit_ability must replay cleanly even after ability deletion");
+    assert_eq!(
+        replay_after_delete.structured_content["versionToken"],
+        first_mute.structured_content["versionToken"]
+    );
 
     fixture.close().await;
 }

@@ -522,37 +522,44 @@ pub(super) async fn recent(
                 advance_cursor(&mut space_progress);
                 continue;
             }
-            let Some(prepared) = prepared_targets[index].as_ref() else {
-                advance_cursor(&mut space_progress);
-                continue;
-            };
-            if let std::collections::btree_map::Entry::Vacant(slot) = scope_cache.entry(index) {
-                let mut scope = call.space(target.scope.clone())?;
-                if let Some(classes) = &prepared.allowed_classes {
-                    scope = scope.restrict_read_classes(classes)?;
-                }
-                if let Some(project) = &prepared.project_only {
-                    scope = match scope.restrict_to_project(project) {
-                        Ok(narrowed) => narrowed,
-                        Err(_) => {
-                            advance_cursor(&mut space_progress);
-                            continue;
-                        }
+            let ensure_cached_scope = |cache: &mut BTreeMap<usize, SpaceContext>,
+                                       idx: usize|
+             -> Result<bool, PortError> {
+                if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(idx) {
+                    let Some(prep) = prepared_targets[idx].as_ref() else {
+                        return Ok(false);
                     };
+                    let mut scope = call.space(targets[idx].scope.clone())?;
+                    if let Some(classes) = &prep.allowed_classes {
+                        scope = scope.restrict_read_classes(classes)?;
+                    }
+                    if let Some(project) = &prep.project_only {
+                        match scope.restrict_to_project(project) {
+                            Ok(narrowed) => {
+                                slot.insert(narrowed);
+                            }
+                            Err(_) => return Ok(false),
+                        }
+                    } else {
+                        slot.insert(scope);
+                    }
                 }
-                slot.insert(scope);
-            }
-            let Some(base_scope) = scope_cache.get(&index) else {
+                Ok(cache.contains_key(&idx))
+            };
+            let class_admitted = |scope: &SpaceContext, idx: usize, class: Option<DocClass>| {
+                class.is_none_or(|c| {
+                    scope
+                        .auth()
+                        .spaces()
+                        .get(&targets[idx].scope.space_id)
+                        .is_some_and(|grant| grant.read_classes.contains(&c))
+                })
+            };
+            if !ensure_cached_scope(&mut scope_cache, index)? {
                 advance_cursor(&mut space_progress);
                 continue;
-            };
-            if change.class.is_some_and(|class| {
-                !base_scope
-                    .auth()
-                    .spaces()
-                    .get(&target.scope.space_id)
-                    .is_some_and(|grant| grant.read_classes.contains(&class))
-            }) {
+            }
+            if !class_admitted(&scope_cache[&index], index, change.class) {
                 advance_cursor(&mut space_progress);
                 continue;
             }
@@ -592,37 +599,10 @@ pub(super) async fn recent(
                     if inactive_notes.contains(&(widx, wid.clone())) {
                         continue;
                     }
-                    let Some(wprep) = prepared_targets[widx].as_ref() else {
+                    if !ensure_cached_scope(&mut scope_cache, widx)? {
                         continue;
-                    };
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        scope_cache.entry(widx)
-                    {
-                        let mut wscope = call.space(targets[widx].scope.clone())?;
-                        if let Some(classes) = &wprep.allowed_classes {
-                            wscope = wscope.restrict_read_classes(classes)?;
-                        }
-                        if let Some(project) = &wprep.project_only {
-                            match wscope.restrict_to_project(project) {
-                                Ok(narrowed) => {
-                                    slot.insert(narrowed);
-                                }
-                                Err(_) => continue,
-                            }
-                        } else {
-                            slot.insert(wscope);
-                        }
                     }
-                    let Some(wscope) = scope_cache.get(&widx) else {
-                        continue;
-                    };
-                    if wchg.class.is_some_and(|class| {
-                        !wscope
-                            .auth()
-                            .spaces()
-                            .get(&targets[widx].scope.space_id)
-                            .is_some_and(|grant| grant.read_classes.contains(&class))
-                    }) {
+                    if !class_admitted(&scope_cache[&widx], widx, wchg.class) {
                         continue;
                     }
                     by_space.entry(widx).or_default().push((
@@ -665,10 +645,7 @@ pub(super) async fn recent(
                 }
                 prefetched_through = end;
             }
-            let Some(base_scope) = scope_cache.get(&index) else {
-                advance_cursor(&mut space_progress);
-                continue;
-            };
+            let base_scope = scope_cache.get(&index).expect("cached target scope");
             let facts = {
                 let mut scope = base_scope.clone();
                 scope.budget = call.budget();

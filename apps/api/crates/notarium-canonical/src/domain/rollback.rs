@@ -43,6 +43,10 @@ use crate::{
 };
 
 pub(crate) mod rank_removal;
+#[cfg(feature = "test-support")]
+pub fn sqlite_rank_removal_delete_sql(count: usize) -> String {
+    rank_removal::sqlite_rank_removal_delete_sql(count)
+}
 
 const MAX_PLANNER_RETRIES: usize = 4;
 

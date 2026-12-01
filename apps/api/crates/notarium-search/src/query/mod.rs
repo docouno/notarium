@@ -420,6 +420,7 @@ impl SearchEngine {
                 selected,
                 tokenizer,
                 top_k: hydrate_limit,
+                recall_max_notes: usize::from(request.top_k.get()),
                 delivery,
             })
             .await?;

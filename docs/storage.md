@@ -497,7 +497,7 @@ same example against an isolated prefix.
 - **Chat DAG and pending queue:** `chat_entries` enforces a `256 KiB` UTF-8
   per-entry payload cap, stores `<= 32 KiB` messages inline, and transparently
   stages `> 32 KiB` payloads into verified CAS inside `append_chat` and
-  `queue_chat_input` without a separate client staging protocol. Verified CAS
+  `submit_user_chat_input` without a separate client staging protocol. Verified CAS
   enforces a `64 MiB` hard raw-size ceiling on write, during S3 manifest
   pre-checks and before Zstd decompression, and chat hydration checks per-read
   byte budgets before decompressing each blob.

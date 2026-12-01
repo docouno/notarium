@@ -4,9 +4,13 @@ const MAX_BOOTSTRAP_SCOPE_ROWS: usize = 4096;
 const MAX_BOOTSTRAP_SCOPE_ITEMS: usize = 8192;
 
 pub(crate) const BOOTSTRAP_SCOPE_PINS_SQLITE_SQL: &str = "SELECT coalesce(o.rank,0) AS rank, p.note_space, p.note_id FROM context_scope_pins p INDEXED BY context_pin_target LEFT JOIN context_order o ON o.target_kind=p.target_kind AND o.target_id=p.target_id AND o.entry_kind='note' AND o.entry_ref=('{\"space_id\":\"' || p.note_space || '\",\"note_id\":\"' || p.note_id || '\"}') WHERE p.target_kind=$1 AND p.target_id=$2 LIMIT 4097";
+pub(crate) const BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL: &str = "SELECT coalesce(o.rank,0) AS rank, p.note_space, p.note_id FROM v1_control.context_scope_pins p LEFT JOIN v1_control.context_order o ON o.target_kind=p.target_kind AND o.target_id=p.target_id AND o.entry_kind='note' AND o.entry_ref=('{\"space_id\":\"' || p.note_space || '\",\"note_id\":\"' || p.note_id || '\"}') WHERE p.target_kind=$1 AND p.target_id=$2 LIMIT 4097";
 pub(crate) const BOOTSTRAP_SCOPE_SETS_SQLITE_SQL: &str = "SELECT coalesce(o.rank,0) AS rank, a.target_space, s.set_id, s.owner_id, s.home_space, s.name, s.note_refs, s.revision FROM context_set_attachments a INDEXED BY context_attachment_target CROSS JOIN context_sets s LEFT JOIN context_order o ON o.target_kind=a.target_kind AND o.target_id=a.target_id AND o.entry_kind='set' AND o.entry_ref=a.set_id WHERE s.set_id=a.set_id AND a.target_kind=$1 AND a.target_id=$2 LIMIT 4097";
+pub(crate) const BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL: &str = "SELECT coalesce(o.rank,0) AS rank, a.target_space, s.set_id, s.owner_id, s.home_space, s.name, s.note_refs, s.revision FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id LEFT JOIN v1_control.context_order o ON o.target_kind=a.target_kind AND o.target_id=a.target_id AND o.entry_kind='set' AND o.entry_ref=a.set_id WHERE a.target_kind=$1 AND a.target_id=$2 LIMIT 4097";
 pub(crate) const BOOTSTRAP_FAVORITES_FIRST_SQLITE_SQL: &str = "SELECT rank, space_id, entity_id FROM favorites WHERE owner_id=$1 AND entity_kind='note' ORDER BY rank,space_id,entity_id LIMIT $2";
+pub(crate) const BOOTSTRAP_FAVORITES_FIRST_POSTGRES_SQL: &str = "SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' ORDER BY rank,space_id,entity_id LIMIT $2";
 pub(crate) const BOOTSTRAP_FAVORITES_AFTER_SQLITE_SQL: &str = "SELECT rank, space_id, entity_id FROM favorites WHERE owner_id=$1 AND entity_kind='note' AND (rank,space_id,entity_id)>($2,$3,$4) ORDER BY rank,space_id,entity_id LIMIT $5";
+pub(crate) const BOOTSTRAP_FAVORITES_AFTER_POSTGRES_SQL: &str = "SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' AND (rank,space_id,entity_id)>($2,$3,$4) ORDER BY rank,space_id,entity_id LIMIT $5";
 
 #[derive(sqlx::FromRow)]
 struct PinCandidateRow {
@@ -66,7 +70,7 @@ async fn load_bootstrap_scope_items(
             PinCandidateRow,
             fetch_all,
             BOOTSTRAP_SCOPE_PINS_SQLITE_SQL,
-            "SELECT coalesce(o.rank,0) AS rank, p.note_space, p.note_id FROM v1_control.context_scope_pins p LEFT JOIN v1_control.context_order o ON o.target_kind=p.target_kind AND o.target_id=p.target_id AND o.entry_kind='note' AND o.entry_ref=('{\"space_id\":\"' || p.note_space || '\",\"note_id\":\"' || p.note_id || '\"}') WHERE p.target_kind=$1 AND p.target_id=$2 LIMIT 4097";
+            BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL;
             kind,
             target_id
         )?;
@@ -92,7 +96,7 @@ async fn load_bootstrap_scope_items(
             SetCandidateRow,
             fetch_all,
             BOOTSTRAP_SCOPE_SETS_SQLITE_SQL,
-            "SELECT coalesce(o.rank,0) AS rank, a.target_space, s.set_id, s.owner_id, s.home_space, s.name, s.note_refs, s.revision FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id LEFT JOIN v1_control.context_order o ON o.target_kind=a.target_kind AND o.target_id=a.target_id AND o.entry_kind='set' AND o.entry_ref=a.set_id WHERE a.target_kind=$1 AND a.target_id=$2 LIMIT 4097";
+            BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL;
             kind,
             target_id
         )?;
@@ -589,7 +593,7 @@ impl ControlService {
                                 FavoriteCandidateRow,
                                 fetch_all,
                                 BOOTSTRAP_FAVORITES_FIRST_SQLITE_SQL,
-                                "SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' ORDER BY rank,space_id,entity_id LIMIT $2";
+                                BOOTSTRAP_FAVORITES_FIRST_POSTGRES_SQL;
                                 owner_id,
                                 fetch_limit
                             )?,
@@ -598,7 +602,7 @@ impl ControlService {
                                 FavoriteCandidateRow,
                                 fetch_all,
                                 BOOTSTRAP_FAVORITES_AFTER_SQLITE_SQL,
-                                "SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' AND (rank,space_id,entity_id)>($2,$3,$4) ORDER BY rank,space_id,entity_id LIMIT $5";
+                                BOOTSTRAP_FAVORITES_AFTER_POSTGRES_SQL;
                                 owner_id,
                                 prev.rank,
                                 prev.space.as_str(),

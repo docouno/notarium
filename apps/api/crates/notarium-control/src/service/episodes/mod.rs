@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SESSION_BY_OWNER_NAME_SQLITE_SQL: &str =
     "SELECT * FROM agent_sessions WHERE owner_id=$1 AND name=$2";
+pub(crate) const SESSION_BY_OWNER_NAME_POSTGRES_SQL: &str =
+    "SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2";
 
 #[derive(Serialize, Deserialize)]
 enum Started {
@@ -224,7 +226,7 @@ async fn session_by_name(
         AgentSessionsRow,
         fetch_optional,
         SESSION_BY_OWNER_NAME_SQLITE_SQL,
-        "SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2";
+        SESSION_BY_OWNER_NAME_POSTGRES_SQL;
         owner,
         name
     )

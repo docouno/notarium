@@ -132,13 +132,17 @@ async fn recover_cut(
         if min_through.is_some_and(|through| watermark.projected_seq < through) {
             return seed(engine, store, scope, slot, None, stop).await;
         }
-        let reopened = open_checkpoint(
-            engine,
-            store,
-            &watermark,
-            previous.as_ref().map(|cut| &cut.base),
-        )
-        .await?;
+        let reopened = if watermark.snapshot_seq >= purge_floor {
+            open_checkpoint(
+                engine,
+                store,
+                &watermark,
+                previous.as_ref().map(|cut| &cut.base),
+            )
+            .await?
+        } else {
+            None
+        };
         if let Some((base, graph_seq)) = reopened
             && base.identity().seq >= purge_floor
             && let Some(delta) = replay::restore(store, &watermark, graph_seq, stop).await?

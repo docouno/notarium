@@ -160,6 +160,20 @@ pub(super) async fn plan_tx(
     Ok(removals.into_values().collect())
 }
 
+pub(crate) fn sqlite_rank_removal_delete_sql(count: usize) -> String {
+    let mut sql = String::from(
+        "DELETE FROM view_rank_overlays WHERE space_id = ? AND (view_note_id, view_key, target_note_id, rank_rev_id) IN (VALUES ",
+    );
+    for idx in 0..count {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str("(?, ?, ?, ?)");
+    }
+    sql.push(')');
+    sql
+}
+
 impl RankRemoval {
     pub(crate) fn entity_key(&self) -> String {
         let rank = &self.metadata;
@@ -206,29 +220,18 @@ impl RankRemoval {
         match tx {
             BackendConn::Sqlite(conn) => {
                 for chunk in entries.chunks(50) {
-                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "DELETE FROM view_rank_overlays WHERE space_id = ",
-                    );
-                    qb.push_bind(scope.space_id.as_str());
-                    qb.push(" AND (");
-                    for (idx, (removal, _, _)) in chunk.iter().enumerate() {
-                        if idx > 0 {
-                            qb.push(" OR ");
-                        }
+                    let sql = sqlite_rank_removal_delete_sql(chunk.len());
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(scope.space_id.as_str());
+                    for (removal, _, _) in chunk {
                         let rank = &removal.metadata;
-                        qb.push("(view_note_id = ")
-                            .push_bind(rank.view_note_id.as_str())
-                            .push(" AND view_key = ")
-                            .push_bind(rank.view_key.as_str())
-                            .push(" AND target_note_id = ")
-                            .push_bind(rank.target_note_id.as_str())
-                            .push(" AND rank_rev_id = ")
-                            .push_bind(removal.previous.as_str())
-                            .push(")");
+                        query = query
+                            .bind(rank.view_note_id.as_str())
+                            .bind(rank.view_key.as_str())
+                            .bind(rank.target_note_id.as_str())
+                            .bind(removal.previous.as_str());
                     }
-                    qb.push(")");
-                    let affected = qb
-                        .build()
+                    let affected = query
                         .execute(&mut **conn)
                         .await
                         .map_err(|e| internal_not_committed("rollback_rank_delete", e.to_string()))?

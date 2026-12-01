@@ -184,6 +184,7 @@ pub(super) struct Hydration<'a> {
     pub selected: Vec<Candidate>,
     pub tokenizer: &'a (dyn TokenizerBudget + Send + Sync),
     pub top_k: usize,
+    pub recall_max_notes: usize,
     pub delivery: QueryDelivery<'a>,
 }
 
@@ -198,6 +199,7 @@ impl SearchEngine {
             mut selected,
             tokenizer,
             top_k,
+            recall_max_notes,
             delivery,
         } = task;
         let mut truncated = selected.len() > top_k;
@@ -276,6 +278,7 @@ impl SearchEngine {
         // pass-1 packing is already saturated, stop before hydrating further
         // batches.
         const HYDRATE_BATCH: usize = 16;
+        const MAX_HYDRATED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
         let mut hits = Vec::new();
         let mut relevance = ChunkRelevance::new(text);
@@ -286,11 +289,13 @@ impl SearchEngine {
         });
         let mut ordered = std::collections::VecDeque::from(ordered);
         'batches: while !ordered.is_empty() {
-            let batch_len = HYDRATE_BATCH.min(ordered.len());
+            let window_len = HYDRATE_BATCH.min(ordered.len());
+            let mut projected_positions = Vec::new();
             let mut projected_ids = Vec::new();
             let mut projected_targets = Vec::new();
-            for (candidate, card) in ordered.iter().take(batch_len) {
+            for (pos, (candidate, card)) in ordered.iter().take(window_len).enumerate() {
                 if !overlay.contains_key(&candidate.note) {
+                    projected_positions.push(pos);
                     projected_ids.push(candidate.note.clone());
                     projected_targets.push(SearchDocumentTarget {
                         note_id: candidate.note.clone(),
@@ -300,23 +305,35 @@ impl SearchEngine {
                 }
             }
             let mut docs: HashMap<NoteId, Arc<ClassifiedDocument>> = HashMap::new();
-            if !projected_targets.is_empty() {
+            let batch_len = if !projected_targets.is_empty() {
                 ctx.budget = clock.remaining()?;
                 let documents = self
                     .services
                     .deps
                     .carriers
-                    .read_authorized_documents_for_search(ctx.clone(), projected_targets)
+                    .read_authorized_documents_for_search_bounded(
+                        ctx.clone(),
+                        projected_targets,
+                        MAX_HYDRATED_BATCH_BYTES,
+                    )
                     .await?;
-                if documents.len() != projected_ids.len() {
+                if documents.is_empty() || documents.len() > projected_ids.len() {
                     return Err(internal("canonical_search_batch"));
                 }
+                let processed = documents.len();
                 for (note_id, document) in projected_ids.into_iter().zip(documents) {
                     if let Some(document) = document {
                         docs.insert(note_id, document);
                     }
                 }
-            }
+                if processed == projected_positions.len() {
+                    window_len
+                } else {
+                    projected_positions[processed]
+                }
+            } else {
+                window_len
+            };
             for (candidate, _) in ordered.iter().take(batch_len) {
                 if let Some(Some(row)) = overlay.get(&candidate.note) {
                     docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
@@ -335,9 +352,9 @@ impl SearchEngine {
                 {
                     return Err(internal("canonical_search_identity"));
                 }
-                let Ok(content) =
-                    ClassEgressFence::search(document.as_ref().clone(), &hydrate_auth)
-                else {
+                let shared_metadata = Arc::new(document.metadata());
+                let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
+                let Ok(content) = ClassEgressFence::search(owned_doc, &hydrate_auth) else {
                     continue;
                 };
                 let descriptors =
@@ -347,13 +364,12 @@ impl SearchEngine {
                 } else {
                     3
                 };
-                let shared_metadata = Arc::new(document.metadata());
                 let mut chunks = Vec::new();
                 let mut hit_bytes = card.title.len().saturating_add(card.path.len());
                 let mut budget_hit = false;
                 for descriptor in descriptors.into_iter().take(maximum) {
                     let Some(part) = ContentPart::from_chunk_shared(
-                        &document,
+                        content.document(),
                         Arc::clone(&shared_metadata),
                         descriptor,
                     )
@@ -377,7 +393,6 @@ impl SearchEngine {
                     chunks.push(search_part);
                 }
                 drop(content);
-                drop(document);
                 if (budget_hit && chunks.is_empty())
                     || (hydrated_bytes.saturating_add(hit_bytes) > MAX_HYDRATED_EXCERPT_BYTES
                         && !hits.is_empty())
@@ -387,7 +402,7 @@ impl SearchEngine {
                 }
                 hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
-                    && *admitted < top_k
+                    && *admitted < recall_max_notes
                 {
                     let note_id = &card.document.provenance().reference().note_id;
                     if chunks.is_empty() {
@@ -426,13 +441,13 @@ impl SearchEngine {
             }
             if !ordered.is_empty()
                 && let Some((remaining, _, admitted)) = recall_budget
-                && (admitted >= top_k
-                    || (remaining == 0
-                        && delivery.recipient.is_some_and(|recipient| {
-                            ordered
-                                .iter()
-                                .all(|(c, _)| recipient.title_only_framing_tokens(&c.note) > 0)
-                        })))
+                && (admitted >= recall_max_notes
+                    || delivery.recipient.is_some_and(|recipient| {
+                        ordered.iter().all(|(c, _)| {
+                            recipient.title_only_framing_tokens(&c.note) > remaining
+                                && recipient.framing_tokens(&c.note, true) > remaining
+                        })
+                    }))
             {
                 truncated = true;
                 break 'batches;

@@ -1,9 +1,13 @@
 use super::*;
 
 pub(crate) const DUE_SCHEDULES_SQLITE_SQL: &str = "SELECT * FROM agent_schedules WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms<=$1 AND (next_slot_utc_ms,schedule_id)>($2,$3) ORDER BY next_slot_utc_ms,schedule_id LIMIT $4";
+pub(crate) const DUE_SCHEDULES_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms<=$1 AND (next_slot_utc_ms,schedule_id COLLATE \"C\")>($2,$3) ORDER BY next_slot_utc_ms,schedule_id COLLATE \"C\" LIMIT $4";
 pub(crate) const EXPIRED_SCHEDULE_RUNS_SQLITE_SQL: &str = "SELECT * FROM agent_schedule_runs WHERE status IN ('claimed','running') AND expires_at<=$1 AND (expires_at,run_id)>($2,$3) ORDER BY expires_at,run_id LIMIT $4";
+pub(crate) const EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedule_runs WHERE status IN ('claimed','running') AND expires_at<=$1 AND (expires_at,run_id COLLATE \"C\")>($2,$3) ORDER BY expires_at,run_id COLLATE \"C\" LIMIT $4";
 pub(crate) const LIST_SCHEDULES_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id>$3 ORDER BY schedule_id LIMIT $4";
+pub(crate) const LIST_SCHEDULES_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4";
 pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id>$4 ORDER BY schedule_id LIMIT $5";
+pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,7 +223,7 @@ impl ControlService {
                                 AgentSchedulesRow,
                                 fetch_all,
                                 LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL,
-                                "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5";
+                                LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL;
                                 current.auth().principal().as_str(),
                                 ctx.scope().space_id.as_str(),
                                 project_root.as_str(),
@@ -232,7 +236,7 @@ impl ControlService {
                                 AgentSchedulesRow,
                                 fetch_all,
                                 LIST_SCHEDULES_LIVE_SQLITE_SQL,
-                                "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4";
+                                LIST_SCHEDULES_LIVE_POSTGRES_SQL;
                                 current.auth().principal().as_str(),
                                 ctx.scope().space_id.as_str(),
                                 &after,
@@ -317,10 +321,16 @@ impl ControlService {
         let slot = cursor.as_ref().map_or(i64::MIN, |c| c.slot);
         let id = cursor.as_ref().map_or("", |c| c.last.as_str());
         let budget = OperationBudget::new(ctx.budget);
-        let rows = budget.run(async { read_rows!(&self.store.backend,AgentSchedulesRow,fetch_all,
+        let rows = budget
+            .run(
+                async {
+                    read_rows!(&self.store.backend,AgentSchedulesRow,fetch_all,
             DUE_SCHEDULES_SQLITE_SQL,
-            "SELECT * FROM v1_control.agent_schedules WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms<=$1 AND (next_slot_utc_ms,schedule_id COLLATE \"C\")>($2,$3) ORDER BY next_slot_utc_ms,schedule_id COLLATE \"C\" LIMIT $4";at,slot,id,i64::from(page.limit())+1)
-        },CommitEffect::NotCommitted).await?;
+            DUE_SCHEDULES_POSTGRES_SQL;at,slot,id,i64::from(page.limit())+1)
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
         let has_more = rows.len() > usize::from(page.limit());
         let selected: Vec<_> = rows.into_iter().take(usize::from(page.limit())).collect();
         let continuation = if has_more {
@@ -367,12 +377,17 @@ impl ControlService {
         let expires = cursor.as_ref().map_or(i64::MIN, |value| value.slot);
         let id = cursor.as_ref().map_or("", |value| value.last.as_str());
         let budget = OperationBudget::new(ctx.budget);
-        let mut rows = budget.run(async {
-            read_rows!(&self.store.backend,AgentScheduleRunsRow,fetch_all,
+        let mut rows = budget
+            .run(
+                async {
+                    read_rows!(&self.store.backend,AgentScheduleRunsRow,fetch_all,
                 EXPIRED_SCHEDULE_RUNS_SQLITE_SQL,
-                "SELECT * FROM v1_control.agent_schedule_runs WHERE status IN ('claimed','running') AND expires_at<=$1 AND (expires_at,run_id COLLATE \"C\")>($2,$3) ORDER BY expires_at,run_id COLLATE \"C\" LIMIT $4";
+                EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL;
                 at,expires,id,i64::from(page.limit())+1)
-        }, CommitEffect::NotCommitted).await?;
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
         let continuation = if rows.len() > usize::from(page.limit()) {
             rows.pop();
             let last = rows.last().expect("positive page");

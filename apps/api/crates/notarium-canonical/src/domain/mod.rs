@@ -231,14 +231,6 @@ impl CanonicalStore {
         folder_paths::resolve_note(self, ctx, parent, target).await
     }
 
-    pub async fn space_schema(
-        &self,
-        ctx: SpaceContext,
-    ) -> Result<std::collections::BTreeMap<String, notarium_core::query::FieldSchema>, PortError>
-    {
-        folder_paths::space_schema(self, ctx).await
-    }
-
     pub async fn space_schema_snapshot(
         &self,
         ctx: SpaceContext,

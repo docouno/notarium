@@ -138,22 +138,6 @@ impl ProjectionEngine {
         Ok(BacklinkOwner::Peer { endpoint, identity })
     }
 
-    pub async fn chat_backlinks(
-        &self,
-        ctx: SpaceContext,
-        note: &NoteId,
-        causal: CausalBasis,
-    ) -> Result<ChatBacklinkPage, PortError> {
-        self.chat_backlinks_page(
-            ctx,
-            note,
-            causal,
-            None,
-            PageLimit::new(50).expect("fixed page limit"),
-        )
-        .await
-    }
-
     pub async fn chat_backlinks_page(
         &self,
         ctx: SpaceContext,

@@ -37,7 +37,7 @@ use super::{
         CommandDeadline, NoteHeadRow, StoredCommittedNoteRevV1, derive_command_identity_spec,
     },
     notes::{
-        CarrierReplacement, analyze_and_prepare_carrier, build_carrier_replacement_intent,
+        CarrierReplacement, analyze_and_prepare_carrier_async, build_carrier_replacement_intent,
         build_create_note_intent, try_replay_completed_receipt,
     },
 };
@@ -172,13 +172,14 @@ pub(super) async fn append(
             || format!("memory-{}", target.category),
             |head| head.slug.clone(),
         );
-        let info = analyze_and_prepare_carrier(
+        let info = analyze_and_prepare_carrier_async(
             &carrier,
             DocClass::AgentMemory,
             note,
             &slug,
             store.blob_codec(),
-        )?;
+        )
+        .await?;
         let ticket = deadline
             .prepare(&budget, || {
                 store.stage_blob_for_batch(&space.scope, space.active_epoch, &info.prepared_blob)

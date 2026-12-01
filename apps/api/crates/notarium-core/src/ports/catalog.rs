@@ -4,6 +4,7 @@ use crate::classes::{AbilityKind, CanonicalMetadataContent, ClassifiedMetadata};
 use crate::{
     DomainError, auth::*, error::PortError, ids::*, model::*, receipt::AccountCommandIdentity,
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct CatalogSpace {
@@ -100,7 +101,8 @@ pub fn ability_link_matches_summary(
 }
 
 /// Select all highest-precedence healthy active skills matching a `Slug` link
-/// attached to `role` under `can_attach` rules.
+/// attached to `role` under `can_attach` rules, deduplicated by
+/// `reference.identity`.
 pub fn select_best_slug_matches<'a>(
     role: &AbilitySummary,
     slug: &str,
@@ -124,9 +126,13 @@ pub fn select_best_slug_matches<'a>(
     else {
         return Vec::new();
     };
+    let mut seen = BTreeSet::new();
     matching
         .into_iter()
-        .filter(|skill| skill.reference.scope.precedence() == best_prec)
+        .filter(|skill| {
+            skill.reference.scope.precedence() == best_prec
+                && seen.insert(skill.reference.identity.clone())
+        })
         .collect()
 }
 

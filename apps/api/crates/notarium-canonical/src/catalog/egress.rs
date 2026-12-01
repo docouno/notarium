@@ -544,6 +544,7 @@ async fn snapshot(
         Vec<notarium_core::ids::ThreadEntrySeq>,
     > = BTreeMap::new();
     let mut notes_by_space: BTreeMap<SpaceId, (Vec<NoteId>, Vec<RevisionId>)> = BTreeMap::new();
+    let mut folders_by_space: BTreeMap<SpaceId, Vec<FolderId>> = BTreeMap::new();
     for origin in &request.origins {
         match origin {
             ProviderOrigin::Chat {
@@ -567,6 +568,12 @@ async fn snapshot(
                     .or_default();
                 entry.0.push(reference.note_id.clone());
                 entry.1.push(revision.clone());
+            }
+            ProviderOrigin::Folder { reference, .. } => {
+                folders_by_space
+                    .entry(reference.space_id.clone())
+                    .or_default()
+                    .push(reference.folder_id.clone());
             }
             _ => {}
         }
@@ -602,10 +609,9 @@ async fn snapshot(
         SpaceId,
         BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
     > = BTreeMap::new();
-    #[allow(clippy::type_complexity)]
     let mut preloaded_note_revs: BTreeMap<
         SpaceId,
-        BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>,
+        BTreeMap<RevisionId, crate::domain::common::NoteRevisionMetaRow>,
     > = BTreeMap::new();
     for (space_id, (mut note_ids, mut rev_ids)) in notes_by_space {
         let record = records
@@ -626,6 +632,12 @@ async fn snapshot(
         }
         let heads =
             crate::domain::common::load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
+        for head in heads.values() {
+            folders_by_space
+                .entry(space_id.clone())
+                .or_default()
+                .push(head.parent_folder_id.clone());
+        }
         let revs = crate::domain::common::load_note_revisions_batch_tx(
             tx,
             &space_id,
@@ -636,6 +648,15 @@ async fn snapshot(
         preloaded_note_fences.insert(space_id.clone(), fenced);
         preloaded_note_heads.insert(space_id.clone(), heads);
         preloaded_note_revs.insert(space_id, revs);
+    }
+    for (space_id, mut folder_ids) in folders_by_space {
+        folder_ids.sort();
+        folder_ids.dedup();
+        let rows =
+            crate::domain::common::load_folder_heads_batch_tx(tx, &space_id, &folder_ids).await?;
+        for (_, row) in rows {
+            live_ancestry.insert_preloaded_row(space_id.clone(), row);
+        }
     }
 
     let mut result = Vec::with_capacity(request.origins.len());
@@ -779,9 +800,202 @@ async fn verify_chat_branch_egress_scopes_tx(
         auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
     }
 
-    // Batch-load purge fences and note_heads for all exact note witnesses per Space.
+    verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry).await?;
+
+    if !note_buckets.is_empty() || !folder_buckets.is_empty() {
+        // Conservative fail-closed watermark check: any structural note/folder
+        // mutation after `verified_at_seq` in a bucket's Space invalidates that
+        // collapsed bucket (`SourceMismatch`) so moved/trashed/purged/re-minted
+        // items can never slip through a collapsed bucket.
+        let mut min_verified_by_space: BTreeMap<&SpaceId, SpaceSeq> = BTreeMap::new();
+        for bucket in &note_buckets {
+            min_verified_by_space
+                .entry(&bucket.space_id)
+                .and_modify(|seq| *seq = (*seq).min(bucket.verified_at_seq))
+                .or_insert(bucket.verified_at_seq);
+        }
+        for bucket in &folder_buckets {
+            min_verified_by_space
+                .entry(&bucket.space_id)
+                .and_modify(|seq| *seq = (*seq).min(bucket.verified_at_seq))
+                .or_insert(bucket.verified_at_seq);
+        }
+        for (space_id, min_seq) in min_verified_by_space {
+            if has_structural_egress_change_after_tx(tx, space_id, min_seq).await? {
+                return Err(mismatch());
+            }
+        }
+
+        let mut bucket_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
+        for bucket in &note_buckets {
+            if let Some(proj) = &bucket.project {
+                bucket_folders_by_space
+                    .entry(&bucket.space_id)
+                    .or_default()
+                    .push(proj.clone());
+            }
+            if let Some(po) = &bucket.project_only {
+                bucket_folders_by_space
+                    .entry(&bucket.space_id)
+                    .or_default()
+                    .push(po.clone());
+            }
+        }
+        for bucket in &folder_buckets {
+            if let Some(proj) = &bucket.project {
+                bucket_folders_by_space
+                    .entry(&bucket.space_id)
+                    .or_default()
+                    .push(proj.clone());
+            }
+            if let Some(po) = &bucket.project_only {
+                bucket_folders_by_space
+                    .entry(&bucket.space_id)
+                    .or_default()
+                    .push(po.clone());
+            }
+        }
+        for (space_id, mut folder_ids) in bucket_folders_by_space {
+            folder_ids.sort();
+            folder_ids.dedup();
+            let rows = crate::domain::common::load_folder_heads_batch_tx(tx, space_id, &folder_ids)
+                .await?;
+            for (_, row) in rows {
+                live_ancestry.insert_preloaded_row(space_id.clone(), row);
+            }
+        }
+    }
+
+    // Revalidate collapsed conservative note buckets against live Space/project grants.
+    for bucket in note_buckets {
+        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+        if bucket.class == DocClass::EncryptedNote {
+            return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
+        }
+        if record.space.kind == SpaceKind::Instance && bucket.class != DocClass::Skill {
+            return Err(DomainError::AccessDenied.into());
+        }
+        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
+        let ancestry = live_ancestry
+            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
+            .await?;
+        if ancestry.project != bucket.project {
+            return Err(mismatch());
+        }
+        let facts = notarium_core::auth::ResourceFacts {
+            space: record.space.clone(),
+            note: None,
+            class: bucket.class,
+            project: ancestry.project,
+            ancestor_folders: ancestry.ancestors,
+            folder_write_locked: ancestry.write_locked,
+            in_space_abilities: bucket.in_space_abilities,
+        };
+        auth.can_view_resource(&facts)?;
+        auth.authorize_read(&facts)?;
+        if let Some(po) = &bucket.project_only {
+            let space_ability_in_proj = bucket.class == DocClass::Skill
+                && bucket.project.is_none()
+                && bucket.in_space_abilities;
+            if space_ability_in_proj {
+                let po_anc = live_ancestry
+                    .load_ancestry_tx(tx, &bucket.space_id, po, true)
+                    .await?;
+                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
+            } else if !facts.ancestor_folders.contains(po) {
+                return Err(mismatch());
+            }
+        }
+    }
+
+    for bucket in folder_buckets {
+        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
+        let ancestry = live_ancestry
+            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
+            .await?;
+        auth.authorize_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?;
+        if ancestry.project != bucket.project {
+            return Err(mismatch());
+        }
+        if let Some(po) = &bucket.project_only
+            && anchor_folder != po
+            && !ancestry.ancestors.contains(po)
+        {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+/// Live-verify exact note and folder witnesses before collapsing or absorbing
+/// them into a conservative bucket during `append_chat_tx`, returning the
+/// pre-read `SpaceSeq` watermark for every involved Space.
+pub(crate) async fn verify_witnesses_for_collapse_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    chat_space_id: &SpaceId,
+    chat_space_seq: SpaceSeq,
+    notes: &[notarium_core::ports::NoteEgressWitness],
+    folders: &[notarium_core::ports::FolderEgressWitness],
+    watermark_spaces: &BTreeSet<SpaceId>,
+) -> Result<BTreeMap<SpaceId, SpaceSeq>, PortError> {
+    let mut all_spaces: BTreeSet<SpaceId> = watermark_spaces.clone();
+    for note in notes {
+        all_spaces.insert(note.reference.space_id.clone());
+    }
+    for folder in folders {
+        all_spaces.insert(folder.reference.space_id.clone());
+    }
+    // Capture `spaces.last_seq` BEFORE inspecting live entity heads so any
+    // concurrent structural mutation in a foreign Space under PG READ COMMITTED
+    // either lands at `seq > watermark` (caught fail-closed at dispatch) or is
+    // already visible in `note_heads`/`folder_heads`/`revision_purge_fences`.
+    let mut records = BTreeMap::new();
+    let mut watermarks = BTreeMap::new();
+    for space_id in all_spaces {
+        let record = load_space_record(tx, &space_id).await?;
+        if record.space.lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let seq = if &space_id == chat_space_id {
+            chat_space_seq
+        } else {
+            record.last_seq
+        };
+        watermarks.insert(space_id.clone(), seq);
+        records.insert(space_id, record);
+    }
+
+    let note_refs: BTreeSet<&notarium_core::ports::NoteEgressWitness> = notes.iter().collect();
+    let folder_refs: BTreeSet<&notarium_core::ports::FolderEgressWitness> =
+        folders.iter().collect();
+    let mut live_ancestry = FolderAncestryCache::default();
+    verify_exact_witnesses_live_tx(
+        tx,
+        auth,
+        &records,
+        &note_refs,
+        &folder_refs,
+        &mut live_ancestry,
+    )
+    .await?;
+    Ok(watermarks)
+}
+
+async fn verify_exact_witnesses_live_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    records: &BTreeMap<SpaceId, SpaceRecord>,
+    notes: &BTreeSet<&notarium_core::ports::NoteEgressWitness>,
+    folders: &BTreeSet<&notarium_core::ports::FolderEgressWitness>,
+    live_ancestry: &mut FolderAncestryCache,
+) -> Result<(), PortError> {
+    use notarium_core::{auth::SpaceKind, classes::DocClass};
+    let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
+
     let mut witness_notes_by_space: BTreeMap<&SpaceId, Vec<NoteId>> = BTreeMap::new();
-    for witness in &notes {
+    for witness in notes {
         witness_notes_by_space
             .entry(&witness.reference.space_id)
             .or_default()
@@ -789,6 +1003,7 @@ async fn verify_chat_branch_egress_scopes_tx(
     }
     let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::NoteHeadRow> =
         BTreeMap::new();
+    let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
     for (space_id, mut note_ids) in witness_notes_by_space {
         note_ids.sort();
         note_ids.dedup();
@@ -801,45 +1016,18 @@ async fn verify_chat_branch_egress_scopes_tx(
         let heads =
             crate::domain::common::load_note_heads_batch_tx(tx, space_id, &note_ids).await?;
         for (nid, head) in heads {
+            witness_folders_by_space
+                .entry(space_id)
+                .or_default()
+                .push(head.parent_folder_id.clone());
             witness_heads.insert((space_id, nid), head);
         }
     }
-
-    // Batch-load folder_heads for exact folder witnesses and bucket anchors per Space.
-    let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
-    for witness in &folders {
+    for witness in folders {
         witness_folders_by_space
             .entry(&witness.reference.space_id)
             .or_default()
             .push(witness.reference.folder_id.clone());
-    }
-    for bucket in &note_buckets {
-        if let Some(proj) = &bucket.project {
-            witness_folders_by_space
-                .entry(&bucket.space_id)
-                .or_default()
-                .push(proj.clone());
-        }
-        if let Some(po) = &bucket.project_only {
-            witness_folders_by_space
-                .entry(&bucket.space_id)
-                .or_default()
-                .push(po.clone());
-        }
-    }
-    for bucket in &folder_buckets {
-        if let Some(proj) = &bucket.project {
-            witness_folders_by_space
-                .entry(&bucket.space_id)
-                .or_default()
-                .push(proj.clone());
-        }
-        if let Some(po) = &bucket.project_only {
-            witness_folders_by_space
-                .entry(&bucket.space_id)
-                .or_default()
-                .push(po.clone());
-        }
     }
     for (space_id, mut folder_ids) in witness_folders_by_space {
         folder_ids.sort();
@@ -907,48 +1095,6 @@ async fn verify_chat_branch_egress_scopes_tx(
         }
     }
 
-    // Revalidate collapsed conservative note buckets against live Space/project grants.
-    for bucket in note_buckets {
-        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
-        if bucket.class == DocClass::EncryptedNote {
-            return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
-        }
-        if record.space.kind == SpaceKind::Instance && bucket.class != DocClass::Skill {
-            return Err(DomainError::AccessDenied.into());
-        }
-        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
-        let ancestry = live_ancestry
-            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
-            .await?;
-        if ancestry.project != bucket.project {
-            return Err(mismatch());
-        }
-        let facts = notarium_core::auth::ResourceFacts {
-            space: record.space.clone(),
-            note: None,
-            class: bucket.class,
-            project: ancestry.project,
-            ancestor_folders: ancestry.ancestors,
-            folder_write_locked: ancestry.write_locked,
-            in_space_abilities: bucket.in_space_abilities,
-        };
-        auth.can_view_resource(&facts)?;
-        auth.authorize_read(&facts)?;
-        if let Some(po) = &bucket.project_only {
-            let space_ability_in_proj = bucket.class == DocClass::Skill
-                && bucket.project.is_none()
-                && bucket.in_space_abilities;
-            if space_ability_in_proj {
-                let po_anc = live_ancestry
-                    .load_ancestry_tx(tx, &bucket.space_id, po, true)
-                    .await?;
-                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
-            } else if !facts.ancestor_folders.contains(po) {
-                return Err(mismatch());
-            }
-        }
-    }
-
     let mut folder_cache = BTreeMap::<&FolderRef, (Option<FolderId>, Vec<FolderId>)>::new();
     for witness in folders {
         let record = records
@@ -986,25 +1132,46 @@ async fn verify_chat_branch_egress_scopes_tx(
             return Err(mismatch());
         }
     }
-
-    for bucket in folder_buckets {
-        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
-        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
-        let ancestry = live_ancestry
-            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
-            .await?;
-        auth.authorize_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?;
-        if ancestry.project != bucket.project {
-            return Err(mismatch());
-        }
-        if let Some(po) = &bucket.project_only
-            && anchor_folder != po
-            && !ancestry.ancestors.contains(po)
-        {
-            return Err(mismatch());
-        }
-    }
     Ok(())
+}
+
+async fn has_structural_egress_change_after_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    verified_at_seq: SpaceSeq,
+) -> Result<bool, PortError> {
+    let seq_i64 = i64::try_from(verified_at_seq.get()).unwrap_or(i64::MAX);
+    let hit: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT 1 FROM change_log
+             WHERE space_id = ?1 AND space_seq > ?2
+               AND (
+                     (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+                  OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'))
+               )
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(seq_i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_egress_bucket_fence", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT 1::bigint FROM change_log
+             WHERE space_id = $1 AND space_seq > $2
+               AND (
+                     (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+                  OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'))
+               )
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(seq_i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_egress_bucket_fence", err))?,
+    };
+    Ok(hit.is_some())
 }
 
 async fn verify_derived_chat_redacted_ancestors_tx(
@@ -1164,7 +1331,7 @@ async fn verify_derived_chat_redacted_ancestors_tx(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 async fn note_current_batched(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -1173,7 +1340,7 @@ async fn note_current_batched(
     revision: &RevisionId,
     fenced: Option<&BTreeSet<NoteId>>,
     heads: Option<&BTreeMap<NoteId, crate::domain::common::NoteHeadRow>>,
-    revs: Option<&BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>>,
+    revs: Option<&BTreeMap<RevisionId, crate::domain::common::NoteRevisionMetaRow>>,
     live_ancestry: &mut FolderAncestryCache,
     historical_ancestry: &mut crate::domain::common::HistoricalFolderCache,
 ) -> Result<ProviderCurrentContent, PortError> {
@@ -1200,9 +1367,12 @@ async fn note_current_batched(
         )
         .await?;
     auth.can_view_resource(&live_facts)?;
-    let (entity_key, raw_metadata, visible, _, _, _) = revs
+    let rev_row = revs
         .and_then(|map| map.get(revision))
         .ok_or(DomainError::ResourceNotFound)?;
+    let entity_key = &rev_row.entity_key;
+    let raw_metadata = &rev_row.raw_metadata;
+    let visible = &rev_row.visibility_seq;
     if entity_key != reference.note_id.as_str() {
         return Err(DomainError::ResourceNotFound.into());
     }

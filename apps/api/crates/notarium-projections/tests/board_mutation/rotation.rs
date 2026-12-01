@@ -1013,15 +1013,16 @@ async fn exercise_split_backlinks(
     sync(source, source_runtime, source_owner.scope()).await;
 
     let latest = || CausalBasis::Await(AwaitWatermarks::default());
+    let limit = PageLimit::new(50).unwrap();
     let unavailable: PortError = DomainError::validation(ValidationReason::NotReady).into();
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
     );
     let without_source = b
-        .chat_backlinks(target_owner.clone(), target, latest())
+        .chat_backlinks_page(target_owner.clone(), target, latest(), None, limit)
         .await
         .unwrap();
     assert!(without_source.links.is_empty() && without_source.next.is_none());
@@ -1032,7 +1033,7 @@ async fn exercise_split_backlinks(
     });
     b.set_backlink_owner_resolver(route.clone()).unwrap();
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
@@ -1041,7 +1042,7 @@ async fn exercise_split_backlinks(
 
     let causal = CausalBasis::Exact(ReceiptSet::new([appended.receipt]).unwrap());
     let page = b
-        .chat_backlinks(viewer.clone(), target, causal)
+        .chat_backlinks_page(viewer.clone(), target, causal, None, limit)
         .await
         .unwrap();
     assert_eq!(page.links.len(), 1);
@@ -1084,7 +1085,7 @@ async fn exercise_split_backlinks(
             .unwrap();
         assert_eq!(held.last_seq, next.receipt.seq());
         let causal = CausalBasis::Exact(ReceiptSet::new([next.receipt]).unwrap());
-        let mut read = Box::pin(b.chat_backlinks(viewer.clone(), target, causal));
+        let mut read = Box::pin(b.chat_backlinks_page(viewer.clone(), target, causal, None, limit));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), &mut read)
                 .await
@@ -1103,7 +1104,7 @@ async fn exercise_split_backlinks(
 
     *route.endpoint.write().unwrap() = None;
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
@@ -1128,7 +1129,10 @@ async fn exercise_split_backlinks(
         )
         .await
         .unwrap();
-    let redacted = b.chat_backlinks(viewer, target, latest()).await.unwrap();
+    let redacted = b
+        .chat_backlinks_page(viewer, target, latest(), None, limit)
+        .await
+        .unwrap();
     assert!(redacted.links.is_empty() && redacted.next.is_none());
 
     let pending = source

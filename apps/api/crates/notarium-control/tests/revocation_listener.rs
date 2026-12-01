@@ -98,8 +98,24 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     let handle =
         spawn_pg_revocation_listener(listener_pool.clone(), secondary.clone(), shutdown.clone());
 
-    // 1. Startup fails closed until LISTEN attaches and initial catch-up completes.
+    // 1. Startup fails closed synchronously before LISTEN attaches and initial
+    //    catch-up completes: authority is lost and register_sync rejects admissions.
     let selector = RevocationSelector::Session(session_id.clone());
+    assert!(
+        secondary.is_authority_lost(),
+        "listener must mark registry authority lost synchronously at startup"
+    );
+    assert!(
+        matches!(
+            secondary.register_sync(
+                &maintenance_ctx(0),
+                vec![VersionedSelector::new(selector.clone(), 0)],
+                Cancellation::default(),
+            ),
+            Err(PortError::Unavailable(_))
+        ),
+        "new admissions must fail closed with Unavailable while startup catch-up is pending"
+    );
     wait_for(
         Duration::from_secs(5),
         || async { !secondary.is_authority_lost() },
@@ -132,13 +148,17 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     .await;
 
     // 3. Killing the PostgreSQL LISTEN backend must immediately fail closed,
-    //    cancel active leases, reject new admissions, and record a listener failure.
+    //    cancel active leases on UNRELATED never-revoked selectors (proving
+    //    disconnect-driven `mark_authority_lost`, not post-reconnect `poll_pg_events`),
+    //    and record a listener failure.
     let principal_selector = RevocationSelector::Principal(owner.clone());
+    let unrelated_selector =
+        RevocationSelector::Principal(notarium_core::ids::PrincipalId::from_bytes([0xee; 16]));
     let drop_cancel = Cancellation::default();
     let _drop_lease = secondary
         .register(
             maintenance_ctx(2),
-            vec![VersionedSelector::new(principal_selector.clone(), 0)],
+            vec![VersionedSelector::new(unrelated_selector, 0)],
             drop_cancel.clone(),
         )
         .await
@@ -255,9 +275,12 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     assert!(!fresh_cancel.is_cancelled());
     drop(fresh_lease);
 
-    // 5. Clean shutdown fails closed via AuthorityLossGuard on task exit.
+    // 5. Clean shutdown fails closed via AuthorityLossGuard on task exit without panicking.
     shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("listener task must exit promptly on shutdown")
+        .expect("listener task must not panic on clean shutdown");
     assert!(
         secondary.is_authority_lost(),
         "exited listener must leave registry fail-closed"

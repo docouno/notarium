@@ -343,17 +343,12 @@ impl ControlService {
                                 let mut candidates: Vec<AbilitySummary> = slug_pool
                                     .iter()
                                     .filter(|cand| {
-                                        cand.name == *slug
-                                            && !mutes.contains(&cand.reference.identity)
+                                        !mutes.contains(&cand.reference.identity)
                                             && scope.includes_summary(
                                                 cand,
                                                 AbilityKind::Skill,
                                                 auth.instance_space(),
                                             )
-                                            && role
-                                                .reference
-                                                .scope
-                                                .can_attach(&cand.reference.scope)
                                     })
                                     .cloned()
                                     .collect();
@@ -370,10 +365,7 @@ impl ControlService {
                                                     &sys,
                                                     AbilityKind::Skill,
                                                     auth.instance_space(),
-                                                ) && role
-                                                    .reference
-                                                    .scope
-                                                    .can_attach(&sys.reference.scope) =>
+                                                ) =>
                                             {
                                                 candidates.push(sys);
                                             }
@@ -383,19 +375,14 @@ impl ControlService {
                                         }
                                     }
                                 }
-                                let min_prec = candidates
-                                    .iter()
-                                    .map(|c| c.reference.scope.precedence())
-                                    .min()
-                                    .ok_or(DomainError::ResourceNotFound)?;
-                                let mut winners: Vec<AbilitySummary> = candidates
-                                    .into_iter()
-                                    .filter(|c| c.reference.scope.precedence() == min_prec)
-                                    .collect();
+                                let cand_refs: Vec<&AbilitySummary> = candidates.iter().collect();
+                                let winners = notarium_core::ports::select_best_slug_matches(
+                                    &role, slug, &cand_refs,
+                                );
                                 if winners.len() != 1 {
                                     return Err(DomainError::ResourceNotFound.into());
                                 }
-                                winners.pop().expect("single winner")
+                                winners[0].clone()
                             }
                         };
                         if !scope.includes_summary(

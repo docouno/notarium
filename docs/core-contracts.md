@@ -265,14 +265,15 @@ following fields, in addition to its command-specific input.
 | --- | --- |
 | Edit, trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
 | Move or rename a folder, rename a project, fork or append to a chat, consume pending input, redact a chat entry | `revision` on the folder or thread |
-| Create a note (including atomic folder creation) or chat, queue chat input, roll back an agent run, create or cancel a content job | Empty envelope |
+| Create a note (including atomic folder creation) or chat, roll back an agent run, create or cancel a content job | Empty envelope |
 
 Batch note and link items follow the corresponding single-operation rule.
 An unsupported field produces `InvalidState` after checking command identity
 and before using a receipt. It needs no knowledge of resource existence.
 Supported conditions are checked under current resource authority. A schema
-update that supplies a note revision requires an existing note. The queue base
-leaf and job cancellation lease belong to their typed inputs.
+update that supplies a note revision requires an existing note. `submit_user_chat_input`
+carries its `expected_leaf` on `SubmitUserChatInput` outside `Mutation<T>`, and the
+job cancellation lease belongs to its typed input.
 
 `rollback_agent_run_by_id` is the sole canonical rollback command and resolves
 run provenance directly inside the canonical owner. Its command identity binds
@@ -438,10 +439,12 @@ ports.
 | `delete_note`, `move_note`, `rename_note` | Note lifecycle and atomic location commands |
 | `move_folder`, `rename_folder`, `rename_project` | Stable folder/project mutations |
 
-Chat create/fork/append/queue/consume/redact, board moves, graph tiers, content jobs,
+Chat create/fork/append/submit/consume/redact, board moves, graph tiers, content jobs,
 rollback and external file observations have additional typed interfaces. A full
 pending-input queue returns `Full` without a mutation receipt. Successful queueing
-returns the accepted input and receipt. Limits and authority must also be enforced
+returns `SubmitUserChatOutcome::Queued(QueuedChatInput)` backed by a durable
+idempotency record for retry and `lookup_user_chat_input`, while immediate appends
+return `SubmitUserChatOutcome::Appended` with a mutation receipt. Limits and authority must also be enforced
 by each runtime owner before performing effects; port declarations are not adapters.
 
 Graph nodes and edge endpoints distinguish `GraphNodeId::Note(NoteId)` from

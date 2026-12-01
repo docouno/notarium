@@ -54,9 +54,12 @@ pub use config::{
 #[cfg(feature = "test-support")]
 pub use dialect::postgres::build_pg_connect_options;
 pub use dialect::{DataRootOwnerLock, sqlite::observe_sqlite_canonical_witness};
-#[cfg(feature = "test-support")]
-pub use domain::rollback::ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL;
 pub use domain::{RoomCommandSettlement, RoomFenceTable, SpaceSchemaRevision, UpdateSpaceSchema};
+#[cfg(feature = "test-support")]
+pub use domain::{
+    common::{NOTE_REVISIONS_BATCH_SQLITE_SQL, NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL},
+    rollback::{ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL, sqlite_rank_removal_delete_sql},
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use peers::AppendCollabUpdate;
 pub use peers::{

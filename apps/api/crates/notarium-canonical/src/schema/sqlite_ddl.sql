@@ -504,6 +504,11 @@ CREATE TABLE IF NOT EXISTS change_log (
     PRIMARY KEY (space_id, space_seq)
 );
 
+CREATE INDEX IF NOT EXISTS idx_change_log_egress_fence
+    ON change_log (space_id, space_seq)
+    WHERE (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+       OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'));
+
 CREATE TABLE IF NOT EXISTS change_payloads (
     space_id TEXT NOT NULL,
     payload_id TEXT NOT NULL,

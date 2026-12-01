@@ -30,7 +30,9 @@ pub trait NoteReadPort: Send + Sync {
         parent: Option<FolderId>,
         slug_title_or_id: String,
     ) -> PortFuture<'_, Option<NoteRef>>;
-    fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>>;
+    fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>> {
+        Box::pin(async move { Ok(self.space_schema_snapshot(ctx, None).await?.fields) })
+    }
     /// Read either the current field schema (`revision == None`) or an exact
     /// historical schema revision (`revision == Some(rev)`), returning its
     /// revision identity alongside the fields so retries can replay against the
@@ -39,17 +41,7 @@ pub trait NoteReadPort: Send + Sync {
         &self,
         ctx: SpaceContext,
         revision: Option<RevisionId>,
-    ) -> PortFuture<'_, SpaceSchemaSnapshot> {
-        if revision.is_some() {
-            return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
-        }
-        Box::pin(async move {
-            Ok(SpaceSchemaSnapshot {
-                revision: None,
-                fields: self.space_schema(ctx).await?,
-            })
-        })
-    }
+    ) -> PortFuture<'_, SpaceSchemaSnapshot>;
     /// Aggregate only visible notes from the exact project and requested history.
     /// Counts and the source cut use the caller's live class and project grants.
     fn project_note_counts(
@@ -301,7 +293,15 @@ pub trait LinkReadPort: Send + Sync {
         ctx: SpaceContext,
         note: NoteId,
         causal: CausalBasis,
-    ) -> PortFuture<'_, Vec<ChatBacklink>>;
+    ) -> PortFuture<'_, Vec<ChatBacklink>> {
+        Box::pin(async move {
+            let limit = PageLimit::new(50).expect("fixed page limit");
+            Ok(self
+                .chat_backlinks_page(ctx, note, causal, None, limit)
+                .await?
+                .links)
+        })
+    }
     fn chat_backlinks_page(
         &self,
         ctx: SpaceContext,

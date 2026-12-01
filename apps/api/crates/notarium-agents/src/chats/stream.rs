@@ -351,7 +351,8 @@ impl RunStream {
         let mut state = lock(&self.state);
         self.sync_redaction(&mut state);
         if state.redacted {
-            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision));
+            let _ = self.apply_redacted_commit(&mut state, entry, step, revision);
+            return Ok(false);
         }
         // A peer may finish a durable submission while this run is closing.
         if state.terminal.is_some() && step.is_none() {
@@ -440,6 +441,9 @@ impl RunStream {
         step: Option<u32>,
         revision: Option<&RevisionId>,
     ) -> bool {
+        if step.is_none() && state.terminal.is_some() {
+            return false;
+        }
         let mut changed = false;
         if entry.kind == ChatEntryKind::Model
             && entry.run.as_ref() == Some(&self.run)
@@ -449,19 +453,24 @@ impl RunStream {
             state.aborted_step = None;
             changed = true;
         }
-        if entry.seq > state.committed_leaf {
+        let prev_leaf = state.committed_leaf;
+        if entry.seq > prev_leaf {
             state.committed_leaf = entry.seq;
             changed = true;
         }
-        if let Some(revision) = revision {
+        if entry.seq >= prev_leaf
+            && let Some(revision) = revision
+            && revision != &state.revision
+        {
             state.revision = revision.clone();
+            changed = true;
         }
         state.entry_tainted |= entry.tainted;
         if changed {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
         }
-        false
+        changed
     }
 
     pub fn finish(&self) -> DomainResult<()> {

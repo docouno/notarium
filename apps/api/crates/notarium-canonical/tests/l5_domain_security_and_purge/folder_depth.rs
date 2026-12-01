@@ -614,6 +614,90 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     && !human_branch_details.contains("SCAN chat_entries"),
                 "{phase} other_human_on_branch recursive step must drive from path into chat_entries PK:\n{human_branch_details}"
             );
+
+            for (label, sql, with_inc) in [
+                (
+                    "note_revisions_batch_with_inc",
+                    notarium_canonical::NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL,
+                    true,
+                ),
+                (
+                    "note_revisions_batch",
+                    notarium_canonical::NOTE_REVISIONS_BATCH_SQLITE_SQL,
+                    false,
+                ),
+            ] {
+                let mut rev_plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let rev_details = if with_inc {
+                    rev_plan
+                        .query_map(
+                            rusqlite::params![
+                                scope.space_id.as_str(),
+                                scope.incarnation.as_bytes().as_slice(),
+                                r#"["rev_rk_0001","rev_rk_0002"]"#,
+                            ],
+                            |r| r.get::<_, String>(3),
+                        )
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                        .join("\n")
+                } else {
+                    rev_plan
+                        .query_map(
+                            rusqlite::params![
+                                scope.space_id.as_str(),
+                                r#"["rev_rk_0001","rev_rk_0002"]"#,
+                            ],
+                            |r| r.get::<_, String>(3),
+                        )
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                        .join("\n")
+                };
+                assert!(
+                    rev_details
+                        .contains("SEARCH revisions USING INDEX sqlite_autoindex_revisions_1"),
+                    "{phase} {label} must seek revisions PK, got:\n{rev_details}"
+                );
+                assert!(
+                    !rev_details.contains("idx_revisions_entity_seq")
+                        && !rev_details.contains("SCAN revisions"),
+                    "{phase} {label} must not fall back to idx_revisions_entity_seq or table scan, got:\n{rev_details}"
+                );
+            }
+
+            let rank_sql = notarium_canonical::sqlite_rank_removal_delete_sql(50);
+            let mut rank_plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {rank_sql}"))
+                .unwrap();
+            let mut rank_params: Vec<String> = Vec::with_capacity(1 + 50 * 4);
+            rank_params.push(scope.space_id.as_str().to_owned());
+            for i in 0..50 {
+                rank_params.push(format!("vn_{i}"));
+                rank_params.push(format!("vk_{i}"));
+                rank_params.push(format!("tn_{i}"));
+                rank_params.push(format!("rv_{i}"));
+            }
+            let rank_details = rank_plan
+                .query_map(rusqlite::params_from_iter(rank_params.iter()), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                rank_details.contains(
+                    "SEARCH view_rank_overlays USING INDEX sqlite_autoindex_view_rank_overlays_1"
+                ),
+                "{phase} 50-entry rank removal delete must seek view_rank_overlays PK, got:\n{rank_details}"
+            );
+            assert!(
+                !rank_details.contains("SCAN view_rank_overlays"),
+                "{phase} 50-entry rank removal delete must not scan view_rank_overlays, got:\n{rank_details}"
+            );
         }
     }
     runtime.shutdown().await.unwrap();

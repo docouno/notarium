@@ -139,7 +139,46 @@ async fn exercise(pg: bool) {
     assert_eq!(created.id, replay.id);
     let mut reused = request.clone();
     reused.input.definition.init_prompt.push('!');
-    assert!(service.create_schedule(ctx.clone(), reused).await.is_err());
+    assert!(matches!(
+        service.create_schedule(ctx.clone(), reused).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    // Reusing a committed CommandKey with an invalid cron must still return
+    // IdempotencyKeyReused rather than failing pre-command validation.
+    let mut reused_invalid = request.clone();
+    reused_invalid.input.definition.cron = "not a cron".into();
+    assert!(matches!(
+        service.create_schedule(ctx.clone(), reused_invalid).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    // Idempotent replay of an already-committed create_schedule must succeed even
+    // after deployment `schedule_limits` are tightened below the original limits.
+    let tighter = ControlService::open(
+        fixture.store.clone(),
+        fixture.catalog.clone(),
+        fixture.revoker.clone(),
+        fixture.clock.clone(),
+        notarium_control::service::ControlConfig {
+            authentication: AuthenticationMode::Password,
+            resource_uri: "https://resource.example/".into(),
+            max_auth_spaces: 100,
+            schedule_limits: RunLimits {
+                max_steps: 5,
+                max_tokens: 100_000,
+                timeout_ms: 300_000,
+            },
+        },
+        budget(),
+    )
+    .await
+    .unwrap();
+    let tightened_replay = tighter
+        .create_schedule(ctx.clone(), request.clone())
+        .await
+        .expect("replaying committed create_schedule must succeed after tightening schedule_limits")
+        .value;
+    assert_eq!(tightened_replay.id, created.id);
+    drop(tighter);
     let due = service
         .list_due_schedules(
             scheduler(),

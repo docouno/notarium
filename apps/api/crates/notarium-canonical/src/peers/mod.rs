@@ -56,7 +56,7 @@ use crate::{
             note_rank_version_digest, validate_mutation_identity,
         },
         notes::{
-            analyze_and_prepare_carrier_opt_preparsed, changed_revision_fields_tx,
+            analyze_and_prepare_carrier_opt_preparsed_async, changed_revision_fields_tx,
             enforce_room_frontmatter_unchanged_with_header,
         },
     },
@@ -3834,14 +3834,15 @@ async fn settle_and_update_collab_session(
         &settlement.carrier,
         base_head.doc_class,
     )?;
-    let info = analyze_and_prepare_carrier_opt_preparsed(
+    let info = analyze_and_prepare_carrier_opt_preparsed_async(
         &settlement.carrier,
         base_head.doc_class,
         &note,
         &base_head.slug,
         store.blob_codec(),
         header,
-    )?;
+    )
+    .await?;
     let ticket = deadline
         .prepare(budget, || {
             store.stage_blob_for_batch(

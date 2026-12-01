@@ -767,10 +767,6 @@ impl NoteReadPort for TestEngine {
         Box::pin(self.0.resolve_note_target(ctx, parent, target))
     }
 
-    fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>> {
-        Box::pin(self.0.space_schema(ctx))
-    }
-
     fn space_schema_snapshot(
         &self,
         ctx: SpaceContext,

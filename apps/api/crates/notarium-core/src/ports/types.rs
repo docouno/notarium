@@ -562,9 +562,24 @@ pub struct HydratedChatEntry {
     pub interruption: Option<super::CompletionFinish>,
     pub tool_calls: Vec<super::ProviderToolCall>,
 }
-/// Conservative bucket-level note witness formed when a branch accumulates
-/// many exact note witnesses inside the same `(space_id, class, project,
-/// project_only, in_space_abilities)` tuple.
+/// Bucket key identifying a collapsed note witness group independent of its
+/// canonical watermark sequence.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct NoteBucketKey {
+    pub space_id: SpaceId,
+    pub class: DocClass,
+    pub project: Option<FolderId>,
+    pub project_only: Option<FolderId>,
+    pub in_space_abilities: bool,
+}
+
+/// Conservative bucket-level note witness formed server-side when a branch
+/// accumulates many exact note witnesses inside the same `(space_id, class,
+/// project, project_only, in_space_abilities)` tuple.
+///
+/// `verified_at_seq` records the canonical `SpaceSeq` of `space_id` at which
+/// every collapsed witness was verified live; `acquire_egress` fails closed if
+/// any structural or lifecycle change occurs in `space_id` after this sequence.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NoteBucketEgressWitness {
     pub space_id: SpaceId,
@@ -575,8 +590,19 @@ pub struct NoteBucketEgressWitness {
     pub project_only: Option<FolderId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_space_abilities: bool,
+    pub verified_at_seq: SpaceSeq,
 }
 impl NoteBucketEgressWitness {
+    pub fn key(&self) -> NoteBucketKey {
+        NoteBucketKey {
+            space_id: self.space_id.clone(),
+            class: self.class,
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+            in_space_abilities: self.in_space_abilities,
+        }
+    }
+
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         if self.space_id != project.space_id {
             return false;
@@ -602,13 +628,24 @@ pub struct NoteEgressWitness {
     pub in_space_abilities: bool,
 }
 impl NoteEgressWitness {
-    pub fn bucket(&self) -> NoteBucketEgressWitness {
+    pub fn bucket_key(&self) -> NoteBucketKey {
+        NoteBucketKey {
+            space_id: self.reference.space_id.clone(),
+            class: self.class,
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+            in_space_abilities: self.in_space_abilities,
+        }
+    }
+
+    pub fn bucket_at(&self, verified_at_seq: SpaceSeq) -> NoteBucketEgressWitness {
         NoteBucketEgressWitness {
             space_id: self.reference.space_id.clone(),
             class: self.class,
             project: self.project.clone(),
             project_only: self.project_only.clone(),
             in_space_abilities: self.in_space_abilities,
+            verified_at_seq,
         }
     }
 
@@ -624,8 +661,17 @@ impl NoteEgressWitness {
     }
 }
 
-/// Conservative bucket-level folder witness formed when a branch accumulates
-/// many exact folder witnesses inside the same `(space_id, project,
+/// Bucket key identifying a collapsed folder witness group independent of its
+/// canonical watermark sequence.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct FolderBucketKey {
+    pub space_id: SpaceId,
+    pub project: Option<FolderId>,
+    pub project_only: Option<FolderId>,
+}
+
+/// Conservative bucket-level folder witness formed server-side when a branch
+/// accumulates many exact folder witnesses inside the same `(space_id, project,
 /// project_only)` tuple.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct FolderBucketEgressWitness {
@@ -634,8 +680,17 @@ pub struct FolderBucketEgressWitness {
     pub project: Option<FolderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_only: Option<FolderId>,
+    pub verified_at_seq: SpaceSeq,
 }
 impl FolderBucketEgressWitness {
+    pub fn key(&self) -> FolderBucketKey {
+        FolderBucketKey {
+            space_id: self.space_id.clone(),
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+        }
+    }
+
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         self.space_id == project.space_id
             && (self.project.as_ref() == Some(&project.folder_id)
@@ -653,11 +708,20 @@ pub struct FolderEgressWitness {
     pub project_only: Option<FolderId>,
 }
 impl FolderEgressWitness {
-    pub fn bucket(&self) -> FolderBucketEgressWitness {
+    pub fn bucket_key(&self) -> FolderBucketKey {
+        FolderBucketKey {
+            space_id: self.reference.space_id.clone(),
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+        }
+    }
+
+    pub fn bucket_at(&self, verified_at_seq: SpaceSeq) -> FolderBucketEgressWitness {
         FolderBucketEgressWitness {
             space_id: self.reference.space_id.clone(),
             project: self.project.clone(),
             project_only: self.project_only.clone(),
+            verified_at_seq,
         }
     }
 
@@ -805,129 +869,278 @@ impl BranchEgressScope {
     }
 
     pub fn insert_note_witness(&mut self, witness: NoteEgressWitness) {
-        if !self.note_buckets.contains(&witness.bucket()) {
-            self.notes.insert(witness);
-            self.collapse_oversized_buckets();
-        }
+        self.notes.insert(witness);
     }
 
     pub fn insert_folder_witness(&mut self, witness: FolderEgressWitness) {
-        if !self.folder_buckets.contains(&witness.bucket()) {
-            self.folders.insert(witness);
-            self.collapse_oversized_buckets();
+        self.folders.insert(witness);
+    }
+
+    pub fn insert_note_bucket(&mut self, bucket: NoteBucketEgressWitness) {
+        let key = bucket.key();
+        if let Some(existing) = self.note_buckets.iter().find(|b| b.key() == key).cloned() {
+            let min_seq = existing.verified_at_seq.min(bucket.verified_at_seq);
+            if min_seq != existing.verified_at_seq {
+                self.note_buckets.remove(&existing);
+                let mut updated = existing;
+                updated.verified_at_seq = min_seq;
+                self.note_buckets.insert(updated);
+            }
+        } else {
+            self.note_buckets.insert(bucket);
         }
     }
 
-    pub fn collapse_oversized_buckets(&mut self) {
-        if !self.note_buckets.is_empty() {
-            self.notes
-                .retain(|note| !self.note_buckets.contains(&note.bucket()));
+    pub fn insert_folder_bucket(&mut self, bucket: FolderBucketEgressWitness) {
+        let key = bucket.key();
+        if let Some(existing) = self.folder_buckets.iter().find(|b| b.key() == key).cloned() {
+            let min_seq = existing.verified_at_seq.min(bucket.verified_at_seq);
+            if min_seq != existing.verified_at_seq {
+                self.folder_buckets.remove(&existing);
+                let mut updated = existing;
+                updated.verified_at_seq = min_seq;
+                self.folder_buckets.insert(updated);
+            }
+        } else {
+            self.folder_buckets.insert(bucket);
         }
-        if self.notes.len() >= Self::BUCKET_COLLAPSE_THRESHOLD {
-            let mut counts = BTreeMap::<NoteBucketEgressWitness, usize>::new();
-            for note in &self.notes {
-                *counts.entry(note.bucket()).or_default() += 1;
+    }
+
+    fn select_collapse_keys<T, K>(
+        items: &BTreeSet<T>,
+        existing_keys: &BTreeSet<K>,
+        threshold: usize,
+        max_exact: usize,
+        key_fn: impl Fn(&T) -> K,
+    ) -> BTreeSet<K>
+    where
+        K: Ord + Clone,
+    {
+        let mut to_collapse = BTreeSet::new();
+        let mut counts = BTreeMap::<K, usize>::new();
+        let mut remaining_exact = 0usize;
+        for item in items {
+            let k = key_fn(item);
+            if existing_keys.contains(&k) {
+                to_collapse.insert(k);
+            } else {
+                *counts.entry(k).or_default() += 1;
+                remaining_exact += 1;
             }
-            for (bucket, count) in &counts {
-                if *count >= Self::BUCKET_COLLAPSE_THRESHOLD {
-                    self.note_buckets.insert(bucket.clone());
-                }
-            }
-            if !self.note_buckets.is_empty() {
-                self.notes
-                    .retain(|note| !self.note_buckets.contains(&note.bucket()));
-            }
-            while self.notes.len() > Self::MAX_EXACT_NOTES {
-                let mut rem_counts = BTreeMap::<NoteBucketEgressWitness, usize>::new();
-                for note in &self.notes {
-                    *rem_counts.entry(note.bucket()).or_default() += 1;
-                }
-                let Some((densest, _)) = rem_counts
-                    .into_iter()
-                    .max_by(|(b1, c1), (b2, c2)| c1.cmp(c2).then_with(|| b2.cmp(b1)))
-                else {
+        }
+        if remaining_exact >= threshold || remaining_exact > max_exact {
+            let mut ranked: Vec<(K, usize)> = counts.into_iter().collect();
+            ranked.sort_by(|(k1, c1), (k2, c2)| c2.cmp(c1).then_with(|| k1.cmp(k2)));
+            for (k, count) in ranked {
+                if count >= threshold || remaining_exact > max_exact {
+                    remaining_exact = remaining_exact.saturating_sub(count);
+                    to_collapse.insert(k);
+                } else {
                     break;
-                };
-                self.note_buckets.insert(densest);
-                self.notes
-                    .retain(|note| !self.note_buckets.contains(&note.bucket()));
+                }
             }
+        }
+        to_collapse
+    }
+
+    /// Return exact witnesses in `self` that will be absorbed into existing
+    /// buckets or collapsed into newly oversized buckets, together with the
+    /// Spaces whose live `last_seq` watermarks are required.
+    pub fn plan_bucket_collapse(
+        &self,
+    ) -> (
+        Vec<NoteEgressWitness>,
+        Vec<FolderEgressWitness>,
+        BTreeSet<SpaceId>,
+    ) {
+        let existing_note_keys: BTreeSet<NoteBucketKey> = self
+            .note_buckets
+            .iter()
+            .map(NoteBucketEgressWitness::key)
+            .collect();
+        let note_keys = Self::select_collapse_keys(
+            &self.notes,
+            &existing_note_keys,
+            Self::BUCKET_COLLAPSE_THRESHOLD,
+            Self::MAX_EXACT_NOTES,
+            NoteEgressWitness::bucket_key,
+        );
+        let existing_folder_keys: BTreeSet<FolderBucketKey> = self
+            .folder_buckets
+            .iter()
+            .map(FolderBucketEgressWitness::key)
+            .collect();
+        let folder_keys = Self::select_collapse_keys(
+            &self.folders,
+            &existing_folder_keys,
+            Self::BUCKET_COLLAPSE_THRESHOLD,
+            Self::MAX_EXACT_FOLDERS,
+            FolderEgressWitness::bucket_key,
+        );
+        let mut spaces = BTreeSet::new();
+        let mut notes = Vec::new();
+        for note in &self.notes {
+            if note_keys.contains(&note.bucket_key()) {
+                spaces.insert(note.reference.space_id.clone());
+                notes.push(note.clone());
+            }
+        }
+        let mut folders = Vec::new();
+        for folder in &self.folders {
+            if folder_keys.contains(&folder.bucket_key()) {
+                spaces.insert(folder.reference.space_id.clone());
+                folders.push(folder.clone());
+            }
+        }
+        (notes, folders, spaces)
+    }
+
+    /// Return witnesses from `delta` that would be absorbed by an already
+    /// collapsed bucket in `self`. Canonical writes must live-verify these
+    /// witnesses even when `self.contains_all(delta)` would otherwise skip a
+    /// new JSON anchor write.
+    pub fn witnesses_covered_by_buckets(
+        &self,
+        delta: &Self,
+    ) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
+        let note_keys: BTreeSet<NoteBucketKey> = self
+            .note_buckets
+            .iter()
+            .map(NoteBucketEgressWitness::key)
+            .collect();
+        let folder_keys: BTreeSet<FolderBucketKey> = self
+            .folder_buckets
+            .iter()
+            .map(FolderBucketEgressWitness::key)
+            .collect();
+        let notes = delta
+            .notes
+            .iter()
+            .filter(|n| note_keys.contains(&n.bucket_key()))
+            .cloned()
+            .collect();
+        let folders = delta
+            .folders
+            .iter()
+            .filter(|f| folder_keys.contains(&f.bucket_key()))
+            .cloned()
+            .collect();
+        (notes, folders)
+    }
+
+    /// Server-side fail-closed collapse: stamps each newly collapsed bucket
+    /// with the verified canonical `SpaceSeq` watermark of its Space (keeping
+    /// the minimum watermark when merging into an existing bucket).
+    pub fn collapse_oversized_buckets_with_watermarks(
+        &mut self,
+        watermarks: &BTreeMap<SpaceId, SpaceSeq>,
+    ) -> DomainResult<()> {
+        let existing_note_keys: BTreeSet<NoteBucketKey> = self
+            .note_buckets
+            .iter()
+            .map(NoteBucketEgressWitness::key)
+            .collect();
+        let note_keys = Self::select_collapse_keys(
+            &self.notes,
+            &existing_note_keys,
+            Self::BUCKET_COLLAPSE_THRESHOLD,
+            Self::MAX_EXACT_NOTES,
+            NoteEgressWitness::bucket_key,
+        );
+        for key in &note_keys {
+            let seq = *watermarks
+                .get(&key.space_id)
+                .ok_or_else(|| DomainError::validation(ValidationReason::SourceMismatch))?;
+            self.insert_note_bucket(NoteBucketEgressWitness {
+                space_id: key.space_id.clone(),
+                class: key.class,
+                project: key.project.clone(),
+                project_only: key.project_only.clone(),
+                in_space_abilities: key.in_space_abilities,
+                verified_at_seq: seq,
+            });
+        }
+        if !note_keys.is_empty() {
+            self.notes.retain(|n| !note_keys.contains(&n.bucket_key()));
         }
 
-        if !self.folder_buckets.is_empty() {
+        let existing_folder_keys: BTreeSet<FolderBucketKey> = self
+            .folder_buckets
+            .iter()
+            .map(FolderBucketEgressWitness::key)
+            .collect();
+        let folder_keys = Self::select_collapse_keys(
+            &self.folders,
+            &existing_folder_keys,
+            Self::BUCKET_COLLAPSE_THRESHOLD,
+            Self::MAX_EXACT_FOLDERS,
+            FolderEgressWitness::bucket_key,
+        );
+        for key in &folder_keys {
+            let seq = *watermarks
+                .get(&key.space_id)
+                .ok_or_else(|| DomainError::validation(ValidationReason::SourceMismatch))?;
+            self.insert_folder_bucket(FolderBucketEgressWitness {
+                space_id: key.space_id.clone(),
+                project: key.project.clone(),
+                project_only: key.project_only.clone(),
+                verified_at_seq: seq,
+            });
+        }
+        if !folder_keys.is_empty() {
             self.folders
-                .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
+                .retain(|f| !folder_keys.contains(&f.bucket_key()));
         }
-        if self.folders.len() >= Self::BUCKET_COLLAPSE_THRESHOLD {
-            let mut counts = BTreeMap::<FolderBucketEgressWitness, usize>::new();
-            for folder in &self.folders {
-                *counts.entry(folder.bucket()).or_default() += 1;
-            }
-            for (bucket, count) in &counts {
-                if *count >= Self::BUCKET_COLLAPSE_THRESHOLD {
-                    self.folder_buckets.insert(bucket.clone());
-                }
-            }
-            if !self.folder_buckets.is_empty() {
-                self.folders
-                    .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
-            }
-            while self.folders.len() > Self::MAX_EXACT_FOLDERS {
-                let mut rem_counts = BTreeMap::<FolderBucketEgressWitness, usize>::new();
-                for folder in &self.folders {
-                    *rem_counts.entry(folder.bucket()).or_default() += 1;
-                }
-                let Some((densest, _)) = rem_counts
-                    .into_iter()
-                    .max_by(|(b1, c1), (b2, c2)| c1.cmp(c2).then_with(|| b2.cmp(b1)))
-                else {
-                    break;
-                };
-                self.folder_buckets.insert(densest);
-                self.folders
-                    .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
-            }
-        }
+        Ok(())
     }
 
     pub fn contains_all(&self, other: &Self) -> bool {
+        let note_keys: BTreeMap<NoteBucketKey, SpaceSeq> = self
+            .note_buckets
+            .iter()
+            .map(|b| (b.key(), b.verified_at_seq))
+            .collect();
+        let folder_keys: BTreeMap<FolderBucketKey, SpaceSeq> = self
+            .folder_buckets
+            .iter()
+            .map(|b| (b.key(), b.verified_at_seq))
+            .collect();
         (!other.system_ability || self.system_ability)
-            && other.note_buckets.is_subset(&self.note_buckets)
+            && other.note_buckets.iter().all(|b| {
+                note_keys
+                    .get(&b.key())
+                    .is_some_and(|seq| *seq <= b.verified_at_seq)
+            })
             && other
                 .notes
                 .iter()
-                .all(|n| self.notes.contains(n) || self.note_buckets.contains(&n.bucket()))
-            && other.folder_buckets.is_subset(&self.folder_buckets)
+                .all(|n| self.notes.contains(n) || note_keys.contains_key(&n.bucket_key()))
+            && other.folder_buckets.iter().all(|b| {
+                folder_keys
+                    .get(&b.key())
+                    .is_some_and(|seq| *seq <= b.verified_at_seq)
+            })
             && other
                 .folders
                 .iter()
-                .all(|f| self.folders.contains(f) || self.folder_buckets.contains(&f.bucket()))
+                .all(|f| self.folders.contains(f) || folder_keys.contains_key(&f.bucket_key()))
             && other.space_metadata.is_subset(&self.space_metadata)
             && other.space_projects.is_subset(&self.space_projects)
             && other.projects.is_subset(&self.projects)
     }
 
     pub fn merge_from(&mut self, other: &Self) {
-        self.note_buckets.extend(other.note_buckets.iter().cloned());
-        if !self.note_buckets.is_empty() {
-            self.notes
-                .retain(|n| !self.note_buckets.contains(&n.bucket()));
+        for bucket in &other.note_buckets {
+            self.insert_note_bucket(bucket.clone());
         }
         for note in &other.notes {
-            if !self.note_buckets.contains(&note.bucket()) {
-                self.notes.insert(note.clone());
-            }
+            self.notes.insert(note.clone());
         }
-        self.folder_buckets
-            .extend(other.folder_buckets.iter().cloned());
-        if !self.folder_buckets.is_empty() {
-            self.folders
-                .retain(|f| !self.folder_buckets.contains(&f.bucket()));
+        for bucket in &other.folder_buckets {
+            self.insert_folder_bucket(bucket.clone());
         }
         for folder in &other.folders {
-            if !self.folder_buckets.contains(&folder.bucket()) {
-                self.folders.insert(folder.clone());
-            }
+            self.folders.insert(folder.clone());
         }
         self.space_metadata
             .extend(other.space_metadata.iter().cloned());
@@ -935,7 +1148,6 @@ impl BranchEgressScope {
             .extend(other.space_projects.iter().cloned());
         self.system_ability |= other.system_ability;
         self.projects.extend(other.projects.iter().cloned());
-        self.collapse_oversized_buckets();
     }
 
     pub fn validate(&self, max_witnesses: usize) -> DomainResult<()> {
@@ -951,6 +1163,18 @@ impl BranchEgressScope {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
+        }
+        let mut seen_note_buckets = BTreeSet::new();
+        for bucket in &self.note_buckets {
+            if !seen_note_buckets.insert(bucket.key()) {
+                return Err(DomainError::validation(ValidationReason::InvalidQuery));
+            }
+        }
+        let mut seen_folder_buckets = BTreeSet::new();
+        for bucket in &self.folder_buckets {
+            if !seen_folder_buckets.insert(bucket.key()) {
+                return Err(DomainError::validation(ValidationReason::InvalidQuery));
+            }
         }
         if self.witness_count() > max_witnesses
             || self.projects.len() > super::MAX_PROVIDER_SECONDARY_PROJECTS + 1

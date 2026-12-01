@@ -254,6 +254,7 @@ pub(super) struct ModelProvider {
     pub(super) part_started: Notify,
     pub(super) release_part: Notify,
     pub(super) project_parts: Mutex<Vec<FolderRef>>,
+    pub(super) embedded_texts: Mutex<Vec<String>>,
     pub(super) block_project: Mutex<Option<FolderRef>>,
     pub(super) first_project_batch: Notify,
     pub(super) release_first_project_batch: Notify,
@@ -292,6 +293,14 @@ impl EmbeddingProviderPort for ModelProvider {
                 }
             } else {
                 self.parts.fetch_add(request.inputs.len(), Ordering::SeqCst);
+                {
+                    let mut texts = self.embedded_texts.lock().unwrap();
+                    for input in &request.inputs {
+                        if let EmbeddingInput::Part(part) = input {
+                            texts.push(part.text().to_owned());
+                        }
+                    }
+                }
                 if self.block_next_part.swap(false, Ordering::SeqCst) {
                     self.part_started.notify_one();
                     tokio::select! {
@@ -1444,6 +1453,26 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
             "P note",
             "source from project P",
         ),
+        notarium_canonical::changes::SyntheticNoteSpec {
+            note_id: sample_note_id(tag + 4),
+            parent_folder: Some(first.folder_id.clone()),
+            slug: "secret-encrypted-remote-q".to_owned(),
+            title: "Secret Encrypted Remote".to_owned(),
+            doc_class: DocClass::EncryptedNote,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            carrier: crate::ARMOR.to_owned(),
+            fields: BTreeMap::new(),
+        },
+        notarium_canonical::changes::SyntheticNoteSpec {
+            note_id: sample_note_id(tag + 5),
+            parent_folder: Some(next.folder_id.clone()),
+            slug: "secret-encrypted-remote-p".to_owned(),
+            title: "Secret Encrypted Remote".to_owned(),
+            doc_class: DocClass::EncryptedNote,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            carrier: crate::ARMOR.to_owned(),
+            fields: BTreeMap::new(),
+        },
     ];
     let mut live = BTreeSet::new();
     for row in &notes {
@@ -1521,6 +1550,32 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
         *provider.project_parts.lock().unwrap(),
         [first.clone(), next]
     );
+    // Active remote indexing embedded UserDoc notes in both projects (positive control)
+    // while sending ZERO EncryptedNote titles or ciphertext bytes to ModelProvider::embed.
+    {
+        let embedded = provider.embedded_texts.lock().unwrap();
+        assert!(
+            embedded.iter().any(|t| t.contains("source from project Q"))
+                && embedded.iter().any(|t| t.contains("source from project P")),
+            "positive control: UserDoc notes must be remotely embedded, got: {embedded:?}"
+        );
+        assert!(
+            embedded
+                .iter()
+                .all(|t| !t.contains("Secret Encrypted Remote") && !t.contains("BEGIN AGE")),
+            "EncryptedNote content or title leaked to remote embedder: {embedded:?}"
+        );
+    }
+    let ctx_enc_check = context(&space.scope, &owner);
+    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
+        let mut q = query(secret_q);
+        q.classes.clear();
+        let res = engine.search(ctx_enc_check.clone(), q).await.unwrap();
+        assert!(
+            res.hits.is_empty(),
+            "EncryptedNote must never appear in active remote search for `{secret_q}`"
+        );
+    }
 
     // A cap too small for notes outside the selected project is irrelevant:
     // the empty corpus is complete and may replace a ready previous epoch.
@@ -1791,5 +1846,16 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         Some(SearchDegradation::ProviderUnavailable)
     ));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let ctx_secret = context(&space.scope, &owner);
+    ctx_secret.auth().taint().mark_external_read();
+    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
+        let mut q = query(secret_q);
+        q.classes.clear();
+        let res = engine.search(ctx_secret.clone(), q).await.unwrap();
+        assert!(
+            res.hits.is_empty(),
+            "lexical fallback must never return EncryptedNote for `{secret_q}`"
+        );
+    }
     engine.shutdown().await;
 }

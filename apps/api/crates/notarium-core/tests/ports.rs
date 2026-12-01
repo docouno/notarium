@@ -165,8 +165,12 @@ impl NoteReadPort for ReadFixture {
     ) -> PortFuture<'_, Option<NoteRef>> {
         support::RejectingPorts.resolve_note_target(ctx, parent, slug_title_or_id)
     }
-    fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>> {
-        support::RejectingPorts.space_schema(ctx)
+    fn space_schema_snapshot(
+        &self,
+        ctx: SpaceContext,
+        revision: Option<RevisionId>,
+    ) -> PortFuture<'_, SpaceSchemaSnapshot> {
+        support::RejectingPorts.space_schema_snapshot(ctx, revision)
     }
     fn project_note_counts(
         &self,

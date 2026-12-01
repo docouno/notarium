@@ -253,7 +253,13 @@ impl ToolRegistry {
         self.control.as_ref()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn catalog(&self) -> &dyn ControlCatalogPort {
+        self.catalog.as_ref()
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn catalog(&self) -> &dyn ControlCatalogPort {
         self.catalog.as_ref()
     }
 
@@ -332,7 +338,17 @@ impl ToolRegistry {
             .collect())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn provider_tools(&self, auth: &EngineAuthContext) -> Vec<ProviderToolDefinition> {
+        self.provider_tools_inner(auth)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn provider_tools(&self, auth: &EngineAuthContext) -> Vec<ProviderToolDefinition> {
+        self.provider_tools_inner(auth)
+    }
+
+    fn provider_tools_inner(&self, auth: &EngineAuthContext) -> Vec<ProviderToolDefinition> {
         if !matches!(
             auth.kind(),
             PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
@@ -689,7 +705,6 @@ impl ToolRegistry {
         let output_bytes = result
             .as_ref()
             .map_or(0, |result| result.content[0].text.len() as u64);
-        drop_guard.armed = false;
         let telemetry = self
             .telemetry
             .finish_agent_call(
@@ -710,6 +725,7 @@ impl ToolRegistry {
                 },
             )
             .await;
+        drop_guard.armed = false;
         if let Err(error) = telemetry {
             tracing::warn!(code = error.code(), "agent telemetry completion failed");
         }

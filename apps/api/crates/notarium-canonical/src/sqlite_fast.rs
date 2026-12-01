@@ -151,15 +151,13 @@ impl SqliteFastReadPool {
         F: FnOnce(&rusqlite::Connection) -> Result<T, PortError> + Send + 'static,
         T: Send + 'static,
     {
-        self.with_read_conn_and_post(wal, budget, false, op, Ok)
-            .await
+        self.with_read_conn_and_post(wal, budget, op, Ok).await
     }
 
     pub async fn with_read_conn_and_post<F, P, T, U>(
         &self,
         wal: &Arc<SqliteWalCoordinator>,
         budget: Option<&CallBudget>,
-        force_blocking: bool,
         op: F,
         post_after_release: P,
     ) -> Result<U, PortError>
@@ -221,33 +219,27 @@ impl SqliteFastReadPool {
             None => open_rusqlite_readonly_connection(&self.db_path)?,
         };
 
-        let _ = force_blocking;
         let caller_deadline = caller_deadline_tokio.into_std();
         let caller_cancel = budget.map(|b| b.cancellation.clone());
 
         let run = move |wal: &SqliteWalCoordinator,
                         pool: &StdMutex<Vec<rusqlite::Connection>>,
                         db_path: &std::path::Path,
-                        worker: Option<(
-            Arc<WorkerReadState>,
-            tokio::sync::oneshot::Sender<Instant>,
-        )>| {
-            let state = worker.as_ref().map(|(state, _)| Arc::clone(state));
+                        worker_state: Arc<WorkerReadState>,
+                        started: tokio::sync::oneshot::Sender<Instant>| {
             let cancelled = || {
                 caller_cancel.as_ref().is_some_and(|c| c.is_cancelled())
-                    || state
-                        .as_ref()
-                        .is_some_and(|s| s.dropped.load(Ordering::Acquire))
+                    || worker_state.dropped.load(Ordering::Acquire)
             };
             let tx_deadline = Instant::now()
                 .checked_add(wal.read_deadline())
                 .map_or(caller_deadline, |read| caller_deadline.min(read));
             let sql = (|| {
-                if let Some((state, started)) = worker {
-                    *state.interrupt.lock().expect("worker read interrupt mutex") =
-                        Some(conn.get_interrupt_handle());
-                    let _ = started.send(tx_deadline);
-                }
+                *worker_state
+                    .interrupt
+                    .lock()
+                    .expect("worker read interrupt mutex") = Some(conn.get_interrupt_handle());
+                let _ = started.send(tx_deadline);
                 if cancelled() {
                     return Err(native_read_cancelled());
                 }
@@ -256,14 +248,12 @@ impl SqliteFastReadPool {
                 }
 
                 let cancel_token = caller_cancel.clone();
-                let drop_state = state.clone();
+                let drop_state = Arc::clone(&worker_state);
                 conn.progress_handler(
                     256,
                     Some(move || {
                         cancel_token.as_ref().is_some_and(|c| c.is_cancelled())
-                            || drop_state
-                                .as_ref()
-                                .is_some_and(|s| s.dropped.load(Ordering::Acquire))
+                            || drop_state.dropped.load(Ordering::Acquire)
                             || Instant::now() >= tx_deadline
                     }),
                 )
@@ -299,13 +289,11 @@ impl SqliteFastReadPool {
                 let _ = conn.execute_batch("ROLLBACK");
             }
             // Revoke this checkout's interrupt capability before another reader can use it.
-            if let Some(state) = &state {
-                state
-                    .interrupt
-                    .lock()
-                    .expect("worker read interrupt mutex")
-                    .take();
-            }
+            worker_state
+                .interrupt
+                .lock()
+                .expect("worker read interrupt mutex")
+                .take();
             if conn.is_autocommit() {
                 pool.lock().expect("fast read pool mutex").push(conn);
             } else {
@@ -355,8 +343,8 @@ impl SqliteFastReadPool {
         let db_path = self.db_path.clone();
         let wal = Arc::clone(wal);
         let executor = wal.storage_executor.clone();
-        let task = executor
-            .spawn_blocking(move || run(&wal, &pool, &db_path, Some((worker_state, started))));
+        let task =
+            executor.spawn_blocking(move || run(&wal, &pool, &db_path, worker_state, started));
 
         let snapshot_timeout = async {
             if let Ok(deadline) = start.await {
@@ -485,7 +473,6 @@ pub(crate) async fn get_note_sqlite_local_fast(
         .with_read_conn_and_post(
             wal,
             Some(&ctx.budget),
-            false,
             move |conn| {
                 let space_rec =
                     load_space_record_rusqlite_read(conn, &scope.space_id, &wal_for_err)?;

@@ -25,10 +25,7 @@ use notarium_core::{
         SnapshotCut,
     },
     ports::*,
-    query::{
-        CursorPage, EffectiveRead, FieldFilterAstV1, FieldSchema, KeysetCursor, Predicate,
-        ReadRequest,
-    },
+    query::{CursorPage, EffectiveRead, FieldFilterAstV1, KeysetCursor, Predicate, ReadRequest},
     receipt::{CausalBasis, MutationEffect, OverlayDecision, ReceiptSet, plan_overlay},
 };
 
@@ -2050,10 +2047,6 @@ impl NoteReadPort for ProjectedNoteReadPort {
         target: String,
     ) -> PortFuture<'_, Option<NoteRef>> {
         Box::pin(self.0.canonical.resolve_note_target(ctx, parent, target))
-    }
-
-    fn space_schema(&self, ctx: SpaceContext) -> PortFuture<'_, BTreeMap<String, FieldSchema>> {
-        Box::pin(self.0.canonical.space_schema(ctx))
     }
 
     fn space_schema_snapshot(

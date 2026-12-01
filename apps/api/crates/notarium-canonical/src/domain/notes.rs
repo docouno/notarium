@@ -164,14 +164,15 @@ impl PreparedRoomCommand {
             &self.final_carrier,
             self.head.doc_class,
         )?;
-        let info = analyze_and_prepare_carrier_opt_preparsed(
+        let info = analyze_and_prepare_carrier_opt_preparsed_async(
             &self.final_carrier,
             self.head.doc_class,
             &self.head.note_id,
             &self.head.slug,
             store.blob_codec(),
             header,
-        )?;
+        )
+        .await?;
         let ticket = deadline
             .prepare(budget, || {
                 store.stage_blob_for_batch(
@@ -361,6 +362,42 @@ pub(crate) fn analyze_and_prepare_carrier_opt_preparsed(
     analyze_carrier_metadata(carrier, class, slug, preparsed_hdr, || {
         PreparedBlobSource::prepare(carrier.as_bytes(), codec)
     })
+}
+
+pub(crate) async fn analyze_and_prepare_carrier_opt_preparsed_async(
+    carrier: &str,
+    class: DocClass,
+    note_id: &NoteId,
+    slug: &str,
+    codec: BlobCodecTag,
+    preparsed_hdr: Option<PreparsedHeaderTuple>,
+) -> Result<PreparedCarrierInfo, PortError> {
+    const ASYNC_CARRIER_THRESHOLD_BYTES: usize = 64 * 1024;
+    if carrier.len() <= ASYNC_CARRIER_THRESHOLD_BYTES {
+        return analyze_and_prepare_carrier_opt_preparsed(
+            carrier,
+            class,
+            note_id,
+            slug,
+            codec,
+            preparsed_hdr,
+        );
+    }
+    let carrier_owned = carrier.to_owned();
+    let note_owned = note_id.clone();
+    let slug_owned = slug.to_owned();
+    tokio::task::spawn_blocking(move || {
+        analyze_and_prepare_carrier_opt_preparsed(
+            &carrier_owned,
+            class,
+            &note_owned,
+            &slug_owned,
+            codec,
+            preparsed_hdr,
+        )
+    })
+    .await
+    .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
 }
 
 fn analyze_carrier_metadata(
@@ -1501,19 +1538,6 @@ pub(crate) async fn edit_note_impl(
     };
 
     let raw_bytes = match base_read {
-        EditBaseRead::Guarded(plan) if base_head.byte_size <= 64 * 1024 => {
-            let pub_id = plan.publication_id().to_owned();
-            let outcome = plan.read_verified_or_not_found()?;
-            ctx.budget.remaining = deadline.remaining(&budget)?;
-            store
-                .resolve_local_read_outcome(
-                    &space_rec.scope.space_id,
-                    &pub_id,
-                    outcome,
-                    Some(&ctx.budget),
-                )
-                .await?
-        }
         EditBaseRead::Guarded(plan) => {
             let pub_id = plan.publication_id().to_owned();
             let outcome = deadline
@@ -1635,14 +1659,15 @@ pub(crate) async fn edit_note_impl(
         }
     }
 
-    let info = analyze_and_prepare_carrier_opt_preparsed(
+    let info = analyze_and_prepare_carrier_opt_preparsed_async(
         &new_carrier,
         base_head.doc_class,
         &request.input.note,
         &base_head.slug,
         store.blob_codec(),
         preparsed_hdr,
-    )?;
+    )
+    .await?;
     let ticket = deadline
         .wait(&budget, || {
             store.stage_blob_for_batch(
@@ -3588,13 +3613,14 @@ pub(crate) async fn rename_note_impl(
             })?;
             let updated_carrier =
                 apply_title_surgery_to_carrier(&base_carrier, base_head.doc_class, trimmed)?;
-            let info = analyze_and_prepare_carrier(
+            let info = analyze_and_prepare_carrier_async(
                 &updated_carrier,
                 base_head.doc_class,
                 &request.input.note,
                 &request.input.slug,
                 store.blob_codec(),
-            )?;
+            )
+            .await?;
             let ticket = deadline
                 .wait(&ctx.budget, || {
                     store.stage_blob_for_batch(
@@ -4870,13 +4896,14 @@ async fn prepare_link_unstaged(
         &request.input.source,
         link_line,
     )?;
-    let info = analyze_and_prepare_carrier(
+    let info = analyze_and_prepare_carrier_async(
         &new_carrier,
         base_head.doc_class,
         &request.input.source,
         &base_head.slug,
         store.blob_codec(),
-    )?;
+    )
+    .await?;
     Ok(PreparedLinkUnstaged {
         space_rec,
         request,
@@ -6044,14 +6071,15 @@ pub(crate) async fn accept_external_observation_impl(
         }
     }
 
-    let info = analyze_and_prepare_carrier_opt_preparsed(
+    let info = analyze_and_prepare_carrier_opt_preparsed_async(
         &new_carrier,
         base_head.doc_class,
         &request.input.note,
         &base_head.slug,
         store.blob_codec(),
         preparsed_hdr,
-    )?;
+    )
+    .await?;
     let ticket = deadline
         .wait(&budget, || {
             store.stage_blob_for_batch(
@@ -6523,13 +6551,14 @@ pub(crate) async fn update_space_schema_impl(
 
     let (descriptor_msgpack, descriptor_fp) =
         schema_descriptor_bytes_and_fingerprint(&request.input.schema)?;
-    let info = analyze_and_prepare_carrier(
+    let info = analyze_and_prepare_carrier_async(
         &request.input.carrier,
         DocClass::UserDoc,
         &request.input.schema_note,
         &request.input.slug,
         store.blob_codec(),
-    )?;
+    )
+    .await?;
 
     let admission = ctx.clone();
     let schema_note = request.input.schema_note.clone();
@@ -7684,21 +7713,25 @@ pub(super) async fn get_note_metadata_batch_impl(
                         out.push(None);
                         continue;
                     }
-                    let Some((live_facts, live_ancestry)) = super::common::optional_read(
-                        live_cache
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &live_head.parent_folder_id,
-                                live_head.doc_class,
-                                Some(live_head.note_id.clone()),
-                                false,
-                            )
-                            .await,
-                    )?
-                    else {
-                        out.push(None);
-                        continue;
+                    let (live_facts, live_ancestry) = match live_cache
+                        .build_resource_facts_tx(
+                            tx,
+                            &space_rec.space,
+                            &live_head.parent_folder_id,
+                            live_head.doc_class,
+                            Some(live_head.note_id.clone()),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(PortError::Domain(
+                            DomainError::ResourceNotFound | DomainError::AccessDenied,
+                        )) => {
+                            out.push(None);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     };
                     let live_effective_lc = super::common::combine_lifecycle(
                         live_head.lifecycle,
@@ -7716,17 +7749,15 @@ pub(super) async fn get_note_metadata_batch_impl(
                     let target_rev_id = req
                         .revision
                         .unwrap_or_else(|| live_head.head_rev_id.clone());
-                    let Some((entity_key, raw_meta, visibility_seq, actor, seconds, nanos)) =
-                        revs.get(&target_rev_id)
-                    else {
+                    let Some(rev_row) = revs.get(&target_rev_id) else {
                         out.push(None);
                         continue;
                     };
-                    if entity_key != req.note.as_str() {
+                    if rev_row.entity_key != req.note.as_str() {
                         out.push(None);
                         continue;
                     }
-                    let env = RevisionMetadataEnvelope::decode(raw_meta)?;
+                    let env = RevisionMetadataEnvelope::decode(&rev_row.raw_metadata)?;
                     let RevisionMetadataPayload::Note(nm) = env.payload else {
                         return Err(internal_not_committed(
                             "corrupt_note_rev_payload",
@@ -7744,25 +7775,29 @@ pub(super) async fn get_note_metadata_batch_impl(
                         )
                     })?;
                     let (recorded_facts, ancestry) = if historical {
-                        let cutoff = crate::codec::i64_to_space_seq(*visibility_seq)?;
-                        let Some((facts, ancestry)) = super::common::optional_read(
-                            historical_cache
-                                .build_resource_facts_at_cut_tx(
-                                    tx,
-                                    &scope,
-                                    &space_rec.space,
-                                    cutoff,
-                                    &live_cache,
-                                    &nm.parent_folder_id,
-                                    nm.doc_class,
-                                    Some(req.note.clone()),
-                                    false,
-                                )
-                                .await,
-                        )?
-                        else {
-                            out.push(None);
-                            continue;
+                        let cutoff = crate::codec::i64_to_space_seq(rev_row.visibility_seq)?;
+                        let (facts, ancestry) = match historical_cache
+                            .build_resource_facts_at_cut_tx(
+                                tx,
+                                &scope,
+                                &space_rec.space,
+                                cutoff,
+                                &live_cache,
+                                &nm.parent_folder_id,
+                                nm.doc_class,
+                                Some(req.note.clone()),
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(found) => found,
+                            Err(PortError::Domain(
+                                DomainError::ResourceNotFound | DomainError::AccessDenied,
+                            )) => {
+                                out.push(None);
+                                continue;
+                            }
+                            Err(err) => return Err(err),
                         };
                         if auth.authorize_read(&facts).is_err() {
                             out.push(None);
@@ -7789,8 +7824,11 @@ pub(super) async fn get_note_metadata_batch_impl(
                         &req.note,
                         &nm.slug,
                         nm.title,
-                        notarium_core::ids::PrincipalId::parse(actor)?,
-                        crate::codec::decode_timestamp_parts(*seconds, *nanos)?,
+                        notarium_core::ids::PrincipalId::parse(&rev_row.actor_id)?,
+                        crate::codec::decode_timestamp_parts(
+                            rev_row.created_at_sec,
+                            rev_row.created_at_nsec,
+                        )?,
                     );
                     let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
                         .then_some(nm.parent_folder_id);
@@ -7954,6 +7992,9 @@ pub(crate) async fn hydrate_cards_impl(
                     .collect();
                 let live_heads =
                     super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced).await?;
+                let mut historical_notes =
+                    crate::projection_read::notes_at_batch(tx, &scope, valid_cut, &unfenced)
+                        .await?;
 
                 let mut out = Vec::with_capacity(notes_in.len());
                 for nid in notes_in {
@@ -7971,27 +8012,28 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(None);
                         continue;
                     }
-                    let Some((live_facts, _)) = super::common::optional_read(
-                        folder_cache
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &live_head.parent_folder_id,
-                                live_head.doc_class,
-                                Some(live_head.note_id.clone()),
-                                true,
-                            )
-                            .await,
-                    )?
-                    else {
-                        out.push(None);
-                        continue;
+                    let (live_facts, _) = match folder_cache
+                        .build_resource_facts_tx(
+                            tx,
+                            &space_rec.space,
+                            &live_head.parent_folder_id,
+                            live_head.doc_class,
+                            Some(live_head.note_id.clone()),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(PortError::Domain(
+                            DomainError::ResourceNotFound | DomainError::AccessDenied,
+                        )) => {
+                            out.push(None);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     };
 
-                    let Some(historical_note) = super::common::optional_read(
-                        crate::projection_read::note_at(tx, &scope, valid_cut, &nid).await,
-                    )?
-                    .flatten() else {
+                    let Some(historical_note) = historical_notes.remove(&nid) else {
                         out.push(None);
                         continue;
                     };
@@ -8010,21 +8052,25 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(None);
                         continue;
                     }
-                    let Some((snap_facts, ancestors)) = super::common::optional_read(
-                        historical
-                            .build_resource_facts_tx(
-                                tx,
-                                &space_rec.space,
-                                &nm.parent_folder_id,
-                                nm.doc_class,
-                                Some(nid.clone()),
-                                true,
-                            )
-                            .await,
-                    )?
-                    else {
-                        out.push(None);
-                        continue;
+                    let (snap_facts, ancestors) = match historical
+                        .build_resource_facts_tx(
+                            tx,
+                            &space_rec.space,
+                            &nm.parent_folder_id,
+                            nm.doc_class,
+                            Some(nid.clone()),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(PortError::Domain(
+                            DomainError::ResourceNotFound | DomainError::AccessDenied,
+                        )) => {
+                            out.push(None);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     };
                     if auth.authorize_read(&snap_facts).is_err() {
                         out.push(None);
@@ -8056,6 +8102,7 @@ pub(crate) async fn hydrate_cards_impl(
                             path,
                             digest,
                             doc_class: nm.doc_class,
+                            byte_size: nm.byte_size,
                         },
                     )));
                 }
@@ -8066,25 +8113,51 @@ pub(crate) async fn hydrate_cards_impl(
 
     use futures_util::stream::{self, StreamExt};
     const HYDRATE_CARD_BLOB_CONCURRENCY: usize = 8;
+    const HYDRATE_CARD_MAX_INFLIGHT_KIB: u32 = 32 * 1024;
+    const PREVIEW_ASYNC_THRESHOLD_BYTES: usize = 64 * 1024;
+    let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
+        HYDRATE_CARD_MAX_INFLIGHT_KIB as usize,
+    ));
     let scope_for_blobs = ctx.scope().clone();
+    let blob_budget = ctx.budget.clone();
     let mut loaded_slots: Vec<Option<(NoteId, SearchMetadataPlan, String)>> =
         Vec::with_capacity(planned_slots.len());
     let mut fetched = stream::iter(planned_slots.into_iter().map(|slot| {
         let scope_cl = scope_for_blobs.clone();
+        let budget_cl = blob_budget.clone();
+        let limiter_cl = Arc::clone(&byte_limiter);
         async move {
             let Some((nid, plan)) = slot else {
                 return Ok::<_, PortError>(None);
             };
-            let Some(raw_bytes) = super::common::optional_read(
-                store.read_verified_blob(&scope_cl, plan.digest).await,
-            )?
-            else {
-                return Ok(None);
+            let permits =
+                (plan.byte_size.div_ceil(1024) as u32).clamp(1, HYDRATE_CARD_MAX_INFLIGHT_KIB);
+            let _byte_permit = limiter_cl
+                .acquire_many_owned(permits)
+                .await
+                .map_err(|err| internal_not_committed("hydrate_card_byte_sem", err.to_string()))?;
+            let raw_bytes = match store
+                .read_verified_blob_with_budget(&scope_cl, plan.digest, Some(&budget_cl))
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
+                Err(err) => return Err(err),
             };
             let Ok(carrier) = String::from_utf8(raw_bytes) else {
                 return Ok(None);
             };
-            Ok(Some((nid, plan, carrier)))
+            let doc_class = plan.doc_class;
+            let preview = if carrier.len() > PREVIEW_ASYNC_THRESHOLD_BYTES {
+                tokio::task::spawn_blocking(move || extract_note_preview(&carrier, doc_class))
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("hydrate_card_preview_join", err.to_string())
+                    })?
+            } else {
+                extract_note_preview(&carrier, doc_class)
+            };
+            Ok(Some((nid, plan, preview)))
         }
     }))
     .buffered(HYDRATE_CARD_BLOB_CONCURRENCY);
@@ -8130,7 +8203,7 @@ pub(crate) async fn hydrate_cards_impl(
                             if head.lifecycle != Lifecycle::Active {
                                 continue;
                             }
-                            let Ok((facts, _)) = cache
+                            let (facts, _) = match cache
                                 .build_resource_facts_tx(
                                     tx,
                                     &space.space,
@@ -8140,8 +8213,10 @@ pub(crate) async fn hydrate_cards_impl(
                                     true,
                                 )
                                 .await
-                            else {
-                                continue;
+                            {
+                                Ok(found) => found,
+                                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                                Err(err) => return Err(err),
                             };
                             if auth.authorize_read(&facts).is_ok() {
                                 ok_map.insert(nid, (facts, head.lifecycle));
@@ -8155,7 +8230,7 @@ pub(crate) async fn hydrate_cards_impl(
 
     let mut hydrated = Vec::with_capacity(loaded_slots.len());
     for slot in loaded_slots {
-        let Some((nid, mut plan, carrier)) = slot else {
+        let Some((nid, mut plan, preview)) = slot else {
             hydrated.push(None);
             continue;
         };
@@ -8168,7 +8243,6 @@ pub(crate) async fn hydrate_cards_impl(
             hydrated.push(None);
             continue;
         };
-        let preview = extract_note_preview(&carrier, plan.doc_class);
         hydrated.push(Some(NoteCard {
             document,
             title: plan.title,
@@ -8190,6 +8264,7 @@ struct SearchMetadataPlan {
     path: String,
     digest: ContentDigest,
     doc_class: DocClass,
+    byte_size: u64,
 }
 
 enum NoteMutationAccess {

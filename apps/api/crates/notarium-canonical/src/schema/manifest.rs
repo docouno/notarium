@@ -486,7 +486,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("payload_id", Text, true),
             col("committed_at_ms", Int, false),
         ],
-        indexes: &[],
+        indexes: &["idx_change_log_egress_fence"],
     },
     TableSpec {
         name: "change_payloads",

@@ -246,8 +246,9 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     }
 
     let causal = CausalBasis::Exact(ReceiptSet::new([appended.receipt]).unwrap());
+    let limit = PageLimit::new(50).unwrap();
     let allowed_links = engine
-        .chat_backlinks(scoped_owner, &target, causal)
+        .chat_backlinks_page(scoped_owner, &target, causal, None, limit)
         .await
         .unwrap();
     assert_eq!(allowed_links.links.len(), 1);
@@ -289,7 +290,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         .unwrap();
     assert!(
         engine
-            .chat_backlinks(owner, &target, latest())
+            .chat_backlinks_page(owner, &target, latest(), None, limit)
             .await
             .unwrap()
             .links
@@ -403,8 +404,9 @@ pub(super) async fn exercise_restored_target(
     sync(store, runtime, &unrelated).await;
     let engine = runtime.engine();
     let latest = || CausalBasis::Await(AwaitWatermarks::default());
+    let limit = PageLimit::new(50).unwrap();
     let original = engine
-        .chat_backlinks(viewer_at(&target), &restored_note, latest())
+        .chat_backlinks_page(viewer_at(&target), &restored_note, latest(), None, limit)
         .await
         .unwrap();
     assert_eq!(original.links.len(), 1);
@@ -444,7 +446,7 @@ pub(super) async fn exercise_restored_target(
         .unwrap();
     assert!(
         engine
-            .chat_backlinks(viewer_at(&target), &restored_note, latest())
+            .chat_backlinks_page(viewer_at(&target), &restored_note, latest(), None, limit)
             .await
             .is_err()
     );
@@ -476,12 +478,24 @@ pub(super) async fn exercise_restored_target(
     );
 
     let reseeded = engine
-        .chat_backlinks(viewer_at(&replacement), &restored_note, latest())
+        .chat_backlinks_page(
+            viewer_at(&replacement),
+            &restored_note,
+            latest(),
+            None,
+            limit,
+        )
         .await
         .unwrap();
     assert_eq!(reseeded.links, original.links);
     let other = engine
-        .chat_backlinks(viewer_at(&unrelated), &unrelated_note, latest())
+        .chat_backlinks_page(
+            viewer_at(&unrelated),
+            &unrelated_note,
+            latest(),
+            None,
+            limit,
+        )
         .await
         .unwrap();
     assert_eq!(other.links, original.links);

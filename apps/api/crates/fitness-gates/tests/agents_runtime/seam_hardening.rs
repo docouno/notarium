@@ -4987,7 +4987,7 @@ async fn rollback_canonical_replay_and_archived_finish(
             reused_key_rb,
             Err(PortError::Domain(DomainError::IdempotencyKeyReused))
         ),
-        "reusing committed rollback CommandKey against active chat_run on !direct_by_id path must return IdempotencyKeyReused, got {reused_key_rb:?}"
+        "reusing committed rollback CommandKey against active chat_run must return IdempotencyKeyReused, got {reused_key_rb:?}"
     );
 
     box_step(|| {

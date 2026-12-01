@@ -131,7 +131,6 @@ async fn cancelled_post_cannot_interrupt_the_next_checkout() {
     let first = pool.with_read_conn_and_post(
         wal,
         Some(&first_budget),
-        true,
         |_| Ok(()),
         move |_| {
             entered_post.send(()).unwrap();
@@ -208,7 +207,6 @@ fn worker_queue_and_post_use_the_caller_deadline() {
         let read = pool.with_read_conn_and_post(
             wal,
             Some(&budget),
-            true,
             |conn| {
                 conn.query_row("SELECT 17", [], |row| row.get::<_, i64>(0))
                     .map_err(|err| map_interrupt_or_internal(err, "queued_read"))
@@ -238,7 +236,6 @@ fn worker_queue_and_post_use_the_caller_deadline() {
         let read = pool.with_read_conn_and_post(
             wal,
             Some(&short_budget),
-            true,
             |_| Ok(()),
             move |_| {
                 post_entered.send(()).unwrap();

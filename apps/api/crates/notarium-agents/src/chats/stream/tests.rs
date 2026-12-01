@@ -603,3 +603,77 @@ async fn reconcile_committed_updates_revision_at_same_committed_leaf() {
     assert_eq!(updated.committed_leaf, ThreadEntrySeq::new(1).unwrap());
     assert_eq!(updated.revision, rev2);
 }
+
+#[tokio::test]
+async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_leaf_revision() {
+    let run = AgentRunId::from_bytes([0x95; 16]);
+    let rev1 = RevisionId::from_bytes([0x96; 16]);
+    let rev2 = RevisionId::from_bytes([0x97; 16]);
+    let rev_old = RevisionId::from_bytes([0x98; 16]);
+    let rev_post_term = RevisionId::from_bytes([0x99; 16]);
+    let (redaction_tx, _rx) = tokio::sync::watch::channel(ThreadRedactionState::default());
+    let stream = RunStream::new(
+        run.clone(),
+        thread(),
+        ThreadEntrySeq::new(2).unwrap(),
+        rev1.clone(),
+        BranchTaint::default(),
+        Arc::new(redaction_tx.clone()),
+    );
+    let mut sub = stream.subscribe(None);
+    let initial = snapshot(&mut sub).await;
+    assert_eq!(initial.committed_leaf, ThreadEntrySeq::new(2).unwrap());
+    assert_eq!(initial.revision, rev1);
+
+    // Mark the thread redacted so commits flow through `apply_redacted_commit`.
+    trigger_redaction(&redaction_tx, true);
+    let redacted_snap = snapshot(&mut sub).await;
+    assert!(redacted_snap.redacted);
+
+    // 1. Older `entry.seq < committed_leaf` MUST NOT overwrite `state.revision`.
+    let older_entry = entry(&stream, 0, 1, ChatEntryKind::Model);
+    assert!(
+        !stream
+            .reconcile_committed(&older_entry, Some(&rev_old))
+            .unwrap(),
+        "redacted stream must ignore revision updates for entry.seq < committed_leaf"
+    );
+    let after_older = snapshot(&mut stream.subscribe(None)).await;
+    assert_eq!(after_older.revision, rev1);
+
+    // 2. Same `committed_leaf` with fresher revision MUST advance revision and wake watchers.
+    let same_leaf_entry = entry(&stream, 0, 2, ChatEntryKind::Model);
+    assert!(
+        stream
+            .reconcile_committed(&same_leaf_entry, Some(&rev2))
+            .unwrap(),
+        "redacted stream must advance revision on same committed_leaf"
+    );
+    let same_leaf_snap = snapshot(&mut sub).await;
+    assert_eq!(
+        same_leaf_snap.committed_leaf,
+        ThreadEntrySeq::new(2).unwrap()
+    );
+    assert_eq!(same_leaf_snap.revision, rev2);
+
+    // 3. After terminal, background commits (`step == None`) MUST be ignored.
+    stream.finish().unwrap();
+    let term_snap = snapshot(&mut sub).await;
+    assert_eq!(term_snap.terminal, Some(RunTerminal::Finished));
+    let newer_entry = entry(&stream, 1, 3, ChatEntryKind::Model);
+    assert!(
+        !stream
+            .reconcile_committed(&newer_entry, Some(&rev_post_term))
+            .unwrap(),
+        "redacted stream must ignore post-terminal reconcile_committed"
+    );
+    assert!(
+        !stream
+            .committed(&newer_entry, None, Some(&rev_post_term))
+            .unwrap(),
+        "redacted stream must ignore post-terminal committed(step=None)"
+    );
+    let final_snap = snapshot(&mut stream.subscribe(None)).await;
+    assert_eq!(final_snap.committed_leaf, ThreadEntrySeq::new(2).unwrap());
+    assert_eq!(final_snap.revision, rev2);
+}

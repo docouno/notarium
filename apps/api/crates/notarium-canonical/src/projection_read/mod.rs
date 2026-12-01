@@ -831,7 +831,7 @@ fn timestamp(seconds: i64, nanos: i64) -> Result<Timestamp, PortError> {
     Ok(decode_timestamp_parts(seconds, nanos)?)
 }
 
-pub(super) async fn notes_at_batch(
+pub(crate) async fn notes_at_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     cutoff: SpaceSeq,
