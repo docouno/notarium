@@ -641,7 +641,8 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     let after_older = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(after_older.revision, rev1);
 
-    // 2. Same `committed_leaf` with fresher revision MUST advance revision and wake watchers.
+    // 2. Same `committed_leaf` with fresher revision MUST advance revision and wake watchers
+    //    via both `reconcile_committed` and `committed(step=None)`.
     let same_leaf_entry = entry(&stream, 0, 2, ChatEntryKind::Model);
     assert!(
         stream
@@ -655,8 +656,19 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
         ThreadEntrySeq::new(2).unwrap()
     );
     assert_eq!(same_leaf_snap.revision, rev2);
+    let rev3 = RevisionId::from_bytes([0x9A; 16]);
+    assert!(
+        stream
+            .committed(&same_leaf_entry, None, Some(&rev3))
+            .unwrap(),
+        "redacted stream committed(step=None) must return Ok(true) when revision advances"
+    );
+    let same_leaf_snap2 = snapshot(&mut sub).await;
+    assert_eq!(same_leaf_snap2.revision, rev3);
 
-    // 3. After terminal, background commits (`step == None`) MUST be ignored.
+    // 3. After terminal, background commits (`step == None`) MUST be ignored, while
+    //    step-attached commits (`step == Some(_)`) MUST fail closed with `InvalidState`
+    //    and leave stream state unchanged.
     stream.finish().unwrap();
     let term_snap = snapshot(&mut sub).await;
     assert_eq!(term_snap.terminal, Some(RunTerminal::Finished));
@@ -673,7 +685,19 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
             .unwrap(),
         "redacted stream must ignore post-terminal committed(step=None)"
     );
+    let step_err = stream
+        .committed(&newer_entry, Some(0), Some(&rev_post_term))
+        .expect_err("redacted stream must reject post-terminal committed(step=Some(_))");
+    assert!(
+        matches!(
+            step_err,
+            DomainError::ValidationFailed { ref diagnostic }
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected InvalidState for post-terminal step commit on redacted stream, got {step_err:?}"
+    );
     let final_snap = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(final_snap.committed_leaf, ThreadEntrySeq::new(2).unwrap());
-    assert_eq!(final_snap.revision, rev2);
+    assert_eq!(final_snap.revision, rev3);
+    assert_eq!(final_snap.incomplete_step, None);
 }

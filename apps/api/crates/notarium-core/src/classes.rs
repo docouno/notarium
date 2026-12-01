@@ -466,10 +466,6 @@ macro_rules! content_wrapper {
 content_wrapper!(ProjectionContent);
 content_wrapper!(SearchContent);
 impl SearchContent {
-    pub fn document(&self) -> &ClassifiedDocument {
-        &self.0
-    }
-
     /// Keep the placement needed to validate an off-owner search update,
     /// releasing the document body before publication.
     pub fn into_recorded_ancestor_folders(self) -> Vec<FolderId> {

@@ -442,7 +442,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             "EXPLAIN QUERY PLAN {LIST_OFFERS_SPACE_SQLITE_SQL}"
         )))
         .bind(&first_space)
-        .bind("fld_00_01")
+        .bind("fld_00_02")
         .bind("")
         .bind(1i64)
         .bind(65i64)
@@ -460,7 +460,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             "EXPLAIN QUERY PLAN {LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL}"
         )))
         .bind(&first_space)
-        .bind("fld_00_01")
+        .bind("fld_00_02")
         .bind("")
         .bind(1i64)
         .bind(65i64)
@@ -685,7 +685,7 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         .bind("")
         .bind(0i64)
         .bind(1i64)
-        .bind(Option::<i64>::None)
+        .bind(Some(1i64))
         .bind(32i64)
         .fetch_all(&mut conn)
         .await
@@ -1227,7 +1227,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         "EXPLAIN (ANALYZE, COSTS OFF) {LIST_OFFERS_SPACE_POSTGRES_SQL}"
     )))
     .bind(&first_space)
-    .bind("fld_00_01")
+    .bind("fld_00_02")
     .bind("")
     .bind(1i64)
     .bind(65i64)
@@ -1248,7 +1248,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         "EXPLAIN (ANALYZE, COSTS OFF) {LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL}"
     )))
     .bind(&first_space)
-    .bind("fld_00_01")
+    .bind("fld_00_02")
     .bind("")
     .bind(1i64)
     .bind(65i64)
@@ -1431,7 +1431,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .bind("")
     .bind(0i64)
     .bind(1i64)
-    .bind(Option::<i64>::None)
+    .bind(Some(1i64))
     .bind(32i64)
     .fetch_all(&mut conn)
     .await

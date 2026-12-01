@@ -94,7 +94,8 @@ native sessions through explicit account bindings. `ProviderService` implements
 encrypted provider configuration, current disclosure admission, bounded completion
 and embedding calls, and durable spending reservations. `ControlPlane` composes that provider with
 its matching account-state service. Control owns episodes, reference contexts,
-ability overlays, schedule claims and content-free telemetry. Agents owns the
+per-user ability mutes, schedule claims and
+content-free telemetry. Agents owns the
 tool loop and ticker. `ControlBackup` implements the control participant's writer fence,
 pinned snapshots and stable artifacts. A paired canonical/control
 backup and archive coordinator remains a separate integration. See

@@ -161,16 +161,25 @@ pub(super) async fn plan_tx(
 }
 
 pub(crate) fn sqlite_rank_removal_delete_sql(count: usize) -> String {
-    let mut sql = String::from(
-        "DELETE FROM view_rank_overlays WHERE space_id = ? AND (view_note_id, view_key, target_note_id, rank_rev_id) IN (VALUES ",
-    );
+    let mut sql = String::from("WITH v(vn, vk, tn, rv) AS (VALUES ");
     for idx in 0..count {
         if idx > 0 {
             sql.push_str(", ");
         }
-        sql.push_str("(?, ?, ?, ?)");
+        let base = 2 + idx * 4;
+        use std::fmt::Write as _;
+        let _ = write!(
+            sql,
+            "(?{}, ?{}, ?{}, ?{})",
+            base,
+            base + 1,
+            base + 2,
+            base + 3
+        );
     }
-    sql.push(')');
+    sql.push_str(
+        ") DELETE FROM view_rank_overlays WHERE rowid IN (SELECT o.rowid FROM v CROSS JOIN view_rank_overlays o WHERE o.space_id = ?1 AND o.view_note_id = v.vn AND o.view_key = v.vk AND o.target_note_id = v.tn AND o.rank_rev_id = v.rv)",
+    );
     sql
 }
 

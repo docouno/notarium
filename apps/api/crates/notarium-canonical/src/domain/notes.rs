@@ -320,16 +320,6 @@ pub(super) async fn load_revision_metadata_opt_tx(
     .map_err(|e| crate::runtime::pg_read_error("read_revision_metadata", e))
 }
 
-pub(crate) fn analyze_and_prepare_carrier(
-    carrier: &str,
-    class: DocClass,
-    note_id: &NoteId,
-    slug: &str,
-    codec: BlobCodecTag,
-) -> Result<PreparedCarrierInfo, PortError> {
-    analyze_and_prepare_carrier_opt_preparsed(carrier, class, note_id, slug, codec, None)
-}
-
 pub(crate) async fn analyze_and_prepare_carrier_async(
     carrier: &str,
     class: DocClass,
@@ -337,21 +327,11 @@ pub(crate) async fn analyze_and_prepare_carrier_async(
     slug: &str,
     codec: BlobCodecTag,
 ) -> Result<PreparedCarrierInfo, PortError> {
-    const ASYNC_CARRIER_THRESHOLD_BYTES: usize = 64 * 1024;
-    if carrier.len() <= ASYNC_CARRIER_THRESHOLD_BYTES {
-        return analyze_and_prepare_carrier(carrier, class, note_id, slug, codec);
-    }
-    let carrier_owned = carrier.to_owned();
-    let note_owned = note_id.clone();
-    let slug_owned = slug.to_owned();
-    tokio::task::spawn_blocking(move || {
-        analyze_and_prepare_carrier(&carrier_owned, class, &note_owned, &slug_owned, codec)
-    })
-    .await
-    .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
+    analyze_and_prepare_carrier_opt_preparsed_async(carrier, class, note_id, slug, codec, None)
+        .await
 }
 
-pub(crate) fn analyze_and_prepare_carrier_opt_preparsed(
+pub(crate) async fn analyze_and_prepare_carrier_opt_preparsed_async(
     carrier: &str,
     class: DocClass,
     _note_id: &NoteId,
@@ -359,42 +339,18 @@ pub(crate) fn analyze_and_prepare_carrier_opt_preparsed(
     codec: BlobCodecTag,
     preparsed_hdr: Option<PreparsedHeaderTuple>,
 ) -> Result<PreparedCarrierInfo, PortError> {
-    analyze_carrier_metadata(carrier, class, slug, preparsed_hdr, || {
-        PreparedBlobSource::prepare(carrier.as_bytes(), codec)
-    })
-}
-
-pub(crate) async fn analyze_and_prepare_carrier_opt_preparsed_async(
-    carrier: &str,
-    class: DocClass,
-    note_id: &NoteId,
-    slug: &str,
-    codec: BlobCodecTag,
-    preparsed_hdr: Option<PreparsedHeaderTuple>,
-) -> Result<PreparedCarrierInfo, PortError> {
     const ASYNC_CARRIER_THRESHOLD_BYTES: usize = 64 * 1024;
     if carrier.len() <= ASYNC_CARRIER_THRESHOLD_BYTES {
-        return analyze_and_prepare_carrier_opt_preparsed(
-            carrier,
-            class,
-            note_id,
-            slug,
-            codec,
-            preparsed_hdr,
-        );
+        return analyze_carrier_metadata(carrier, class, slug, preparsed_hdr, || {
+            PreparedBlobSource::prepare(carrier.as_bytes(), codec)
+        });
     }
     let carrier_owned = carrier.to_owned();
-    let note_owned = note_id.clone();
     let slug_owned = slug.to_owned();
     tokio::task::spawn_blocking(move || {
-        analyze_and_prepare_carrier_opt_preparsed(
-            &carrier_owned,
-            class,
-            &note_owned,
-            &slug_owned,
-            codec,
-            preparsed_hdr,
-        )
+        analyze_carrier_metadata(&carrier_owned, class, &slug_owned, preparsed_hdr, || {
+            PreparedBlobSource::prepare(carrier_owned.as_bytes(), codec)
+        })
     })
     .await
     .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
@@ -7985,14 +7941,16 @@ pub(crate) async fn hydrate_cards_impl(
                 let fenced =
                     super::common::load_purge_fenced_notes_batch_tx(tx, &scope.space_id, &notes_in)
                         .await?;
-                let unfenced: Vec<NoteId> = notes_in
+                let mut unfenced: Vec<NoteId> = notes_in
                     .iter()
                     .filter(|nid| !fenced.contains(*nid))
                     .cloned()
                     .collect();
+                unfenced.sort();
+                unfenced.dedup();
                 let live_heads =
                     super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced).await?;
-                let mut historical_notes =
+                let historical_notes =
                     crate::projection_read::notes_at_batch(tx, &scope, valid_cut, &unfenced)
                         .await?;
 
@@ -8033,11 +7991,11 @@ pub(crate) async fn hydrate_cards_impl(
                         Err(err) => return Err(err),
                     };
 
-                    let Some(historical_note) = historical_notes.remove(&nid) else {
+                    let Some(historical_note) = historical_notes.get(&nid) else {
                         out.push(None);
                         continue;
                     };
-                    let nm = historical_note.metadata;
+                    let nm = &historical_note.metadata;
                     if nm.lifecycle != Lifecycle::Active || nm.doc_class == DocClass::EncryptedNote
                     {
                         out.push(None);
@@ -8081,7 +8039,7 @@ pub(crate) async fn hydrate_cards_impl(
                             space_id: scope.space_id.clone(),
                             note_id: nid.clone(),
                         },
-                        historical_note.revision_id,
+                        historical_note.revision_id.clone(),
                         snap_facts,
                         Lifecycle::Active,
                         digest,
@@ -8098,7 +8056,7 @@ pub(crate) async fn hydrate_cards_impl(
                         nid,
                         SearchMetadataPlan {
                             metadata: cmeta,
-                            title: nm.title,
+                            title: nm.title.clone(),
                             path,
                             digest,
                             doc_class: nm.doc_class,

@@ -1840,13 +1840,12 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5,
         "client-side inserts must not silently discard exact witnesses before server verification"
     );
-    let (to_verify_notes, to_verify_folders, needed_spaces) = scope.plan_bucket_collapse();
+    let (to_verify_notes, to_verify_folders) = scope.plan_bucket_collapse();
     assert_eq!(
         to_verify_notes.len(),
         BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5
     );
     assert!(to_verify_folders.is_empty());
-    assert!(needed_spaces.contains(&secondary));
     // Missing watermark fails closed.
     assert_eq!(
         scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new()),
@@ -1899,6 +1898,22 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
     assert_eq!(
         scope.note_buckets.iter().next().unwrap().verified_at_seq,
         SpaceSeq::new(42).unwrap()
+    );
+    // Merging a bucket with an older watermark lowers the conservative minimum watermark.
+    let mut older = BranchEgressScope::default();
+    older.insert_note_bucket(NoteBucketEgressWitness {
+        space_id: secondary.clone(),
+        class: DocClass::UserDoc,
+        project: Some(proj.clone()),
+        project_only: Some(proj),
+        in_space_abilities: false,
+        verified_at_seq: SpaceSeq::new(17).unwrap(),
+    });
+    scope.merge_from(&older);
+    assert_eq!(scope.note_buckets.len(), 1);
+    assert_eq!(
+        scope.note_buckets.iter().next().unwrap().verified_at_seq,
+        SpaceSeq::new(17).unwrap()
     );
     // EncryptedNote inside a collapsed bucket is still strictly rejected.
     let mut bad = BranchEgressScope::default();

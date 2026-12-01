@@ -70,9 +70,10 @@ to enable the `test-support` Cargo feature for raw diagnostics and fault injecti
 The store implements
 `NoteWritePort`, `ChatPort`, `ContentJobPort`,
 `ChangeBroadcast` and `BackupParticipantPort`, alongside canonical point reads
-(`get_note`, `get_note_metadata`, `hydrate_cards`, `read_changes`,
-`recent_activity`, `resolve_note_target`, `resolve_folder_path`,
-`list_child_folders`, `space_schema`), `move_board_card`,
+(`get_note`, `get_note_metadata`, `get_note_metadata_batch`, `hydrate_cards`,
+`read_changes`, `recent_activity`, `resolve_note_target`,
+`resolve_folder_path`, `list_child_folders`, `space_schema_snapshot`),
+`move_board_card`,
 `rollback_agent_run_by_id`,
 `accept_external_observation`, and peer session/job persistence. Full query
 planning (`NoteReadPort::list_notes`), `ViewGraphPort` and `SearchPort` remain
@@ -209,9 +210,11 @@ rule under their writer savepoints.
   after verifying that `cutoff` is `0`, `spaces.last_seq` or a committed
   `change_commands.last_seq`; mid-command cutoffs return `InvalidCutoff`.
 - **Gapless change log and erasable payloads:** `change_log` records gapless
-  ID-only envelopes across `[1, last_seq]`. Bounded semantic overlays
-  (`EffectEnvelopeV1`, at most 8 notes and `<= 64 KiB`) live in erasable
-  `change_payloads` indexed by `payload_owners (space_id, note_id, payload_kind, payload_id)`.
+  ID-only envelopes across `[1, last_seq]`, with the partial index
+  `idx_change_log_egress_fence` over `(space_id, space_seq)` backing O(1)
+  collapsed-bucket egress watermark invalidation checks. Bounded semantic
+  overlays (`EffectEnvelopeV1`, at most 8 notes and `<= 64 KiB`) live in
+  erasable `change_payloads` indexed by `payload_owners (space_id, note_id, payload_kind, payload_id)`.
 - A scoped change feed checks current authority and the command-end location
   and class of each resource. A Board rank also requires access to its View.
   Scoped subscribers receive `AwaitProjection` for a multi-note overlay. Their

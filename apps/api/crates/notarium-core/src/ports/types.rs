@@ -638,17 +638,6 @@ impl NoteEgressWitness {
         }
     }
 
-    pub fn bucket_at(&self, verified_at_seq: SpaceSeq) -> NoteBucketEgressWitness {
-        NoteBucketEgressWitness {
-            space_id: self.reference.space_id.clone(),
-            class: self.class,
-            project: self.project.clone(),
-            project_only: self.project_only.clone(),
-            in_space_abilities: self.in_space_abilities,
-            verified_at_seq,
-        }
-    }
-
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         if self.reference.space_id != project.space_id {
             return false;
@@ -713,15 +702,6 @@ impl FolderEgressWitness {
             space_id: self.reference.space_id.clone(),
             project: self.project.clone(),
             project_only: self.project_only.clone(),
-        }
-    }
-
-    pub fn bucket_at(&self, verified_at_seq: SpaceSeq) -> FolderBucketEgressWitness {
-        FolderBucketEgressWitness {
-            space_id: self.reference.space_id.clone(),
-            project: self.project.clone(),
-            project_only: self.project_only.clone(),
-            verified_at_seq,
         }
     }
 
@@ -943,16 +923,7 @@ impl BranchEgressScope {
         to_collapse
     }
 
-    /// Return exact witnesses in `self` that will be absorbed into existing
-    /// buckets or collapsed into newly oversized buckets, together with the
-    /// Spaces whose live `last_seq` watermarks are required.
-    pub fn plan_bucket_collapse(
-        &self,
-    ) -> (
-        Vec<NoteEgressWitness>,
-        Vec<FolderEgressWitness>,
-        BTreeSet<SpaceId>,
-    ) {
+    fn collapse_bucket_keys(&self) -> (BTreeSet<NoteBucketKey>, BTreeSet<FolderBucketKey>) {
         let existing_note_keys: BTreeSet<NoteBucketKey> = self
             .note_buckets
             .iter()
@@ -977,22 +948,26 @@ impl BranchEgressScope {
             Self::MAX_EXACT_FOLDERS,
             FolderEgressWitness::bucket_key,
         );
-        let mut spaces = BTreeSet::new();
-        let mut notes = Vec::new();
-        for note in &self.notes {
-            if note_keys.contains(&note.bucket_key()) {
-                spaces.insert(note.reference.space_id.clone());
-                notes.push(note.clone());
-            }
-        }
-        let mut folders = Vec::new();
-        for folder in &self.folders {
-            if folder_keys.contains(&folder.bucket_key()) {
-                spaces.insert(folder.reference.space_id.clone());
-                folders.push(folder.clone());
-            }
-        }
-        (notes, folders, spaces)
+        (note_keys, folder_keys)
+    }
+
+    /// Return exact witnesses in `self` that will be absorbed into existing
+    /// buckets or collapsed into newly oversized buckets.
+    pub fn plan_bucket_collapse(&self) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
+        let (note_keys, folder_keys) = self.collapse_bucket_keys();
+        let notes = self
+            .notes
+            .iter()
+            .filter(|note| note_keys.contains(&note.bucket_key()))
+            .cloned()
+            .collect();
+        let folders = self
+            .folders
+            .iter()
+            .filter(|folder| folder_keys.contains(&folder.bucket_key()))
+            .cloned()
+            .collect();
+        (notes, folders)
     }
 
     /// Return witnesses from `delta` that would be absorbed by an already
@@ -1035,18 +1010,7 @@ impl BranchEgressScope {
         &mut self,
         watermarks: &BTreeMap<SpaceId, SpaceSeq>,
     ) -> DomainResult<()> {
-        let existing_note_keys: BTreeSet<NoteBucketKey> = self
-            .note_buckets
-            .iter()
-            .map(NoteBucketEgressWitness::key)
-            .collect();
-        let note_keys = Self::select_collapse_keys(
-            &self.notes,
-            &existing_note_keys,
-            Self::BUCKET_COLLAPSE_THRESHOLD,
-            Self::MAX_EXACT_NOTES,
-            NoteEgressWitness::bucket_key,
-        );
+        let (note_keys, folder_keys) = self.collapse_bucket_keys();
         for key in &note_keys {
             let seq = *watermarks
                 .get(&key.space_id)
@@ -1064,18 +1028,6 @@ impl BranchEgressScope {
             self.notes.retain(|n| !note_keys.contains(&n.bucket_key()));
         }
 
-        let existing_folder_keys: BTreeSet<FolderBucketKey> = self
-            .folder_buckets
-            .iter()
-            .map(FolderBucketEgressWitness::key)
-            .collect();
-        let folder_keys = Self::select_collapse_keys(
-            &self.folders,
-            &existing_folder_keys,
-            Self::BUCKET_COLLAPSE_THRESHOLD,
-            Self::MAX_EXACT_FOLDERS,
-            FolderEgressWitness::bucket_key,
-        );
         for key in &folder_keys {
             let seq = *watermarks
                 .get(&key.space_id)

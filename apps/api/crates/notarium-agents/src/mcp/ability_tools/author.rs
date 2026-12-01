@@ -574,10 +574,59 @@ async fn load_mute_only_metadata(
                 Err(err) if corpus::hidden(&err) => return Ok((String::new(), None, Vec::new())),
                 Err(err) => return Err(err),
             };
-            match load_saved_edit_source(call, &space_ctx, note, saved, None, None).await {
-                Ok((_, name, desc, skills)) => Ok((name, desc, skills)),
-                Err(err) if corpus::hidden(&err) => Ok((String::new(), None, Vec::new())),
-                Err(err) => Err(err),
+            let snapshot = match call
+                .registry
+                .engine
+                .get_note(
+                    space_ctx.clone(),
+                    GetNote {
+                        note: note.note_id.clone(),
+                        revision: Some(saved.base_revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(err) if corpus::hidden(&err) => return Ok((String::new(), None, Vec::new())),
+                Err(err) => return Err(err),
+            };
+            if snapshot.document.class() != DocClass::Skill {
+                return Ok((String::new(), None, Vec::new()));
+            }
+            let source = match snapshot.document.explicit_read(space_ctx.auth()) {
+                Ok(text) => text,
+                Err(err) => {
+                    let port_err: PortError = err.into();
+                    if corpus::hidden(&port_err) {
+                        return Ok((String::new(), None, Vec::new()));
+                    }
+                    return Err(port_err);
+                }
+            };
+            let fallback_slug = snapshot
+                .provenance
+                .as_ref()
+                .and_then(|p| p.path.rsplit('/').next())
+                .and_then(|file| file.strip_suffix(".md"))
+                .unwrap_or(note.note_id.as_str());
+            // Match `summary_from_note_tx` tolerance so mute-only replays on
+            // unhealthy `.abilities/*.md` notes never fail frontmatter parsing.
+            match frontmatter::analyze(source, DocClass::Skill)
+                .ok()
+                .and_then(|header| {
+                    parse_ability_frontmatter(header.fields.as_ref(), fallback_slug).ok()
+                }) {
+                Some(parsed) => Ok((
+                    parsed.name,
+                    parsed.description,
+                    parsed
+                        .skills
+                        .iter()
+                        .map(super::format_skill_link_json)
+                        .collect(),
+                )),
+                None => Ok((fallback_slug.to_owned(), None, Vec::new())),
             }
         }
     }
@@ -626,45 +675,51 @@ pub(super) async fn edit(
             .ok_or(DomainError::ResourceNotFound)?
     };
 
-    let (kind, scope, mut version_token, mut final_name, mut final_description, mut final_skills) =
-        if let Some(saved) = &existing_plan {
-            (
-                saved.kind,
-                saved.scope.clone(),
-                saved.base_revision.clone(),
-                String::new(),
-                None,
-                Vec::new(),
-            )
-        } else {
-            let summary = call
-                .registry
-                .catalog
-                .ability_summary(call.account(), identity.clone())
-                .await?;
-            if let Some(expected) = &args.version_token
-                && expected != &summary.reference.revision
-            {
-                return Err(DomainError::RevisionConflict {
-                    current: summary.reference.revision,
-                    lineage: None,
-                }
-                .into());
+    let (
+        mut kind,
+        mut scope,
+        mut version_token,
+        mut final_name,
+        mut final_description,
+        mut final_skills,
+    ) = if let Some(saved) = &existing_plan {
+        (
+            saved.kind,
+            saved.scope.clone(),
+            saved.base_revision.clone(),
+            String::new(),
+            None,
+            Vec::new(),
+        )
+    } else {
+        let summary = call
+            .registry
+            .catalog
+            .ability_summary(call.account(), identity.clone())
+            .await?;
+        if let Some(expected) = &args.version_token
+            && expected != &summary.reference.revision
+        {
+            return Err(DomainError::RevisionConflict {
+                current: summary.reference.revision,
+                lineage: None,
             }
-            let skills = summary
-                .skill_links
-                .iter()
-                .map(super::format_skill_link_json)
-                .collect();
-            (
-                summary.kind,
-                summary.reference.scope,
-                summary.reference.revision,
-                summary.name,
-                summary.description,
-                skills,
-            )
-        };
+            .into());
+        }
+        let skills = summary
+            .skill_links
+            .iter()
+            .map(super::format_skill_link_json)
+            .collect();
+        (
+            summary.kind,
+            summary.reference.scope,
+            summary.reference.revision,
+            summary.name,
+            summary.description,
+            skills,
+        )
+    };
 
     if has_content_edit {
         let AbilityIdentity::Note { note } = &identity else {
@@ -813,7 +868,13 @@ pub(super) async fn edit(
                 let saved = call
                     .journal("edit-ability-plan", || async move { Ok(prepared) })
                     .await?;
-                if saved.base_revision != current_rev || saved.resolved_skills != new_skills {
+                if saved.base_revision != current_rev
+                    || saved.resolved_skills != new_skills
+                    || saved.kind != kind
+                    || saved.scope != scope
+                {
+                    kind = saved.kind;
+                    scope = saved.scope.clone();
                     let (saved_source, name, desc, skills) = load_saved_edit_source(
                         call,
                         &space_ctx,
@@ -926,7 +987,9 @@ pub(super) async fn edit(
         let saved = call
             .journal("edit-ability-plan", || async move { Ok(prepared) })
             .await?;
-        if saved.base_revision != version_token {
+        if saved.base_revision != version_token || saved.kind != kind || saved.scope != scope {
+            kind = saved.kind;
+            scope = saved.scope.clone();
             version_token = saved.base_revision.clone();
             let (name, desc, skills) = load_mute_only_metadata(call, &saved).await?;
             final_name = name;

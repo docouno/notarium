@@ -649,13 +649,16 @@ async fn snapshot(
         preloaded_note_heads.insert(space_id.clone(), heads);
         preloaded_note_revs.insert(space_id, revs);
     }
+    let mut preloaded_folder_heads: BTreeMap<(SpaceId, FolderId), crate::runtime::FolderHeadRow> =
+        BTreeMap::new();
     for (space_id, mut folder_ids) in folders_by_space {
         folder_ids.sort();
         folder_ids.dedup();
         let rows =
             crate::domain::common::load_folder_heads_batch_tx(tx, &space_id, &folder_ids).await?;
-        for (_, row) in rows {
-            live_ancestry.insert_preloaded_row(space_id.clone(), row);
+        for (fid, row) in rows {
+            live_ancestry.insert_preloaded_row(space_id.clone(), row.clone());
+            preloaded_folder_heads.insert((space_id.clone(), fid), row);
         }
     }
 
@@ -705,16 +708,22 @@ async fn snapshot(
                 }
                 current.clone()
             }
-            ProviderOrigin::Folder { reference, .. } => folder_content(
-                tx,
-                ctx.auth(),
-                record,
-                reference.clone(),
-                &mut live_ancestry,
-            )
-            .await?
-            .current()
-            .clone(),
+            ProviderOrigin::Folder { reference, .. } => {
+                let row = preloaded_folder_heads
+                    .get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                    .ok_or(DomainError::ResourceNotFound)?;
+                folder_content_with_row(
+                    tx,
+                    ctx.auth(),
+                    record,
+                    reference.clone(),
+                    row,
+                    &mut live_ancestry,
+                )
+                .await?
+                .current()
+                .clone()
+            }
             ProviderOrigin::Space { .. } => space_content(ctx.auth(), record)?.current().clone(),
             ProviderOrigin::SpaceProjects { .. } => space_projects_content(tx, ctx.auth(), record)
                 .await?
@@ -938,9 +947,8 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     chat_space_seq: SpaceSeq,
     notes: &[notarium_core::ports::NoteEgressWitness],
     folders: &[notarium_core::ports::FolderEgressWitness],
-    watermark_spaces: &BTreeSet<SpaceId>,
 ) -> Result<BTreeMap<SpaceId, SpaceSeq>, PortError> {
-    let mut all_spaces: BTreeSet<SpaceId> = watermark_spaces.clone();
+    let mut all_spaces = BTreeSet::new();
     for note in notes {
         all_spaces.insert(note.reference.space_id.clone());
     }
@@ -951,6 +959,9 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     // concurrent structural mutation in a foreign Space under PG READ COMMITTED
     // either lands at `seq > watermark` (caught fail-closed at dispatch) or is
     // already visible in `note_heads`/`folder_heads`/`revision_purge_fences`.
+    // On SQLite, a coalesced multi-Space batch defers `UPDATE spaces SET last_seq`
+    // until batch end, so taking `max(record.last_seq, max_change_log_seq)` captures
+    // earlier items in the same SQLite write tx without false-positive invalidation.
     let mut records = BTreeMap::new();
     let mut watermarks = BTreeMap::new();
     for space_id in all_spaces {
@@ -961,7 +972,24 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
         let seq = if &space_id == chat_space_id {
             chat_space_seq
         } else {
-            record.last_seq
+            let mut seq = record.last_seq;
+            if let BackendConn::Sqlite(conn) = &mut *tx {
+                let max_logged: Option<i64> =
+                    sqlx::query_scalar("SELECT MAX(space_seq) FROM change_log WHERE space_id = ?1")
+                        .bind(space_id.as_str())
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_egress_collapse_seq", err.to_string())
+                        })?;
+                if let Some(raw) = max_logged
+                    && let Ok(u) = u64::try_from(raw)
+                    && let Ok(logged_seq) = SpaceSeq::new(u)
+                {
+                    seq = seq.max(logged_seq);
+                }
+            }
+            seq
         };
         watermarks.insert(space_id.clone(), seq);
         records.insert(space_id, record);
@@ -1460,25 +1488,59 @@ pub(super) async fn folder_disclosures(
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
                 let mut spaces = std::collections::BTreeMap::<SpaceId, SpaceRecord>::new();
+                let mut by_space = std::collections::BTreeMap::<SpaceId, Vec<FolderId>>::new();
+                for reference in &folders {
+                    if ctx.auth().spaces().contains_key(&reference.space_id) {
+                        by_space
+                            .entry(reference.space_id.clone())
+                            .or_default()
+                            .push(reference.folder_id.clone());
+                    }
+                }
                 let mut ancestry = FolderAncestryCache::default();
+                let mut preloaded =
+                    BTreeMap::<(SpaceId, FolderId), crate::runtime::FolderHeadRow>::new();
+                for (space_id, mut folder_ids) in by_space {
+                    match load_space_record(tx, &space_id).await {
+                        Ok(record) => {
+                            spaces.insert(space_id.clone(), record);
+                        }
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                        Err(error) => return Err(error),
+                    }
+                    folder_ids.sort();
+                    folder_ids.dedup();
+                    let rows = crate::domain::common::load_folder_heads_batch_tx(
+                        tx,
+                        &space_id,
+                        &folder_ids,
+                    )
+                    .await?;
+                    for (fid, row) in rows {
+                        ancestry.insert_preloaded_row(space_id.clone(), row.clone());
+                        preloaded.insert((space_id.clone(), fid), row);
+                    }
+                }
                 let mut out = Vec::with_capacity(folders.len());
                 for reference in folders {
-                    if !ctx.auth().spaces().contains_key(&reference.space_id) {
+                    let Some(space) = spaces.get(&reference.space_id) else {
                         continue;
-                    }
-                    let space = if let Some(cached) = spaces.get(&reference.space_id) {
-                        cached
-                    } else {
-                        match load_space_record(tx, &reference.space_id).await {
-                            Ok(record) => {
-                                spaces.insert(reference.space_id.clone(), record);
-                                spaces.get(&reference.space_id).expect("inserted space")
-                            }
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            Err(error) => return Err(error),
-                        }
                     };
-                    match folder_content(tx, ctx.auth(), space, reference, &mut ancestry).await {
+                    let Some(row) =
+                        preloaded.get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                    else {
+                        continue;
+                    };
+                    match folder_content_with_row(
+                        tx,
+                        ctx.auth(),
+                        space,
+                        reference,
+                        row,
+                        &mut ancestry,
+                    )
+                    .await
+                    {
                         Ok(proof) => out.push(proof),
                         Err(PortError::Domain(
                             DomainError::ResourceNotFound | DomainError::AccessDenied,
@@ -1504,6 +1566,20 @@ async fn folder_content(
     }
     let row = load_folder_head_row(tx, &reference.space_id, &reference.folder_id).await?;
     ancestry_cache.insert_preloaded_row(space.space.id.clone(), row.clone());
+    folder_content_with_row(tx, auth, space, reference, &row, ancestry_cache).await
+}
+
+async fn folder_content_with_row(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    space: &SpaceRecord,
+    reference: FolderRef,
+    row: &crate::runtime::FolderHeadRow,
+    ancestry_cache: &mut FolderAncestryCache,
+) -> Result<CanonicalMetadataContent, PortError> {
+    if reference.space_id != space.space.id {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let ancestry = ancestry_cache
         .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
         .await?;
@@ -1521,7 +1597,7 @@ async fn folder_content(
     let current = ProviderCurrentContent::Folder {
         history: space.scope.clone(),
         reference,
-        revision: row.head_rev_id,
+        revision: row.head_rev_id.clone(),
         digest: ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes()),
         space: space.space.clone(),
         lifecycle: row.lifecycle,

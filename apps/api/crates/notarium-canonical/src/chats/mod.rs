@@ -2344,7 +2344,6 @@ async fn compute_entry_egress_tx(
                 chat_space_seq,
                 &covered_notes,
                 &covered_folders,
-                &std::collections::BTreeSet::new(),
             )
             .await?;
         }
@@ -2352,7 +2351,7 @@ async fn compute_entry_egress_tx(
     }
 
     merged.merge_from(delta);
-    let (collapse_notes, collapse_folders, needed_spaces) = merged.plan_bucket_collapse();
+    let (collapse_notes, collapse_folders) = merged.plan_bucket_collapse();
     if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
         let watermarks = crate::catalog::egress::verify_witnesses_for_collapse_tx(
             tx,
@@ -2361,7 +2360,6 @@ async fn compute_entry_egress_tx(
             chat_space_seq,
             &collapse_notes,
             &collapse_folders,
-            &needed_spaces,
         )
         .await?;
         merged.collapse_oversized_buckets_with_watermarks(&watermarks)?;

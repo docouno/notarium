@@ -273,11 +273,13 @@ fn collect_secondary_projects(
     request: &mut CompletionRequest,
     primary_space: &notarium_core::ids::SpaceId,
 ) -> Result<(), PortError> {
+    let mut seen_scope_ptrs = std::collections::HashSet::<usize>::new();
     for part in request.messages.iter().flat_map(|message| &message.parts) {
         if let ProviderMessage::Chat(content) = part
-            && let Some(scope) = content.provenance().egress_scope()
+            && let Some(scope_arc) = content.provenance().egress_scope_arc()
+            && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope_arc) as usize)
         {
-            for project in scope.secondary_projects(primary_space) {
+            for project in scope_arc.secondary_projects(primary_space) {
                 if request.selection.project.as_ref() == Some(&project)
                     || request.secondary_projects.contains(&project)
                 {

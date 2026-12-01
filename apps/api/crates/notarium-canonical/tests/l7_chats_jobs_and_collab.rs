@@ -4689,7 +4689,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
     // -----------------------------------------------------------------------
     // Part A: Compaction cut with >32 KiB CAS-backed Human entry (`inline_text IS NULL`)
     //         followed by redacted Model + Tool must succeed; empty-inline Human `""`
-    //         followed by redacted Model + Tool must still fail closed (`InvalidState`).
+    //         followed by redacted Model + Tool must still fail closed (`SourceMismatch`).
     // -----------------------------------------------------------------------
     let comp_thread = sample_thread_id(0x71);
     store
@@ -4897,8 +4897,9 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .await
         .unwrap();
 
-    // Negative control: empty-inline Human `""` after redacted Model still leaves Tool as
-    // the first prompt-visible suffix entry, so compacting through that Model MUST fail closed.
+    // Negative control: empty-inline Human `""` between `nh1` and redacted Model MUST be
+    // skipped by the prompt-visible suffix filter, leaving Tool `nt1` as the first
+    // prompt-visible suffix entry so compacting through `nh1` fails closed (`SourceMismatch`).
     let comp_neg_thread = sample_thread_id(0x72);
     store
         .create_chat(
@@ -4942,6 +4943,44 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .await
         .unwrap()
         .value;
+    let nh2 = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: comp_neg_thread.clone(),
+                    parent: nh1.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("placeholder".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let updated_empty = store
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE chat_entries SET inline_text = '' WHERE space_id = '{}' AND thread_id = '{}' AND entry_seq = {}",
+            scope.space_id.as_str(),
+            comp_neg_thread.as_str(),
+            nh2.seq.get(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated_empty, 1,
+        "must blank nh2 inline_text to empty string"
+    );
     let run_neg = sample_run_id(0x72);
     let agent_neg = claim_run(
         store,
@@ -4949,7 +4988,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         ChatAudience::Personal,
         &comp_neg_thread,
         &run_neg,
-        nh1.seq,
+        nh2.seq,
     )
     .await;
     let call_key2 = CommandKey::from_bytes([0x72; 16]);
@@ -4961,7 +5000,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 &owner,
                 AppendChat {
                     thread: comp_neg_thread.clone(),
-                    parent: nh1.seq,
+                    parent: nh2.seq,
                     kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("tool call".into()),
                     tool_calls: vec![notarium_core::ports::ProviderToolCall {
@@ -5233,6 +5272,34 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             in_space_abilities: false,
         });
         created_notes.push((note_id, created.revision, carrier));
+    }
+    // Duplicate NoteId slots in `hydrate_cards` must preserve every slot in request order.
+    {
+        let cut_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+        let cut = notarium_core::model::SnapshotCut {
+            scope: scope.clone(),
+            generation: notarium_core::ids::ProjectionGeneration::new(1).unwrap(),
+            projected_seq: cut_seq,
+            canonical_seq: cut_seq,
+        };
+        let n0 = created_notes[0].0.clone();
+        let n1 = created_notes[1].0.clone();
+        let cards = store
+            .hydrate_cards(ctx.clone(), cut, vec![n0.clone(), n1.clone(), n0.clone()])
+            .await
+            .unwrap();
+        assert_eq!(cards.len(), 3);
+        let c0 = cards[0]
+            .as_ref()
+            .expect("first duplicate slot must hydrate");
+        let c1 = cards[1].as_ref().expect("middle slot must hydrate");
+        let c2 = cards[2]
+            .as_ref()
+            .expect("second duplicate slot must also hydrate");
+        assert_eq!(c0.document.provenance().reference().note_id, n0);
+        assert_eq!(c1.document.provenance().reference().note_id, n1);
+        assert_eq!(c2.document.provenance().reference().note_id, n0);
+        assert_eq!(c0.title, c2.title);
     }
 
     let collapsed_entry = store
@@ -5510,7 +5577,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
     // 3. Retroactive witness laundering attack:
     //    Record 1 exact witness N0 on entry #1 -> mint_and_purge N0 ->
     //    append entry #2 with 64 live notes (pushing total to 65 to trigger collapse).
-    //    `append_chat` MUST fail closed (`SourceMismatch`) before collapsing N0!
+    //    `append_chat` MUST fail closed (`ResourceNotFound`) before collapsing N0!
     let launder_thread = sample_thread_id(0x75);
     store
         .create_chat(

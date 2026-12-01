@@ -340,19 +340,7 @@ impl ControlService {
                                 found.ok_or(DomainError::ResourceNotFound)?
                             }
                             AbilitySkillLink::Slug(slug) => {
-                                let mut candidates: Vec<AbilitySummary> = slug_pool
-                                    .iter()
-                                    .filter(|cand| {
-                                        !mutes.contains(&cand.reference.identity)
-                                            && scope.includes_summary(
-                                                cand,
-                                                AbilityKind::Skill,
-                                                auth.instance_space(),
-                                            )
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if AbilityIdentity::validate_system_name(slug) {
+                                let sys_cand = if AbilityIdentity::validate_system_name(slug) {
                                     let sys_id = AbilityIdentity::System { name: slug.clone() };
                                     if !mutes.contains(&sys_id) {
                                         match self
@@ -367,15 +355,32 @@ impl ControlService {
                                                     auth.instance_space(),
                                                 ) =>
                                             {
-                                                candidates.push(sys);
+                                                Some(sys)
                                             }
-                                            Ok(_) => {}
-                                            Err(error) if hidden(&error) => {}
+                                            Ok(_) => None,
+                                            Err(error) if hidden(&error) => None,
                                             Err(error) => return Err(error),
                                         }
+                                    } else {
+                                        None
                                     }
+                                } else {
+                                    None
+                                };
+                                let mut cand_refs: Vec<&AbilitySummary> = slug_pool
+                                    .iter()
+                                    .filter(|cand| {
+                                        !mutes.contains(&cand.reference.identity)
+                                            && scope.includes_summary(
+                                                cand,
+                                                AbilityKind::Skill,
+                                                auth.instance_space(),
+                                            )
+                                    })
+                                    .collect();
+                                if let Some(sys) = sys_cand.as_ref() {
+                                    cand_refs.push(sys);
                                 }
-                                let cand_refs: Vec<&AbilitySummary> = candidates.iter().collect();
                                 let winners = notarium_core::ports::select_best_slug_matches(
                                     &role, slug, &cand_refs,
                                 );

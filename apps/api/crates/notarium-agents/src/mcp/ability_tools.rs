@@ -422,7 +422,7 @@ async fn list_with_project(
     let limit = usize::from(args.limit.unwrap_or(DEFAULT_LIST_LIMIT as u16));
     let filter_kind = args.kind.map(AbilityKind::from);
     let needle = args.q.as_deref().map(str::to_lowercase);
-    let system_only = args.scope == Some(ScopeFilter::System);
+    let system_only = args.scope == Some(ScopeFilter::System) && view == View::Authoring;
 
     let mutes = call
         .registry
@@ -510,7 +510,21 @@ async fn list_with_project(
             if let Some(&(best, has_foreign)) = best_prec.get(&key)
                 && best != item.reference.scope.precedence()
             {
-                if matches_scope && has_foreign {
+                let item_is_foreign = item
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| is_foreign_non_instance(call, &meta.reference().space_id));
+                if matches_scope
+                    && has_foreign
+                    && (item_is_foreign
+                        || needle.as_deref().is_none_or(|q| {
+                            item.name.to_lowercase().contains(q)
+                                || item
+                                    .description
+                                    .as_deref()
+                                    .is_some_and(|d| d.to_lowercase().contains(q))
+                        }))
+                {
                     foreign_observed = true;
                 }
                 continue;

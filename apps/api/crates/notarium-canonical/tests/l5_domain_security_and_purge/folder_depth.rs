@@ -490,6 +490,24 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 ])
                 .unwrap();
             }
+            let mut vrstmt = conn
+                .prepare(
+                    "INSERT INTO view_rank_overlays(space_id,view_note_id,view_key,target_note_id,group_key_msgpack,group_key_hex,sort_rank_lexo,rank_rev_id,placement_revision,placement_actor_id,placement_run_id,updated_seq)
+                     VALUES (?1,?2,?3,?4,X'C0','c0','a0',?5,'rev_p','act_1',NULL,?6)",
+                )
+                .unwrap();
+            for i in 0..100i64 {
+                vrstmt
+                    .execute(rusqlite::params![
+                        scope.space_id.as_str(),
+                        format!("vn_{i}"),
+                        format!("vk_{i}"),
+                        format!("tn_{i}"),
+                        format!("rv_{i}"),
+                        3000 + i,
+                    ])
+                    .unwrap();
+            }
             let mut cstmt = conn
                 .prepare(
                     "INSERT INTO chat_entries(space_id,thread_id,entry_seq,parent_seq,kind,tool_call_id,author_id,agent_run_id,inline_text,payload_blake3,referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,anc_16_seq,anc_256_seq,revision_id,created_space_seq,checkpoint_stale,body_format,compacts_through)
@@ -662,9 +680,9 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     "{phase} {label} must seek revisions PK, got:\n{rev_details}"
                 );
                 assert!(
-                    !rev_details.contains("idx_revisions_entity_seq")
+                    !rev_details.contains("idx_revisions_entity_vis_seq")
                         && !rev_details.contains("SCAN revisions"),
-                    "{phase} {label} must not fall back to idx_revisions_entity_seq or table scan, got:\n{rev_details}"
+                    "{phase} {label} must not fall back to idx_revisions_entity_vis_seq or table scan, got:\n{rev_details}"
                 );
             }
 
@@ -690,12 +708,14 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 .join("\n");
             assert!(
                 rank_details.contains(
-                    "SEARCH view_rank_overlays USING INDEX sqlite_autoindex_view_rank_overlays_1"
-                ),
-                "{phase} 50-entry rank removal delete must seek view_rank_overlays PK, got:\n{rank_details}"
+                    "SEARCH o USING INDEX sqlite_autoindex_view_rank_overlays_1 (space_id=? AND view_note_id=? AND view_key=? AND target_note_id=?)"
+                ) && rank_details
+                    .contains("SEARCH view_rank_overlays USING INTEGER PRIMARY KEY (rowid=?)"),
+                "{phase} 50-entry rank removal delete must seek all 4 view_rank_overlays PK columns and delete by rowid, got:\n{rank_details}"
             );
             assert!(
-                !rank_details.contains("SCAN view_rank_overlays"),
+                !rank_details.contains("SCAN view_rank_overlays")
+                    && !rank_details.contains("SCAN o"),
                 "{phase} 50-entry rank removal delete must not scan view_rank_overlays, got:\n{rank_details}"
             );
         }

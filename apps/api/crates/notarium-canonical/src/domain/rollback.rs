@@ -2129,7 +2129,10 @@ async fn has_any_overlays_in_space_tx(
     }
 }
 
-pub const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL: &str =
+#[cfg(feature = "test-support")]
+pub const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL: &str = ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE;
+
+const ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE: &str =
     "SELECT nh.parent_folder_id, nh.slug_fold, nh.note_id
      FROM json_each(?) AS k
      CROSS JOIN note_heads nh
@@ -2159,7 +2162,7 @@ async fn verify_no_active_non_eligible_collisions_batch_tx(
             let pairs_json = serde_json::to_string(&unique_pairs).map_err(|err| {
                 internal_not_committed("sqlite_rb_slug_pairs_json", err.to_string())
             })?;
-            let fetched = sqlx::query(ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL)
+            let fetched = sqlx::query(ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE)
                 .bind(&pairs_json)
                 .bind(space_id.as_str())
                 .fetch_all(&mut **conn)

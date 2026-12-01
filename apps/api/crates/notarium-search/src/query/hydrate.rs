@@ -369,7 +369,7 @@ impl SearchEngine {
                 let mut budget_hit = false;
                 for descriptor in descriptors.into_iter().take(maximum) {
                     let Some(part) = ContentPart::from_chunk_shared(
-                        content.document(),
+                        content.provenance(),
                         Arc::clone(&shared_metadata),
                         descriptor,
                     )

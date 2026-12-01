@@ -1612,6 +1612,8 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
         .unwrap();
     let taint_agent_ctx = AccountContext::new(taint_agent_auth, budget());
     assert!(!taint_agent_ctx.auth().taint().is_tainted());
+    // Omit `space` so `explicit_resolved_space` is `None` and ONLY foreign-Space
+    // shadowing in `best_prec` triggers taint.
     let shadowed_inst_list = taint_provider
         .registry
         .call_tool(
@@ -1627,7 +1629,6 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
             "list_abilities",
             json!({
                 "view": "runtime",
-                "space": space_b.history.space_id,
                 "scope": "instance",
                 "q": "taint-shadow-skill",
             }),
@@ -1644,7 +1645,52 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     );
     assert!(
         taint_agent_ctx.auth().taint().is_tainted(),
-        "pg={pg}: foreign-Space shadowing under scope=instance must taint caller"
+        "pg={pg}: foreign-Space shadowing under scope=instance without explicit space must taint caller"
+    );
+    // Negative control: querying an unshadowed Instance ability without explicit `space`
+    // must return it and leave a fresh AgentRun untainted.
+    let untainted_agent_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xF9; 16]),
+            space_a.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let untainted_agent_ctx = AccountContext::new(untainted_agent_auth, budget());
+    let unshadowed_inst_list = taint_provider
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: untainted_agent_ctx.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: taint_provider.resource.id.clone(),
+                    model: taint_provider.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([112; 16]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "scope": "instance",
+                "q": "inst-space-vis",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unshadowed_inst_list.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "pg={pg}: unshadowed instance ability must remain visible"
+    );
+    assert!(
+        !untainted_agent_ctx.auth().taint().is_tainted(),
+        "pg={pg}: unshadowed scope=instance query without explicit space must not taint caller"
     );
 
     // 9. Mute-only `edit_ability` with `versionToken` journals its plan so retrying
@@ -1717,6 +1763,78 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     assert_eq!(
         replay_after_delete.structured_content["versionToken"],
         first_mute.structured_content["versionToken"]
+    );
+
+    // 10. Unhealthy `.abilities/*.md` note with malformed frontmatter still allows
+    //     mute-only `edit_ability` AND clean idempotent replay under the same requestKey.
+    let space_a_ctx = SpaceContext::new(human.auth().clone(), space_a.history.clone(), budget())
+        .expect("space_a context");
+    let abilities_dir = fixture
+        .canonical
+        .resolve_folder_path(space_a_ctx.clone(), None, ".abilities".into())
+        .await
+        .expect("resolve .abilities folder in space_a")
+        .expect(".abilities folder must exist in space_a");
+    let broken_note_id = NoteId::from_bytes([0xFA; 16]);
+    let broken_created = fixture
+        .canonical
+        .create_note(
+            space_a_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space_a.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([113; 16]),
+                    hash: ContentDigest::from_bytes([113; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: broken_note_id.clone(),
+                    parent: Some(abilities_dir.reference.folder_id),
+                    slug: "broken-mute-replay".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: invalid-kind\n---\nBroken ability body.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .expect("create unhealthy .abilities/*.md note")
+        .value;
+    let broken_ref = format!("note:{}:{}", space_a.history.space_id, broken_note_id);
+    let broken_mute_args = json!({
+        "ref": broken_ref,
+        "versionToken": broken_created.revision,
+        "muted": true,
+    });
+    let broken_first = call(
+        &fixture,
+        &human,
+        114,
+        "edit_ability",
+        broken_mute_args.clone(),
+    )
+    .await
+    .expect("mute-only edit_ability on unhealthy .abilities note must succeed");
+    assert_eq!(broken_first.structured_content["muted"], json!(true));
+    assert_eq!(
+        broken_first.structured_content["name"],
+        json!("broken-mute-replay")
+    );
+    let broken_replay = call(&fixture, &human, 114, "edit_ability", broken_mute_args)
+        .await
+        .expect("mute-only edit_ability replay on unhealthy .abilities note must succeed");
+    assert_eq!(
+        broken_replay.structured_content["muted"],
+        broken_first.structured_content["muted"]
+    );
+    assert_eq!(
+        broken_replay.structured_content["versionToken"],
+        broken_first.structured_content["versionToken"]
+    );
+    assert_eq!(
+        broken_replay.structured_content["name"],
+        broken_first.structured_content["name"]
     );
 
     fixture.close().await;

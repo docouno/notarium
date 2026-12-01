@@ -350,13 +350,16 @@ impl RunStream {
         }
         let mut state = lock(&self.state);
         self.sync_redaction(&mut state);
-        if state.redacted {
-            let _ = self.apply_redacted_commit(&mut state, entry, step, revision);
-            return Ok(false);
-        }
         // A peer may finish a durable submission while this run is closing.
-        if state.terminal.is_some() && step.is_none() {
-            return Ok(false);
+        if state.terminal.is_some() {
+            return if step.is_none() {
+                Ok(false)
+            } else {
+                Err(invalid_state())
+            };
+        }
+        if state.redacted {
+            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision));
         }
         state.require_open()?;
         let superseded = entry.seq <= state.committed_leaf;
@@ -441,7 +444,7 @@ impl RunStream {
         step: Option<u32>,
         revision: Option<&RevisionId>,
     ) -> bool {
-        if step.is_none() && state.terminal.is_some() {
+        if state.terminal.is_some() {
             return false;
         }
         let mut changed = false;
