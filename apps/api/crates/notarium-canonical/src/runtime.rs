@@ -485,6 +485,19 @@ impl CanonicalRuntime {
                 if blob_root != data_root {
                     locks.push(DataRootOwnerLock::acquire(blob_root)?);
                 }
+                let sqlite_absent_or_empty = match std::fs::metadata(data_root.canonical()) {
+                    Ok(meta) => meta.len() == 0,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
+                if sqlite_absent_or_empty
+                    && crate::blobs::local::LocalBlobStore::has_existing_cas_state(blob_root)?
+                {
+                    return Err(internal_not_committed(
+                        "local_cas_pairing_mismatch",
+                        "refusing to bootstrap a fresh SQLite database against a populated local CAS",
+                    ));
+                }
             }
             (SqlBackendConfig::Postgres { .. }, BlobBackendConfig::S3(_)) => {}
             _ => {
@@ -494,13 +507,13 @@ impl CanonicalRuntime {
 
         let blobs = BlobBackendDriver::open(&config.blobs, custom_s3_transport).await?;
 
-        let (sql, witness) = match &config.sql {
+        let (sql, witness, sqlite_pairing) = match &config.sql {
             SqlBackendConfig::Sqlite {
                 data_root,
                 read_pool_size,
                 ..
             } => {
-                let (writer, fast_readers, read_pool, witness) =
+                let (writer, fast_readers, read_pool, bootstrap) =
                     open_and_bootstrap_sqlite(data_root, &config.installation_id, *read_pool_size)
                         .await?;
                 let db_path = data_root.canonical();
@@ -514,7 +527,8 @@ impl CanonicalRuntime {
                         ),
                         read_pool,
                     },
-                    witness,
+                    bootstrap.witness,
+                    Some((bootstrap.pairing, bootstrap.freshly_bootstrapped)),
                 )
             }
             SqlBackendConfig::Postgres {
@@ -538,6 +552,7 @@ impl CanonicalRuntime {
                         statement_timeout: *statement_timeout,
                     },
                     witness,
+                    None,
                 )
             }
         };
@@ -613,6 +628,11 @@ impl CanonicalRuntime {
             inner: Arc::clone(&inner),
         };
         let recovered = async {
+            if let Some((pairing, freshly)) = sqlite_pairing {
+                store
+                    .verify_or_bind_local_cas_pairing(&pairing, freshly)
+                    .await?;
+            }
             crate::backup::recover_backup_state(&store).await?;
             crate::peers::reconcile_collab_fences_on_startup(&store).await?;
             crate::domain::purge::resume_pending_purges_on_startup(&store).await?;

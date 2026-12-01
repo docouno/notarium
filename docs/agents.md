@@ -86,12 +86,17 @@ and provider disclosure. User-authored roles and skills are ordinary Markdown
 notes under `.abilities/*.md` (`DocClass::Skill`) living in a project folder, a
 Space root (Personal or Shared), or the singleton instance-wide Space
 (`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
+Each structural `.abilities/` folder enforces a 512-ability active cap
+atomically on write, `edit_ability` separates canonical content edits from
+per-user `muted` toggles, and `start_session` validates role activation budgets
+before persisting `active_role`.
 Effective precedence is project, Space, Instance, then System; runtime
 activation pins exact canonical note revisions. Directory browsing uses
 canonical folder paths and cover notes. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
 a per-source token cap that defaults to half the requested budget.
-External results use the current class and read fences. Provider results also
+External results use the current class and read fences and revalidate live
+credential and Space visibility before returning results. Provider results also
 require consent for the actual source and its project placement; reading
 instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
 branch taint while still enforcing `DocClass::Skill` egress consent. Encrypted

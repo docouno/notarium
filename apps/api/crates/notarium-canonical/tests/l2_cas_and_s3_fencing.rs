@@ -1159,3 +1159,197 @@ async fn local_shutdown_does_not_deadlock_with_held_staged_blob_ticket() {
     );
     reopened_rt.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() {
+    use notarium_canonical::BlobBackendConfig;
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, RequestId},
+        ports::{
+            CallBudget, Cancellation, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            SpaceContext,
+        },
+        receipt::{CausalBasis, CommandIdentity},
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let sql_a = TempDataRoot::new("l2-pair-sql-a");
+    let blob_a = TempDataRoot::new("l2-pair-blob-a");
+    let sql_empty = TempDataRoot::new("l2-pair-sql-empty");
+    let sql_other = TempDataRoot::new("l2-pair-sql-other");
+    let blob_other = TempDataRoot::new("l2-pair-blob-other");
+    let sql_legacy = TempDataRoot::new("l2-pair-sql-legacy");
+
+    let installation = sample_installation_id(0x95);
+    let make_pair = |sql_root: &TempDataRoot, blob_root: &TempDataRoot| {
+        let mut cfg = CanonicalConfig::local_default(installation.clone(), sql_root.data_root());
+        cfg.blobs = BlobBackendConfig::Local {
+            data_root: blob_root.data_root(),
+        };
+        cfg
+    };
+
+    // 1. Create a real Space + note in (sql_a, blob_a).
+    let (store_a, runtime_a) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x95),
+        incarnation: sample_incarnation(0x95),
+    };
+    let owner = sample_principal_id(0x95);
+    store_a
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x95),
+            slug: "pairing-space".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let note_id = NoteId::from_bytes([0x95; 16]);
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let verified = VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0x95; 16]),
+        BTreeMap::from([(scope.space_id.clone(), grant)]),
+        true,
+    );
+    let owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(verified),
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes([0x95; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let body_text = "# Paired Note\n\npersistent-body-sentinel-95\n";
+    store_a
+        .create_note(
+            owner_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0x95; 16]),
+                    hash: ContentDigest::from_bytes([0x95; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_id.clone(),
+                    parent: None,
+                    slug: "paired-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: body_text.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime_a.shutdown().await.unwrap();
+
+    // Locate the physical `.zst` publication file in `blob_a` and verify `.pairing.json` exists.
+    let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+    assert!(
+        pairing_file.is_file(),
+        "local CAS pairing marker must be written on open"
+    );
+    let local_probe =
+        notarium_canonical::blobs::local::LocalBlobStore::open(&blob_a.data_root()).unwrap();
+    let pubs_before = local_probe.list_all_publications();
+    assert_eq!(
+        pubs_before.len(),
+        1,
+        "expected exactly 1 physical note blob"
+    );
+    let blob_path = blob_a
+        .data_root()
+        .blob(&pubs_before[0].0, &pubs_before[0].1);
+    assert!(blob_path.is_file());
+    drop(local_probe);
+
+    // 2. Opening populated `blob_a` with an EMPTY `sql_empty` directory (same installation_id!)
+    //    must fail closed before creating/sweeping and leave the physical blob untouched.
+    let err_empty = CanonicalRuntime::open(make_pair(&sql_empty, &blob_a))
+        .await
+        .expect_err("empty SQL dir paired with populated local CAS must fail closed");
+    assert!(matches!(err_empty, PortError::Internal(_)));
+    assert!(
+        blob_path.is_file(),
+        "mismatched empty SQL open must NEVER delete physical CAS blobs"
+    );
+
+    // 3. Opening populated `blob_a` with a DIFFERENT already-initialized SQLite DB (`sql_other`)
+    //    with the same installation_id must also fail closed and preserve `blob_a`.
+    let (_store_other, rt_other) = CanonicalRuntime::open(make_pair(&sql_other, &blob_other))
+        .await
+        .unwrap();
+    rt_other.shutdown().await.unwrap();
+    let err_other = CanonicalRuntime::open(make_pair(&sql_other, &blob_a))
+        .await
+        .expect_err("different SQLite DB paired with populated local CAS must fail closed");
+    assert!(matches!(err_other, PortError::Internal(_)));
+    assert!(
+        blob_path.is_file(),
+        "mismatched existing SQL open must NEVER delete physical CAS blobs"
+    );
+
+    // 4. Even if `.pairing.json` is absent (pre-pairing legacy CAS), an empty SQL dir
+    //    or different SQLite DB still fails closed without deleting files.
+    fs::remove_file(&pairing_file).unwrap();
+    assert!(
+        CanonicalRuntime::open(make_pair(&sql_legacy, &blob_a))
+            .await
+            .is_err()
+    );
+    assert!(
+        CanonicalRuntime::open(make_pair(&sql_other, &blob_a))
+            .await
+            .is_err()
+    );
+    assert!(
+        blob_path.is_file(),
+        "unmarked populated CAS must survive mismatched opens intact"
+    );
+
+    // 5. Returning the original `(sql_a, blob_a)` pair succeeds, restores `.pairing.json`,
+    //    and reads the original note body cleanly.
+    let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .expect("restoring original SQLite + CAS pair must succeed");
+    assert!(
+        pairing_file.is_file(),
+        "valid pair reopen must re-bind blobs/.pairing.json"
+    );
+    let snap = reopened
+        .get_note(
+            owner_ctx.clone(),
+            GetNote {
+                note: note_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .expect("note body must remain readable after returning original pair");
+    assert_eq!(
+        snap.document.explicit_read(owner_ctx.auth()).unwrap(),
+        body_text
+    );
+    reopened_rt.shutdown().await.unwrap();
+}

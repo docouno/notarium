@@ -22,9 +22,10 @@ use crate::{
     },
     domain::common::{
         FolderAncestryCache, MAX_FOLDER_DEPTH, active_note_sibling_exists_tx,
-        build_resource_facts_tx, derive_command_identity_spec, extract_agent_run_from_auth,
-        insert_folder_alias_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-        upsert_agent_run_head_tx, validate_mutation_identity,
+        build_resource_facts_tx, count_active_skill_notes_capped_tx, derive_command_identity_spec,
+        extract_agent_run_from_auth, insert_folder_alias_tx, is_abilities_container_tx,
+        load_folder_ancestry_tx, load_note_head_row_opt_tx, upsert_agent_run_head_tx,
+        validate_mutation_identity,
     },
     runtime::{
         active_folder_sibling_exists, active_project_slug_exists, insert_revision_row,
@@ -195,6 +196,26 @@ pub(crate) async fn move_folder_impl(
                         },
                     }
                     .into());
+                }
+                if !folder_row.is_project
+                    && folder_row.slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+                    && dest_parent != old_parent
+                    && is_abilities_container_tx(tx, &live_space, &dest_parent).await?
+                {
+                    let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                    let count = count_active_skill_notes_capped_tx(
+                        tx,
+                        &scope.space_id,
+                        &input.folder,
+                        None,
+                        cap + 1,
+                    )
+                    .await?;
+                    if count > cap {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;
@@ -461,6 +482,25 @@ pub(crate) async fn rename_folder_impl(
                         },
                     }
                     .into());
+                }
+                if new_slug_fold != folder_row.slug_fold
+                    && new_slug_fold == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+                    && is_abilities_container_tx(tx, &live_space, &parent_id).await?
+                {
+                    let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+                    let count = count_active_skill_notes_capped_tx(
+                        tx,
+                        &scope.space_id,
+                        &input.folder,
+                        None,
+                        cap + 1,
+                    )
+                    .await?;
+                    if count > cap {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
                 }
 
                 let seq = item_ctx.alloc_next_seq()?;

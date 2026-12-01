@@ -2643,6 +2643,128 @@ pub(crate) async fn active_note_sibling_exists_tx(
     Ok(found.is_some())
 }
 
+pub(crate) async fn is_abilities_container_tx(
+    tx: &mut BackendConn<'_>,
+    live_space: &crate::SpaceRecord,
+    container_id: &FolderId,
+) -> Result<bool, PortError> {
+    if container_id == &live_space.root_folder_id {
+        return Ok(true);
+    }
+    if live_space.space.kind == notarium_core::auth::SpaceKind::Instance {
+        return Ok(false);
+    }
+    let container = match load_folder_head_row(tx, &live_space.scope.space_id, container_id).await {
+        Ok(row) => row,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(container.lifecycle == Lifecycle::Active
+        && container.is_project
+        && container.parent_folder_id.as_ref() == Some(&live_space.root_folder_id))
+}
+
+pub(crate) async fn count_active_skill_notes_capped_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    folder_id: &FolderId,
+    exclude_note_id: Option<&NoteId>,
+    limit: usize,
+) -> Result<usize, PortError> {
+    let excl = exclude_note_id.map(NoteId::as_str).unwrap_or("");
+    let cap = limit as i64;
+    let count: i64 = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (
+                SELECT 1 FROM note_heads nh
+                 WHERE nh.space_id = ?1 AND nh.parent_folder_id = ?2
+                   AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                   AND nh.note_id <> ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM revision_purge_fences pf
+                        WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                   )
+                 LIMIT ?4
+             )",
+        )
+        .bind(space_id.as_str())
+        .bind(folder_id.as_str())
+        .bind(excl)
+        .bind(cap)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_abilities_cap_count", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM (
+                SELECT 1 FROM note_heads nh
+                 WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+                   AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                   AND nh.note_id <> $3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM revision_purge_fences pf
+                        WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                   )
+                 LIMIT $4
+             ) t",
+        )
+        .bind(space_id.as_str())
+        .bind(folder_id.as_str())
+        .bind(excl)
+        .bind(cap)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("pg_abilities_cap_count", err.to_string()))?,
+    };
+    Ok(count.max(0) as usize)
+}
+
+/// Atomically prevents inserting, moving, or restoring a `DocClass::Skill` note
+/// into a structural `.abilities/` folder once `MAX_ABILITIES_PER_FOLDER` active
+/// ability notes are already present, keeping catalog reads and `start_session`
+/// bootstrap healthy.
+pub(crate) async fn enforce_abilities_folder_note_cap_tx(
+    tx: &mut BackendConn<'_>,
+    live_space: &crate::SpaceRecord,
+    parent_folder_id: &FolderId,
+    doc_class: DocClass,
+    exclude_note_id: Option<&NoteId>,
+) -> Result<(), PortError> {
+    if doc_class != DocClass::Skill || parent_folder_id == &live_space.root_folder_id {
+        return Ok(());
+    }
+    let parent = match load_folder_head_row(tx, &live_space.scope.space_id, parent_folder_id).await
+    {
+        Ok(row) => row,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if parent.lifecycle != Lifecycle::Active
+        || parent.is_project
+        || parent.slug_fold != notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+    {
+        return Ok(());
+    }
+    let Some(container_id) = parent.parent_folder_id.as_ref() else {
+        return Ok(());
+    };
+    if !is_abilities_container_tx(tx, live_space, container_id).await? {
+        return Ok(());
+    }
+    let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+    let existing = count_active_skill_notes_capped_tx(
+        tx,
+        &live_space.scope.space_id,
+        parent_folder_id,
+        exclude_note_id,
+        cap,
+    )
+    .await?;
+    if existing >= cap {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct CurrentSpaceSchema {

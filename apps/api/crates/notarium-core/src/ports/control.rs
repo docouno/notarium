@@ -97,6 +97,10 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
+/// Maximum number of active `DocClass::Skill` notes admitted in one `.abilities/`
+/// folder (enforced atomically at write time and matched by catalog readers).
+pub const MAX_ABILITIES_PER_FOLDER: usize = 512;
+
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]

@@ -516,6 +516,17 @@ impl AgentRunSupervisor {
                 return Err(DomainError::ResourceNotFound.into());
             }
             scope.check(&space_record.history)?;
+            let ctx = SpaceContext::new(live_auth.clone(), scope.clone(), remaining_budget())?;
+            let mut ctx = service
+                .inner
+                .registry
+                .control()
+                .fence_canonical_effect(live_auth.clone(), ctx, CanonicalEffect::ChatRollback)
+                .await?;
+            let permit = ctx
+                .canonical_effect()
+                .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
+            permit.check()?;
             let _drain = service
                 .inner
                 .revocations
@@ -558,13 +569,10 @@ impl AgentRunSupervisor {
                     run.clone(),
                 )
                 .await?;
-            let ctx = SpaceContext::new(live_auth.clone(), scope.clone(), remaining_budget())?;
-            let ctx = service
-                .inner
-                .registry
-                .control()
-                .fence_canonical_effect(live_auth.clone(), ctx, CanonicalEffect::ChatRollback)
-                .await?;
+            ctx.canonical_effect()
+                .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?
+                .check()?;
+            ctx.budget = remaining_budget();
             service
                 .inner
                 .registry

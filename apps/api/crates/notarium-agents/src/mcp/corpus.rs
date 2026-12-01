@@ -387,6 +387,7 @@ async fn admit_metadata(
         Ok(selection.project_only)
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
+        call.record_external_note_metadata(metadata.clone());
         Ok(None)
     }
 }
@@ -490,7 +491,9 @@ pub(super) async fn note_document(
         call.record_note_document(document, selection.project_only)?;
         Ok(content.text().to_owned())
     } else {
-        Ok(ClassEgressFence::mcp_note(document, scope.auth())?.to_owned())
+        let text = ClassEgressFence::mcp_note(document, scope.auth())?.to_owned();
+        call.record_external_note_metadata(metadata);
+        Ok(text)
     }
 }
 
@@ -514,6 +517,7 @@ pub(super) async fn admit_metadata_with_selection(
         call.record_note_metadata(metadata, selection.project_only.clone())
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
+        call.record_external_note_metadata(metadata.clone());
         Ok(())
     }
 }
@@ -542,11 +546,12 @@ pub(super) async fn search_part_with_selection(
         Ok(content.text().to_owned())
     } else {
         ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
-        Ok(
-            ClassEgressFence::search_part(part.part().clone(), scope.auth())?
-                .text()
-                .to_owned(),
-        )
+        let text = ClassEgressFence::search_part(part.part().clone(), scope.auth())?
+            .text()
+            .to_owned();
+        call.record_external_note_metadata(card.clone());
+        call.record_external_note_metadata(document.clone());
+        Ok(text)
     }
 }
 
@@ -674,8 +679,9 @@ async fn admit_folder_disclosure(
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
         call.record_current(proof.current(), selection.project_only)?;
     }
-    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?;
-    serde_json::from_str(text).map_err(|_| invalid(ValidationReason::InvalidState))
+    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
+    call.record_external_canonical_metadata(proof);
+    serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))
 }
 
 pub(super) fn hidden(error: &PortError) -> bool {

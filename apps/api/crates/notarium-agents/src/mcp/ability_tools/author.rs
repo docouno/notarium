@@ -340,12 +340,23 @@ pub(super) async fn create(
                 Vec::new()
             };
             let note_id = stable_note_id(call, "create-ability");
-            // Guard against logical name collisions in the same scope before writing.
+            // Guard against folder capacity overflow and logical name collisions
+            // in the same scope before journaling or writing.
             let existing = call
                 .registry
                 .catalog
                 .list_space_abilities(space_ctx.clone(), base_folder.clone())
                 .await?;
+            let existing_in_scope = existing
+                .iter()
+                .filter(|item| {
+                    item.reference.scope == scope
+                        && item.reference.note_ref().map(|r| &r.note_id) != Some(&note_id)
+                })
+                .count();
+            if existing_in_scope >= notarium_core::ports::MAX_ABILITIES_PER_FOLDER {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
             if existing.iter().any(|item| {
                 item.reference.scope == scope
                     && item.name == name
@@ -641,7 +652,10 @@ pub(super) async fn edit(
         || args.description.is_some()
         || args.instructions.is_some()
         || args.skills.is_some();
-    if !has_content_edit && args.muted.is_none() {
+    // Content edits mutate canonical `.abilities/*.md` notes while `muted`
+    // mutates per-user Control state; reject combining both in one call so a
+    // failed mute check can never leave a partially applied canonical revision.
+    if (!has_content_edit && args.muted.is_none()) || (has_content_edit && args.muted.is_some()) {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
     let validated_name = match args.name.as_deref() {

@@ -48,9 +48,11 @@ pub(in super::super) async fn readable_spaces(
             {
                 continue;
             }
-            if spaces.insert(id.clone(), item).is_some() {
+            let space_id = id.clone();
+            if spaces.insert(space_id.clone(), item).is_some() {
                 return Err(invalid(ValidationReason::InvalidState));
             }
+            call.record_external_space(space_id);
         }
         if spaces.len() > MAX_SPACES {
             return Err(invalid(ValidationReason::BudgetExceeded));
@@ -82,6 +84,9 @@ pub(super) async fn visible_projects(
             .await?;
         if page.items.len() > usize::from(CONTROL_PAGE) {
             return Err(invalid(ValidationReason::InvalidState));
+        }
+        for project in &page.items {
+            call.record_external_space(project.folder.space_id.clone());
         }
         projects.extend(page.items);
         if projects.len() > MAX_PROJECTS {
@@ -129,6 +134,7 @@ pub(in super::super) async fn readable_space(
     if space.space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
+    call.record_external_space(id.clone());
     Ok(space)
 }
 

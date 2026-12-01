@@ -697,6 +697,153 @@ impl crate::CanonicalStore {
         }
     }
 
+    /// Verifies that the local CAS directory belongs to this initialized SQLite
+    /// database before any startup recovery or orphan deletion runs.
+    ///
+    /// Refuses mismatches fail-closed so pointing an empty or different SQLite
+    /// directory at a populated local CAS can never physically unlink note bodies.
+    pub(crate) async fn verify_or_bind_local_cas_pairing(
+        &self,
+        pairing: &crate::schema::LocalCasPairingIdentity,
+        freshly_bootstrapped: bool,
+    ) -> Result<(), PortError> {
+        let BlobBackendDriver::Local(local) = &self.inner.blobs else {
+            return Ok(());
+        };
+        let local_read = Arc::clone(local);
+        let existing = tokio::task::spawn_blocking(move || local_read.read_pairing_identity())
+            .await
+            .map_err(|err| internal_not_committed("local_cas_pairing_join", err.to_string()))??;
+        if let Some(stored) = existing {
+            if &stored != pairing {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_mismatch",
+                    "local CAS pairing identity does not match canonical SQLite database",
+                ));
+            }
+            return Ok(());
+        }
+
+        let local_probe = Arc::clone(local);
+        let has_pubs = tokio::task::spawn_blocking(move || local_probe.has_any_publications())
+            .await
+            .map_err(|err| {
+                internal_not_committed("local_cas_pairing_probe_join", err.to_string())
+            })?;
+        if !has_pubs {
+            let has_active_db_pubs: bool = self
+                .with_read_tx(|tx| {
+                    Box::pin(async move {
+                        let BackendConn::Sqlite(conn) = tx else {
+                            unreachable!("local pairing requires LocalSqlite profile");
+                        };
+                        let exists: i64 = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM blob_publications WHERE state <> 'retired')",
+                        )
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_pairing_db_check", err.to_string())
+                        })?;
+                        Ok(exists != 0)
+                    })
+                })
+                .await?;
+            if !has_active_db_pubs {
+                let local_write = Arc::clone(local);
+                let pairing_owned = pairing.clone();
+                tokio::task::spawn_blocking(move || {
+                    local_write.write_pairing_identity(&pairing_owned)
+                })
+                .await
+                .map_err(|err| {
+                    internal_not_committed("local_cas_pairing_write_join", err.to_string())
+                })??;
+            }
+            return Ok(());
+        }
+
+        if freshly_bootstrapped {
+            return Err(internal_not_committed(
+                "local_cas_pairing_mismatch",
+                "refusing to pair a freshly created SQLite database with a populated local CAS",
+            ));
+        }
+
+        // Legacy/restored local CAS without `.pairing.json`: require at least one
+        // physical publication to match an active `blob_publications` row in SQLite
+        // before binding and allowing startup orphan deletion.
+        let local_scan = Arc::clone(local);
+        let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
+            .await
+            .map_err(|err| {
+                internal_not_committed("local_cas_pairing_scan_join", err.to_string())
+            })?;
+        let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
+        for (space_id, pub_id) in entries {
+            by_space.entry(space_id).or_default().push(pub_id);
+        }
+        let mut matched_any = false;
+        'probe: for (space_id, pub_ids) in by_space {
+            for chunk in pub_ids.chunks(512) {
+                let space_chk = space_id.clone();
+                let chunk_vec: Vec<String> = chunk.to_vec();
+                let found: bool = self
+                    .with_read_tx(|tx| {
+                        Box::pin(async move {
+                            let BackendConn::Sqlite(conn) = tx else {
+                                unreachable!("local pairing requires LocalSqlite profile");
+                            };
+                            let encoded = serde_json::to_string(&chunk_vec).map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_encode_pairing_pub_batch",
+                                    err.to_string(),
+                                )
+                            })?;
+                            let row: Option<String> = sqlx::query_scalar(
+                                "SELECT publication_id FROM blob_publications
+                                 WHERE space_id = ?1
+                                   AND state <> 'retired'
+                                   AND publication_id IN (SELECT value FROM json_each(?2))
+                                 LIMIT 1",
+                            )
+                            .bind(space_chk.as_str())
+                            .bind(encoded)
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_batch_pairing_publications",
+                                    err.to_string(),
+                                )
+                            })?;
+                            Ok(row.is_some())
+                        })
+                    })
+                    .await?;
+                if found {
+                    matched_any = true;
+                    break 'probe;
+                }
+            }
+        }
+        if !matched_any {
+            return Err(internal_not_committed(
+                "local_cas_pairing_mismatch",
+                "populated local CAS contains no active publications matching canonical SQLite",
+            ));
+        }
+
+        let local_write = Arc::clone(local);
+        let pairing_owned = pairing.clone();
+        tokio::task::spawn_blocking(move || local_write.write_pairing_identity(&pairing_owned))
+            .await
+            .map_err(|err| {
+                internal_not_committed("local_cas_pairing_write_join", err.to_string())
+            })??;
+        Ok(())
+    }
+
     /// Startup-only lock-free orphan GC for `LocalZstdV1`: scans
     /// `blobs/<space>/<shard>/<pub_id>.zst` under the exclusive `DataRootOwnerLock`
     /// (before any writers or backup holds exist) and unlinks files that have no

@@ -382,8 +382,17 @@ async fn collect_candidates(
         }
     }
 
-    // Filter out items that fail InAppProvider metadata fence without tainting.
-    if !matches!(call.target, EgressTarget::ExternalMcp) {
+    // Filter out items that fail InAppProvider metadata fence without tainting,
+    // or record ExternalMcp metadata/space visibility checks for post-read revalidation.
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        for item in &out {
+            if let Some(meta) = &item.metadata {
+                call.record_external_note_metadata(meta.clone());
+            } else if let Some(note) = item.reference.note_ref() {
+                call.record_external_space(note.space_id.clone());
+            }
+        }
+    } else {
         let mut admitted = Vec::with_capacity(out.len());
         for item in out {
             let Some(meta) = &item.metadata else {
@@ -703,6 +712,11 @@ async fn resolve_ability(
                 .catalog
                 .ability_summary(call.account(), identity)
                 .await?;
+            if let Some(meta) = &summary.metadata {
+                call.record_external_note_metadata(meta.clone());
+            } else if let Some(note) = summary.reference.note_ref() {
+                call.record_external_space(note.space_id.clone());
+            }
             if let Some(kind) = expected_kind
                 && summary.kind != kind
             {
@@ -1401,7 +1415,8 @@ pub(super) async fn validate_session_role(
 }
 
 /// Activates a requested role (or loads the episode's already bound role) during
-/// `start_session`, binding `active_role` on the episode when requested.
+/// `start_session`, binding `active_role` on the episode only after the role
+/// payload and token budget validate cleanly.
 pub(super) async fn activate_session_role(
     call: &mut ToolCallContext<'_>,
     episode: &AgentEpisode,
@@ -1420,52 +1435,6 @@ pub(super) async fn activate_session_role(
             false,
         )
         .await?;
-        if call.auth.bearer_scope() != Some(BearerScope::Read) {
-            let plan = match call
-                .lookup_journal::<RoleBindPlan>("start-session-bind-role-plan")
-                .await?
-            {
-                Some(saved) => saved,
-                None => {
-                    let prepared = RoleBindPlan {
-                        already_active: episode.active_role.as_ref() == Some(&summary.reference),
-                        role: summary.reference.clone(),
-                        project_hint: episode.project_hint.clone(),
-                    };
-                    call.journal(
-                        "start-session-bind-role-plan",
-                        || async move { Ok(prepared) },
-                    )
-                    .await?
-                }
-            };
-            if !plan.already_active
-                && let Err(err) = call
-                    .registry
-                    .control
-                    .update_episode(
-                        call.account(),
-                        AccountMutation {
-                            identity: call.account_identity(
-                                ControlRevision::ZERO,
-                                "start-session-bind-role",
-                                0,
-                            ),
-                            input: EpisodeMutation::BindRole(BindEpisodeRole {
-                                episode: episode.id.clone(),
-                                active_role: plan.role,
-                                project_hint: plan.project_hint,
-                            }),
-                        },
-                    )
-                    .await
-            {
-                if target_foreign {
-                    call.commit_external_read();
-                }
-                return Err(err);
-            }
-        }
         (summary, target_foreign)
     } else if let Some(active) = &episode.active_role {
         let mutes = call
@@ -1537,6 +1506,46 @@ pub(super) async fn activate_session_role(
             &mut foreign_observed,
         )
         .await?;
+        if requested.is_some() && call.auth.bearer_scope() != Some(BearerScope::Read) {
+            let plan = match call
+                .lookup_journal::<RoleBindPlan>("start-session-bind-role-plan")
+                .await?
+            {
+                Some(saved) => saved,
+                None => {
+                    let prepared = RoleBindPlan {
+                        already_active: episode.active_role.as_ref() == Some(&summary.reference),
+                        role: summary.reference.clone(),
+                        project_hint: episode.project_hint.clone(),
+                    };
+                    call.journal(
+                        "start-session-bind-role-plan",
+                        || async move { Ok(prepared) },
+                    )
+                    .await?
+                }
+            };
+            if !plan.already_active {
+                call.registry
+                    .control
+                    .update_episode(
+                        call.account(),
+                        AccountMutation {
+                            identity: call.account_identity(
+                                ControlRevision::ZERO,
+                                "start-session-bind-role",
+                                0,
+                            ),
+                            input: EpisodeMutation::BindRole(BindEpisodeRole {
+                                episode: episode.id.clone(),
+                                active_role: plan.role,
+                                project_hint: plan.project_hint,
+                            }),
+                        },
+                    )
+                    .await?;
+            }
+        }
         Ok(Some(json!({
             "ref": summary.reference.identity.mute_key(),
             "versionToken": summary.reference.revision,

@@ -117,7 +117,7 @@ pub(super) enum BoardAudience {
 /// Source facts observed at the command cutoff and independent of SQL retention.
 pub(super) struct BoardSourceFacts {
     carrier: BoardNoteFacts,
-    source_folder: Option<(FolderId, Vec<FolderId>)>,
+    source_folder: Option<(FolderId, Vec<FolderId>, Option<FolderId>)>,
     source_classes: BTreeSet<DocClass>,
     recursive: bool,
     requires_folder_grant: bool,
@@ -137,15 +137,16 @@ impl BoardSourceFacts {
         {
             return None;
         }
-        let full_folder = match &self.source_folder {
-            Some((folder, ancestors)) => {
+        let (full_folder, current_project, cut_project) = match &self.source_folder {
+            Some((folder, ancestors, cut_project)) => {
                 let current = permit.folder_facts(folder)?;
-                auth.can_view_folder(space, folder, ancestors).is_ok()
+                let visible = auth.can_view_folder(space, folder, ancestors).is_ok()
                     && auth
                         .can_view_folder(space, folder, &current.ancestor_folders)
-                        .is_ok()
+                        .is_ok();
+                (visible, current.project, cut_project.as_ref())
             }
-            None => grant.project_root.is_none(),
+            None => (grant.project_root.is_none(), None, None),
         };
         if self.requires_folder_grant && !full_folder {
             return None;
@@ -153,10 +154,34 @@ impl BoardSourceFacts {
         let keeper_skill_scoped =
             matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                 && self.source_classes.contains(&DocClass::Skill);
+        // Under an `InAppProviderScope`, `grant.read_classes` is the union of
+        // space-wide and per-project ceilings. Full board aggregates include
+        // unranked cards across the entire source, so `BoardAudience::Full`
+        // requires every `source_class` to be covered across the source scope
+        // at both the cut and current folder locations (otherwise fail closed
+        // to `BoardAudience::Scoped` -> `ResyncRequired`).
+        let provider_covers_source = match auth.in_app_provider() {
+            None => true,
+            Some(scope) => {
+                if space.kind == notarium_core::auth::SpaceKind::Instance {
+                    self.source_classes
+                        .iter()
+                        .all(|class| *class == DocClass::Skill)
+                        && scope.primary_classes.contains(&DocClass::Skill)
+                } else {
+                    let ceiling = scope.spaces.get(&space.id)?;
+                    let cut_classes = ceiling.classes_for_project(cut_project);
+                    let current_classes = ceiling.classes_for_project(current_project.as_ref());
+                    self.source_classes.is_subset(&cut_classes)
+                        && self.source_classes.is_subset(&current_classes)
+                }
+            }
+        };
         Some(
             if full_folder
                 && self.source_classes.is_subset(&grant.read_classes)
                 && !keeper_skill_scoped
+                && provider_covers_source
             {
                 BoardAudience::Full
             } else {
@@ -166,7 +191,7 @@ impl BoardSourceFacts {
     }
 
     fn folder(&self) -> Option<&FolderId> {
-        self.source_folder.as_ref().map(|(id, _)| id)
+        self.source_folder.as_ref().map(|(id, _, _)| id)
     }
 
     fn contains(&self, facts: &ResourceFacts) -> bool {
@@ -328,7 +353,7 @@ impl ProjectionEngine {
             else {
                 return Ok(None);
             };
-            Some((folder, location.ids))
+            Some((folder, location.ids, location.project))
         } else {
             None
         };

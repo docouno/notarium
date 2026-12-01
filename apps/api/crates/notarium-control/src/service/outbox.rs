@@ -139,10 +139,18 @@ fn decode_event(
     ))
 }
 
+use std::{sync::Arc, time::Duration};
+
+const DETACHED_DELIVERY_BUDGET: Duration = Duration::from_secs(30);
+
 impl ControlService {
     /// Commit the Control SQL transaction first, then deliver all newly enqueued
     /// revocation events post-commit without holding any SQL locks across
     /// cancellation or subscriber settlement.
+    ///
+    /// Both the SQL commit and the subsequent local revocation delivery run in a
+    /// detached task once started so cancelling or dropping the caller future on
+    /// the `COMMIT` boundary cannot orphan durable SQLite revocations undelivered.
     pub(super) async fn commit_revocations(
         &self,
         mut tx: crate::store::WriteTransaction,
@@ -169,73 +177,94 @@ impl ControlService {
                 to_revoke.push(decode_event(event)?);
             }
         }
-        budget.commit_tx(tx).await?;
-        let mut delivered_ids = Vec::with_capacity(to_revoke.len());
-        let mut first_error: Option<PortError> = None;
-        for (event_id, request, selector, authority_version, reason) in to_revoke {
-            let step = budget
-                .run(
-                    self.revoker.revoke(
-                        MaintenanceContext {
-                            authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                            budget: budget.context(request),
-                        },
-                        selector,
-                        authority_version,
-                        reason,
-                    ),
-                    CommitEffect::Unknown,
-                )
-                .await;
-            match step {
-                Ok(()) => delivered_ids.push(event_id),
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(unknown_after_revocation(
-                            error,
-                            "control revocation delivery",
-                        ));
+        budget.check(CommitEffect::NotCommitted)?;
+        let store = self.store.clone();
+        let revoker = Arc::clone(&self.revoker);
+        let clock = Arc::clone(&self.clock);
+        let handle = tokio::spawn(async move {
+            tx.commit().await?;
+            let mut delivered_ids = Vec::with_capacity(to_revoke.len());
+            let mut first_error: Option<PortError> = None;
+            for (event_id, request, selector, authority_version, reason) in to_revoke {
+                let delivery_budget = OperationBudget::new(CallBudget {
+                    request: request.clone(),
+                    cancellation: Cancellation::default(),
+                    remaining: DETACHED_DELIVERY_BUDGET,
+                });
+                let step = delivery_budget
+                    .run(
+                        revoker.revoke(
+                            MaintenanceContext {
+                                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                                budget: delivery_budget.context(request),
+                            },
+                            selector,
+                            authority_version,
+                            reason,
+                        ),
+                        CommitEffect::Unknown,
+                    )
+                    .await;
+                match step {
+                    Ok(()) => delivered_ids.push(event_id),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(unknown_after_revocation(
+                                error,
+                                "control revocation delivery",
+                            ));
+                        }
                     }
                 }
             }
-        }
-        if !delivered_ids.is_empty() {
-            let mark: Result<(), PortError> = async {
-                let mut mark_tx = self.store.write(budget.clone()).await?;
-                let now = self.clock.now_ms()?;
-                budget
-                    .run(
-                        async {
-                            for event_id in &delivered_ids {
-                                execute!(
-                                    mark_tx.inner_mut(),
-                                    "UPDATE revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
-                                    "UPDATE v1_control.revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
-                                    now,
-                                    event_id
-                                )?;
-                            }
-                            Ok(())
-                        },
-                        CommitEffect::Unknown,
-                    )
-                    .await?;
-                budget.commit_tx(mark_tx).await
+            if !delivered_ids.is_empty() {
+                let mark_request = RequestId::parse(&delivered_ids[0])
+                    .unwrap_or_else(|_| RequestId::from_bytes([0u8; 16]));
+                let mark_budget = OperationBudget::new(CallBudget {
+                    request: mark_request,
+                    cancellation: Cancellation::default(),
+                    remaining: DETACHED_DELIVERY_BUDGET,
+                });
+                let mark: Result<(), PortError> = async {
+                    let mut mark_tx = store.write(mark_budget.clone()).await?;
+                    let now = clock.now_ms()?;
+                    mark_budget
+                        .run(
+                            async {
+                                for event_id in &delivered_ids {
+                                    execute!(
+                                        mark_tx.inner_mut(),
+                                        "UPDATE revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
+                                        "UPDATE v1_control.revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
+                                        now,
+                                        event_id
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                            CommitEffect::Unknown,
+                        )
+                        .await?;
+                    mark_tx.commit().await
+                }
+                .await;
+                if let Err(error) = mark
+                    && first_error.is_none()
+                {
+                    first_error = Some(unknown_after_revocation(
+                        error,
+                        "control revocation mark delivered",
+                    ));
+                }
             }
-            .await;
-            if let Err(error) = mark
-                && first_error.is_none()
-            {
-                first_error = Some(unknown_after_revocation(
-                    error,
-                    "control revocation mark delivered",
-                ));
+            if let Some(error) = first_error {
+                return Err(error);
             }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(())
+            Ok(())
+        });
+        budget
+            .await_spawned(handle, "control revocation commit")
+            .await
     }
 
     pub(super) async fn flush_event(
@@ -243,30 +272,41 @@ impl ControlService {
         budget: &OperationBudget,
         id: &RequestId,
     ) -> Result<(), PortError> {
-        let result = async {
-            let event = budget
+        let store = self.store.clone();
+        let revoker = Arc::clone(&self.revoker);
+        let clock = Arc::clone(&self.clock);
+        let event_id = id.clone();
+        let handle = tokio::spawn(async move {
+            let detached = OperationBudget::new(CallBudget {
+                request: event_id.clone(),
+                cancellation: Cancellation::default(),
+                remaining: DETACHED_DELIVERY_BUDGET,
+            });
+            let event = detached
                 .run(
                     async {
-                        read_rows!(&self.store.backend, RevocationEventsRow, fetch_one,
+                        read_rows!(&store.backend, RevocationEventsRow, fetch_one,
                             "SELECT * FROM revocation_events WHERE event_id=$1",
                             "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
-                            id.as_str())
+                            event_id.as_str())
                     },
                     CommitEffect::Unknown,
                 )
                 .await?;
             if event.delivered_at.is_none() {
-                self.deliver_revocation(budget, event).await?;
+                deliver_revocation_parts(&store, &revoker, &clock, &detached, event).await?;
             }
             Ok(())
-        }
-        .await;
-        result.map_err(|_: PortError| {
-            unavailable(
-                "control committed revocation pending",
-                CommitEffect::Unknown,
-            )
-        })
+        });
+        budget
+            .await_spawned(handle, "control revocation flush")
+            .await
+            .map_err(|_: PortError| {
+                unavailable(
+                    "control committed revocation pending",
+                    CommitEffect::Unknown,
+                )
+            })
     }
 
     pub async fn drain_revocations(
@@ -315,59 +355,69 @@ impl ControlService {
         budget: &OperationBudget,
         event: RevocationEventsRow,
     ) -> Result<(), PortError> {
-        let (event_id, request, selector, authority_version, reason) = decode_event(event)?;
-        let mut tx = self.store.write(budget.clone()).await?;
-        let changed = budget
+        deliver_revocation_parts(&self.store, &self.revoker, &self.clock, budget, event).await
+    }
+}
+
+async fn deliver_revocation_parts(
+    store: &crate::store::ControlStore,
+    revoker: &Arc<dyn SessionRevocationPort>,
+    clock: &Arc<dyn super::ControlClock>,
+    budget: &OperationBudget,
+    event: RevocationEventsRow,
+) -> Result<(), PortError> {
+    let (event_id, request, selector, authority_version, reason) = decode_event(event)?;
+    let mut tx = store.write(budget.clone()).await?;
+    let changed = budget
+        .run(
+            async {
+                execute!(tx.inner_mut(),
+                    "UPDATE revocation_events SET attempts=attempts+1 WHERE event_id=$1 AND delivered_at IS NULL",
+                    "UPDATE v1_control.revocation_events SET attempts=attempts+1 WHERE event_id=$1 AND delivered_at IS NULL";
+                    &event_id)
+            },
+            CommitEffect::NotCommitted,
+        )
+        .await?;
+    budget.commit_tx(tx).await?;
+    if changed == 0 {
+        return Ok(());
+    }
+    budget
+        .run(
+            revoker.revoke(
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                    budget: budget.context(request),
+                },
+                selector,
+                authority_version,
+                reason,
+            ),
+            CommitEffect::Unknown,
+        )
+        .await
+        .map_err(|_| unavailable("control revocation delivery", CommitEffect::Unknown))?;
+    async {
+        let mut tx = store.write(budget.clone()).await?;
+        let now = clock.now_ms()?;
+        budget
             .run(
                 async {
                     execute!(tx.inner_mut(),
-                        "UPDATE revocation_events SET attempts=attempts+1 WHERE event_id=$1 AND delivered_at IS NULL",
-                        "UPDATE v1_control.revocation_events SET attempts=attempts+1 WHERE event_id=$1 AND delivered_at IS NULL";
+                        "UPDATE revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
+                        "UPDATE v1_control.revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
+                        now,
                         &event_id)
                 },
-                CommitEffect::NotCommitted,
-            )
-            .await?;
-        budget.commit_tx(tx).await?;
-        if changed == 0 {
-            return Ok(());
-        }
-        budget
-            .run(
-                self.revoker.revoke(
-                    MaintenanceContext {
-                        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                        budget: budget.context(request),
-                    },
-                    selector,
-                    authority_version,
-                    reason,
-                ),
                 CommitEffect::Unknown,
             )
-            .await
-            .map_err(|_| unavailable("control revocation delivery", CommitEffect::Unknown))?;
-        async {
-            let mut tx = self.store.write(budget.clone()).await?;
-            let now = self.clock.now_ms()?;
-            budget
-                .run(
-                    async {
-                        execute!(tx.inner_mut(),
-                            "UPDATE revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
-                            "UPDATE v1_control.revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
-                            now,
-                            &event_id)
-                    },
-                    CommitEffect::Unknown,
-                )
-                .await?;
-            budget.commit_tx(tx).await
-        }
-        .await
-        .map_err(|err| unknown_after_revocation(err, "control revocation mark delivered"))?;
-        Ok(())
+            .await?;
+        budget.commit_tx(tx).await
     }
+    .await
+    .map_err(|err| unknown_after_revocation(err, "control revocation mark delivered"))?;
+    Ok(())
 }
 
 fn unknown_after_revocation(error: PortError, label: &'static str) -> PortError {

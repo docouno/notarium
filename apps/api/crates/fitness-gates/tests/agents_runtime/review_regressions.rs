@@ -1837,5 +1837,1120 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
         broken_first.structured_content["name"]
     );
 
+    // 11. `edit_ability` rejects combining content edits and personal `muted` in one
+    //     call BEFORE writing canonical state, so neither full nor project-scoped
+    //     callers can leave a partially applied canonical revision.
+    let split_ab = call(
+        &fixture,
+        &human,
+        115,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "split-edit-mute-skill",
+            "instructions": "Original intact instructions.",
+            "scope": {"kind": "project", "project": alpha_proj_ref},
+        }),
+    )
+    .await
+    .unwrap();
+    let split_ref = split_ab.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split_v1 = split_ab.structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let combined_err = call(
+        &fixture,
+        &human,
+        116,
+        "edit_ability",
+        json!({
+            "ref": split_ref,
+            "instructions": "Must never be written.",
+            "muted": true,
+        }),
+    )
+    .await
+    .err()
+    .expect("combining content edit and muted in one edit_ability call must fail");
+    assert!(
+        matches!(
+            combined_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: combined content+muted edit_ability must fail with InvalidQuery, got {combined_err:?}"
+    );
+    let split_after = call(
+        &fixture,
+        &human,
+        117,
+        "get_ability",
+        json!({"ref": split_ref}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        split_after.structured_content["versionToken"],
+        json!(split_v1),
+        "pg={pg}: rejected combined edit_ability must not advance canonical revision"
+    );
+    assert_eq!(
+        split_after.structured_content["instructions"],
+        json!("Original intact instructions.")
+    );
+
+    // 12. `start_session(role=...)` validates role activation token budget BEFORE
+    //     binding `active_role`, so a `BudgetExceeded` failure preserves the prior role
+    //     and leaves subsequent plain resume healthy.
+    let _good_role = call(
+        &fixture,
+        &human,
+        118,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "good-resume-role",
+            "instructions": "Compact valid role instructions.",
+            "scope": {"kind": "space", "space": space_a.history.space_id},
+        }),
+    )
+    .await
+    .unwrap();
+    let huge_instructions = "a".repeat(60_000); // ~20,000 conservative tokens > 16,000 activation cap
+    let _huge_role = call(
+        &fixture,
+        &human,
+        119,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "huge-budget-role",
+            "instructions": huge_instructions,
+            "scope": {"kind": "space", "space": space_a.history.space_id},
+        }),
+    )
+    .await
+    .unwrap();
+    let started_good = call(
+        &fixture,
+        &human,
+        120,
+        "start_session",
+        json!({"session": {"name": "budget-role-session"}, "role": "good-resume-role"}),
+    )
+    .await
+    .expect("start_session with valid role must succeed");
+    assert_eq!(
+        started_good.structured_content["activeRole"]["name"],
+        json!("good-resume-role")
+    );
+    let huge_err = call(
+        &fixture,
+        &human,
+        121,
+        "start_session",
+        json!({"session": {"name": "budget-role-session"}, "role": "huge-budget-role"}),
+    )
+    .await
+    .err()
+    .expect("start_session with 60k-char role exceeding activation budget must fail");
+    assert!(
+        matches!(
+            huge_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: oversized role activation must fail with BudgetExceeded, got {huge_err:?}"
+    );
+    let resumed_after_fail = call(
+        &fixture,
+        &human,
+        122,
+        "start_session",
+        json!({"session": {"name": "budget-role-session"}}),
+    )
+    .await
+    .expect("plain resume after failed oversized role switch must still succeed");
+    assert_eq!(
+        resumed_after_fail.structured_content["activeRole"]["name"],
+        json!("good-resume-role"),
+        "pg={pg}: failed start_session(role=...) must preserve previous active_role"
+    );
+
+    // 13. Enforcing the 512-ability per-folder cap atomically on write keeps
+    //     catalog reads and `start_session` bootstrap healthy.
+    let cap_space = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 123).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xFB; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Abilities Cap Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human_cap = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    // Create the first ability via MCP so `.abilities/` is materialized cleanly.
+    let first_cap_ab = call(
+        &fixture,
+        &human_cap,
+        124,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "cap-skill-000",
+            "instructions": "Seed #0.",
+            "scope": {"kind": "space", "space": cap_space.history.space_id},
+        }),
+    )
+    .await
+    .unwrap();
+    let cap_space_ctx = SpaceContext::new(
+        human_cap.auth().clone(),
+        cap_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let cap_abilities_dir = fixture
+        .canonical
+        .resolve_folder_path(cap_space_ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .expect("cap space .abilities folder")
+        .reference
+        .folder_id;
+    let cap_limit = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+    let mut batch_idx = 1usize;
+    while batch_idx < cap_limit {
+        let end = (batch_idx + 32).min(cap_limit);
+        let mut items = Vec::with_capacity(end - batch_idx);
+        for i in batch_idx..end {
+            let mut id_bytes = [0u8; 16];
+            id_bytes[0] = 0xFC;
+            id_bytes[14] = (i >> 8) as u8;
+            id_bytes[15] = (i & 0xFF) as u8;
+            let mut key_bytes = [0u8; 16];
+            key_bytes[0] = 0xFD;
+            key_bytes[14] = (i >> 8) as u8;
+            key_bytes[15] = (i & 0xFF) as u8;
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0] = 0xFD;
+            hash_bytes[30] = (i >> 8) as u8;
+            hash_bytes[31] = (i & 0xFF) as u8;
+            items.push(Mutation {
+                identity: CommandIdentity {
+                    scope: cap_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes(key_bytes),
+                    hash: ContentDigest::from_bytes(hash_bytes),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::BatchItem::Create(CreateNote {
+                    note: NoteId::from_bytes(id_bytes),
+                    parent: Some(cap_abilities_dir.clone()),
+                    slug: format!("cap-skill-{i:03}"),
+                    class: DocClass::Skill,
+                    carrier: format!("---\nkind: skill\n---\nSeed #{i}.\n"),
+                    folder_page: false,
+                }),
+            });
+        }
+        let res = fixture
+            .canonical
+            .accept_batch(
+                cap_space_ctx.clone(),
+                notarium_core::ports::AcceptBatch { items },
+            )
+            .await
+            .unwrap();
+        assert!(res.items.iter().all(Result::is_ok));
+        batch_idx = end;
+    }
+    // 513th via MCP `create_ability` MUST fail with `BudgetExceeded`.
+    let overflow_mcp = call(
+        &fixture,
+        &human_cap,
+        125,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "cap-skill-512-overflow",
+            "instructions": "Must fail at 513.",
+            "scope": {"kind": "space", "space": cap_space.history.space_id},
+        }),
+    )
+    .await
+    .err()
+    .expect("513th create_ability must be rejected");
+    assert!(
+        matches!(
+            overflow_mcp,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: 513th create_ability must fail with BudgetExceeded, got {overflow_mcp:?}"
+    );
+    // 513th via direct canonical `create_note` into `.abilities/` MUST also fail atomically.
+    let overflow_canonical = fixture
+        .canonical
+        .create_note(
+            cap_space_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: cap_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xFE; 16]),
+                    hash: ContentDigest::from_bytes([0xFE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: NoteId::from_bytes([0xFE; 16]),
+                    parent: Some(cap_abilities_dir.clone()),
+                    slug: "cap-skill-direct-513".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\n---\nDirect overflow.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .expect_err("513th canonical Skill note in .abilities/ must fail closed");
+    assert!(
+        matches!(
+            overflow_canonical,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: 513th direct canonical create_note in .abilities must fail with BudgetExceeded, got {overflow_canonical:?}"
+    );
+    // Bootstrap (`start_session`) and `list_abilities` MUST stay 100% healthy at 512!
+    call(
+        &fixture,
+        &human_cap,
+        126,
+        "start_session",
+        json!({"session": {"name": "cap-bootstrap-ok"}}),
+    )
+    .await
+    .expect("start_session bootstrap must remain healthy at 512 abilities");
+    let listed_cap = call(
+        &fixture,
+        &human_cap,
+        127,
+        "list_abilities",
+        json!({"space": cap_space.history.space_id, "scope": "space", "limit": 50}),
+    )
+    .await
+    .expect("list_abilities must remain healthy at 512 abilities");
+    assert_eq!(
+        listed_cap.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+    // Deleting 1 ability (512 -> 511) frees a slot; filling it back to 512 makes restoring
+    // the trashed one fail closed with `BudgetExceeded`.
+    let first_ref = first_cap_ab.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_note_id =
+        NoteId::parse(first_cap_ab.structured_content["noteId"].as_str().unwrap()).unwrap();
+    call(
+        &fixture,
+        &human_cap,
+        128,
+        "delete_ability",
+        json!({"ref": first_ref}),
+    )
+    .await
+    .unwrap();
+    call(
+        &fixture,
+        &human_cap,
+        129,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "cap-skill-replacement",
+            "instructions": "Replacement #512.",
+            "scope": {"kind": "space", "space": cap_space.history.space_id},
+        }),
+    )
+    .await
+    .expect("creating a replacement after deleting down to 511 must succeed");
+    let restore_overflow = fixture
+        .canonical
+        .delete_note(
+            cap_space_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: cap_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xFF; 16]),
+                    hash: ContentDigest::from_bytes([0xFF; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: first_note_id,
+                    disposition: notarium_core::ports::DeleteDisposition::Restore,
+                },
+            },
+        )
+        .await
+        .expect_err("restoring trashed ability into full 512 .abilities folder must fail closed");
+    assert!(
+        matches!(
+            restore_overflow,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: restoring into full 512 .abilities folder must fail with BudgetExceeded, got {restore_overflow:?}"
+    );
+
+    fixture.close().await;
+}
+
+/// Pausing wrapper around `ControlCatalogPort` used to deterministically revoke
+/// a caller's session right between `revalidate_auth` and `stop_and_drain_run`
+/// inside `AgentRunSupervisor::rollback_run`.
+struct PausingSpaceCatalog {
+    inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
+    pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+impl PausingSpaceCatalog {
+    fn new(inner: Arc<dyn notarium_core::ports::ControlCatalogPort>) -> Self {
+        Self {
+            inner,
+            pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn pause_next_space(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
+    fn disclosure(
+        &self,
+        ctx: AccountContext,
+        source: notarium_core::ports::CatalogDisclosure,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::classes::CanonicalMetadataContent>
+    {
+        self.inner.disclosure(ctx, source)
+    }
+    fn space(
+        &self,
+        budget: CallBudget,
+        space: SpaceId,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        let inner = Arc::clone(&self.inner);
+        let pause = self.pause.lock().unwrap().take();
+        Box::pin(async move {
+            let res = inner.space(budget, space).await;
+            if let Some((entered, release)) = pause {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            res
+        })
+    }
+    fn agent_run_has_head(
+        &self,
+        budget: CallBudget,
+        space: SpaceId,
+        run: AgentRunId,
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
+        self.inner.agent_run_has_head(budget, space, run)
+    }
+    fn projects(
+        &self,
+        ctx: SpaceContext,
+        page: notarium_core::ports::ControlPageRequest,
+    ) -> notarium_core::ports::PortFuture<
+        '_,
+        notarium_core::ports::ControlPage<notarium_core::ports::ProjectInfo>,
+    > {
+        self.inner.projects(ctx, page)
+    }
+    fn project(
+        &self,
+        ctx: SpaceContext,
+        project: notarium_core::model::FolderRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.project(ctx, project)
+    }
+    fn project_by_slug(
+        &self,
+        ctx: SpaceContext,
+        slug: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        self.inner.project_by_slug(ctx, slug)
+    }
+    fn list_space_abilities(
+        &self,
+        ctx: SpaceContext,
+        project: Option<FolderId>,
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        self.inner.list_space_abilities(ctx, project)
+    }
+    fn ability_summary(
+        &self,
+        ctx: AccountContext,
+        identity: AbilityIdentity,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::AbilitySummary> {
+        self.inner.ability_summary(ctx, identity)
+    }
+    fn pin_schedule_abilities(
+        &self,
+        ctx: AccountContext,
+        refs: Vec<notarium_core::ports::AbilityRef>,
+        muted: std::collections::BTreeSet<AbilityIdentity>,
+    ) -> notarium_core::ports::PortFuture<'_, Box<dyn notarium_core::ports::ScheduleAbilityLease>>
+    {
+        self.inner.pin_schedule_abilities(ctx, refs, muted)
+    }
+    fn note(
+        &self,
+        ctx: AccountContext,
+        note: NoteRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        self.inner.note(ctx, note)
+    }
+    fn locate_note(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        self.inner.locate_note(ctx, note)
+    }
+    fn folder(
+        &self,
+        ctx: AccountContext,
+        folder: notarium_core::model::FolderRef,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogFolder> {
+        self.inner.folder(ctx, folder)
+    }
+    fn ensure_space(
+        &self,
+        budget: CallBudget,
+        request: notarium_core::ports::EnsureCatalogSpace,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        self.inner.ensure_space(budget, request)
+    }
+    fn change_lifecycle(
+        &self,
+        budget: CallBudget,
+        identity: notarium_core::receipt::AccountCommandIdentity,
+        scope: notarium_core::model::HistoryScope,
+        lifecycle: notarium_core::auth::SpaceLifecycle,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        self.inner
+            .change_lifecycle(budget, identity, scope, lifecycle)
+    }
+    fn resolve_or_ensure_memory_target(
+        &self,
+        ctx: AccountContext,
+        target: notarium_core::ports::MemoryTarget,
+        category: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget> {
+        self.inner
+            .resolve_or_ensure_memory_target(ctx, target, category)
+    }
+    fn inspect_memory_target(
+        &self,
+        ctx: AccountContext,
+        target: notarium_core::ports::MemoryTarget,
+        category: String,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::MemoryTargetSnapshot> {
+        self.inner.inspect_memory_target(ctx, target, category)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_external_mcp_post_read_revocation_and_rollback_guard() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_external_mcp_post_read_revocation_and_rollback_guard(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_external_mcp_post_read_revocation_and_rollback_guard() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_external_mcp_post_read_revocation_and_rollback_guard(true).await;
+}
+
+async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool) {
+    use notarium_control::auth::token::{TokenKind, mint};
+    use notarium_core::{
+        auth::SpaceRole,
+        ids::AuthSessionId,
+        ports::{AuthEvidenceKind, MembershipChange, NewAccount},
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut fixture = RuntimeFixture::open_named(pg, "ext_post_read_rollback").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 140).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE9; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Post-Read & Rollback Guard Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_ctx =
+        SpaceContext::new(human.auth().clone(), shared.history.clone(), budget()).unwrap();
+
+    // Seed a note in the Shared Space.
+    let note_id = NoteId::from_bytes([0xEA; 16]);
+    let _created = fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([141; 16]),
+                    hash: ContentDigest::from_bytes([141; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_id.clone(),
+                    parent: None,
+                    slug: "revocation-race-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Race Note\n\ninitial-public-v1\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // -----------------------------------------------------------------------
+    // Part A1: External MCP `get_note` admission -> PAT revoked -> new revision v2
+    //          written -> `engine.get_note` reads v2 -> call MUST fail closed and
+    //          NEVER return v2 to the revoked caller.
+    // -----------------------------------------------------------------------
+    let pat_ctx = fixture.pat(BearerScope::Read, false).await;
+    let pat_id = match pat_ctx.auth().credential() {
+        Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+        other => panic!("expected PAT credential, got {other:?}"),
+    };
+    let (read_entered, read_release) = fixture.projections.pause_note_read();
+    let get_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let pat_ctx = pat_ctx.clone();
+        let note_id = note_id.clone();
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: pat_ctx,
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([142; 16]),
+                    },
+                    "get_note",
+                    json!({"ref": note_id}),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), read_entered)
+        .await
+        .expect("get_note must enter TestEngine::get_note after begin_agent_call")
+        .unwrap();
+    // Order: admission -> revoke PAT -> write v2 -> resume get_note.
+    fixture
+        .control
+        .revoke_pat(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 143).await,
+                input: RevokePat {
+                    account: owner_id.clone(),
+                    token: pat_id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    call(
+        &fixture,
+        &human,
+        144,
+        "edit_note",
+        json!({
+            "ref": note_id,
+            "operation": "replace",
+            "content": "# Race Note\n\npost-pat-revocation-secret-v2\n",
+        }),
+    )
+    .await
+    .unwrap();
+    read_release.send(()).unwrap();
+    let pat_read_res = timeout(Duration::from_secs(5), get_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        pat_read_res.is_err(),
+        "pg={pg}: external get_note must reject after mid-call PAT revocation instead of returning v2"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part A2: External MCP `get_note` admission -> Space membership revoked
+    //          (while session stays alive) -> new revision v3 written -> MUST fail.
+    // -----------------------------------------------------------------------
+    let bob_id = fixture
+        .control
+        .create_account(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 145).await,
+                input: NewAccount {
+                    username: "bob_guard".into(),
+                    email: None,
+                    display_name: "Bob Guard".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let mem_add = fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([146; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Editor),
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_tok_a = mint(TokenKind::Session).unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_id,
+            &AuthSessionId::from_bytes([146; 16]),
+            &bob_tok_a,
+            fixture.storage.clock.0.load(Ordering::SeqCst),
+        )
+        .await;
+    let bob_auth_a = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Session,
+            bob_tok_a.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    let bob_ctx_a = AccountContext::new(bob_auth_a, budget());
+
+    let (read_entered2, read_release2) = fixture.projections.pause_note_read();
+    let get_task2 = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let bob_ctx_a = bob_ctx_a.clone();
+        let note_id = note_id.clone();
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: bob_ctx_a,
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([147; 16]),
+                    },
+                    "get_note",
+                    json!({"ref": note_id}),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), read_entered2)
+        .await
+        .unwrap()
+        .unwrap();
+    let mem_rm = fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([148; 16]),
+                member: bob_id.clone(),
+                role: None,
+                expected: mem_add.revision,
+            },
+        )
+        .await
+        .unwrap();
+    call(
+        &fixture,
+        &human,
+        149,
+        "edit_note",
+        json!({
+            "ref": note_id,
+            "operation": "replace",
+            "content": "# Race Note\n\npost-space-revocation-secret-v3\n",
+        }),
+    )
+    .await
+    .unwrap();
+    read_release2.send(()).unwrap();
+    let space_revoke_res = timeout(Duration::from_secs(5), get_task2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        space_revoke_res.is_err(),
+        "pg={pg}: external get_note must reject after mid-call Space membership removal instead of returning v3"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part B: `rollback_run` with Editor session revoked after `revalidate_auth`
+    //         (while `catalog().space(...)` is in flight) MUST fail closed BEFORE
+    //         `stop_and_drain_run`, so colleague's active Shared chat run finishes!
+    // -----------------------------------------------------------------------
+    fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([150; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Editor),
+                expected: mem_rm.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_tok_b = mint(TokenKind::Session).unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_id,
+            &AuthSessionId::from_bytes([150; 16]),
+            &bob_tok_b,
+            fixture.storage.clock.0.load(Ordering::SeqCst),
+        )
+        .await;
+    let bob_auth_b = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Session,
+            bob_tok_b.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    let bob_ctx_b = AccountContext::new(bob_auth_b, budget());
+
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 151, true, 2048,
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        155,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared.history.space_id.clone(),
+        },
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        160,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    let pausing_catalog = Arc::new(PausingSpaceCatalog::new(Arc::new(
+        notarium_agents::abilities::SystemAbilityCatalog::new(Arc::new(fixture.canonical.clone())),
+    )));
+    let rollback_registry = Arc::new(notarium_agents::mcp::ToolRegistry::new(
+        Arc::new(notarium_control::service::ControlPlane::new(
+            local.provider.clone(),
+        )),
+        pausing_catalog.clone(),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    ));
+    let supervisor = AgentRunSupervisor::new_local(
+        rollback_registry,
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+
+    let shared_thread = ChatThreadId::from_bytes([0xEB; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([170; 16]),
+                    hash: ContentDigest::from_bytes([170; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: shared_thread.clone(),
+                    kind: ChatThreadKind::SpaceGroup,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Shared Colleague Run".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let options = ChatRunOptions {
+        provider: Some(local.resource.id.clone()),
+        model: Some(local.model.clone()),
+        ..ChatRunOptions::default()
+    };
+    let submitted = supervisor
+        .enqueue_input(
+            human.clone(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([171; 16]),
+                    hash: ContentDigest::from_bytes([171; 32]),
+                },
+                id: PendingInputId::from_bytes([171; 16]),
+                thread: shared_thread.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "Colleague prompt while revoked editor tries rollback".into(),
+                mentions_agent: true,
+            },
+            options,
+        )
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(sender) = submitted.outcome else {
+        panic!("pg={pg}: expected colleague's turn to append");
+    };
+    let active_run_id = submitted
+        .run
+        .expect("enqueue_input must start colleague's active run");
+    let (mut reader, _req) = timeout(
+        Duration::from_secs(10),
+        super::runtime_ability_cases::read_request(&listener),
+    )
+    .await
+    .unwrap();
+    let mut sub = supervisor
+        .subscribe(
+            human.clone(),
+            shared.history.clone(),
+            shared_thread.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("active colleague run must accept subscription");
+
+    // Pause Bob's `rollback_run` right inside `catalog().space(...)`, log Bob out,
+    // then release. `rollback_run` MUST fail BEFORE `stop_and_drain_run`!
+    let (space_entered, space_release) = pausing_catalog.pause_next_space();
+    let rollback_task = tokio::spawn({
+        let supervisor = supervisor.clone();
+        let scope = shared.history.clone();
+        let active_run_id = active_run_id.clone();
+        async move {
+            supervisor
+                .rollback_run(
+                    bob_ctx_b,
+                    scope,
+                    active_run_id,
+                    CommandKey::from_bytes([172; 16]),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), space_entered)
+        .await
+        .expect("rollback_run must reach catalog().space()")
+        .unwrap();
+    fixture
+        .control
+        .logout(support::evidence(
+            AuthEvidenceKind::Session,
+            bob_tok_b.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    space_release.send(()).unwrap();
+    let rollback_res = timeout(Duration::from_secs(5), rollback_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        rollback_res.is_err(),
+        "pg={pg}: revoked editor's rollback_run must fail closed, got {rollback_res:?}"
+    );
+
+    // Colleague's active run MUST still be alive and complete cleanly when the provider answers!
+    super::runtime_ability_cases::send_ollama(
+        &mut reader,
+        json!({"role": "assistant", "content": "Colleague answer survived revoked rollback."}),
+        "stop",
+    )
+    .await;
+    drop(reader);
+    let committed = timeout(Duration::from_secs(10), async {
+        let mut committed = None;
+        loop {
+            match sub.next().await {
+                StreamRead::Delta(_) => (),
+                StreamRead::Snapshot(snapshot) => {
+                    assert_eq!(snapshot.run, active_run_id);
+                    if snapshot.committed_leaf > sender.value.seq {
+                        committed = Some(snapshot.committed_leaf);
+                    }
+                    match snapshot.terminal {
+                        Some(notarium_agents::chats::stream::RunTerminal::Finished) => {
+                            break committed.expect("pg={pg}: assistant reply must be committed");
+                        }
+                        Some(notarium_agents::chats::stream::RunTerminal::Failed { code }) => {
+                            panic!(
+                                "pg={pg}: colleague's active Shared chat run was cancelled/failed ({code:?}) by revoked editor's rollback_run"
+                            );
+                        }
+                        None => (),
+                    }
+                }
+                StreamRead::Closed => {
+                    panic!(
+                        "pg={pg}: colleague's stream closed before run finished after revoked rollback_run"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .expect("pg={pg}: colleague's active run timed out waiting to finish");
+    let transcript = fixture
+        .canonical
+        .read_chat_contents(
+            shared_ctx.clone(),
+            notarium_core::ports::ChatContentRead {
+                thread: shared_thread.clone(),
+                leaf: committed,
+                entries: vec![committed],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        notarium_core::classes::ClassEgressFence::chat_transcript(
+            &transcript[0].content,
+            human.auth()
+        )
+        .unwrap(),
+        "Colleague answer survived revoked rollback."
+    );
+
+    supervisor.shutdown();
     fixture.close().await;
 }

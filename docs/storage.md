@@ -37,9 +37,11 @@ combinations such as PostgreSQL with local CAS or SQLite with S3):
   holding cross-service revocation barriers across PostgreSQL connections.
 
 `CanonicalRuntime::open` acquires lifetime `DataRootOwnerLock` guards where
-local storage is used, verifies or bootstraps the schema transactionally and
-reconciles interrupted collaboration room fences. SQLite resumes pending blob
-retirements and sweeps uncommitted local CAS orphan files on open. Shutdown
+local storage is used, verifies local SQLite/CAS pairing (`blobs/.pairing.json`)
+before bootstrapping or running orphan cleanup, verifies or bootstraps the
+schema transactionally and reconciles interrupted collaboration room fences.
+SQLite resumes pending blob retirements and sweeps uncommitted local CAS orphan
+files on open. Shutdown
 drains in three phases (stop writers, drain active backup/retirement cleanups,
 stop WAL background checkpoints, close SQL pools and release `DataRootOwnerLock`),
 so retained staging tickets never deadlock shutdown. Erasure visibility in

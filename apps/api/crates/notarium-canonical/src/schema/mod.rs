@@ -20,6 +20,24 @@ use crate::{
 pub const SQLITE_BASELINE_DDL: &str = include_str!("sqlite_ddl.sql");
 pub const POSTGRES_BASELINE_DDL: &str = include_str!("postgres_ddl.sql");
 
+/// Persistent identity written into a local CAS directory (`blobs/.pairing.json`)
+/// to bind it to one initialized SQLite canonical database before orphan GC runs.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalCasPairingIdentity {
+    pub version: u32,
+    pub installation_id: String,
+    pub initialized_at_sec: i64,
+    pub initialized_at_nsec: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqliteBootstrapInfo {
+    pub witness: DatabaseWitness,
+    pub pairing: LocalCasPairingIdentity,
+    pub freshly_bootstrapped: bool,
+}
+
 /// Splits embedded SQL scripts into individual top-level statements (`;` outside quotes).
 pub fn split_sql_statements(script: &str) -> Vec<String> {
     let mut statements = Vec::new();
@@ -73,7 +91,7 @@ pub fn split_sql_statements(script: &str) -> Vec<String> {
 pub async fn bootstrap_sqlite_schema(
     conn: &mut SqliteConnection,
     expected_installation: &InstallationId,
-) -> Result<DatabaseWitness, PortError> {
+) -> Result<SqliteBootstrapInfo, PortError> {
     let expected_checksum = manifest_checksum();
 
     sqlx::query("BEGIN IMMEDIATE")
@@ -84,7 +102,7 @@ pub async fn bootstrap_sqlite_schema(
     let outcome = bootstrap_sqlite_inner(conn, expected_installation, expected_checksum).await;
 
     match outcome {
-        Ok(witness) => {
+        Ok(info) => {
             if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
                 return Err(internal_not_committed(
@@ -92,7 +110,7 @@ pub async fn bootstrap_sqlite_schema(
                     err.to_string(),
                 ));
             }
-            Ok(witness)
+            Ok(info)
         }
         Err(err) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -105,7 +123,7 @@ async fn bootstrap_sqlite_inner(
     conn: &mut SqliteConnection,
     expected_installation: &InstallationId,
     expected_checksum: ContentDigest,
-) -> Result<DatabaseWitness, PortError> {
+) -> Result<SqliteBootstrapInfo, PortError> {
     let existing_tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
@@ -122,10 +140,14 @@ async fn bootstrap_sqlite_inner(
     }
 
     if has_schema_meta {
-        let witness =
+        let (witness, pairing) =
             inspect_sqlite_schema_meta(conn, expected_installation, expected_checksum).await?;
         verify_sqlite_catalog(conn).await?;
-        return Ok(witness);
+        return Ok(SqliteBootstrapInfo {
+            witness,
+            pairing,
+            freshly_bootstrapped: false,
+        });
     }
 
     let (now_sec, now_nsec) = encode_timestamp_parts(now_utc_timestamp()?);
@@ -162,16 +184,23 @@ async fn bootstrap_sqlite_inner(
         .await
         .map_err(|err| internal_not_committed("sqlite_mark_ready", err.to_string()))?;
 
-    inspect_sqlite_schema_meta(conn, expected_installation, expected_checksum).await
+    let (witness, pairing) =
+        inspect_sqlite_schema_meta(conn, expected_installation, expected_checksum).await?;
+    Ok(SqliteBootstrapInfo {
+        witness,
+        pairing,
+        freshly_bootstrapped: true,
+    })
 }
 
 async fn inspect_sqlite_schema_meta(
     conn: &mut SqliteConnection,
     expected_installation: &InstallationId,
     expected_checksum: ContentDigest,
-) -> Result<DatabaseWitness, PortError> {
+) -> Result<(DatabaseWitness, LocalCasPairingIdentity), PortError> {
     let row = sqlx::query(
-        "SELECT schema_version, epoch_version, installation_id, migration_state, manifest_checksum
+        "SELECT schema_version, epoch_version, installation_id, migration_state, manifest_checksum,
+                initialized_at_sec, initialized_at_nsec
          FROM schema_meta WHERE singleton_id = 1",
     )
     .fetch_optional(&mut *conn)
@@ -186,8 +215,10 @@ async fn inspect_sqlite_schema_meta(
     let installation_raw: String = row.get("installation_id");
     let migration_state: String = row.get("migration_state");
     let checksum_bytes: Vec<u8> = row.get("manifest_checksum");
+    let initialized_at_sec: i64 = row.get("initialized_at_sec");
+    let initialized_at_nsec: i64 = row.get("initialized_at_nsec");
 
-    validate_meta_fields(
+    let witness = validate_meta_fields(
         schema_version,
         epoch_version,
         &installation_raw,
@@ -195,7 +226,14 @@ async fn inspect_sqlite_schema_meta(
         &checksum_bytes,
         expected_installation,
         expected_checksum,
-    )
+    )?;
+    let pairing = LocalCasPairingIdentity {
+        version: 1,
+        installation_id: witness.installation_id.as_str().to_owned(),
+        initialized_at_sec,
+        initialized_at_nsec,
+    };
+    Ok((witness, pairing))
 }
 
 /// Initializes or validates the PostgreSQL canonical baseline schema inside an advisory-locked transaction.

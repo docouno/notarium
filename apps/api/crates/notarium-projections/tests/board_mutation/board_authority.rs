@@ -32,6 +32,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     hidden_board_overflow(store, runtime).await;
     graph_settlement_requires_full_space_access(store, runtime).await;
     scoped_board_refresh(store, runtime).await;
+    mixed_provider_ceiling_board_hides_unranked_cards(store, runtime).await;
     ack_retry_delivers_the_published_change(store, runtime).await;
     reopened_feed_refreshes_the_published_command(store, runtime).await;
     first_change_racing_projection_subscription_is_delivered(store, runtime).await;
@@ -988,6 +989,161 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
     })
     .await
     .expect("another project's card does not refresh the scoped board");
+}
+
+async fn mixed_provider_ceiling_board_hides_unranked_cards(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::{
+        auth::{InAppProviderCeiling, InAppProviderScope},
+        ids::{ModelProfileId, ProviderResourceId},
+    };
+
+    let (scope, owner) = open_space(store).await;
+    let visible_project = folder(store, &owner, None, "prov-visible", true)
+        .await
+        .unwrap();
+    let hidden_project = folder(store, &owner, None, "prov-hidden", true)
+        .await
+        .unwrap();
+    let (view, carrier) = create_view(
+        store,
+        &owner,
+        &visible_project,
+        "mixed-provider-board",
+        "board",
+        "{scope: space, classes: [user-doc, profile]}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let visible_card = create_note(
+        store,
+        &owner,
+        Some(visible_project.clone()),
+        "visible-user-doc",
+        "---\nstatus: todo\n---\n".into(),
+    )
+    .await;
+    // Unranked Profile card in `hidden_project` under a distinct secret group:
+    // never explicitly ranked, so `board_ranks_visible` alone would never inspect it.
+    let hidden_profile_id = NoteId::from_bytes(random_bytes());
+    store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: hidden_profile_id,
+                    parent: Some(hidden_project),
+                    slug: "hidden-unranked-profile".into(),
+                    class: DocClass::Profile,
+                    carrier: "---\nstatus: secret-hidden-group\n---\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+
+    // Mixed provider ceiling: `UserDoc` space-wide, `Profile` restricted to `visible_project`.
+    // The union `grant.read_classes` contains both `{UserDoc, Profile}` and `grant.project_root`
+    // is `None`, yet the hidden unranked `Profile` card in `hidden_project` is unauthorized.
+    let agent_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    let ceiling = InAppProviderCeiling {
+        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
+        projects: BTreeMap::from([(visible_project, BTreeSet::from([DocClass::Profile]))]),
+    };
+    let provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+        spaces: BTreeMap::from([(scope.space_id.clone(), ceiling)]),
+    };
+    let mixed_auth = agent_auth.for_in_app_provider(provider_scope).unwrap();
+    let mixed_grant = mixed_auth.spaces().get(&scope.space_id).unwrap();
+    assert!(
+        mixed_grant.project_root.is_none()
+            && mixed_grant.read_classes.contains(&DocClass::UserDoc)
+            && mixed_grant.read_classes.contains(&DocClass::Profile),
+        "precondition: mixed provider ceiling must yield project_root=None and union read_classes"
+    );
+    let mixed_subscriber = SpaceContext::new(mixed_auth, scope.clone(), budget()).unwrap();
+
+    let engine = runtime.engine();
+    let bus = engine.event_bus();
+    let after = ChangeCursor {
+        scope: scope.clone(),
+        after: store.read_space(&scope.space_id).await.unwrap().last_seq,
+    };
+    let mut mixed_stream = bus
+        .subscribe(mixed_subscriber, after.clone())
+        .await
+        .unwrap();
+    let mut owner_stream = bus.subscribe(owner.clone(), after).await.unwrap();
+
+    let mut input = super::move_card(&visible_card, &carrier, view.key.clone());
+    input.group = group("doing");
+    input
+        .fields
+        .insert("status".into(), Some(YamlValue::String("doing".into())));
+    let seq = store
+        .move_board_card(owner.clone(), mutation(&owner, input))
+        .await
+        .unwrap()
+        .receipt
+        .seq();
+
+    // Positive control: full owner receives the complete BoardDelta including the secret group.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = owner_stream.next().await.unwrap().unwrap();
+            if event.seq == seq
+                && let SpaceEventKind::Board(delta) = event.kind
+            {
+                assert!(
+                    delta
+                        .groups
+                        .iter()
+                        .any(|g| g.group == group("secret-hidden-group")),
+                    "full owner BoardDelta must contain the unranked hidden-project group"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("unrestricted owner must receive full BoardDelta");
+
+    // Mixed-ceiling provider subscriber MUST downgrade to `ResyncRequired` and NEVER
+    // receive `SpaceEventKind::Board(_)` disclosing `secret-hidden-group` or its count.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = mixed_stream.next().await.unwrap().unwrap();
+            match event.kind {
+                SpaceEventKind::Board(delta) => {
+                    panic!(
+                        "mixed-ceiling provider subscriber must not receive full BoardDelta disclosing hidden unranked cards: {delta:?}"
+                    );
+                }
+                SpaceEventKind::ResyncRequired if event.seq == seq => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("mixed-ceiling provider subscriber must receive ResyncRequired");
 }
 
 pub(super) struct OverflowFixture {

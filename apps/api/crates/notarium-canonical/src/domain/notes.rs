@@ -49,10 +49,11 @@ use crate::{
         StoredCommittedLinkV1, StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1,
         StoredCommittedSchemaRevV1, StoredExternalObsOutcomeV1, UpdateSpaceSchema,
         active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_preconditions_tx,
-        derive_command_identity_spec, extract_agent_run_from_auth, extract_note_preview,
-        extract_note_title, insert_note_alias_tx, is_note_room_active_tx,
-        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-        load_note_head_row_tx, note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
+        derive_command_identity_spec, enforce_abilities_folder_note_cap_tx,
+        extract_agent_run_from_auth, extract_note_preview, extract_note_title,
+        insert_note_alias_tx, is_note_room_active_tx, load_current_space_schema_tx,
+        load_folder_ancestry_tx, load_note_head_row_opt_tx, load_note_head_row_tx,
+        note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
         upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
@@ -900,6 +901,16 @@ fn build_create_note_core_intent(
                         },
                     }
                     .into());
+                }
+                if planned.missing.is_empty() {
+                    enforce_abilities_folder_note_cap_tx(
+                        tx,
+                        &live_space,
+                        &planned.nearest_folder,
+                        input.class,
+                        None,
+                    )
+                    .await?;
                 }
 
                 let total_seqs = planned.missing.len() as u64 + 1 + u64::from(input.folder_page);
@@ -2303,6 +2314,14 @@ fn build_trash_or_restore_intent(
                             }
                             .into());
                         }
+                        enforce_abilities_folder_note_cap_tx(
+                            tx,
+                            &live_space,
+                            &head.parent_folder_id,
+                            head.doc_class,
+                            Some(&note_id),
+                        )
+                        .await?;
                         (Lifecycle::Active, "restore", "restore_note")
                     }
                     DeleteDisposition::Purge => unreachable!(),
@@ -3110,6 +3129,16 @@ fn build_move_note_intent(
                         },
                     }
                     .into());
+                }
+                if planned.missing.is_empty() && planned.nearest_folder != head.parent_folder_id {
+                    enforce_abilities_folder_note_cap_tx(
+                        tx,
+                        &live_space,
+                        &planned.nearest_folder,
+                        head.doc_class,
+                        Some(&note_id),
+                    )
+                    .await?;
                 }
 
                 let digest = head.content_digest.ok_or_else(|| {

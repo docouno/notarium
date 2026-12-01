@@ -13,7 +13,7 @@ use sqlx::{
 use crate::{
     codec::internal_not_committed,
     schema::{
-        bootstrap_sqlite_schema,
+        SqliteBootstrapInfo, bootstrap_sqlite_schema,
         manifest::{CANONICAL_SCHEMA_VERSION, manifest_checksum},
     },
 };
@@ -45,7 +45,7 @@ pub async fn open_and_bootstrap_sqlite(
         SqliteConnection,
         Vec<rusqlite::Connection>,
         SqlitePool,
-        DatabaseWitness,
+        SqliteBootstrapInfo,
     ),
     PortError,
 > {
@@ -58,7 +58,7 @@ pub async fn open_and_bootstrap_sqlite(
     }
 
     let writer_conn = open_sqlite_writer_connection(&db_path).await?;
-    let (writer_conn, witness) = bootstrap_new_writer(writer_conn, installation_id).await?;
+    let (writer_conn, info) = bootstrap_new_writer(writer_conn, installation_id).await?;
 
     if let Some(parent) = db_path.parent()
         && let Ok(dir_file) = fs::File::open(parent)
@@ -73,7 +73,7 @@ pub async fn open_and_bootstrap_sqlite(
     }
 
     let read_pool = open_sqlite_read_pool(&db_path, read_pool_size).await?;
-    Ok((writer_conn, fast_readers, read_pool, witness))
+    Ok((writer_conn, fast_readers, read_pool, info))
 }
 
 // This newly opened connection has no TEMP objects; changing temp_store
@@ -81,18 +81,18 @@ pub async fn open_and_bootstrap_sqlite(
 async fn bootstrap_new_writer(
     mut conn: SqliteConnection,
     installation_id: &InstallationId,
-) -> Result<(SqliteConnection, DatabaseWitness), PortError> {
+) -> Result<(SqliteConnection, SqliteBootstrapInfo), PortError> {
     sqlx::query("PRAGMA temp_store = FILE")
         .execute(&mut conn)
         .await
         .map_err(|err| internal_not_committed("sqlite_bootstrap_temp_store", err.to_string()))?;
-    let witness = bootstrap_sqlite_schema(&mut conn, installation_id).await?;
+    let info = bootstrap_sqlite_schema(&mut conn, installation_id).await?;
     sqlx::query("PRAGMA temp_store = MEMORY")
         .execute(&mut conn)
         .await
         .map_err(|err| internal_not_committed("sqlite_writer_temp_store", err.to_string()))?;
     verify_writer_pragmas(&mut conn).await?;
-    Ok((conn, witness))
+    Ok((conn, info))
 }
 
 pub fn open_rusqlite_readonly_connection(

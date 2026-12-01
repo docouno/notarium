@@ -27,7 +27,7 @@ use crate::{
 
 use super::folder_metadata;
 
-const MAX_ABILITIES_PER_FOLDER: i64 = 512;
+const MAX_ABILITIES_PER_FOLDER: i64 = notarium_core::ports::MAX_ABILITIES_PER_FOLDER as i64;
 
 struct SchedulePin {
     guard: Option<super::egress::CanonicalDisclosureGuard>,

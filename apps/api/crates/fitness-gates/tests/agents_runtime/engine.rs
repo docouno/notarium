@@ -77,6 +77,7 @@ pub struct ProjectionFixtures {
     pub admitted_sql_effects: AtomicUsize,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
+    before_note_read: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
@@ -146,6 +147,10 @@ pub struct ProjectionFixture {
 }
 
 impl ProjectionFixtures {
+    pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_read)
+    }
+
     pub fn pause_note_delete(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_delete)
     }
@@ -798,10 +803,15 @@ impl NoteReadPort for TestEngine {
     }
 
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
-        if let Some(real) = self.1.real.get() {
-            return real.notes.get_note(ctx, request);
-        }
-        Box::pin(self.0.get_note(ctx, request))
+        let store = self.0.clone();
+        let fixtures = Arc::clone(&self.1);
+        Box::pin(async move {
+            MutationPause::enter(&fixtures.before_note_read, ctx.budget.cancellation.clone()).await;
+            if let Some(real) = fixtures.real.get() {
+                return real.notes.get_note(ctx, request).await;
+            }
+            store.get_note(ctx, request).await
+        })
     }
 
     fn get_note_metadata(

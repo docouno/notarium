@@ -503,60 +503,145 @@ impl LocalBlobStore {
         let Ok(blobs_dir) = self.open_dir("blobs", false) else {
             return Vec::new();
         };
-        let Ok(spaces) = blobs_dir.dir.entries() else {
-            return Vec::new();
+        collect_publications_in_dir(&blobs_dir.dir, false)
+    }
+
+    /// Returns true if `blobs/` contains at least one physical `.zst` publication file
+    /// without loading the entire catalog into memory.
+    pub fn has_any_publications(&self) -> bool {
+        let Ok(blobs_dir) = self.open_dir("blobs", false) else {
+            return false;
         };
-        let mut out = Vec::new();
-        for space_entry in spaces.flatten() {
-            let Ok(space_name) = space_entry.file_name().into_string() else {
-                continue;
-            };
-            if space_name.starts_with('.') || !safe_component(&space_name) {
-                continue;
+        !collect_publications_in_dir(&blobs_dir.dir, true).is_empty()
+    }
+
+    /// Read-only pre-open check used before bootstrapping a fresh SQLite file so
+    /// an existing CAS directory is never paired with an empty database or touched.
+    pub fn has_existing_cas_state(data_root: &DataRoot) -> Result<bool, PortError> {
+        let root_dir = match Dir::open_ambient_dir(data_root.root(), ambient_authority()) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_preopen_root",
+                    err.to_string(),
+                ));
             }
-            let Ok(space_id) = SpaceId::parse(&space_name) else {
-                continue;
-            };
-            let Ok(space_dir) = blobs_dir.dir.open_dir_nofollow(&space_name) else {
-                continue;
-            };
-            let Ok(shards) = space_dir.entries() else {
-                continue;
-            };
-            for shard_entry in shards.flatten() {
-                let Ok(shard_name) = shard_entry.file_name().into_string() else {
-                    continue;
-                };
-                if shard_name.len() != 2 || !shard_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                let Ok(shard_dir) = space_dir.open_dir_nofollow(&shard_name) else {
-                    continue;
-                };
-                let Ok(files) = shard_dir.entries() else {
-                    continue;
-                };
-                for file_entry in files.flatten() {
-                    let Ok(file_name) = file_entry.file_name().into_string() else {
-                        continue;
-                    };
-                    let Some(pub_id) = file_name.strip_suffix(".zst") else {
-                        continue;
-                    };
-                    if !safe_component(pub_id) || local_blob_shard(pub_id) != shard_name {
-                        continue;
-                    }
-                    let Ok(meta) = shard_dir.symlink_metadata(&file_name) else {
-                        continue;
-                    };
-                    if !meta.is_file() {
-                        continue;
-                    }
-                    out.push((space_id.clone(), pub_id.to_owned()));
-                }
+        };
+        let blobs_dir = match root_dir.open_dir_nofollow("blobs") {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_preopen_blobs",
+                    err.to_string(),
+                ));
+            }
+        };
+        match blobs_dir.symlink_metadata(".pairing.json") {
+            Ok(_) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_preopen_pairing_stat",
+                    err.to_string(),
+                ));
             }
         }
-        out
+        Ok(!collect_publications_in_dir(&blobs_dir, true).is_empty())
+    }
+
+    pub fn read_pairing_identity(
+        &self,
+    ) -> Result<Option<crate::schema::LocalCasPairingIdentity>, PortError> {
+        let blobs_dir = match self.open_dir("blobs", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_dir",
+                    err.to_string(),
+                ));
+            }
+        };
+        let meta = match blobs_dir.dir.symlink_metadata(".pairing.json") {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_stat",
+                    err.to_string(),
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(internal_not_committed(
+                "local_cas_pairing_symlink_rejected",
+                "refusing non-regular blobs/.pairing.json",
+            ));
+        }
+        if meta.len() > 4096 {
+            return Err(internal_not_committed(
+                "local_cas_pairing_corrupt",
+                "blobs/.pairing.json exceeds maximum length",
+            ));
+        }
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        let mut file = blobs_dir
+            .dir
+            .open_with(".pairing.json", &opts)
+            .map_err(|err| internal_not_committed("local_cas_pairing_open", err.to_string()))?;
+        let mut raw = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut raw)
+            .map_err(|err| internal_not_committed("local_cas_pairing_read", err.to_string()))?;
+        let parsed: crate::schema::LocalCasPairingIdentity = serde_json::from_slice(&raw)
+            .map_err(|err| internal_not_committed("local_cas_pairing_corrupt", err.to_string()))?;
+        if parsed.version != 1 {
+            return Err(internal_not_committed(
+                "local_cas_pairing_corrupt",
+                format!("unsupported local CAS pairing version {}", parsed.version),
+            ));
+        }
+        Ok(Some(parsed))
+    }
+
+    pub fn write_pairing_identity(
+        &self,
+        pairing: &crate::schema::LocalCasPairingIdentity,
+    ) -> Result<(), PortError> {
+        let blobs_dir = self.resolve_dir("blobs", true)?;
+        let staging_dir = self.resolve_dir("blobs/.staging", true)?;
+        let bytes = serde_json::to_vec(pairing)
+            .map_err(|err| internal_not_committed("local_cas_pairing_encode", err.to_string()))?;
+        let slot = self.alloc_staging_slot();
+        let tmp_name = format!("pairing_{}_{slot:x}.tmp", self.staging_nonce);
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).follow(FollowSymlinks::No);
+        let mut file = staging_dir
+            .dir
+            .open_with(&tmp_name, &opts)
+            .map_err(|err| internal_not_committed("local_cas_pairing_tmp", err.to_string()))?;
+        if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = staging_dir.dir.remove_file(&tmp_name);
+            return Err(internal_not_committed(
+                "local_cas_pairing_write",
+                err.to_string(),
+            ));
+        }
+        drop(file);
+        staging_dir
+            .dir
+            .rename(&tmp_name, &blobs_dir.dir, ".pairing.json")
+            .map_err(|err| {
+                let _ = staging_dir.dir.remove_file(&tmp_name);
+                internal_not_committed("local_cas_pairing_rename", err.to_string())
+            })?;
+        blobs_dir
+            .sync()
+            .map_err(|err| internal_not_committed("local_cas_pairing_sync", err.to_string()))?;
+        Ok(())
     }
 
     /// Writes `compressed_frame` to a same-filesystem temp file, flushes data durability,
@@ -874,6 +959,66 @@ impl LocalBlobStore {
         }
         Ok(())
     }
+}
+
+fn collect_publications_in_dir(blobs_dir: &Dir, stop_at_first: bool) -> Vec<(SpaceId, String)> {
+    let Ok(spaces) = blobs_dir.entries() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for space_entry in spaces.flatten() {
+        let Ok(space_name) = space_entry.file_name().into_string() else {
+            continue;
+        };
+        if space_name.starts_with('.') || !safe_component(&space_name) {
+            continue;
+        }
+        let Ok(space_id) = SpaceId::parse(&space_name) else {
+            continue;
+        };
+        let Ok(space_dir) = blobs_dir.open_dir_nofollow(&space_name) else {
+            continue;
+        };
+        let Ok(shards) = space_dir.entries() else {
+            continue;
+        };
+        for shard_entry in shards.flatten() {
+            let Ok(shard_name) = shard_entry.file_name().into_string() else {
+                continue;
+            };
+            if shard_name.len() != 2 || !shard_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(shard_dir) = space_dir.open_dir_nofollow(&shard_name) else {
+                continue;
+            };
+            let Ok(files) = shard_dir.entries() else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let Ok(file_name) = file_entry.file_name().into_string() else {
+                    continue;
+                };
+                let Some(pub_id) = file_name.strip_suffix(".zst") else {
+                    continue;
+                };
+                if !safe_component(pub_id) || local_blob_shard(pub_id) != shard_name {
+                    continue;
+                }
+                let Ok(meta) = shard_dir.symlink_metadata(&file_name) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                out.push((space_id.clone(), pub_id.to_owned()));
+                if stop_at_first {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn safe_component(comp: &str) -> bool {
