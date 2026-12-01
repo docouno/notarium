@@ -107,7 +107,7 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let mut config = fixtures
         .open_pg_s3_config(sample_installation_id(77), &schema)
         .await;
-    let statement = Duration::from_millis(120);
+    let statement = Duration::from_millis(115);
     if let notarium_canonical::SqlBackendConfig::Postgres {
         pool_size,
         statement_timeout,
@@ -168,12 +168,17 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         causal: CausalBasis::Exact(ReceiptSet::new([renamed.receipt]).unwrap()),
     };
 
-    // Two distinct point lookups wait 70 ms each. Neither exceeds the 120 ms statement limit.
+    // Three distinct point lookups wait up to 46 ms each (138 ms total): each
+    // stays well below the 115 ms statement limit even under noisy CI scheduling,
+    // while their combined snapshot duration exceeds `statement` and stays well
+    // below the 240 ms `PG_READ_SNAPSHOT_LIMIT`.
     let mut spaces = fixtures.open_raw_pg().await;
     let mut fences = fixtures.open_raw_pg().await;
+    let mut notes = fixtures.open_raw_pg().await;
     for (db, table) in [
         (&mut spaces, "spaces"),
         (&mut fences, "revision_purge_fences"),
+        (&mut notes, "note_heads"),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "BEGIN; LOCK TABLE \"{schema}\".{table} IN ACCESS EXCLUSIVE MODE"
@@ -185,12 +190,16 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let (locked, wait_for_first) = tokio::sync::oneshot::channel();
     let release = async {
         wait_for_blocked_session(&mut spaces).await;
+        let hold_origin = tokio::time::Instant::now();
         locked.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(70)).await;
+        tokio::time::sleep_until(hold_origin + Duration::from_millis(46)).await;
         sqlx::raw_sql("COMMIT").execute(&mut spaces).await.unwrap();
         wait_for_blocked_session(&mut fences).await;
-        tokio::time::sleep(Duration::from_millis(70)).await;
+        tokio::time::sleep_until(hold_origin + Duration::from_millis(92)).await;
         sqlx::raw_sql("COMMIT").execute(&mut fences).await.unwrap();
+        wait_for_blocked_session(&mut notes).await;
+        tokio::time::sleep_until(hold_origin + Duration::from_millis(138)).await;
+        sqlx::raw_sql("COMMIT").execute(&mut notes).await.unwrap();
     };
     let wait_for_pool = async {
         wait_for_first.await.unwrap();
@@ -208,6 +217,8 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         wait_for_pool
     );
     assert!(read.is_ok(), "{read:?}");
+    drop(fences);
+    drop(notes);
 
     // A server-side 57014 must survive the SQL call that consumed it. The
     // diagnostic distinguishes that statement from the outer snapshot timer.
