@@ -38,7 +38,7 @@ approvals require explicit review before a provider call.
 Read-only queries and fast-path credential resolution (`ControlStore::read()`)
 use inline read-only transactions (`BEGIN DEFERRED` on SQLite read pool,
 `BEGIN TRANSACTION READ ONLY` on PostgreSQL) without acquiring the backup writer
-fence or row locks, and `ControlCatalogPort` calls run outside all `controlDb`
+fence or row locks, and `ControlCatalogPort` calls run outside all `ControlStore`
 read and write transactions. Admitted mutations (`ControlStore::write()`) wait in
 a bounded 64-entry queue for an active writer slot (one serialized local writer on
 SQLite, up to four concurrent writers on PostgreSQL) within the caller's
@@ -782,7 +782,7 @@ Compact retention defaults to 90 days and detail retention to 30 days. A batched
 cleanup transaction deletes at most 200 rows across expired details, retrievals,
 terminal calls (plus orphaned unfinished calls older than 24 hours), committed
 command receipts (retained only while their own canonical operation or a
-contemporaneous revocation event is still pending), and the 12 growing operational
+contemporaneous revocation event is still pending), and the 14 growing operational
 tables: 24 hours after expiry for one-time tokens, OAuth auth codes/access tokens,
 OIDC transactions, `mcp_dedup` entries and closed provider budget buckets; 7 days
 after expiry/revocation/completion for sessions, OAuth refresh tokens and childless
@@ -807,6 +807,6 @@ They do not certify the unimplemented services or a production transport's live
 registry.
 
 Backup tests exercise both databases, cross-process SQLite writers, idle retention,
-phase cancellation, native writer drain, caller runtime shutdown, artifact recovery,
-framed stream corruption and cursor restoration. They also record control-only
+phase cancellation, native writer drain, caller runtime shutdown, artifact recovery
+and framed stream corruption. They also record control-only
 pause distributions under concurrent writes. See [backup verification](control-backup.md#verification).

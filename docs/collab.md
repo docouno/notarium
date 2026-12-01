@@ -155,7 +155,7 @@ mismatches return `ValidationReason::InvalidAuthority` in both open and closed
 rooms. When an intercepted command races idle room unload, the room returns it
 before closing so the interceptor falls back cleanly to the closed-room path.
 The interceptor pins the current filename across both local and unhosted active
-room leases, preserves SQLite fast-path direct writes for closed notes, and
+room leases, preserves direct closed-room writes for closed notes, and
 keeps peer work separate from autonomous revisions so rollback can preserve the
 peer checkpoint. If live edits have changed a board card's persisted carrier,
 the room checkpoints it and returns the current revision so the caller can

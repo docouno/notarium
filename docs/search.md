@@ -74,7 +74,7 @@ before shutting down canonical storage.
   The overlay evaluates receipt revisions against the field schema at the base
   cut and masks their older indexed hits. Exact carriers pass both historical and
   current authorization before ranking. Intervening folder or schema changes
-  and receipts for package publication require full catch-up. Base postings,
+  and structural purges or bulk rollback require full catch-up. Base postings,
   structural filters and note carriers share a projected cut. When the indexes
   and projection have different cuts, search waits within the call budget.
   Folder and field lookups continue to use the selected cut if the projector
@@ -209,8 +209,9 @@ Space. After a restart, pending repairs start from the first page. Local model
 epochs and interactive query embedding do not read this witness. Interactive
 requests recheck the default recipient when they leave the queue. Control verifies the
 effective default again while admitting interactive queries and background
-parts. Changing the default recipient drains in-flight implicit calls for the
-affected Space before the preference commits. Explicit calls retain their
+parts. Changing the default recipient publishes a post-commit `CancellationRegistry`
+revocation that cancels in-flight implicit calls for the affected Space without
+blocking the preference commit. Explicit calls retain their
 own provider admission. They require an untainted
 context, a matching project scope, and a nonempty intersection of search
 classes and provider disclosure; for model-authored queries from chat runs and
@@ -219,8 +220,10 @@ non-encrypted class disclosed to that run or allowed to its active completion
 provider, and project-only remote embedders also require prior non-query
 disclosures and the active completion provider to stay confined to that same
 project, degrading to lexical search with `ProviderUnavailable` otherwise. For
-project-scoped queries the canonical egress lease pins the requested folder
-inside that project through dispatch. Provider admission rechecks current access and
+project-scoped queries on local SQLite, the canonical egress lease pins the
+requested folder inside that project through dispatch, whereas Cloud PostgreSQL
+verifies the folder under a short read-only snapshot (`PgDisclosureMode::ShortSnapshot`)
+and relies on `CancellationRegistry` cancellation during upload. Provider admission rechecks current access and
 token limits. Dispatch compares both resolved runtime generations and checks
 the shared taint. Chat runs and Keepers can disclose a query only in their
 pinned Space: `authorize_remote_embedding_query` blocks remote query embedding

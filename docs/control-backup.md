@@ -69,8 +69,9 @@ Backend metric mismatches fail closed. Exceeding retention aborts the backup
 and releases its cut; it does not throttle interactive writers.
 
 The witness contains installation ID, schema version, and key ID, generation,
-active/readable state and canary digest. Control leaves `histories` empty:
-acknowledgement cursors cannot substitute for authoritative canonical histories.
+active/readable state and canary digest. Control leaves `histories` empty
+because canonical storage owns authoritative Space history incarnations and
+sequence ceilings.
 The canonical participant supplies restored history and per-Space ceilings.
 Raw key files, their pointer file and plaintext credentials are excluded from
 database artifacts. Encrypted database values and canaries are included; recovery

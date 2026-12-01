@@ -156,9 +156,8 @@ zero. Each nonzero head must match a durable command boundary. A cutoff
 mismatch leaves every requested Space unchanged.
 After restoring a backup at sequence 100, a client's old token for 101 stays
 invalid even when a different mutation reaches 101. Restore invalidates old
-snapshot handles, streams and idempotency namespaces. Internal saved ack cursors
-are clamped to restored ceilings and rebound during the same cutover; this does
-not make external old tokens valid. Mutations retried with stale history must
+snapshot handles, streams and idempotency namespaces; external old tokens never
+become valid across restored histories. Mutations retried with stale history must
 not become new writes. Idempotency is scoped by history, Space, actor and command
 key; a reused key with a different command hash is rejected.
 
@@ -246,7 +245,7 @@ Context types distinguish these cases instead of optional auth or dummy IDs:
 | Context | Operations | Required authority |
 | --- | --- | --- |
 | PreAuth | Resolve credentials | Evidence and budget; verified auth is the result |
-| Account | Whoami, accessible Spaces, account episodes and preferences | Verified account principal/grants; each scoped reference or ack is checked separately |
+| Account | Whoami, accessible Spaces, account episodes and preferences | Verified account principal/grants; each scoped reference is checked separately |
 | ExistingSpace | Engine mutations/reads and scoped control/content requests | Verified auth, Space and expected history |
 | Maintenance | Internal change workers, event publication, revocation, paired backup | Trusted service authority admitted by the owning runtime; scoped payloads still retain their history |
 

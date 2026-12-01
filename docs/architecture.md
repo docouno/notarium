@@ -83,7 +83,7 @@ Collaboration tests cover wire framing, CRDT policy, carrier round-trips and dua
 Agent tests cover tool schemas, stream replay and calendar rules. Fitness tests
 exercise agent services with SQLite, PostgreSQL and offline provider fixtures.
 
-`notarium-control` owns a 45-table baseline in SQLite and the PostgreSQL
+`notarium-control` owns a 41-table baseline in SQLite and the PostgreSQL
 `v1_control` schema. Its typed target records support offline import and paged
 export from a retained read snapshot. `ControlService` implements `AuthPort` and
 Space membership/lifecycle operations with durable revocation and canonical
@@ -96,7 +96,7 @@ and embedding calls, and durable spending reservations. `ControlPlane` composes 
 its matching account-state service. Control owns episodes, reference contexts,
 ability overlays, schedule claims and content-free telemetry. Agents owns the
 tool loop and ticker. `ControlBackup` implements the control participant's writer fence,
-pinned snapshots, stable artifacts and cursor rebinding. A paired canonical/control
+pinned snapshots and stable artifacts. A paired canonical/control
 backup and archive coordinator remains a separate integration. See
 [control services](control.md).
 

@@ -127,8 +127,8 @@ reversible note or memory action with a tainted branch or an out-of-Space
 target can produce a proposal when the interactive owner has permission on the
 target; Personal threads anchored in a Shared Space reject tainted or
 out-of-Space writes directly rather than emitting proposals. The tool entry
-records the action and observed revision or expected absence. The supervisor
-emits an approval event without applying the action.
+records the proposed action and observed revision or expected absence without
+applying the write.
 
 The owner inspects and applies the proposal with current interactive authority
 through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
@@ -288,7 +288,7 @@ changed memory notes. It includes live authorization, the registered collaborati
 hub and the durable commit. Each test also verifies all nine restored digests
 and the receipt returned by a retry after the timer stops.
 
-Choose the [High or Medium reference](storage-performance.md#reference-configurations-and-results)
+Choose the [High or Medium reference](storage-performance.md#storage-acceptance-by-hardware-class)
 before running the benchmark. The table gives the per-series latency limits for
 each 20-sample run (`p95` detects ordinary regressions while tolerating a single
 host I/O spike; `max` bounds worst-case tail latency on a quiet host) alongside
@@ -296,19 +296,25 @@ the observed distribution. All values are milliseconds.
 
 | Reference | Database | Observed median | Observed p95 | Series p95 limit | Series max limit |
 | --- | --- | ---: | ---: | ---: | ---: |
-| High | SQLite | 2.685 | 3.295 | <6 | <25 |
-| High | PostgreSQL | 4.716 | 5.650 | <10 | <35 |
-| Medium | SQLite | 5.817 | 8.398 | <13 | <19 |
-| Medium | PostgreSQL | 11.054 | 15.379 | <24 | <50 |
+| High (pre-hardening baseline) | SQLite | 2.685 | 3.295 | <6 | <25 |
+| High (pre-hardening baseline) | PostgreSQL | 4.716 | 5.650 | <10 | <35 |
+| Medium | SQLite | 9.165 | 11.272 | <13 | <19 |
+| Medium | PostgreSQL | 15.959 | 19.367 | <24 | <50 |
 
-The observed medians and p95 values come from three quiet 20-call series per
-database on each reference (max observed `3.409 ms` High SQLite, `7.700 ms`
-High PostgreSQL, `9.963 ms` Medium SQLite, `20.515 ms` Medium PostgreSQL).
-Earlier four-series calibration measured similar medians (`2.571 / 4.547 ms`
-High, `6.180 / 11.523 ms` Medium) with isolated host I/O spikes (`61–122 ms`); a series affected by external host I/O pressure should
-be rerun on a quiet host rather than loosening regression budgets. Compare
-median and p95 across runs to detect shifts in ordinary latency. The component
-benchmark measures the p95 of 1,000 canonical storage commands separately.
+The Medium observed medians and p95 values come from three quiet 20-call series
+per database on the current hardened rollback path (max observed `13.503 ms`
+Medium SQLite and `22.541 ms` Medium PostgreSQL; per-series p95 `10.794–11.272 ms`
+SQLite and `18.130–20.726 ms` PostgreSQL). Two additional runs on the same host
+encountered isolated single-sample host I/O spikes (`74–117 ms`) while keeping
+ordinary medians steady (`9.0–16.8 ms`). The High rows still reflect the earlier
+three-series quiet baseline (`max` observed `3.409 ms` High SQLite, `7.700 ms`
+High PostgreSQL) captured before the final durability and rollback hardening
+pass and should be recalibrated on a quiet High reference host when available.
+As in earlier calibration runs (`61–122 ms` isolated spikes), a series affected
+by external host I/O pressure should be rerun on a quiet host rather than
+loosening regression budgets. Compare median and p95 across runs to detect
+shifts in ordinary latency. The component benchmark measures the p95 of 1,000
+canonical storage commands separately.
 
 Run the following command from the checkout root on a quiet reference system.
 Use a disk-backed Cargo target for SQLite WAL with `synchronous=FULL` and a
@@ -320,7 +326,8 @@ use fresh state; each 20-sample series must stay strictly below both the `p95`
 three complete invocations, retaining all individual timings and test outcomes.
 
 ```sh
-sh scripts/control-db-fixture.sh run-durable sh .devkit/runtime/devkit.sh cli exec \
+sh docker/storage-fixtures/with-storage-fixtures.sh exec-custom \
+  sh scripts/control-db-fixture.sh run-durable sh .devkit/runtime/devkit.sh cli exec \
   --component apps/api --network none -- sh -ec '
     for sample in $(seq 0 20); do
       echo "ROLLBACK_SAMPLE $sample"
