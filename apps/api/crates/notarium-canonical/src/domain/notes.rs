@@ -329,6 +329,27 @@ pub(crate) fn analyze_and_prepare_carrier(
     analyze_and_prepare_carrier_opt_preparsed(carrier, class, note_id, slug, codec, None)
 }
 
+pub(crate) async fn analyze_and_prepare_carrier_async(
+    carrier: &str,
+    class: DocClass,
+    note_id: &NoteId,
+    slug: &str,
+    codec: BlobCodecTag,
+) -> Result<PreparedCarrierInfo, PortError> {
+    const ASYNC_CARRIER_THRESHOLD_BYTES: usize = 64 * 1024;
+    if carrier.len() <= ASYNC_CARRIER_THRESHOLD_BYTES {
+        return analyze_and_prepare_carrier(carrier, class, note_id, slug, codec);
+    }
+    let carrier_owned = carrier.to_owned();
+    let note_owned = note_id.clone();
+    let slug_owned = slug.to_owned();
+    tokio::task::spawn_blocking(move || {
+        analyze_and_prepare_carrier(&carrier_owned, class, &note_owned, &slug_owned, codec)
+    })
+    .await
+    .map_err(|err| internal_not_committed("carrier_prepare_join", err.to_string()))?
+}
+
 pub(crate) fn analyze_and_prepare_carrier_opt_preparsed(
     carrier: &str,
     class: DocClass,
@@ -651,13 +672,14 @@ pub(crate) async fn create_note_impl(
     }
     let slug_fold = super::folder_cover::validate_create(&request.input)?;
 
-    let info = analyze_and_prepare_carrier(
+    let info = analyze_and_prepare_carrier_async(
         &request.input.carrier,
         request.input.class,
         &request.input.note,
         &request.input.slug,
         store.blob_codec(),
-    )?;
+    )
+    .await?;
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
     let space_rec = deadline
@@ -1212,13 +1234,14 @@ pub(crate) async fn create_note_at_impl(
         ctx.auth().authorize_ability_mutation()?;
     }
     let slug_fold = super::folder_cover::validate_create_at(&request.input)?;
-    let info = analyze_and_prepare_carrier(
+    let info = analyze_and_prepare_carrier_async(
         &request.input.carrier,
         request.input.class,
         &request.input.note,
         &request.input.slug,
         store.blob_codec(),
-    )?;
+    )
+    .await?;
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
     let space_rec = deadline
@@ -4075,13 +4098,14 @@ async fn prepare_batch_intents(
                         ),
                     };
                     admitted.clone()?;
-                    let info = analyze_and_prepare_carrier(
+                    let info = analyze_and_prepare_carrier_async(
                         &cr.carrier,
                         cr.class,
                         &cr.note,
                         &cr.slug,
                         store.blob_codec(),
-                    )?;
+                    )
+                    .await?;
                     sources
                         .classes
                         .entry(cr.note.clone())
@@ -4112,7 +4136,7 @@ async fn prepare_batch_intents(
             BatchItem::Edit(ed) => {
                 type EditVariants = BTreeMap<DocClass, Result<PreparedCarrierInfo, PortError>>;
                 let prepared: Result<(EditVariants, Option<PreparedBlobSource>), PortError> =
-                    (|| {
+                    async {
                         let base = sources
                             .take_base(&ed.note, ed.plan.base_content_hash)
                             .ok_or_else(|| {
@@ -4120,7 +4144,8 @@ async fn prepare_batch_intents(
                             })?;
                         let next = notarium_syntax::patch::apply(&base, &ed.plan)?;
                         let blob =
-                            PreparedBlobSource::prepare(next.as_bytes(), store.blob_codec())?;
+                            PreparedBlobSource::prepare_async(next.as_bytes(), store.blob_codec())
+                                .await?;
                         let mut variants = BTreeMap::new();
                         for &class in sources.classes.get(&ed.note).into_iter().flatten() {
                             let variant = (|| {
@@ -4146,7 +4171,8 @@ async fn prepare_batch_intents(
                             None
                         };
                         Ok((variants, blob_opt))
-                    })();
+                    }
+                    .await;
                 match prepared {
                     Ok((variants, blob)) => slots.push(DeferredBatchSlot::Edit {
                         idemp,
@@ -7523,6 +7549,306 @@ pub(super) async fn get_note_metadata_impl(
     })
 }
 
+pub(super) async fn get_note_metadata_batch_impl(
+    store: &CanonicalStore,
+    mut ctx: SpaceContext,
+    requests: Vec<GetNote>,
+    deadline: &super::common::CommandDeadline,
+) -> Result<Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>, PortError> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = ctx.scope().clone();
+    let auth = ctx.auth().clone();
+    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+    #[allow(clippy::type_complexity)]
+    let planned: Vec<
+        Option<(
+            NoteId,
+            RevisionId,
+            notarium_core::auth::ResourceFacts,
+            notarium_core::auth::ResourceFacts,
+            Lifecycle,
+            Lifecycle,
+            ContentDigest,
+            Option<notarium_core::ids::FolderId>,
+            notarium_core::ports::NoteProvenance,
+        )>,
+    > = store
+        .with_read_tx_budget(Some(&ctx.budget), |tx| {
+            Box::pin(async move {
+                let space_rec = load_space_record(tx, &scope.space_id).await?;
+                space_rec.scope.check(&scope)?;
+                if space_rec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+
+                // Validate every causal cut once across the batch.
+                let mut verified_exact = std::collections::BTreeSet::new();
+                let mut max_required = SpaceSeq::ZERO;
+                for req in &requests {
+                    match &req.causal {
+                        CausalBasis::Exact(receipts) => {
+                            for r in receipts.for_scope(&scope)? {
+                                if verified_exact.insert(r.seq()) {
+                                    match tx {
+                                        BackendConn::Postgres(_) => {
+                                            crate::runtime::require_command_end_tx(
+                                                tx,
+                                                &scope,
+                                                r.seq(),
+                                            )
+                                            .await?;
+                                        }
+                                        BackendConn::Sqlite(_) => {
+                                            validate_snapshot_cutoff_tx(tx, &scope, Some(r.seq()))
+                                                .await?;
+                                        }
+                                    }
+                                    max_required = max_required.max(r.seq());
+                                }
+                            }
+                        }
+                        CausalBasis::Await(wm) => {
+                            let s = wm.required(&scope)?;
+                            if s > space_rec.last_seq {
+                                return Err(DomainError::validation(
+                                    ValidationReason::InvalidCutoff,
+                                )
+                                .into());
+                            }
+                            max_required = max_required.max(s);
+                        }
+                    }
+                }
+                if max_required > space_rec.last_seq {
+                    return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+                }
+
+                let mut distinct_notes = Vec::new();
+                let mut seen_notes = std::collections::BTreeSet::new();
+                for req in &requests {
+                    if seen_notes.insert(req.note.clone()) {
+                        distinct_notes.push(req.note.clone());
+                    }
+                }
+                let fenced = super::common::load_purge_fenced_notes_batch_tx(
+                    tx,
+                    &scope.space_id,
+                    &distinct_notes,
+                )
+                .await?;
+                let unfenced_notes: Vec<NoteId> = distinct_notes
+                    .into_iter()
+                    .filter(|nid| !fenced.contains(nid))
+                    .collect();
+                let heads =
+                    super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced_notes)
+                        .await?;
+
+                let mut rev_ids = Vec::new();
+                let mut seen_revs = std::collections::BTreeSet::new();
+                for req in &requests {
+                    let Some(head) = heads.get(&req.note) else {
+                        continue;
+                    };
+                    if head.lifecycle == Lifecycle::Purged {
+                        continue;
+                    }
+                    let target_rev = req.revision.as_ref().unwrap_or(&head.head_rev_id);
+                    if seen_revs.insert(target_rev.clone()) {
+                        rev_ids.push(target_rev.clone());
+                    }
+                }
+                let revs = super::common::load_note_revisions_batch_tx(
+                    tx,
+                    &scope.space_id,
+                    &rev_ids,
+                    None,
+                )
+                .await?;
+
+                let mut live_cache = FolderAncestryCache::default();
+                let mut historical_cache = super::common::HistoricalFolderCache::default();
+                let mut out = Vec::with_capacity(requests.len());
+                for req in requests {
+                    if fenced.contains(&req.note) {
+                        out.push(None);
+                        continue;
+                    }
+                    let Some(live_head) = heads.get(&req.note) else {
+                        out.push(None);
+                        continue;
+                    };
+                    if live_head.lifecycle == Lifecycle::Purged {
+                        out.push(None);
+                        continue;
+                    }
+                    let Some((live_facts, live_ancestry)) = super::common::optional_read(
+                        live_cache
+                            .build_resource_facts_tx(
+                                tx,
+                                &space_rec.space,
+                                &live_head.parent_folder_id,
+                                live_head.doc_class,
+                                Some(live_head.note_id.clone()),
+                                false,
+                            )
+                            .await,
+                    )?
+                    else {
+                        out.push(None);
+                        continue;
+                    };
+                    let live_effective_lc = super::common::combine_lifecycle(
+                        live_head.lifecycle,
+                        live_ancestry.folder_lifecycle,
+                    );
+                    if live_effective_lc == Lifecycle::Purged {
+                        out.push(None);
+                        continue;
+                    }
+                    if auth.authorize_read(&live_facts).is_err() {
+                        out.push(None);
+                        continue;
+                    }
+                    let historical = req.revision.is_some();
+                    let target_rev_id = req
+                        .revision
+                        .unwrap_or_else(|| live_head.head_rev_id.clone());
+                    let Some((entity_key, raw_meta, visibility_seq, actor, seconds, nanos)) =
+                        revs.get(&target_rev_id)
+                    else {
+                        out.push(None);
+                        continue;
+                    };
+                    if entity_key != req.note.as_str() {
+                        out.push(None);
+                        continue;
+                    }
+                    let env = RevisionMetadataEnvelope::decode(raw_meta)?;
+                    let RevisionMetadataPayload::Note(nm) = env.payload else {
+                        return Err(internal_not_committed(
+                            "corrupt_note_rev_payload",
+                            "expected Note metadata payload",
+                        ));
+                    };
+                    if nm.lifecycle == Lifecycle::Purged {
+                        out.push(None);
+                        continue;
+                    }
+                    let digest = nm.content_digest.ok_or_else(|| {
+                        internal_not_committed(
+                            "note_rev_missing_digest",
+                            "note revision lacks digest",
+                        )
+                    })?;
+                    let (recorded_facts, ancestry) = if historical {
+                        let cutoff = crate::codec::i64_to_space_seq(*visibility_seq)?;
+                        let Some((facts, ancestry)) = super::common::optional_read(
+                            historical_cache
+                                .build_resource_facts_at_cut_tx(
+                                    tx,
+                                    &scope,
+                                    &space_rec.space,
+                                    cutoff,
+                                    &live_cache,
+                                    &nm.parent_folder_id,
+                                    nm.doc_class,
+                                    Some(req.note.clone()),
+                                    false,
+                                )
+                                .await,
+                        )?
+                        else {
+                            out.push(None);
+                            continue;
+                        };
+                        if auth.authorize_read(&facts).is_err() {
+                            out.push(None);
+                            continue;
+                        }
+                        (facts, ancestry)
+                    } else {
+                        (live_facts.clone(), live_ancestry)
+                    };
+                    let effective_lc = if target_rev_id == live_head.head_rev_id {
+                        live_effective_lc
+                    } else {
+                        let lc = super::common::combine_lifecycle(
+                            nm.lifecycle,
+                            ancestry.folder_lifecycle,
+                        );
+                        if lc == Lifecycle::Purged {
+                            out.push(None);
+                            continue;
+                        }
+                        lc
+                    };
+                    let provenance = ancestry.note_provenance(
+                        &req.note,
+                        &nm.slug,
+                        nm.title,
+                        notarium_core::ids::PrincipalId::parse(actor)?,
+                        crate::codec::decode_timestamp_parts(*seconds, *nanos)?,
+                    );
+                    let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
+                        .then_some(nm.parent_folder_id);
+                    out.push(Some((
+                        req.note,
+                        target_rev_id,
+                        recorded_facts,
+                        live_facts,
+                        effective_lc,
+                        live_effective_lc,
+                        digest,
+                        parent_opt,
+                        provenance,
+                    )));
+                }
+                Ok(out)
+            })
+        })
+        .await?;
+
+    let mut snapshots = Vec::with_capacity(planned.len());
+    for entry in planned {
+        let Some((
+            note_id,
+            rev_id,
+            recorded_facts,
+            live_facts,
+            recorded_lifecycle,
+            live_lifecycle,
+            digest,
+            parent_opt,
+            provenance,
+        )) = entry
+        else {
+            snapshots.push(None);
+            continue;
+        };
+        let mut metadata = ClassifiedMetadata::from_canonical(
+            NoteRef {
+                space_id: ctx.scope().space_id.clone(),
+                note_id,
+            },
+            rev_id,
+            recorded_facts,
+            recorded_lifecycle,
+            digest,
+        )?;
+        metadata.bind_current(live_facts, live_lifecycle)?;
+        snapshots.push(Some(notarium_core::ports::NoteMetadataSnapshot {
+            metadata,
+            parent: parent_opt,
+            provenance: Some(provenance),
+        }));
+    }
+    deadline.remaining(&ctx.budget)?;
+    Ok(snapshots)
+}
+
 /// Authorize the current owner and location after immutable CAS bytes have arrived.
 pub(crate) async fn recheck_note_read(
     store: &CanonicalStore,
@@ -7618,16 +7944,24 @@ pub(crate) async fn hydrate_cards_impl(
                 let valid_cut = validate_snapshot_cutoff_tx(tx, &scope, Some(cut_seq)).await?;
                 let mut folder_cache = FolderAncestryCache::default();
                 let mut historical = FolderAncestryCache::at_cut(&scope, valid_cut);
+                let fenced =
+                    super::common::load_purge_fenced_notes_batch_tx(tx, &scope.space_id, &notes_in)
+                        .await?;
+                let unfenced: Vec<NoteId> = notes_in
+                    .iter()
+                    .filter(|nid| !fenced.contains(*nid))
+                    .cloned()
+                    .collect();
+                let live_heads =
+                    super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced).await?;
 
                 let mut out = Vec::with_capacity(notes_in.len());
                 for nid in notes_in {
-                    if is_note_purge_fenced_tx(tx, &scope.space_id, nid.as_str()).await? {
+                    if fenced.contains(&nid) {
                         out.push(None);
                         continue;
                     }
-                    let Some(live_head) =
-                        load_note_head_row_opt_tx(tx, &scope.space_id, &nid).await?
-                    else {
+                    let Some(live_head) = live_heads.get(&nid) else {
                         out.push(None);
                         continue;
                     };
@@ -7730,29 +8064,104 @@ pub(crate) async fn hydrate_cards_impl(
         })
         .await?;
 
-    let mut hydrated = Vec::with_capacity(planned_slots.len());
-    for slot in planned_slots {
-        let Some((nid, mut plan)) = slot else {
+    use futures_util::stream::{self, StreamExt};
+    const HYDRATE_CARD_BLOB_CONCURRENCY: usize = 8;
+    let scope_for_blobs = ctx.scope().clone();
+    let mut loaded_slots: Vec<Option<(NoteId, SearchMetadataPlan, String)>> =
+        Vec::with_capacity(planned_slots.len());
+    let mut fetched = stream::iter(planned_slots.into_iter().map(|slot| {
+        let scope_cl = scope_for_blobs.clone();
+        async move {
+            let Some((nid, plan)) = slot else {
+                return Ok::<_, PortError>(None);
+            };
+            let Some(raw_bytes) = super::common::optional_read(
+                store.read_verified_blob(&scope_cl, plan.digest).await,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Ok(carrier) = String::from_utf8(raw_bytes) else {
+                return Ok(None);
+            };
+            Ok(Some((nid, plan, carrier)))
+        }
+    }))
+    .buffered(HYDRATE_CARD_BLOB_CONCURRENCY);
+    while let Some(item) = fetched.next().await {
+        loaded_slots.push(item?);
+    }
+
+    // Batch post-blob live authorization recheck in one read transaction.
+    let loaded_ids: Vec<NoteId> = loaded_slots
+        .iter()
+        .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
+        .collect();
+    let live_recheck: BTreeMap<NoteId, (notarium_core::auth::ResourceFacts, Lifecycle)> =
+        if loaded_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            let scope = ctx.scope().clone();
+            let auth = ctx.auth().clone();
+            store
+                .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                    Box::pin(async move {
+                        let space = load_space_record(tx, &scope.space_id).await?;
+                        space.scope.check(&scope)?;
+                        if space.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let fenced = super::common::load_purge_fenced_notes_batch_tx(
+                            tx,
+                            &scope.space_id,
+                            &loaded_ids,
+                        )
+                        .await?;
+                        let unfenced: Vec<NoteId> = loaded_ids
+                            .into_iter()
+                            .filter(|nid| !fenced.contains(nid))
+                            .collect();
+                        let heads =
+                            super::common::load_note_heads_batch_tx(tx, &scope.space_id, &unfenced)
+                                .await?;
+                        let mut cache = FolderAncestryCache::default();
+                        let mut ok_map = BTreeMap::new();
+                        for (nid, head) in heads {
+                            if head.lifecycle != Lifecycle::Active {
+                                continue;
+                            }
+                            let Ok((facts, _)) = cache
+                                .build_resource_facts_tx(
+                                    tx,
+                                    &space.space,
+                                    &head.parent_folder_id,
+                                    head.doc_class,
+                                    Some(head.note_id.clone()),
+                                    true,
+                                )
+                                .await
+                            else {
+                                continue;
+                            };
+                            if auth.authorize_read(&facts).is_ok() {
+                                ok_map.insert(nid, (facts, head.lifecycle));
+                            }
+                        }
+                        Ok(ok_map)
+                    })
+                })
+                .await?
+        };
+
+    let mut hydrated = Vec::with_capacity(loaded_slots.len());
+    for slot in loaded_slots {
+        let Some((nid, mut plan, carrier)) = slot else {
             hydrated.push(None);
             continue;
         };
-        let Some(raw_bytes) =
-            super::common::optional_read(store.read_verified_blob(ctx.scope(), plan.digest).await)?
-        else {
+        let Some((live, lifecycle)) = live_recheck.get(&nid).cloned() else {
             hydrated.push(None);
             continue;
-        };
-        let Ok(carrier) = String::from_utf8(raw_bytes) else {
-            hydrated.push(None);
-            continue;
-        };
-        let (live, lifecycle) = match recheck_note_read(store, &ctx, &nid, true).await {
-            Ok(state) => state,
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                hydrated.push(None);
-                continue;
-            }
-            Err(err) => return Err(err),
         };
         plan.metadata.bind_current(live, lifecycle)?;
         let Ok(document) = ClassEgressFence::search_metadata(plan.metadata, ctx.auth()) else {

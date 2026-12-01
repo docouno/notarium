@@ -404,8 +404,11 @@ CREATE INDEX retrieval_call ON v1_control.agent_retrievals(call_id);
 CREATE TABLE v1_control.mcp_dedup (
     owner TEXT COLLATE "C" NOT NULL REFERENCES v1_control.users(user_id), actor TEXT COLLATE "C" NOT NULL, request_key TEXT COLLATE "C" NOT NULL,
     request_hash BYTEA NOT NULL CHECK (length(request_hash)=32), operation TEXT COLLATE "C" NOT NULL,
-    safe_result TEXT COLLATE "C" NOT NULL CHECK (length(safe_result)<=65536), effect TEXT COLLATE "C" NOT NULL, expires_at BIGINT NOT NULL,
+    safe_result TEXT COLLATE "C" NOT NULL CHECK (octet_length(safe_result)<=65536),
+    effect TEXT COLLATE "C" NOT NULL CHECK (effect IN ('none','read','write','external')), expires_at BIGINT NOT NULL,
     PRIMARY KEY(owner,actor,request_key),
+    CHECK (octet_length(actor) BETWEEN 1 AND 512),
+    CHECK (octet_length(operation) BETWEEN 1 AND 128),
     CHECK (coalesce(octet_length(owner),0) + coalesce(octet_length(actor),0) + coalesce(octet_length(request_key),0) <= 2048)
 );
 CREATE INDEX dedup_expiry ON v1_control.mcp_dedup(expires_at);

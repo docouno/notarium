@@ -1812,3 +1812,138 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         Err(DomainError::ResourceNotFound)
     );
 }
+
+#[test]
+fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() {
+    use notarium_core::ports::{BranchEgressScope, NoteBucketEgressWitness, NoteEgressWitness};
+
+    let primary = SpaceId::from_bytes([1; 16]);
+    let secondary = SpaceId::from_bytes([2; 16]);
+    let proj = FolderId::from_bytes([3; 16]);
+    let mut scope = BranchEgressScope::default();
+    for i in 0..(BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5) {
+        let mut bytes = [0u8; 16];
+        bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        scope.insert_note_witness(NoteEgressWitness {
+            reference: NoteRef {
+                space_id: secondary.clone(),
+                note_id: NoteId::from_bytes(bytes),
+            },
+            class: DocClass::UserDoc,
+            project: Some(proj.clone()),
+            project_only: Some(proj.clone()),
+            in_space_abilities: false,
+        });
+    }
+    assert!(scope.notes.is_empty(), "dense bucket must collapse");
+    assert_eq!(scope.note_buckets.len(), 1);
+    assert!(scope.spaces().contains(&secondary));
+    assert!(scope.secondary_projects(&primary).contains(&FolderRef {
+        space_id: secondary.clone(),
+        folder_id: proj.clone(),
+    }));
+    // Subsequent note in the same bucket is already covered (O(1), zero new JSON).
+    let mut delta = BranchEgressScope::default();
+    delta.insert_note_witness(NoteEgressWitness {
+        reference: NoteRef {
+            space_id: secondary.clone(),
+            note_id: NoteId::from_bytes([0xFE; 16]),
+        },
+        class: DocClass::UserDoc,
+        project: Some(proj.clone()),
+        project_only: Some(proj.clone()),
+        in_space_abilities: false,
+    });
+    assert!(scope.contains_all(&delta));
+    // EncryptedNote inside a collapsed bucket is still strictly rejected.
+    let mut bad = BranchEgressScope::default();
+    bad.note_buckets.insert(NoteBucketEgressWitness {
+        space_id: secondary,
+        class: DocClass::EncryptedNote,
+        project: None,
+        project_only: None,
+        in_space_abilities: false,
+    });
+    assert_eq!(
+        bad.validate(BranchEgressScope::MAX_WITNESSES),
+        Err(DomainError::validation(
+            ValidationReason::ClassEgressForbidden
+        ))
+    );
+}
+
+#[test]
+fn attached_skills_match_links_rejects_shadowed_slug_duplicates() {
+    use notarium_core::{
+        classes::AbilityKind,
+        ports::{
+            AbilityIdentity, AbilityRef, AbilityScope, AbilitySkillLink, AbilitySummary,
+            attached_skills_match_links,
+        },
+    };
+
+    let space = SpaceId::from_bytes([1; 16]);
+    let inst = SpaceId::from_bytes([0xEE; 16]);
+    let role = AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space.clone(),
+                    note_id: NoteId::from_bytes([10; 16]),
+                },
+            },
+            scope: AbilityScope::Space(space.clone()),
+            revision: RevisionId::from_bytes([1; 16]),
+        },
+        kind: AbilityKind::Role,
+        name: "reviewer".into(),
+        description: None,
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        skill_links: vec![AbilitySkillLink::Slug("helper".into())],
+        metadata: None,
+    };
+    let s_space = AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space.clone(),
+                    note_id: NoteId::from_bytes([11; 16]),
+                },
+            },
+            scope: AbilityScope::Space(space),
+            revision: RevisionId::from_bytes([2; 16]),
+        },
+        kind: AbilityKind::Skill,
+        name: "helper".into(),
+        description: None,
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        skill_links: Vec::new(),
+        metadata: None,
+    };
+    let s_inst = AbilitySummary {
+        reference: AbilityRef {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: inst.clone(),
+                    note_id: NoteId::from_bytes([12; 16]),
+                },
+            },
+            scope: AbilityScope::Instance,
+            revision: RevisionId::from_bytes([3; 16]),
+        },
+        kind: AbilityKind::Skill,
+        name: "helper".into(),
+        description: None,
+        lifecycle: Lifecycle::Active,
+        healthy: true,
+        skill_links: Vec::new(),
+        metadata: None,
+    };
+    assert!(attached_skills_match_links(&role, &[&s_space], Some(&inst)));
+    assert!(
+        !attached_skills_match_links(&role, &[&s_space, &s_inst], Some(&inst)),
+        "shadowed lower-precedence slug skill must be rejected"
+    );
+}

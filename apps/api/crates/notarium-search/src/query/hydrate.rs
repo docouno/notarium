@@ -270,20 +270,26 @@ impl SearchEngine {
             return Ok((Vec::new(), truncated));
         }
 
-        // Hydrate projected notes one document at a time and immediately
-        // extract compact excerpts so at most one full document body is held
-        // in RAM at any point before its chunks are verified and budgeted.
-        const HYDRATE_BATCH: usize = 1;
+        // Hydrate projected notes in bounded batches (backed by bounded
+        // concurrent blob reads in canonical storage) and immediately extract
+        // compact excerpts before dropping each full document body. When recall
+        // pass-1 packing is already saturated, stop before hydrating further
+        // batches.
+        const HYDRATE_BATCH: usize = 16;
         const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
         let mut hits = Vec::new();
         let mut relevance = ChunkRelevance::new(text);
         let mut hydrated_bytes = 0usize;
-        let mut ordered_iter = ordered.into_iter().peekable();
-        'batches: while ordered_iter.peek().is_some() {
-            let batch: Vec<_> = ordered_iter.by_ref().take(HYDRATE_BATCH).collect();
+        let mut recall_budget = delivery.recall.map(|recall| {
+            let cap = recall.max_per_source.map_or(recall.tokens, u32::from);
+            (recall.tokens, cap, 0usize)
+        });
+        let mut ordered = std::collections::VecDeque::from(ordered);
+        'batches: while !ordered.is_empty() {
+            let batch_len = HYDRATE_BATCH.min(ordered.len());
             let mut projected_ids = Vec::new();
             let mut projected_targets = Vec::new();
-            for (candidate, card) in &batch {
+            for (candidate, card) in ordered.iter().take(batch_len) {
                 if !overlay.contains_key(&candidate.note) {
                     projected_ids.push(candidate.note.clone());
                     projected_targets.push(SearchDocumentTarget {
@@ -311,12 +317,13 @@ impl SearchEngine {
                     }
                 }
             }
-            for (candidate, _) in &batch {
+            for (candidate, _) in ordered.iter().take(batch_len) {
                 if let Some(Some(row)) = overlay.get(&candidate.note) {
                     docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
                 }
             }
-            for (candidate, card) in batch {
+            let batch_items: Vec<_> = ordered.drain(..batch_len).collect();
+            for (candidate, card) in batch_items {
                 clock.remaining()?;
                 let Some(document) = docs.remove(&candidate.note) else {
                     continue;
@@ -379,6 +386,35 @@ impl SearchEngine {
                     break 'batches;
                 }
                 hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
+                if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
+                    && *admitted < top_k
+                {
+                    let note_id = &card.document.provenance().reference().note_id;
+                    if chunks.is_empty() {
+                        let frame = delivery
+                            .recipient
+                            .map_or(0, |r| r.title_only_framing_tokens(note_id));
+                        if frame <= *remaining {
+                            *remaining -= frame;
+                            *admitted += 1;
+                        }
+                    } else {
+                        let frame = delivery
+                            .recipient
+                            .map_or(0, |r| r.framing_tokens(note_id, true));
+                        for part in &chunks {
+                            let cost = part.part().tokens();
+                            if let Some(charge) = cost.checked_add(frame)
+                                && cost <= *cap
+                                && charge <= *remaining
+                            {
+                                *remaining -= charge;
+                                *admitted += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
                 hits.push(SearchHit {
                     card,
                     score: candidate.score,
@@ -387,6 +423,19 @@ impl SearchEngine {
                 if budget_hit {
                     break 'batches;
                 }
+            }
+            if !ordered.is_empty()
+                && let Some((remaining, _, admitted)) = recall_budget
+                && (admitted >= top_k
+                    || (remaining == 0
+                        && delivery.recipient.is_some_and(|recipient| {
+                            ordered
+                                .iter()
+                                .all(|(c, _)| recipient.title_only_framing_tokens(&c.note) > 0)
+                        })))
+            {
+                truncated = true;
+                break 'batches;
             }
         }
         Ok((hits, truncated))

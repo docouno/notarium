@@ -36,24 +36,115 @@ async fn create(
     created.structured_content["noteId"].clone()
 }
 
+pub(super) struct ProjectorHarness {
+    pub root: DataRoot,
+    pub projector: ProjectorRuntime,
+    pg_pool: Option<sqlx::PgPool>,
+    schema_prefix: &'static str,
+}
+
+impl ProjectorHarness {
+    pub(super) async fn open(fixture: &RuntimeFixture, schema_prefix: &'static str) -> Self {
+        let root = DataRoot::new(
+            fixture
+                .storage
+                .root
+                .as_ref()
+                .or(fixture.temporary_blob_root.as_ref())
+                .unwrap(),
+        );
+        match &fixture.canonical_config.sql {
+            SqlBackendConfig::Postgres { connect, .. } => {
+                let mut options = sqlx::postgres::PgConnectOptions::new_without_pgpass()
+                    .username(&connect.username)
+                    .database(&connect.database);
+                options = match &connect.transport {
+                    PgTransport::UnixSocket { socket_dir, port } => {
+                        options.socket(socket_dir).port(*port)
+                    }
+                    PgTransport::Tcp { host, port, .. } => options.host(host).port(*port),
+                };
+                if !connect.password.is_empty() {
+                    options = options.password(&connect.password);
+                }
+                let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+                let projector = ProjectorRuntime::start_postgres_ephemeral(
+                    fixture.canonical.clone(),
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                        budget: budget(),
+                    },
+                    pool.clone(),
+                    schema_prefix,
+                    root.clone(),
+                    ProjectionGeneration::new(1).unwrap(),
+                    ProjectionConfig::default(),
+                )
+                .await
+                .unwrap();
+                Self {
+                    root,
+                    projector,
+                    pg_pool: Some(pool),
+                    schema_prefix,
+                }
+            }
+            SqlBackendConfig::Sqlite { .. } => {
+                let projector = ProjectorRuntime::start_sqlite(
+                    fixture.canonical.clone(),
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                        budget: budget(),
+                    },
+                    root.clone(),
+                    ProjectionGeneration::new(1).unwrap(),
+                    ProjectionConfig::default(),
+                )
+                .await
+                .unwrap();
+                Self {
+                    root,
+                    projector,
+                    pg_pool: None,
+                    schema_prefix,
+                }
+            }
+        }
+    }
+
+    pub(super) async fn shutdown(self) {
+        self.projector.shutdown().await.unwrap();
+        if let Some(pool) = self.pg_pool {
+            for suffix in ["g1", "ctrl"] {
+                let stmt = format!(
+                    "DROP SCHEMA IF EXISTS \"{}_{suffix}\" CASCADE",
+                    self.schema_prefix
+                );
+                let _ = sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(&pool).await;
+            }
+            pool.close().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn project_scoped_mcp_reads_follow_committed_changes() {
-    let fixture = RuntimeFixture::open_named(false, "mcp_derived_reads").await;
+async fn sqlite_project_scoped_mcp_reads_follow_committed_changes() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_project_scoped_mcp_reads_follow_committed_changes(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_project_scoped_mcp_reads_follow_committed_changes() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_project_scoped_mcp_reads_follow_committed_changes(true).await;
+}
+
+async fn exercise_project_scoped_mcp_reads_follow_committed_changes(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "mcp_derived_reads").await;
     let space = fixture.personal_scope().await;
-    let root = DataRoot::new(fixture.storage.root.as_ref().unwrap());
-    let projector = ProjectorRuntime::start_sqlite(
-        fixture.canonical.clone(),
-        MaintenanceContext {
-            authority: ServiceAuthority::admit(ServicePurpose::Projection),
-            budget: budget(),
-        },
-        root.clone(),
-        ProjectionGeneration::new(1).unwrap(),
-        ProjectionConfig::default(),
-    )
-    .await
-    .unwrap();
-    let projection = projector.engine();
+    let proj_harness = ProjectorHarness::open(&fixture, "proj_derived_reads").await;
+    let root = proj_harness.root.clone();
+    let projection = proj_harness.projector.engine();
     let search = Arc::new(SearchEngine::start(
         SearchConfig::new(root, VectorMode::Disabled),
         SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
@@ -247,7 +338,7 @@ async fn project_scoped_mcp_reads_follow_committed_changes() {
     recall_packs_after_recipient_consent(&fixture, &space, &project, &project_id).await;
 
     search.shutdown().await;
-    projector.shutdown().await.unwrap();
+    proj_harness.shutdown().await;
     fixture.close().await;
 }
 

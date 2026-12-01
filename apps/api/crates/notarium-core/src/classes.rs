@@ -619,7 +619,7 @@ pub struct CanonicalChatContent {
     text: String,
     digest: ContentDigest,
     project: Option<crate::ids::FolderId>,
-    egress_scope: Option<BranchEgressScope>,
+    egress_scope: Option<Arc<BranchEgressScope>>,
     group_author: Option<PrincipalId>,
 }
 impl CanonicalChatContent {
@@ -644,7 +644,7 @@ impl CanonicalChatContent {
             group_author: None,
         }
     }
-    pub fn with_egress_scope(mut self, egress_scope: Option<BranchEgressScope>) -> Self {
+    pub fn with_egress_scope(mut self, egress_scope: Option<Arc<BranchEgressScope>>) -> Self {
         self.egress_scope = egress_scope;
         self
     }
@@ -666,6 +666,9 @@ impl CanonicalChatContent {
         }
     }
     pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
+        self.egress_scope.as_deref()
+    }
+    pub fn egress_scope_arc(&self) -> Option<&Arc<BranchEgressScope>> {
         self.egress_scope.as_ref()
     }
 }
@@ -774,7 +777,7 @@ pub enum ProviderCurrentContent {
         project: Option<crate::ids::FolderId>,
         lifecycle: Lifecycle,
         tainted: bool,
-        egress_scope: Option<BranchEgressScope>,
+        egress_scope: Option<Arc<BranchEgressScope>>,
         group_author: Option<PrincipalId>,
     },
     SystemAbility {
@@ -895,6 +898,12 @@ impl ProviderCurrentContent {
     }
     pub fn egress_scope(&self) -> Option<&BranchEgressScope> {
         match self {
+            Self::Chat { egress_scope, .. } => egress_scope.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn egress_scope_arc(&self) -> Option<&Arc<BranchEgressScope>> {
+        match self {
             Self::Chat { egress_scope, .. } => egress_scope.as_ref(),
             _ => None,
         }
@@ -948,6 +957,12 @@ impl ProviderMessage {
             _ => None,
         }
     }
+    pub fn egress_scope_arc(&self) -> Option<&Arc<BranchEgressScope>> {
+        match self {
+            Self::Chat(value) => value.entry.egress_scope_arc(),
+            _ => None,
+        }
+    }
 }
 
 impl BranchEgressScope {
@@ -960,7 +975,7 @@ impl BranchEgressScope {
         let scoped_project = project_only.filter(|p| {
             current.space.kind != SpaceKind::Instance && p.space_id == current.space.id
         });
-        self.notes.insert(NoteEgressWitness {
+        self.insert_note_witness(NoteEgressWitness {
             reference: meta.reference().clone(),
             class: current.class,
             project: current.project.clone(),
@@ -981,7 +996,7 @@ impl BranchEgressScope {
         let scoped_project = project_only.filter(|p| {
             current.space.kind != SpaceKind::Instance && p.space_id == current.space.id
         });
-        self.notes.insert(NoteEgressWitness {
+        self.insert_note_witness(NoteEgressWitness {
             reference: doc.reference().clone(),
             class: current.class,
             project: current.project.clone(),
@@ -1008,7 +1023,7 @@ impl BranchEgressScope {
             } => {
                 let scoped_project = project_only
                     .filter(|p| space.kind != SpaceKind::Instance && p.space_id == space.id);
-                self.folders.insert(FolderEgressWitness {
+                self.insert_folder_witness(FolderEgressWitness {
                     reference: reference.clone(),
                     project: project.clone(),
                     project_only: scoped_project.as_ref().map(|p| p.folder_id.clone()),

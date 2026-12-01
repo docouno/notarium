@@ -7,16 +7,21 @@ mod note_tools;
 mod organize;
 mod proposals;
 mod read_tools;
+#[cfg(any(test, feature = "test-support"))]
 pub mod runtime_abilities;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod runtime_abilities;
 mod schema;
 mod session;
 
 pub(crate) use ability_tools::bind_chat_role;
 #[cfg(any(test, feature = "test-support"))]
 pub use ability_tools::bind_chat_role as bind_chat_role_for_test;
-pub use proposals::{
-    ConfirmProposedDiff, ConfirmedDiffOutcome, PersonalToolInvocation, ProposedDiffPreview,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use proposals::PersonalToolInvocation;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) use proposals::PersonalToolInvocation;
+pub use proposals::{ConfirmProposedDiff, ConfirmedDiffOutcome, ProposedDiffPreview};
 pub use schema::{ToolAnnotations, ToolDescriptor};
 
 use notarium_core::{
@@ -66,29 +71,54 @@ pub struct McpToolResult {
     pub content: [ToolText; 1],
     pub structured_content: Value,
     /// Incremental branch egress disclosures consumed by the run supervisor, outside the wire result.
+    #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
     pub egress: BranchEgressScope,
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[serde(skip)]
+    pub(crate) egress: BranchEgressScope,
     #[serde(skip)]
     proposal: Option<RecordableProposedDiff>,
 }
 
 /// The internal chat writer stores these exact bytes in the typed Tool entry.
+#[cfg(any(test, feature = "test-support"))]
 pub struct RecordableProposedDiff {
     id: ContentDigest,
     envelope: String,
     effect: ConfirmedEffectKind,
 }
 
+/// The internal chat writer stores these exact bytes in the typed Tool entry.
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) struct RecordableProposedDiff {
+    envelope: String,
+    effect: ConfirmedEffectKind,
+}
+
 impl RecordableProposedDiff {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn id(&self) -> ContentDigest {
         self.id
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn envelope(&self) -> &str {
         &self.envelope
     }
 
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn envelope(&self) -> &str {
+        &self.envelope
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn effect(&self) -> ConfirmedEffectKind {
+        self.effect
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn effect(&self) -> ConfirmedEffectKind {
         self.effect
     }
 }
@@ -101,7 +131,13 @@ pub struct ToolText {
 }
 
 impl McpToolResult {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn proposal(&self) -> Option<&RecordableProposedDiff> {
+        self.proposal.as_ref()
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn proposal(&self) -> Option<&RecordableProposedDiff> {
         self.proposal.as_ref()
     }
 
@@ -168,6 +204,7 @@ impl McpToolResult {
             .confirmed_effect_kind()
             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
         result.proposal = Some(RecordableProposedDiff {
+            #[cfg(any(test, feature = "test-support"))]
             id: draft.id,
             envelope: draft.envelope,
             effect,
@@ -283,10 +320,14 @@ impl ToolRegistry {
     ) -> Result<Vec<ToolDescriptor>, PortError> {
         let auth = self.control.revalidate_auth(ctx).await?;
         check_target(&auth, target)?;
+        let hide_ability_writes = matches!(
+            auth.kind(),
+            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+        );
         Ok(ToolName::ALL
             .iter()
             .copied()
-            .filter(|tool| allowed(&auth, *tool))
+            .filter(|tool| allowed(&auth, *tool) && (!hide_ability_writes || !tool.ability_write()))
             .map(ToolName::descriptor)
             .collect())
     }
@@ -327,6 +368,7 @@ impl ToolRegistry {
     }
 
     /// A trusted Personal chat supervisor supplies the current branch and owner.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn call_personal_tool(
         &self,
         ctx: McpInvocationContext,
@@ -512,6 +554,52 @@ impl ToolRegistry {
             .await
             .map_err(|err| pre(telemetry_pre_error(err)))?;
 
+        struct TelemetryDropGuard {
+            telemetry: Arc<dyn AgentTelemetryPort>,
+            call_id: RequestId,
+            request: RequestId,
+            armed: bool,
+        }
+        impl Drop for TelemetryDropGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let telemetry = Arc::clone(&self.telemetry);
+                    let call_id = self.call_id.clone();
+                    let request = self.request.clone();
+                    handle.spawn(async move {
+                        let _ = telemetry
+                            .finish_agent_call(
+                                MaintenanceContext {
+                                    authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                                    budget: CallBudget {
+                                        request,
+                                        cancellation: Cancellation::default(),
+                                        remaining: Duration::from_secs(2),
+                                    },
+                                },
+                                FinishAgentCall {
+                                    call: call_id,
+                                    outcome: AgentOutcome::Unknown,
+                                    failure: Some(AgentFailure::Cancelled),
+                                    output_bytes: 0,
+                                    detail: None,
+                                },
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+        let mut drop_guard = TelemetryDropGuard {
+            telemetry: Arc::clone(&self.telemetry),
+            call_id: call.call_id.clone(),
+            request: call.request.clone(),
+            armed: true,
+        };
+
         #[inline(never)]
         fn box_tool<'a, T, Fut>(
             make: impl FnOnce() -> Fut,
@@ -601,6 +689,7 @@ impl ToolRegistry {
         let output_bytes = result
             .as_ref()
             .map_or(0, |result| result.content[0].text.len() as u64);
+        drop_guard.armed = false;
         let telemetry = self
             .telemetry
             .finish_agent_call(

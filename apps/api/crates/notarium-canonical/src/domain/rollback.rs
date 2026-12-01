@@ -236,24 +236,44 @@ pub(crate) async fn rollback_agent_run_by_id(
         crate::writer::replay::ReplayPolicy::RollbackRun(request.input.clone()),
     );
 
+    let has_interceptor = store.inner.collab_interceptor.get().is_some();
     if !rollback_needs_room_planning(store, &ctx.scope().space_id) {
         let guard = store.enter_write_op(&ctx.scope().space_id)?;
         let epoch = rollback_writer_epoch(store, &ctx, deadline).await?;
         let intent = build_unified_rollback_intent(
             ctx.scope().clone(),
             epoch,
-            idemp,
+            idemp.clone(),
             ctx.auth().clone(),
-            request.identity,
-            request.input,
+            request.identity.clone(),
+            request.input.clone(),
             store.inner.room_fences.clone(),
+            has_interceptor,
             None,
         );
         ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
-        let done: StoredCommittedRollbackV1 = store
-            .submit_write_command_until(&ctx.budget, deadline, intent, Some(guard))
-            .await?;
-        return Ok(done.into_committed());
+        match store
+            .submit_write_command_until::<StoredCommittedRollbackV1>(
+                &ctx.budget,
+                deadline,
+                intent,
+                Some(guard),
+            )
+            .await
+        {
+            Ok(done) => return Ok(done.into_committed()),
+            Err(PortError::Domain(DomainError::ValidationFailed {
+                diagnostic:
+                    Diagnostic {
+                        reason: ValidationReason::CursorStale,
+                        ..
+                    },
+            })) if has_interceptor => {
+                // A room transitioned to Fenced after the preflight check; fall
+                // through to room-planned rollback so clean recovery runs.
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     execute_room_planned_rollback(store, &mut ctx, request, idemp, deadline).await
@@ -411,6 +431,7 @@ async fn execute_room_planned_rollback(
             request.identity.clone(),
             request.input.clone(),
             store.inner.room_fences.clone(),
+            interceptor.is_some(),
             Some(plan),
         );
 
@@ -543,6 +564,7 @@ fn build_unified_rollback_intent(
     req_id: CommandIdentity,
     run: AgentRunId,
     room_fences: std::sync::Arc<crate::domain::RoomFenceTable>,
+    has_interceptor: bool,
     room_plan: Option<RoomRollbackPlan>,
 ) -> PreparedWriteIntent {
     let source_note_ids = room_plan
@@ -566,6 +588,7 @@ fn build_unified_rollback_intent(
                     req_id,
                     run,
                     room_fences,
+                    has_interceptor,
                     room_plan,
                 )
                 .await
@@ -583,6 +606,7 @@ async fn execute_unified_rollback_tx(
     req_id: CommandIdentity,
     run: AgentRunId,
     room_fences: std::sync::Arc<crate::domain::RoomFenceTable>,
+    has_interceptor: bool,
     mut room_plan: Option<RoomRollbackPlan>,
 ) -> Result<ItemCommitArtifacts, PortError> {
     auth.authorize_space_write(&item_ctx.space)?;
@@ -737,10 +761,12 @@ async fn execute_unified_rollback_tx(
                 skipped_room_active.push(nid);
                 continue;
             }
-        } else if collab_states
-            .get(&nid)
-            .is_some_and(|status| status.is_blocked())
+        } else if let Some(status) = collab_states.get(&nid).copied()
+            && status.is_blocked()
         {
+            if has_interceptor && status == DurableRoomStatus::Fenced {
+                return Err(DomainError::validation(ValidationReason::CursorStale).into());
+            }
             skipped_room_active.push(nid);
             continue;
         }
@@ -775,6 +801,7 @@ async fn execute_unified_rollback_tx(
                     let origin_bytes = load_note_revision_metadata_at_seq_tx(
                         tx,
                         &scope_cl.space_id,
+                        &run,
                         &nid,
                         history.first_seq,
                     )
@@ -1376,22 +1403,24 @@ async fn execute_unified_rollback_tx(
         }
     }
 
-    for removal in rank_removals {
-        let seq = item_ctx.alloc_next_seq()?;
-        let revision = new_revision_id()?;
-        removal
-            .write_tx(
-                tx,
-                &scope_cl,
-                seq,
-                visibility_seq,
-                &revision,
-                auth.principal(),
-                now_ts,
-            )
-            .await?;
-        owner_notes_for_receipt.extend(removal.owners().into_iter().cloned());
-        events.push(removal.event(seq, revision));
+    if !rank_removals.is_empty() {
+        let mut batched = Vec::with_capacity(rank_removals.len());
+        for removal in rank_removals {
+            let seq = item_ctx.alloc_next_seq()?;
+            let revision = new_revision_id()?;
+            owner_notes_for_receipt.extend(removal.owners().into_iter().cloned());
+            events.push(removal.event(seq, revision.clone()));
+            batched.push((removal, seq, revision));
+        }
+        rank_removal::RankRemoval::write_batch_tx(
+            tx,
+            &scope_cl,
+            visibility_seq,
+            &batched,
+            auth.principal(),
+            now_ts,
+        )
+        .await?;
     }
 
     if events.is_empty() {
@@ -1592,6 +1621,7 @@ async fn authorize_rollback_destination_tx(
 async fn load_note_revision_metadata_at_seq_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
+    run_id: &AgentRunId,
     note_id: &NoteId,
     space_seq: SpaceSeq,
 ) -> Result<Vec<u8>, PortError> {
@@ -1599,10 +1629,11 @@ async fn load_note_revision_metadata_at_seq_tx(
     let bytes: Option<Vec<u8>> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_scalar(
             "SELECT metadata_msgpack FROM revisions
-             WHERE space_id = ? AND entity_type = 'note' AND entity_key = ? AND space_seq = ?
+             WHERE space_id = ? AND agent_run_id = ? AND entity_type = 'note' AND entity_key = ? AND space_seq = ?
              LIMIT 1",
         )
         .bind(space_id.as_str())
+        .bind(run_id.as_str())
         .bind(note_id.as_str())
         .bind(seq_i64)
         .fetch_optional(&mut **conn)
@@ -1610,10 +1641,11 @@ async fn load_note_revision_metadata_at_seq_tx(
         .map_err(|err| internal_not_committed("sqlite_rb_origin_meta", err.to_string()))?,
         BackendConn::Postgres(conn) => sqlx::query_scalar(
             "SELECT metadata_msgpack FROM revisions
-             WHERE space_id = $1 AND entity_type = 'note' AND entity_key = $2 AND space_seq = $3
+             WHERE space_id = $1 AND agent_run_id = $2 AND entity_type = 'note' AND entity_key = $3 AND space_seq = $4
              LIMIT 1",
         )
         .bind(space_id.as_str())
+        .bind(run_id.as_str())
         .bind(note_id.as_str())
         .bind(seq_i64)
         .fetch_optional(&mut **conn)

@@ -129,8 +129,21 @@ pub(super) async fn stored_legacy_episodes_and_notes_round_trip_through_mcp(
 }
 
 #[tokio::test]
-async fn episode_target_commands_replay_old_receipts_and_survive_account_changes() {
-    let fixture = RuntimeFixture::open_named(false, "episode_command_replay").await;
+async fn sqlite_episode_target_commands_replay_old_receipts_and_survive_account_changes() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_episode_target_commands_replay_old_receipts_and_survive_account_changes(false).await;
+}
+
+#[tokio::test]
+async fn postgres_episode_target_commands_replay_old_receipts_and_survive_account_changes() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_episode_target_commands_replay_old_receipts_and_survive_account_changes(true).await;
+}
+
+async fn exercise_episode_target_commands_replay_old_receipts_and_survive_account_changes(
+    pg: bool,
+) {
+    let fixture = RuntimeFixture::open_named(pg, "episode_command_replay").await;
     let human = &fixture.human;
     let plane = &fixture.control_plane;
     let start = AccountMutation {
@@ -227,8 +240,19 @@ async fn episode_target_commands_replay_old_receipts_and_survive_account_changes
 }
 
 #[tokio::test]
-async fn ordinary_mcp_calls_resume_flat_session_in_place() {
-    let fixture = RuntimeFixture::open_named(false, "episode_mcp_activity").await;
+async fn sqlite_ordinary_mcp_calls_resume_flat_session_in_place() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_ordinary_mcp_calls_resume_flat_session_in_place(false).await;
+}
+
+#[tokio::test]
+async fn postgres_ordinary_mcp_calls_resume_flat_session_in_place() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_ordinary_mcp_calls_resume_flat_session_in_place(true).await;
+}
+
+async fn exercise_ordinary_mcp_calls_resume_flat_session_in_place(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "episode_mcp_activity").await;
     let human = &fixture.human;
     let start = call(&fixture, human, 115, "start_session", json!({}))
         .await

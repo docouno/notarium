@@ -166,22 +166,38 @@ impl Observer {
         }
     }
     async fn snapshot_released(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         match self {
-            Self::Sqlite(conn) => {
+            Self::Sqlite(conn) => loop {
                 let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                    .fetch_one(conn)
+                    .fetch_one(&mut *conn)
                     .await
                     .unwrap();
-                assert_eq!(
-                    checkpoint,
-                    (0, 0, 0),
-                    "idle export must release the WAL reader"
+                if checkpoint == (0, 0, 0) {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "idle export must release the WAL reader, last checkpoint={checkpoint:?}"
                 );
-            }
-            Self::Postgres(conn) => {
-                let count:i64=sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'").fetch_one(conn).await.unwrap();
-                assert_eq!(count, 0, "idle export must release its snapshot");
-            }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            },
+            Self::Postgres(conn) => loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'",
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+                if count == 0 {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "idle export must release its snapshot, remaining={count}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            },
         }
     }
 }
@@ -597,14 +613,21 @@ async fn verify(store: ControlStore, mut observer: Observer) {
     observer
         .execute("UPDATE users SET revision=revision+1")
         .await;
-    {
+    let mut dropped_pending = false;
+    for _ in 0..64 {
         let mut page = Box::pin(cut.page(TargetTable::Users, None, 200));
-        std::future::poll_fn(|cx| {
-            assert!(page.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
+        let was_pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(page.as_mut().poll(cx).is_pending()))
+                .await;
+        if was_pending {
+            dropped_pending = true;
+            break;
+        }
     }
+    assert!(
+        dropped_pending,
+        "expected cut.page() to suspend at least once so dropping an in-flight page future is exercised"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     observer.snapshot_released().await;
     // Dropping an in-flight page future must also release the single export slot

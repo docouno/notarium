@@ -557,19 +557,14 @@ async fn retrying_owner_keeps_its_upload_and_cleans_a_dropped_caller_executor() 
             resume,
         });
         let ctx = owner_ctx(&scope, actor.clone());
-        let write = next_mutation(
-            &scope,
-            &actor,
-            PendingChatInput {
-                id: PendingInputId::from_bytes(random_bytes_16()),
-                thread: thread.clone(),
-                sender: actor.clone(),
-                body: text.clone(),
-                queued_base_leaf: ThreadEntrySeq::ZERO,
-                in_flight_run: sample_run_id(0xdf),
-                mentions_agent: false,
-            },
-        );
+        let write = SubmitUserChatInput {
+            identity: next_mutation(&scope, &actor, ()).identity,
+            id: PendingInputId::from_bytes(random_bytes_16()),
+            thread: thread.clone(),
+            expected_leaf: ThreadEntrySeq::ZERO,
+            body: text.clone(),
+            mentions_agent: false,
+        };
         let caller = store.clone();
         let (stop_tx, stop) = tokio::sync::oneshot::channel();
         let foreign = tokio::task::spawn_blocking(move || {
@@ -579,7 +574,7 @@ async fn retrying_owner_keeps_its_upload_and_cleans_a_dropped_caller_executor() 
                 .unwrap();
             runtime.block_on(async {
                 let write_task =
-                    tokio::spawn(async move { caller.queue_chat_input(ctx, write).await });
+                    tokio::spawn(async move { caller.submit_user_chat_input(ctx, write).await });
                 if lose_caller {
                     stop.await.unwrap();
                     None
@@ -638,7 +633,7 @@ async fn retrying_owner_keeps_its_upload_and_cleans_a_dropped_caller_executor() 
             release.send(()).unwrap();
             assert!(matches!(
                 foreign.await.unwrap(),
-                Some(QueueInputOutcome::Queued(_))
+                Some(SubmitUserChatOutcome::Queued(_))
             ));
             assert_eq!(
                 store
@@ -1382,21 +1377,16 @@ async fn cloud_reopen_retires_an_interrupted_current_epoch_upload() {
         reached,
         resume,
     });
-    let mut upload = store.queue_chat_input(
+    let mut upload = store.submit_user_chat_input(
         ctx.clone(),
-        next_mutation(
-            &scope,
-            &actor,
-            PendingChatInput {
-                id: PendingInputId::from_bytes([0xea; 16]),
-                thread,
-                sender: actor.clone(),
-                body,
-                queued_base_leaf: ThreadEntrySeq::ZERO,
-                in_flight_run: run,
-                mentions_agent: false,
-            },
-        ),
+        SubmitUserChatInput {
+            identity: next_mutation(&scope, &actor, ()).identity,
+            id: PendingInputId::from_bytes([0xea; 16]),
+            thread,
+            expected_leaf: ThreadEntrySeq::ZERO,
+            body,
+            mentions_agent: false,
+        },
     );
     let (key, version) = tokio::select! {
         result = &mut upload => panic!("expected PUT to be held before interning the upload: {result:?}"),

@@ -342,6 +342,23 @@ impl<'a> ChangeVisibility<'a> {
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    if let Some(scope) = self.auth.in_app_provider() {
+                        let class = change.class.ok_or(DomainError::ResourceNotFound)?;
+                        let allowed_space_wide =
+                            if space.kind == notarium_core::auth::SpaceKind::Instance {
+                                class == DocClass::Skill
+                                    && scope.primary_classes.contains(&DocClass::Skill)
+                            } else {
+                                scope
+                                    .spaces
+                                    .get(&space.id)
+                                    .and_then(|c| c.space_wide.as_ref())
+                                    .is_some_and(|wide| wide.contains(&class))
+                            };
+                        if !allowed_space_wide {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
                     self.auth
                         .authorize_folder_read(space, &record.root_folder_id, &[])?;
                 }

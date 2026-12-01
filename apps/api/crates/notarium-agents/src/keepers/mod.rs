@@ -39,12 +39,11 @@ pub struct KeeperSlot {
     pub slot: Timestamp,
 }
 
-/// Shared writer routing, schedule ownership, and revocation for clustered
-/// deployments. The same authority participates in provider fences.
-/// Provider fences wait for provider sockets only. A revocation must never
-/// wait for a scheduler worker or its slot or absence lease, as terminal
-/// Control writes deliver revocation while the scheduler still holds a lease.
-pub trait ClusterKeeperAuthority: SessionRevocationPort {
+/// Shared writer routing and schedule ownership for clustered deployments.
+/// A revocation must never wait for a scheduler worker or its slot or absence
+/// lease, as terminal Control writes deliver revocation while the scheduler
+/// still holds a lease.
+pub trait ClusterKeeperAuthority: Send + Sync {
     /// Register the current writer for this Space before claiming the slot.
     /// Only one live lease for a schedule may exist, including different slots.
     /// Return None when another owner is responsible or already holds a lease.

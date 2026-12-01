@@ -45,6 +45,8 @@ struct PrefixWindow {
     thread_head: ThreadHeadRow,
     branch: ChatBranch,
     payloads: Vec<content::PayloadRow>,
+    egress_scopes:
+        std::collections::HashMap<i64, std::sync::Arc<notarium_core::ports::BranchEgressScope>>,
     has_tail: bool,
 }
 
@@ -68,7 +70,7 @@ struct PrefixChainRow {
     created_space_seq: i64,
     body_format: i32,
     compacts_through: Option<i64>,
-    branch_egress_json: Option<String>,
+    egress_anchor_seq: Option<i64>,
 }
 
 struct PrefixScanResult {
@@ -333,13 +335,9 @@ async fn load_prefix_rows_by_seq_tx(
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
                         CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.branch_egress_json
-                            WHEN e.egress_anchor_seq IS NOT NULL THEN (
-                                SELECT a.branch_egress_json FROM chat_entries a
-                                WHERE a.space_id = e.space_id AND a.thread_id = e.thread_id
-                                  AND a.entry_seq = e.egress_anchor_seq
-                            )
-                        END AS branch_egress_json
+                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
+                            ELSE e.egress_anchor_seq
+                        END AS egress_anchor_seq
                  FROM chat_entries e
                  WHERE e.space_id = ",
             );
@@ -367,13 +365,9 @@ async fn load_prefix_rows_by_seq_tx(
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
                         CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.branch_egress_json
-                            WHEN e.egress_anchor_seq IS NOT NULL THEN (
-                                SELECT a.branch_egress_json FROM chat_entries a
-                                WHERE a.space_id = $1 AND a.thread_id = $2
-                                  AND a.entry_seq = e.egress_anchor_seq
-                            )
-                        END AS branch_egress_json
+                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
+                            ELSE e.egress_anchor_seq
+                        END AS egress_anchor_seq
                  FROM unnest($3::BIGINT[]) AS req(entry_seq)
                  JOIN LATERAL (
                      SELECT entry_seq, parent_seq, revision_id, checkpoint_stale, kind,
@@ -434,7 +428,7 @@ fn decode_prefix_row(
         body_format: row.body_format,
         created_space_seq: row.created_space_seq,
         branch_depth: row.branch_depth,
-        branch_egress_json: row.branch_egress_json,
+        egress_anchor_seq: row.egress_anchor_seq,
     };
     Ok((entry, payload))
 }
@@ -789,6 +783,13 @@ async fn oldest_prefix(
                     }
                     super::filter_branch_referenced_notes_tx(tx, &space.space, &auth, &mut entries)
                         .await?;
+                    let egress_scopes = content::load_egress_scopes_for_rows_tx(
+                        tx,
+                        &scope.space_id,
+                        &request.thread,
+                        &payloads,
+                    )
+                    .await?;
                     Ok(PrefixWindow {
                         space,
                         thread_head: th,
@@ -798,6 +799,7 @@ async fn oldest_prefix(
                             next_ancestor: None,
                         },
                         payloads,
+                        egress_scopes,
                         has_tail,
                     })
                 })
@@ -822,6 +824,7 @@ pub(super) async fn hydrated_prefix(
         &window.space,
         &window.thread_head,
         window.payloads,
+        &window.egress_scopes,
         &ctx.budget,
         started,
         deadline,

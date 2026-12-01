@@ -405,7 +405,18 @@ impl RunStream {
         if state.redacted {
             return Ok(self.apply_redacted_commit(&mut state, entry, None, revision));
         }
-        if state.terminal.is_some() || entry.seq <= state.committed_leaf {
+        if state.terminal.is_some() || entry.seq < state.committed_leaf {
+            return Ok(false);
+        }
+        if entry.seq == state.committed_leaf {
+            if let Some(rev) = revision
+                && rev != &state.revision
+            {
+                state.revision = rev.clone();
+                state.sync_seq = state.sync_seq.saturating_add(1);
+                self.changed.send_replace(state.signal());
+                return Ok(true);
+            }
             return Ok(false);
         }
         if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {

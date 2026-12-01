@@ -689,3 +689,645 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
     conn.close().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn postgres_hot_control_queries_use_indexes_after_analyze() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../.artifacts/control-db-fixture/active.json");
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).expect("run make test with database fixture"))
+            .unwrap();
+    let socket = PathBuf::from(descriptor["socket"].as_str().unwrap());
+    let admin_opts = sqlx::postgres::PgConnectOptions::new()
+        .socket(&socket)
+        .username("postgres")
+        .database("postgres");
+    let mut admin = sqlx::PgConnection::connect_with(&admin_opts).await.unwrap();
+    let db_name = "control_hot_query_plans";
+    let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")
+        .execute(&mut admin)
+        .await;
+    sqlx::query("CREATE DATABASE control_hot_query_plans")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let pg_store = ControlStore::postgres(crate::store::PostgresConfig::unix_socket(
+        socket.clone(),
+        db_name,
+        "postgres",
+    ))
+    .await
+    .unwrap();
+    pg_store.close().await;
+
+    let mut conn = sqlx::PgConnection::connect_with(&admin_opts.database(db_name))
+        .await
+        .unwrap();
+
+    let first_uid = PrincipalId::from_bytes([0x10; 16]).to_string();
+    let first_space = SpaceId::from_bytes([0x40; 16]).to_string();
+    let first_run = AgentRunId::from_bytes([0x80; 16]).to_string();
+    let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
+
+    // Seed 16 tenants (~512+ schedules/runs/calls) so PostgreSQL's post-ANALYZE
+    // planner has realistic multi-tenant cardinality statistics.
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    for u in 0..16u8 {
+        let uid = PrincipalId::from_bytes([0x10 + u; 16]).to_string();
+        sqlx::query(
+            "INSERT INTO v1_control.users(user_id,username,display_name,created_at) VALUES ($1,$2,$2,1)",
+        )
+        .bind(&uid)
+        .bind(format!("user-{u}"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let cred_id = CredentialId::from_bytes([0x20 + u; 16]).to_string();
+        sqlx::query(
+            "INSERT INTO v1_control.credentials(id,owner_id,name,kind,secret,injection,consent_epoch,runtime_epoch,revision,created_at,updated_at)
+             VALUES ($1,$2,'k','provider-header-v1','cipher','header',1,1,1,1,1)",
+        )
+        .bind(&cred_id)
+        .bind(&uid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let res_id = ProviderResourceId::from_bytes([0x30 + u; 16]).to_string();
+        sqlx::query(
+            "INSERT INTO v1_control.provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision)
+             VALUES ($1,$2,$3,'openai','https://api.openai.com/v1','{}',$4,1,1,'{}',1)",
+        )
+        .bind(&res_id)
+        .bind(&uid)
+        .bind(format!("res-{u}"))
+        .bind(&cred_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let space_id = SpaceId::from_bytes([0x40 + u; 16]).to_string();
+        for m in 0..4u8 {
+            let (kind, dim) = if m == 0 {
+                ("completion", None)
+            } else {
+                ("embedding", Some(64i64))
+            };
+            sqlx::query(
+                "INSERT INTO v1_control.provider_models(resource_id,model_id,wire_model_name,kind,tokenizer_profile,max_input,max_output,dimension,capabilities,revision)
+                 VALUES ($1,$2,$3,$4,'conservative_v1',4096,1024,$5,'{}',1)",
+            )
+            .bind(&res_id)
+            .bind(format!("mod_{u:02x}_{m:02x}"))
+            .bind(format!("wire-{m}"))
+            .bind(kind)
+            .bind(dim)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO v1_control.provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
+             VALUES ($1,$2,'personal',$3,$4,NULL,1,1,'approved','{}',NULL,1)",
+        )
+        .bind(format!("att_pers_{u:02x}"))
+        .bind(&res_id)
+        .bind(&uid)
+        .bind(&space_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for a in 0..6u8 {
+            let att_id = format!("att_{u:02x}_{a:02x}");
+            let state = if a % 2 == 0 { "approved" } else { "pending" };
+            let (target_kind, target_project) = if a == 0 {
+                ("space", None)
+            } else {
+                ("project", Some(format!("fld_{u:02x}_{a:02x}")))
+            };
+            sqlx::query(
+                "INSERT INTO v1_control.provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
+                 VALUES ($1,$2,$3,NULL,$4,$5,1,1,$6,'{}',NULL,1)",
+            )
+            .bind(&att_id)
+            .bind(&res_id)
+            .bind(target_kind)
+            .bind(&space_id)
+            .bind(target_project)
+            .bind(state)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for e in 0..16u8 {
+            let ep_id =
+                EpisodeId::from_bytes([0x60 + u, e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                    .to_string();
+            let name = format!("daily-{e}");
+            sqlx::query(
+                "INSERT INTO v1_control.agent_sessions(session_id,owner_id,name,updated_at)
+                 VALUES ($1,$2,$3,$4)",
+            )
+            .bind(&ep_id)
+            .bind(&uid)
+            .bind(&name)
+            .bind(100 + i64::from(e))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for s in 0..32u8 {
+            let sched_id =
+                ScheduleId::from_bytes([0x70 + u, s, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                    .to_string();
+            let deleted_at = (s >= 16).then_some(500 + i64::from(u) * 100 + i64::from(s));
+            let (title, init_prompt) = if deleted_at.is_some() {
+                ("", "")
+            } else {
+                ("k", "p")
+            };
+            let next_slot = (s < 16).then_some(1000 + i64::from(u) * 1000 + i64::from(s) * 10);
+            let proj_folder = (s < 8).then(|| format!("fld_{u:02x}_01"));
+            sqlx::query(
+                "INSERT INTO v1_control.agent_schedules(schedule_id,owner_id,space_id,project_folder_id,title,init_prompt,cron_expr,timezone,approved_role,paused_reason,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,config_revision,revision,created_at,updated_at)
+                 VALUES ($1,$2,$3,$8,$4,$5,'0 * * * *','UTC','r',NULL,1,'{}','coalesce_latest',$6,$7,1,1,1,1)",
+            )
+            .bind(&sched_id)
+            .bind(&uid)
+            .bind(&space_id)
+            .bind(title)
+            .bind(init_prompt)
+            .bind(next_slot)
+            .bind(deleted_at)
+            .bind(proj_folder)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            for r in 0..4u8 {
+                let run_id =
+                    AgentRunId::from_bytes([0x80 + u, s, r, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                        .to_string();
+                let (status, finished_at) = match r {
+                    0 => ("claimed", None),
+                    1 => ("running", None),
+                    2 => (
+                        "succeeded",
+                        Some(2000 + i64::from(u) * 1000 + i64::from(s) * 10),
+                    ),
+                    _ => (
+                        "failed",
+                        Some(2100 + i64::from(u) * 1000 + i64::from(s) * 10),
+                    ),
+                };
+                let expires_at = 5000 + i64::from(u) * 1000 + i64::from(s) * 10 + i64::from(r);
+                sqlx::query(
+                    "INSERT INTO v1_control.agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,status,started_at,finished_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at)
+                     VALUES ($1,$2,$3,1,$4,1,NULL,$5,10,$6,0,1,0,'scope',$7)",
+                )
+                .bind(&run_id)
+                .bind(&sched_id)
+                .bind(100 + i64::from(r))
+                .bind(&[0xAAu8; 32][..])
+                .bind(status)
+                .bind(finished_at)
+                .bind(expires_at)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+        }
+        for c in 0..32u8 {
+            let call_id = format!("call_{u:02x}_{c:02x}");
+            let run_id = AgentRunId::from_bytes([0x80 + (c % 8); 16]).to_string();
+            sqlx::query(
+                "INSERT INTO v1_control.provider_call_log(call_id,owner_id,principal,run_id,scope_id,intent_key,request_hash,resource_id,credential_id,policy_epochs,participating_spaces,model_id,reserved_tokens,bucket_keys,delivery_state,outcome,usage_source,input_tokens,output_tokens,diagnostic,dispatch_owner,created_at,settled_at)
+                 VALUES ($1,$2,$2,$3,'sc',$4,$5,$6,$7,'{}','[]',NULL,1,'[]','settled','completed','exact',1,1,NULL,NULL,10,20)",
+            )
+            .bind(&call_id)
+            .bind(&uid)
+            .bind(&run_id)
+            .bind(format!("ik_{u:02x}_{c:02x}"))
+            .bind(&[0xBBu8; 32][..])
+            .bind(&res_id)
+            .bind(&cred_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for a in 0..16u8 {
+            let note_id =
+                NoteId::from_bytes([0x90 + u, a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                    .to_string();
+            let key = format!("note:{space_id}:{note_id}");
+            sqlx::query(
+                "INSERT INTO v1_control.ability_mutes(owner_id,ability_id,muted_at)
+                 VALUES ($1,$2,1) ON CONFLICT DO NOTHING",
+            )
+            .bind(&uid)
+            .bind(&key)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for f in 0..32u8 {
+            let kind = if f % 2 == 0 { "note" } else { "folder" };
+            let eid = format!("ent_{u:02x}_{f:02x}");
+            sqlx::query(
+                "INSERT INTO v1_control.favorites(owner_id,space_id,entity_kind,entity_id,rank,created_at)
+                 VALUES ($1,$2,$3,$4,$5,1)",
+            )
+            .bind(&uid)
+            .bind(&space_id)
+            .bind(kind)
+            .bind(&eid)
+            .bind(i64::from(f))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for p in 0..16u8 {
+            let nid = format!("nt_{u:02x}_{p:02x}");
+            sqlx::query(
+                "INSERT INTO v1_control.context_scope_pins(owner_id,target_kind,target_id,target_space,note_space,note_id,revision,created_at)
+                 VALUES ($1,'space',$2,$2,$2,$3,1,1)",
+            )
+            .bind(&uid)
+            .bind(&space_id)
+            .bind(&nid)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let set_id = format!("set_{u:02x}_{p:02x}");
+            sqlx::query(
+                "INSERT INTO v1_control.context_sets(set_id,owner_id,home_space,name,note_refs,revision,created_at)
+                 VALUES ($1,$2,$3,'bundle','[]',1,1)",
+            )
+            .bind(&set_id)
+            .bind(&uid)
+            .bind(&space_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO v1_control.context_set_attachments(set_id,target_kind,target_id,target_space,owner_id,revision)
+                 VALUES ($1,'space',$2,$2,$3,1)",
+            )
+            .bind(&set_id)
+            .bind(&space_id)
+            .bind(&uid)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let note_ref_json = format!("{{\"space_id\":\"{space_id}\",\"note_id\":\"{nid}\"}}");
+            sqlx::query(
+                "INSERT INTO v1_control.context_order(owner_id,target_kind,target_id,target_space,entry_kind,entry_ref,rank,revision)
+                 VALUES ($1,'space',$2,$2,'note',$3,$4,1)",
+            )
+            .bind(&uid)
+            .bind(&space_id)
+            .bind(&note_ref_json)
+            .bind(i64::from(p))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO v1_control.context_order(owner_id,target_kind,target_id,target_space,entry_kind,entry_ref,rank,revision)
+                 VALUES ($1,'space',$2,$2,'set',$3,$4,1)",
+            )
+            .bind(&uid)
+            .bind(&space_id)
+            .bind(&set_id)
+            .bind(i64::from(p) + 100)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+    }
+    // Add enough bulk filler rows across the small lookup tables so PostgreSQL's
+    // real cost-based planner (with enable_seqscan=on) reflects realistic table
+    // sizes rather than choosing 2-page sequential scans.
+    sqlx::query(
+        "INSERT INTO v1_control.users(user_id,username,display_name,created_at)
+         SELECT 'usr_bulk_' || g, 'bulk-user-' || g, 'Bulk', 1
+         FROM generate_series(1, 200) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.agent_sessions(session_id,owner_id,name,updated_at)
+         SELECT 'ep_bulk_' || g, 'usr_bulk_' || ((g % 200) + 1), 'sess-' || g, 1000 + g
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision)
+         SELECT 'res_bulk_' || g, 'usr_bulk_' || g, 'res-' || g, 'openai', 'https://api.openai.com/v1', '{}', NULL, 1, 1, '{}', 1
+         FROM generate_series(1, 200) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
+         SELECT 'att_bulk_' || g, 'res_bulk_' || ((g % 200) + 1),
+                CASE WHEN g <= 200 THEN 'space' ELSE 'project' END,
+                NULL,
+                'sp_bulk_' || ((g % 200) + 1),
+                CASE WHEN g <= 200 THEN NULL ELSE 'fld_bulk_' || g END,
+                1, NULL, 'approved', '{}', NULL, 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.ability_mutes(owner_id,ability_id,muted_at)
+         SELECT 'usr_bulk_' || ((g % 200) + 1), 'note:sp_bulk_' || g || ':nt_' || g, 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.favorites(owner_id,space_id,entity_kind,entity_id,rank,created_at)
+         SELECT 'usr_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1),
+                CASE WHEN g % 2 = 0 THEN 'note' ELSE 'folder' END,
+                'ent_bulk_' || g, g, 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.context_scope_pins(owner_id,target_kind,target_id,target_space,note_space,note_id,revision,created_at)
+         SELECT 'usr_bulk_' || ((g % 200) + 1), 'space', 'sp_bulk_' || ((g % 200) + 1),
+                'sp_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1), 'nt_bulk_' || g, 1, 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.context_sets(set_id,owner_id,home_space,name,note_refs,revision,created_at)
+         SELECT 'set_bulk_' || g, 'usr_bulk_' || ((g % 200) + 1), 'sp_bulk_' || ((g % 200) + 1),
+                'bundle', '[]', 1, 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.context_set_attachments(set_id,target_kind,target_id,target_space,owner_id,revision)
+         SELECT 'set_bulk_' || g, 'space', 'sp_bulk_' || ((g % 200) + 1),
+                'sp_bulk_' || ((g % 200) + 1), 'usr_bulk_' || ((g % 200) + 1), 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("COMMIT").execute(&mut conn).await.unwrap();
+    sqlx::query("ANALYZE").execute(&mut conn).await.unwrap();
+
+    fn check_pg_plan(name: &str, expected_idx: &str, rows: &[String]) {
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains(expected_idx),
+            "pg {name} must reference index `{expected_idx}`, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("Index Scan")
+                || joined.contains("Index Only Scan")
+                || joined.contains("Bitmap Index Scan"),
+            "pg {name} must use an index scan, got:\n{joined}"
+        );
+    }
+
+    // 1. schedule_due
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms<=$1 AND (next_slot_utc_ms,schedule_id COLLATE \"C\")>($2,$3) ORDER BY next_slot_utc_ms,schedule_id COLLATE \"C\" LIMIT $4",
+    )
+    .bind(1050i64)
+    .bind(i64::MIN)
+    .bind("")
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("schedule_due", "schedule_due", &rows);
+
+    // 2. schedule_expired_run
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedule_runs WHERE status IN ('claimed','running') AND expires_at<=$1 AND (expires_at,run_id COLLATE \"C\")>($2,$3) ORDER BY expires_at,run_id COLLATE \"C\" LIMIT $4",
+    )
+    .bind(5050i64)
+    .bind(i64::MIN)
+    .bind("")
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("schedule_expired_run", "schedule_expired_run", &rows);
+
+    // 3. schedule_deleted retention (wrapped in ROLLBACK transaction)
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(550i64)
+    .bind(200i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    check_pg_plan("schedule_deleted", "schedule_deleted", &rows);
+
+    // 4. schedule_run_retention (wrapped in ROLLBACK transaction)
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) DELETE FROM v1_control.agent_schedule_runs WHERE run_id IN (SELECT r.run_id FROM v1_control.agent_schedule_runs r WHERE r.status IN ('succeeded','failed','unknown') AND r.finished_at IS NOT NULL AND r.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedules s WHERE s.schedule_id=r.schedule_id AND s.deleted_at IS NULL AND r.finished_at>$3) ORDER BY r.finished_at,r.run_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(2050i64)
+    .bind(200i64)
+    .bind(2 * 86_400_000i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    check_pg_plan("schedule_run_retention", "schedule_run_retention", &rows);
+
+    // 5. session_owner_name
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2",
+    )
+    .bind(&first_uid)
+    .bind("daily-0")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("session_owner_name", "session_owner_name", &rows);
+
+    // 6. list_offers_space (planner uses attachment_target_approved_id or BitmapOr over attachment_space + attachment_target_project_approved_id)
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND (p.target_kind='space' OR (p.target_kind='project' AND p.target_project=$2)) AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5",
+    )
+    .bind(&first_space)
+    .bind("fld_00_01")
+    .bind("")
+    .bind(1i64)
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let joined_offers = rows.join("\n");
+    assert!(
+        joined_offers.contains("attachment_target_approved_id")
+            || (joined_offers.contains("attachment_space")
+                && joined_offers.contains("attachment_target_project_approved_id")),
+        "pg list_offers_space must use provider attachment indexes, got:\n{joined_offers}"
+    );
+    check_pg_plan("list_offers_space", "attachment_", &rows);
+
+    // 7. list_offers_project_pinned
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT p.* FROM v1_control.provider_attachments p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id WHERE p.target_space=$1 AND p.target_kind='project' AND p.target_project=$2 AND p.id>$3 AND p.state='approved' AND (p.expires_at IS NULL OR p.expires_at>$4) AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND p.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND p.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND p.credential_epoch=c.consent_epoch)) ORDER BY p.id LIMIT $5",
+    )
+    .bind(&first_space)
+    .bind("fld_00_01")
+    .bind("")
+    .bind(1i64)
+    .bind(65i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan(
+        "list_offers_project_pinned",
+        "attachment_target_project_approved_id",
+        &rows,
+    );
+
+    // 8. call_run
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65",
+    )
+    .bind(&first_run)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("call_run", "call_run", &rows);
+
+    // 9. ability_mutes_by_owner
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT ability_id FROM v1_control.ability_mutes WHERE owner_id=$1 ORDER BY ability_id LIMIT 4097",
+    )
+    .bind(&first_uid)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("ability_mutes_by_owner", "ability_mutes_pkey", &rows);
+
+    // 10. bootstrap_favorites_first
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' ORDER BY rank,space_id,entity_id LIMIT $2",
+    )
+    .bind(&first_uid)
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("bootstrap_favorites_first", "favorite_note_order", &rows);
+
+    // 11. bootstrap_favorites_after
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT rank, space_id, entity_id FROM v1_control.favorites WHERE owner_id=$1 AND entity_kind='note' AND (rank,space_id,entity_id)>($2,$3,$4) ORDER BY rank,space_id,entity_id LIMIT $5",
+    )
+    .bind(&first_uid)
+    .bind(4i64)
+    .bind(&first_space)
+    .bind("ent_00_04")
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("bootstrap_favorites_after", "favorite_note_order", &rows);
+
+    // 12. bootstrap_scope_pins (uses context_pin_target or tighter partial unique index context_shared_pin)
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT coalesce(o.rank,0) AS rank, p.note_space, p.note_id FROM v1_control.context_scope_pins p LEFT JOIN v1_control.context_order o ON o.target_kind=p.target_kind AND o.target_id=p.target_id AND o.entry_kind='note' AND o.entry_ref=('{\"space_id\":\"' || p.note_space || '\",\"note_id\":\"' || p.note_id || '\"}') WHERE p.target_kind=$1 AND p.target_id=$2 LIMIT 4097",
+    )
+    .bind("space")
+    .bind(&first_space)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let joined_pins = rows.join("\n");
+    assert!(
+        joined_pins.contains("context_pin_target") || joined_pins.contains("context_shared_pin"),
+        "pg bootstrap_scope_pins must use context_pin_target or context_shared_pin, got:\n{joined_pins}"
+    );
+    check_pg_plan("bootstrap_scope_pins", "context_", &rows);
+
+    // 13. bootstrap_scope_sets
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT coalesce(o.rank,0) AS rank, a.target_space, s.set_id, s.owner_id, s.home_space, s.name, s.note_refs, s.revision FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id LEFT JOIN v1_control.context_order o ON o.target_kind=a.target_kind AND o.target_id=a.target_id AND o.entry_kind='set' AND o.entry_ref=a.set_id WHERE a.target_kind=$1 AND a.target_id=$2 LIMIT 4097",
+    )
+    .bind("space")
+    .bind(&first_space)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("bootstrap_scope_sets", "context_attachment_target", &rows);
+
+    // 14. list_schedules_live
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4",
+    )
+    .bind(&first_uid)
+    .bind(&first_space)
+    .bind("")
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("list_schedules_live", "schedule_owner_live", &rows);
+
+    // 15. list_schedules_project_live
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5",
+    )
+    .bind(&first_uid)
+    .bind(&first_space)
+    .bind("fld_proj_01")
+    .bind("")
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan(
+        "list_schedules_project_live",
+        "schedule_owner_project_live",
+        &rows,
+    );
+
+    // 16. list_provider_project_targets
+    let rows: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (ANALYZE, COSTS OFF) SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7",
+    )
+    .bind(&first_res)
+    .bind(&first_space)
+    .bind("")
+    .bind(0i64)
+    .bind(1i64)
+    .bind(Option::<i64>::None)
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("list_provider_project_targets", "attachment_project", &rows);
+
+    conn.close().await.unwrap();
+    let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")
+        .execute(&mut admin)
+        .await;
+    admin.close().await.unwrap();
+}

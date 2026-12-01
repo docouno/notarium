@@ -1788,10 +1788,9 @@ async fn postgres_interactive_management_attestation_and_account_guards() {
     interactive_management_and_account_guards(true).await;
 }
 
-#[tokio::test]
-async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work() {
+async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
-    let mut fixture = Fixture::new(false, "replay_membership_no_refence").await;
+    let mut fixture = Fixture::new(pg, "replay_membership_no_refence").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
     let bootstrap = service
         .bootstrap(
@@ -1905,4 +1904,14 @@ async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work
     drop(active_lease);
     drop(service);
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_replaying_membership_change_receipt_does_not_refence_active_work() {
+    replaying_membership_change_receipt_does_not_refence_active_work(false).await;
+}
+
+#[tokio::test]
+async fn postgres_replaying_membership_change_receipt_does_not_refence_active_work() {
+    replaying_membership_change_receipt_does_not_refence_active_work(true).await;
 }

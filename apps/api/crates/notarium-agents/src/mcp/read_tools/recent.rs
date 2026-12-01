@@ -498,6 +498,10 @@ pub(super) async fn recent(
         let mut scope_cache = BTreeMap::<usize, SpaceContext>::new();
         let mut metadata_probes = 0usize;
         let mut stopped_at: Option<usize> = None;
+        let mut prefetched: BTreeMap<usize, Option<notarium_core::ports::NoteMetadataSnapshot>> =
+            BTreeMap::new();
+        let mut prefetched_through = 0usize;
+        const METADATA_BATCH_WINDOW: usize = 64;
         for (pos, Candidate { index, change }) in candidates.iter().enumerate() {
             if items.len() == limit {
                 truncated = true;
@@ -563,34 +567,122 @@ pub(super) async fn recent(
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
             }
+            if pos >= prefetched_through {
+                let remaining_limit = limit.saturating_sub(items.len());
+                let window_size = remaining_limit.clamp(16, METADATA_BATCH_WINDOW);
+                let mut end = (pos + window_size).min(candidates.len());
+                if !external {
+                    let probe_allowance = MAX_METADATA_PROBES.saturating_sub(metadata_probes) + 1;
+                    end = end.min(pos.saturating_add(probe_allowance));
+                }
+                let mut by_space: BTreeMap<usize, Vec<(usize, GetNote)>> = BTreeMap::new();
+                for (
+                    wpos,
+                    Candidate {
+                        index: widx,
+                        change: wchg,
+                    },
+                ) in candidates[pos..end].iter().enumerate()
+                {
+                    let abs_pos = pos + wpos;
+                    let widx = *widx;
+                    let EntityId::Note(ref wid) = wchg.entity else {
+                        continue;
+                    };
+                    if inactive_notes.contains(&(widx, wid.clone())) {
+                        continue;
+                    }
+                    let Some(wprep) = prepared_targets[widx].as_ref() else {
+                        continue;
+                    };
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        scope_cache.entry(widx)
+                    {
+                        let mut wscope = call.space(targets[widx].scope.clone())?;
+                        if let Some(classes) = &wprep.allowed_classes {
+                            wscope = wscope.restrict_read_classes(classes)?;
+                        }
+                        if let Some(project) = &wprep.project_only {
+                            match wscope.restrict_to_project(project) {
+                                Ok(narrowed) => {
+                                    slot.insert(narrowed);
+                                }
+                                Err(_) => continue,
+                            }
+                        } else {
+                            slot.insert(wscope);
+                        }
+                    }
+                    let Some(wscope) = scope_cache.get(&widx) else {
+                        continue;
+                    };
+                    if wchg.class.is_some_and(|class| {
+                        !wscope
+                            .auth()
+                            .spaces()
+                            .get(&targets[widx].scope.space_id)
+                            .is_some_and(|grant| grant.read_classes.contains(&class))
+                    }) {
+                        continue;
+                    }
+                    by_space.entry(widx).or_default().push((
+                        abs_pos,
+                        GetNote {
+                            note: wid.clone(),
+                            revision: Some(wchg.revision.clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        },
+                    ));
+                }
+                for (widx, batch) in by_space {
+                    let mut wscope = scope_cache
+                        .get(&widx)
+                        .expect("cached scope")
+                        .with_preflight_taint();
+                    wscope.budget = call.budget();
+                    let (positions, reqs): (Vec<usize>, Vec<GetNote>) = batch.into_iter().unzip();
+                    match call
+                        .registry
+                        .engine
+                        .get_note_metadata_batch(wscope, reqs)
+                        .await
+                    {
+                        Ok(results) => {
+                            if results.len() != positions.len() {
+                                return Err(invalid(ValidationReason::SourceMismatch));
+                            }
+                            for (abs_pos, snap) in positions.into_iter().zip(results) {
+                                prefetched.insert(abs_pos, snap);
+                            }
+                        }
+                        Err(error) if corpus::hidden(&error) => {
+                            for abs_pos in positions {
+                                prefetched.insert(abs_pos, None);
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                prefetched_through = end;
+            }
+            let Some(base_scope) = scope_cache.get(&index) else {
+                advance_cursor(&mut space_progress);
+                continue;
+            };
             let facts = {
                 let mut scope = base_scope.clone();
                 scope.budget = call.budget();
-                let snapshot = match call
-                    .registry
-                    .engine
-                    .get_note_metadata(
-                        if external {
-                            scope.clone()
-                        } else {
-                            scope.with_preflight_taint()
-                        },
-                        GetNote {
-                            note: id.clone(),
-                            revision: Some(change.revision.clone()),
-                            causal: CausalBasis::Await(Default::default()),
-                        },
-                    )
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(error) if corpus::hidden(&error) => {
-                        advance_cursor(&mut space_progress);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
+                let Some(snapshot) = prefetched.remove(&pos).flatten() else {
+                    advance_cursor(&mut space_progress);
+                    continue;
                 };
                 let metadata = &snapshot.metadata;
+                if external {
+                    let _ = notarium_core::classes::ClassEgressFence::mcp_note_metadata(
+                        metadata,
+                        scope.auth(),
+                    );
+                }
                 if metadata.reference().note_id != *id || metadata.revision() != &change.revision {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }

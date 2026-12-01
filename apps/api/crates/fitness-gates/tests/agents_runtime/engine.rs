@@ -554,7 +554,6 @@ canonical_port!(ChatPort;
     read_chat_proposal(ChatProposalRead) -> CanonicalChatProposal,
     create_chat(Mutation<CreateChat>) -> Committed<ChatThread>,
     fork_chat(Mutation<ForkChat>) -> Committed<ChatThread>,
-    queue_chat_input(Mutation<PendingChatInput>) -> QueueInputOutcome,
     list_pending_chat_inputs(ChatThreadId) -> Vec<QueuedChatInput>,
     dismiss_chat_input(DismissPending) -> bool,
     recover_active_run(ChatRunRequest) -> FinishChatRunOutcome;
@@ -818,6 +817,17 @@ impl NoteReadPort for TestEngine {
             return real.notes.get_note_metadata(ctx, request);
         }
         Box::pin(self.0.get_note_metadata(ctx, request))
+    }
+
+    fn get_note_metadata_batch(
+        &self,
+        ctx: SpaceContext,
+        requests: Vec<GetNote>,
+    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+        if let Some(real) = self.1.real.get() {
+            return real.notes.get_note_metadata_batch(ctx, requests);
+        }
+        Box::pin(self.0.get_note_metadata_batch(ctx, requests))
     }
 
     fn list_notes(

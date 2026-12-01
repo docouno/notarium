@@ -1335,4 +1335,25 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn select_compaction_cut_handles_more_than_200_groups_without_dropping_tail() {
+        let groups: Vec<PricedGroup> = (1..=250u64)
+            .map(|i| PricedGroup {
+                end: i as usize,
+                through: ThreadEntrySeq::new(i).unwrap(),
+                checkpoint: false,
+                starts_with_tool: false,
+                tokens: 20,
+                wire_bytes: 80,
+            })
+            .collect();
+        // With 250 groups (5000 tokens total) and a 1500-token input budget,
+        // compaction selects a safe prefix cut well before the retained latest group.
+        let cut = select_compaction_cut(&groups, 249, 50, 200, 50, 200, 1500, 100_000, false)
+            .expect("must select a bounded prefix cut for >200 groups");
+        assert!(cut.compacts_through.get() >= 1 && cut.compacts_through.get() < 250);
+        assert!(cut.message_end < 250);
+        assert!(cut.max_summary_tokens > 0);
+    }
 }

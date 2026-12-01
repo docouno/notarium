@@ -58,7 +58,7 @@ pub fn parse_skill_link(raw: &str) -> DomainResult<AbilitySkillLink> {
             note_id: NoteId::parse(note)?,
         });
     }
-    if let Ok(note_id) = NoteId::parse(trimmed) {
+    if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         return Ok(AbilitySkillLink::Note {
             space_id: None,
             note_id,
@@ -256,5 +256,39 @@ mod tests {
         assert!(expanding.len() <= MAX_ABILITY_NAME_BYTES);
         assert!(expanding.to_lowercase().len() > MAX_ABILITY_NAME_BYTES);
         assert!(normalize_ability_name(&expanding).is_err());
+    }
+
+    #[test]
+    fn twelve_char_and_sixteen_hex_skill_names_parse_as_slugs_not_legacy_note_ids() {
+        for slug in [
+            "architecture",
+            "rust-testing",
+            "code-reviews",
+            "deadbeef01234567",
+        ] {
+            assert_eq!(
+                parse_skill_link(slug).unwrap(),
+                AbilitySkillLink::Slug(slug.to_owned()),
+                "slug {slug} must not be hijacked by legacy NoteId::parse"
+            );
+        }
+        let v1_note = NoteId::from_bytes([7; 16]);
+        assert_eq!(
+            parse_skill_link(v1_note.as_str()).unwrap(),
+            AbilitySkillLink::Note {
+                space_id: None,
+                note_id: v1_note,
+            }
+        );
+        // Legacy note IDs remain unambiguously addressable via `note:<space>:<note>`.
+        let sp = SpaceId::from_bytes([9; 16]);
+        let legacy = format!("note:{}:architecture", sp.as_str());
+        assert_eq!(
+            parse_skill_link(&legacy).unwrap(),
+            AbilitySkillLink::Note {
+                space_id: Some(sp),
+                note_id: NoteId::parse("architecture").unwrap(),
+            }
+        );
     }
 }

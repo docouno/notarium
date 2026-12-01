@@ -64,6 +64,28 @@ pub trait NoteReadPort: Send + Sync {
         ctx: SpaceContext,
         request: GetNote,
     ) -> PortFuture<'_, NoteMetadataSnapshot>;
+    /// Read metadata snapshots for a batch of notes in one canonical read
+    /// transaction, returning `None` for missing, purged, or inaccessible notes
+    /// in input order.
+    fn get_note_metadata_batch(
+        &self,
+        ctx: SpaceContext,
+        requests: Vec<GetNote>,
+    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(requests.len());
+            for request in requests {
+                match self.get_note_metadata(ctx.clone(), request).await {
+                    Ok(meta) => out.push(Some(meta)),
+                    Err(super::PortError::Domain(
+                        DomainError::ResourceNotFound | DomainError::AccessDenied,
+                    )) => out.push(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(out)
+        })
+    }
     fn list_notes(
         &self,
         ctx: SpaceContext,
@@ -216,11 +238,6 @@ pub trait ChatPort: Send + Sync {
         ctx: SpaceContext,
         request: &SubmitUserChatInput,
     ) -> PortFuture<'_, Option<SubmitUserChatOutcome>>;
-    fn queue_chat_input(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<PendingChatInput>,
-    ) -> PortFuture<'_, QueueInputOutcome>;
     fn consume_chat_input(
         &self,
         ctx: SpaceContext,

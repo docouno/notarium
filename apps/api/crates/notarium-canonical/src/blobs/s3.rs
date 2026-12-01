@@ -696,12 +696,25 @@ impl S3BlobStore {
                 ));
             }
 
-            let chunk = decode_zstd_verified(
-                &resp.body,
-                Some(part.compressed_size),
-                part.raw_size,
-                part.part_blake3,
-            )?;
+            const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
+            let chunk = if part.raw_size > ASYNC_DECODE_THRESHOLD_BYTES {
+                let body = resp.body;
+                let expected_compressed = Some(part.compressed_size);
+                let expected_raw = part.raw_size;
+                let expected_digest = part.part_blake3;
+                tokio::task::spawn_blocking(move || {
+                    decode_zstd_verified(&body, expected_compressed, expected_raw, expected_digest)
+                })
+                .await
+                .map_err(|err| internal_not_committed("s3_decode_join", err.to_string()))??
+            } else {
+                decode_zstd_verified(
+                    &resp.body,
+                    Some(part.compressed_size),
+                    part.raw_size,
+                    part.part_blake3,
+                )?
+            };
             total_hasher.update(&chunk);
             assembled.extend_from_slice(&chunk);
         }

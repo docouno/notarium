@@ -1917,7 +1917,7 @@ async fn rollback_preserves_updated_at_sort_and_pre_run_manual_order(
         "rb-updated-board",
         "board",
         "{scope: project}",
-        "group_by: status\nfilter: {exists: status}\nsort: [{field: updated_at, type: datetime, direction: desc}]\n",
+        "group_by: status\nfilter: {exists: status}\nsort: [{field: updated_at, type: timestamp, direction: desc}]\n",
     )
     .await;
     let older = create_note(

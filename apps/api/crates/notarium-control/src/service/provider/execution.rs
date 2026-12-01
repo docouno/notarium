@@ -265,10 +265,13 @@ impl Job {
                 extra_spaces.insert(project.space_id.clone());
             }
         }
+        let mut seen_scope_ptrs = std::collections::HashSet::new();
         for part in parts {
             let origin = part.origin();
             origins.insert(json(&origin)?, origin);
-            if let Some(scope) = part.egress_scope() {
+            if let Some(scope) = part.egress_scope_arc()
+                && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+            {
                 scope.validate(BranchEgressScope::MAX_WITNESSES)?;
                 for space in scope.spaces() {
                     if space != primary.space_id {

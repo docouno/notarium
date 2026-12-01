@@ -614,10 +614,9 @@ async fn run_projection_reads(store: &CanonicalStore) {
     assert_eq!(fences.rows[0].note_id, clear);
     assert_eq!(fences.rows[0].purge_seq, purged);
 
-    // Purging a published ability entrypoint note via real `delete_note(Purge)`
-    // clears ability revision metadata and marks `ability_packages` purged;
-    // delta batches crossing both publication and purge must not wedge on
-    // `CursorStale` when the ability revision metadata is NULL.
+    // Purging a `DocClass::Skill` ability note via real `delete_note(Purge)`
+    // clears its revision metadata; delta batches crossing both creation and
+    // purge must not wedge on `CursorStale` when revision metadata is NULL.
     let skill_purged = store
         .delete_note(
             human.clone(),

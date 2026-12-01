@@ -1851,7 +1851,6 @@ async fn exact_causal_graph_and_control_replay_seams(
     let reject_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let rejected_guard = AuthorityGuard::new(
         Cancellation::default(),
-        Cancellation::default(),
         None,
         Arc::new(CountingLease {
             checks: reject_checks.clone(),
@@ -1902,7 +1901,6 @@ async fn exact_causal_graph_and_control_replay_seams(
 
     let allow_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let allowed_guard = AuthorityGuard::new(
-        Cancellation::default(),
         Cancellation::default(),
         None,
         Arc::new(CountingLease {

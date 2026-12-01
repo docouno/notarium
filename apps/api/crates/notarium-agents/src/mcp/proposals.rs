@@ -71,6 +71,7 @@ pub struct ConfirmedDiffOutcome {
 }
 
 pub(super) struct Draft {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) id: ContentDigest,
     pub(crate) envelope: String,
     pub(super) payload: Value,
@@ -333,6 +334,7 @@ pub(super) async fn prepare(
         "unifiedPreviewTruncated": preview.as_ref().map(|item| item.truncated),
     });
     Ok(Draft {
+        #[cfg(any(test, feature = "test-support"))]
         id,
         envelope,
         payload,

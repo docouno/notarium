@@ -695,6 +695,9 @@ pub(super) fn hidden(error: &PortError) -> bool {
 }
 
 pub(super) fn validate_field_key(key: &str) -> Result<(), PortError> {
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
     authorize_field_key(key)?;
     if control_tags(key).next().is_some() {
         return Err(invalid(ValidationReason::ProtectedField));

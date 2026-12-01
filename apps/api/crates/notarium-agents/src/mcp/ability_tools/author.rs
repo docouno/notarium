@@ -14,7 +14,7 @@ use notarium_core::{
     ports::{
         AbilityIdentity, AbilityScope, AbilitySummary, AccountMutation, CanonicalEffect,
         CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote, MAX_ATTACHED_SKILLS,
-        Mutation, NoteDestination, Preconditions, SetAbilityMute, SpaceContext,
+        Mutation, NoteDestination, Preconditions, RenameNote, SetAbilityMute, SpaceContext,
     },
     receipt::CausalBasis,
     value::YamlValue,
@@ -488,6 +488,8 @@ struct EditAbilityPlan {
     scope: AbilityScope,
     base_revision: RevisionId,
     resolved_skills: Option<Vec<AbilityIdentity>>,
+    #[serde(default)]
+    rename_to: Option<String>,
 }
 
 pub(super) async fn edit(
@@ -552,6 +554,15 @@ pub(super) async fn edit(
                 .catalog
                 .ability_summary(call.account(), identity.clone())
                 .await?;
+            if let Some(expected) = &args.version_token
+                && expected != &summary.reference.revision
+            {
+                return Err(DomainError::RevisionConflict {
+                    current: summary.reference.revision,
+                    lineage: None,
+                }
+                .into());
+            }
             let skills = summary
                 .skill_links
                 .iter()
@@ -574,163 +585,184 @@ pub(super) async fn edit(
         require_skill_write(&call.auth, &note.space_id)?;
         let space_ctx = session::space(call, &note.space_id).await?;
 
-        let (base_rev, source, new_name, new_description, new_skills) = if let Some(saved) =
-            existing_plan
-        {
-            let snapshot = call
-                .registry
-                .engine
-                .get_note(
-                    space_ctx.clone(),
-                    GetNote {
-                        note: note.note_id.clone(),
-                        revision: Some(saved.base_revision.clone()),
-                        causal: CausalBasis::Await(Default::default()),
-                    },
-                )
-                .await?;
-            if snapshot.document.class() != DocClass::Skill {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let source = snapshot
-                .document
-                .explicit_read(space_ctx.auth())?
-                .to_owned();
-            let header = frontmatter::analyze(&source, DocClass::Skill)?;
-            let fallback_slug = snapshot
-                .provenance
-                .as_ref()
-                .and_then(|p| p.path.rsplit('/').next())
-                .and_then(|file| file.strip_suffix(".md"))
-                .unwrap_or(note.note_id.as_str());
-            let parsed = parse_ability_frontmatter(header.fields.as_ref(), fallback_slug)?;
-            final_name = validated_name.clone().unwrap_or(parsed.name);
-            final_description = match &validated_desc {
-                Some(val) => val.clone(),
-                None => parsed.description,
-            };
-            final_skills = match &saved.resolved_skills {
-                Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
-                None => parsed
-                    .skills
-                    .iter()
-                    .map(super::format_skill_link_json)
-                    .collect(),
-            };
-            (
-                saved.base_revision,
-                source,
-                validated_name,
-                validated_desc,
-                saved.resolved_skills,
-            )
-        } else {
-            let snapshot = call
-                .registry
-                .engine
-                .get_note(
-                    space_ctx.clone(),
-                    GetNote {
-                        note: note.note_id.clone(),
-                        revision: None,
-                        causal: CausalBasis::Await(Default::default()),
-                    },
-                )
-                .await?;
-            if snapshot.document.class() != DocClass::Skill
-                || snapshot.document.lifecycle() != Lifecycle::Active
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let current_rev = snapshot.document.revision().clone();
-            if let Some(expected) = &args.version_token
-                && expected != &current_rev
-            {
-                return Err(DomainError::RevisionConflict {
-                    current: current_rev,
-                    lineage: None,
+        let (base_rev, source, new_name, new_description, new_skills, rename_to) =
+            if let Some(saved) = existing_plan {
+                let snapshot = call
+                    .registry
+                    .engine
+                    .get_note(
+                        space_ctx.clone(),
+                        GetNote {
+                            note: note.note_id.clone(),
+                            revision: Some(saved.base_revision.clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        },
+                    )
+                    .await?;
+                if snapshot.document.class() != DocClass::Skill {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
-                .into());
-            }
-            let source = snapshot
-                .document
-                .explicit_read(space_ctx.auth())?
-                .to_owned();
-            let header = frontmatter::analyze(&source, DocClass::Skill)?;
-            let parsed = parse_ability_frontmatter(header.fields.as_ref(), &final_name)?;
+                let source = snapshot
+                    .document
+                    .explicit_read(space_ctx.auth())?
+                    .to_owned();
+                let header = frontmatter::analyze(&source, DocClass::Skill)?;
+                let fallback_slug = snapshot
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.path.rsplit('/').next())
+                    .and_then(|file| file.strip_suffix(".md"))
+                    .unwrap_or(note.note_id.as_str());
+                let parsed = parse_ability_frontmatter(header.fields.as_ref(), fallback_slug)?;
+                final_name = validated_name.clone().unwrap_or(parsed.name);
+                final_description = match &validated_desc {
+                    Some(val) => val.clone(),
+                    None => parsed.description,
+                };
+                final_skills = match &saved.resolved_skills {
+                    Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
+                    None => parsed
+                        .skills
+                        .iter()
+                        .map(super::format_skill_link_json)
+                        .collect(),
+                };
+                (
+                    saved.base_revision,
+                    source,
+                    validated_name,
+                    validated_desc,
+                    saved.resolved_skills,
+                    saved.rename_to,
+                )
+            } else {
+                let snapshot = call
+                    .registry
+                    .engine
+                    .get_note(
+                        space_ctx.clone(),
+                        GetNote {
+                            note: note.note_id.clone(),
+                            revision: None,
+                            causal: CausalBasis::Await(Default::default()),
+                        },
+                    )
+                    .await?;
+                let in_abilities_dir = snapshot
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.path.rsplit_once('/'))
+                    .is_some_and(|(dir, _)| {
+                        dir == ABILITIES_FOLDER_SLUG
+                            || dir.ends_with(&format!("/{ABILITIES_FOLDER_SLUG}"))
+                    });
+                if snapshot.document.class() != DocClass::Skill
+                    || snapshot.document.lifecycle() != Lifecycle::Active
+                    || !in_abilities_dir
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let current_rev = snapshot.document.revision().clone();
+                if let Some(expected) = &args.version_token
+                    && expected != &current_rev
+                {
+                    return Err(DomainError::RevisionConflict {
+                        current: current_rev,
+                        lineage: None,
+                    }
+                    .into());
+                }
+                let source = snapshot
+                    .document
+                    .explicit_read(space_ctx.auth())?
+                    .to_owned();
+                let header = frontmatter::analyze(&source, DocClass::Skill)?;
+                let parsed = parse_ability_frontmatter(header.fields.as_ref(), &final_name)?;
 
-            let new_name = match validated_name {
-                Some(normalized) => {
-                    if normalized != final_name {
-                        let project_folder = match &scope {
-                            AbilityScope::Project(p) => Some(p.folder_id.clone()),
-                            _ => None,
-                        };
-                        let existing = call
-                            .registry
-                            .catalog
-                            .list_space_abilities(space_ctx.clone(), project_folder)
-                            .await?;
-                        if existing.iter().any(|item| {
-                            item.reference.scope == scope
-                                && item.name == normalized
-                                && item.reference.identity != identity
-                        }) {
-                            return Err(invalid(ValidationReason::DuplicateKey));
+                let new_name = match validated_name {
+                    Some(normalized) => {
+                        if normalized != final_name {
+                            let project_folder = match &scope {
+                                AbilityScope::Project(p) => Some(p.folder_id.clone()),
+                                _ => None,
+                            };
+                            let existing = call
+                                .registry
+                                .catalog
+                                .list_space_abilities(space_ctx.clone(), project_folder)
+                                .await?;
+                            if existing.iter().any(|item| {
+                                item.reference.scope == scope
+                                    && item.name == normalized
+                                    && item.reference.identity != identity
+                            }) {
+                                return Err(invalid(ValidationReason::DuplicateKey));
+                            }
                         }
+                        final_name = normalized.clone();
+                        Some(normalized)
                     }
-                    final_name = normalized.clone();
-                    Some(normalized)
-                }
-                None => None,
-            };
+                    None => None,
+                };
+                let current_slug = snapshot
+                    .provenance
+                    .as_ref()
+                    .and_then(|p| p.path.rsplit('/').next())
+                    .and_then(|file| file.strip_suffix(".md"));
+                let rename_to = new_name
+                    .as_ref()
+                    .filter(|next| current_slug != Some(next.as_str()))
+                    .cloned();
 
-            let new_description = match validated_desc {
-                Some(validated) => {
-                    final_description = validated.clone();
-                    Some(validated)
-                }
-                None => None,
-            };
-
-            let new_skills = match &args.skills {
-                Some(raw_skills) => {
-                    if parsed.kind == AbilityKind::Skill && !raw_skills.is_empty() {
-                        return Err(invalid(ValidationReason::InvalidState));
+                let new_description = match validated_desc {
+                    Some(validated) => {
+                        final_description = validated.clone();
+                        Some(validated)
                     }
-                    let resolved =
-                        resolve_role_skill_refs(call, &scope, raw_skills, Some(&identity)).await?;
-                    final_skills = resolved.iter().map(AbilityIdentity::mute_key).collect();
-                    Some(resolved)
-                }
-                None => None,
-            };
+                    None => None,
+                };
 
-            let _ = build_edit_plan(
-                &source,
-                new_name.as_deref(),
-                new_description.as_ref().map(|inner| inner.as_deref()),
-                new_skills.as_deref(),
-                validated_inst,
-            )?;
-            let prepared = EditAbilityPlan {
-                identity: identity.clone(),
-                kind,
-                scope: scope.clone(),
-                base_revision: current_rev.clone(),
-                resolved_skills: new_skills.clone(),
+                let new_skills = match &args.skills {
+                    Some(raw_skills) => {
+                        if parsed.kind == AbilityKind::Skill && !raw_skills.is_empty() {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        let resolved =
+                            resolve_role_skill_refs(call, &scope, raw_skills, Some(&identity))
+                                .await?;
+                        final_skills = resolved.iter().map(AbilityIdentity::mute_key).collect();
+                        Some(resolved)
+                    }
+                    None => None,
+                };
+
+                let _ = build_edit_plan(
+                    &source,
+                    new_name.as_deref(),
+                    new_description.as_ref().map(|inner| inner.as_deref()),
+                    new_skills.as_deref(),
+                    validated_inst,
+                )?;
+                let prepared = EditAbilityPlan {
+                    identity: identity.clone(),
+                    kind,
+                    scope: scope.clone(),
+                    base_revision: current_rev.clone(),
+                    resolved_skills: new_skills.clone(),
+                    rename_to: rename_to.clone(),
+                };
+                let saved = call
+                    .journal("edit-ability-plan", || async move { Ok(prepared) })
+                    .await?;
+                (
+                    saved.base_revision,
+                    source,
+                    new_name,
+                    new_description,
+                    saved.resolved_skills,
+                    saved.rename_to,
+                )
             };
-            let saved = call
-                .journal("edit-ability-plan", || async move { Ok(prepared) })
-                .await?;
-            (
-                saved.base_revision,
-                source,
-                new_name,
-                new_description,
-                saved.resolved_skills,
-            )
-        };
 
         let plan = build_edit_plan(
             &source,
@@ -740,6 +772,35 @@ pub(super) async fn edit(
             validated_inst,
         )?;
         let write_ctx = writer(call, space_ctx.scope()).await?;
+        let mut edit_base_rev = base_rev;
+        let mut renamed_slug = false;
+        if let Some(rename_slug) = rename_to {
+            let renamed = call
+                .registry
+                .engine
+                .rename_note(
+                    write_ctx.clone(),
+                    Mutation {
+                        identity: call.command_identity(
+                            space_ctx.scope(),
+                            "edit-ability-rename",
+                            0,
+                        ),
+                        preconditions: Preconditions {
+                            revision: Some(edit_base_rev),
+                            ..Preconditions::default()
+                        },
+                        input: RenameNote {
+                            note: note.note_id.clone(),
+                            slug: rename_slug,
+                            title: None,
+                        },
+                    },
+                )
+                .await?;
+            edit_base_rev = renamed.value.revision;
+            renamed_slug = true;
+        }
         let committed = call
             .registry
             .engine
@@ -748,7 +809,7 @@ pub(super) async fn edit(
                 Mutation {
                     identity: call.command_identity(space_ctx.scope(), "edit-ability-note", 0),
                     preconditions: Preconditions {
-                        revision: Some(base_rev),
+                        revision: Some(edit_base_rev),
                         ..Preconditions::default()
                     },
                     input: EditNote {
@@ -757,7 +818,14 @@ pub(super) async fn edit(
                     },
                 },
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                if renamed_slug {
+                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                } else {
+                    err
+                }
+            })?;
         version_token = committed.value.revision;
     }
 

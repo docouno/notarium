@@ -194,6 +194,7 @@ async fn summary_from_note_tx(
     content_digest: Option<ContentDigest>,
     updated_seq: SpaceSeq,
     known_scope: Option<AbilityScope>,
+    preloaded_metadata: Option<Option<Vec<u8>>>,
     ancestry_cache: &mut FolderAncestryCache,
     ignore_keeper_pin_mask: bool,
 ) -> Result<Option<AbilitySummary>, PortError> {
@@ -223,29 +224,8 @@ async fn summary_from_note_tx(
         None => classify_ability_scope_tx(tx, space, parent_folder_id, ancestry_cache).await?,
     };
     let Some(scope) = scope else {
-        return Ok(Some(AbilitySummary {
-            reference: AbilityRef {
-                identity: AbilityIdentity::Note {
-                    note: NoteRef {
-                        space_id: space.scope.space_id.clone(),
-                        note_id: note_id.clone(),
-                    },
-                },
-                scope: if space.space.kind == SpaceKind::Instance {
-                    AbilityScope::Instance
-                } else {
-                    AbilityScope::Space(space.scope.space_id.clone())
-                },
-                revision: head_rev_id.clone(),
-            },
-            kind: AbilityKind::Skill,
-            name: slug.to_owned(),
-            description: None,
-            lifecycle,
-            healthy: false,
-            skill_links: Vec::new(),
-            metadata: None,
-        }));
+        // A DocClass::Skill note residing outside `.abilities/` is not a valid ability.
+        return Ok(None);
     };
 
     let digest = content_digest.ok_or_else(|| {
@@ -266,11 +246,24 @@ async fn summary_from_note_tx(
         digest,
     )?;
 
-    let rev =
-        read_immutable_revision_tx(tx, &space.scope, "note", note_id.as_str(), updated_seq).await?;
-    let raw_fields = match rev.map(|r| r.metadata.payload) {
-        Some(RevisionMetadataPayload::Note(nm)) => nm.raw_fields,
-        _ => None,
+    let raw_fields = match preloaded_metadata {
+        Some(Some(bytes)) => {
+            let env = crate::codec::RevisionMetadataEnvelope::decode(&bytes)?;
+            match env.payload {
+                RevisionMetadataPayload::Note(nm) => nm.raw_fields,
+                _ => None,
+            }
+        }
+        Some(None) => None,
+        None => {
+            let rev =
+                read_immutable_revision_tx(tx, &space.scope, "note", note_id.as_str(), updated_seq)
+                    .await?;
+            match rev.map(|r| r.metadata.payload) {
+                Some(RevisionMetadataPayload::Note(nm)) => nm.raw_fields,
+                _ => None,
+            }
+        }
     };
     let (kind, name, description, skill_links, healthy) =
         match parse_ability_frontmatter(raw_fields.as_ref(), slug) {
@@ -310,23 +303,44 @@ async fn scan_abilities_folder_tx(
     out: &mut Vec<AbilitySummary>,
     ignore_keeper_pin_mask: bool,
 ) -> Result<(), PortError> {
-    let sql =
-        "SELECT note_id, slug, doc_class, head_rev_id, content_blake3, lifecycle_state, updated_seq
-               FROM note_heads
-               WHERE space_id = $1 AND parent_folder_id = $2
-                 AND doc_class = 'skill' AND lifecycle_state = 'active'
-               ORDER BY note_id
-               LIMIT $3";
-    let sql_pg =
-        "SELECT note_id, slug, doc_class, head_rev_id, content_blake3, lifecycle_state, updated_seq
-                  FROM note_heads
-                  WHERE space_id = $1 AND parent_folder_id = $2
-                    AND doc_class = 'skill' AND lifecycle_state = 'active'
-                  ORDER BY note_id COLLATE \"C\"
-                  LIMIT $3";
+    let sql = "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+           FROM note_heads nh
+           LEFT JOIN revisions r
+             ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+          WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+            AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+            AND NOT EXISTS (
+                SELECT 1 FROM revision_purge_fences pf
+                WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+            )
+          ORDER BY nh.note_id
+          LIMIT $3";
+    let sql_pg = "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+           FROM note_heads nh
+           LEFT JOIN revisions r
+             ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+          WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
+            AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+            AND NOT EXISTS (
+                SELECT 1 FROM revision_purge_fences pf
+                WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+            )
+          ORDER BY nh.note_id COLLATE \"C\"
+          LIMIT $3";
     let fetch_limit = MAX_ABILITIES_PER_FOLDER + 1;
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(String, String, String, String, Option<Vec<u8>>, String, i64)> = match tx {
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        String,
+        i64,
+        Option<Vec<u8>>,
+    )> = match tx {
         BackendConn::Sqlite(c) => sqlx::query(sql)
             .bind(space.scope.space_id.as_str())
             .bind(folder_id.as_str())
@@ -344,6 +358,7 @@ async fn scan_abilities_folder_tx(
                     r.get(4),
                     r.get(5),
                     r.get(6),
+                    r.get(7),
                 )
             })
             .collect(),
@@ -364,6 +379,7 @@ async fn scan_abilities_folder_tx(
                     r.get(4),
                     r.get(5),
                     r.get(6),
+                    r.get(7),
                 )
             })
             .collect(),
@@ -371,7 +387,7 @@ async fn scan_abilities_folder_tx(
     if rows.len() > MAX_ABILITIES_PER_FOLDER as usize {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
-    for (note_raw, slug, class_raw, rev_raw, digest_raw, lc_raw, seq_raw) in rows {
+    for (note_raw, slug, class_raw, rev_raw, digest_raw, lc_raw, seq_raw, meta_bytes) in rows {
         let note_id = NoteId::parse(&note_raw)?;
         let rev_id = RevisionId::parse(&rev_raw)?;
         let doc_class = doc_class_from_db(&class_raw)?;
@@ -398,6 +414,7 @@ async fn scan_abilities_folder_tx(
             digest,
             updated_seq,
             Some(scope.clone()),
+            Some(meta_bytes),
             ancestry_cache,
             ignore_keeper_pin_mask,
         )
@@ -527,6 +544,7 @@ pub(super) async fn ability_summary(
                     head.lifecycle,
                     head.content_digest,
                     head.updated_seq,
+                    None,
                     None,
                     &mut cache,
                     false,
@@ -663,6 +681,7 @@ pub(super) async fn pin_schedule(
                         head.content_digest,
                         head.updated_seq,
                         None,
+                        None,
                         &mut live_ancestry,
                         false,
                     )
@@ -735,36 +754,22 @@ pub(super) async fn pin_schedule(
                             .await?;
                         }
                     }
+                    let unmuted_live: Vec<&AbilitySummary> = live_catalog
+                        .iter()
+                        .filter(|cand| !muted.contains(&cand.reference.identity))
+                        .collect();
                     for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
                         for link in &role.skill_links {
                             if let AbilitySkillLink::Slug(slug) = link {
-                                let matching: Vec<&AbilitySummary> = live_catalog
-                                    .iter()
-                                    .filter(|cand| {
-                                        cand.healthy
-                                            && cand.kind == AbilityKind::Skill
-                                            && cand.name == *slug
-                                            && !muted.contains(&cand.reference.identity)
-                                            && role
-                                                .reference
-                                                .scope
-                                                .can_attach(&cand.reference.scope)
-                                    })
-                                    .collect();
-                                if let Some(min_prec) = matching
-                                    .iter()
-                                    .map(|cand| cand.reference.scope.precedence())
-                                    .min()
+                                let winners = notarium_core::ports::select_best_slug_matches(
+                                    role,
+                                    slug,
+                                    &unmuted_live,
+                                );
+                                if !winners.is_empty()
+                                    && (winners.len() != 1 || !refs.contains(&winners[0].reference))
                                 {
-                                    let winners: Vec<&AbilitySummary> = matching
-                                        .into_iter()
-                                        .filter(|cand| {
-                                            cand.reference.scope.precedence() == min_prec
-                                        })
-                                        .collect();
-                                    if winners.len() != 1 || !refs.contains(&winners[0].reference) {
-                                        return Err(DomainError::ResourceNotFound.into());
-                                    }
+                                    return Err(DomainError::ResourceNotFound.into());
                                 }
                             }
                         }

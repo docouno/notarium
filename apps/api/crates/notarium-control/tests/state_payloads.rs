@@ -435,6 +435,99 @@ async fn payloads(pg: bool) {
         );
     }
     export.close().await.unwrap();
+
+    // Verify TargetRecord::McpDedup validation & DB CHECKs reject invalid
+    // request_key, effect, actor/operation bounds, and request_hash length.
+    let valid_owner = owner.to_string();
+    let valid_key = CommandKey::from_bytes([0x51; 16]).to_string();
+    let invalid_dedup = [
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: "not-a-command-key".into(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "bogus".into(),
+            expires_at: 1000,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: String::new(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "x".repeat(129),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 16],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+        },
+    ];
+    f.observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating' WHERE singleton=1")
+        .await;
+    for bad in invalid_dedup {
+        let mut import = f
+            .store
+            .begin_target_import(maintenance(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        assert!(
+            import.append(std::slice::from_ref(&bad)).await.is_err(),
+            "invalid McpDedup record must be rejected: {bad:?}"
+        );
+        assert!(import.finish().await.is_err());
+    }
+    let valid_dedup = TargetRecord::McpDedup {
+        owner: valid_owner.clone(),
+        actor: valid_owner,
+        request_key: valid_key,
+        request_hash: vec![0x52; 32],
+        operation: "create_note".into(),
+        safe_result: "{}".into(),
+        effect: "write".into(),
+        expires_at: 1000,
+    };
+    let mut import = f
+        .store
+        .begin_target_import(maintenance(ServicePurpose::Restore))
+        .await
+        .unwrap();
+    import.append(&[valid_dedup]).await.unwrap();
+    import.finish().await.unwrap();
+    f.observer
+        .execute("UPDATE v1_storage_epoch SET state='ready' WHERE singleton=1")
+        .await;
+
     drop(service);
     f.close().await;
 }

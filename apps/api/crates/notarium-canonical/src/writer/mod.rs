@@ -4066,7 +4066,6 @@ mod tests {
         let account = AccountContext::new(auth.clone(), budget.clone());
         let guard = AuthorityGuard::new(
             budget.cancellation.clone(),
-            Cancellation::default(),
             None,
             Arc::new(ToggleLease(Arc::clone(&revoked))),
         );
@@ -4361,7 +4360,6 @@ mod tests {
         // never commit the revoked slot.
         let late_revoked = Arc::new(AtomicBool::new(false));
         let late_guard = AuthorityGuard::new(
-            Cancellation::default(),
             Cancellation::default(),
             None,
             Arc::new(ToggleLease(Arc::clone(&late_revoked))),

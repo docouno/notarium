@@ -1,9 +1,8 @@
 use super::*;
 use notarium_core::{
-    ids::{ChatThreadId, JobId, LineageEpoch, PendingInputId, ThreadEntrySeq},
+    ids::{ChatThreadId, JobId, LineageEpoch, ThreadEntrySeq},
     ports::{
         CancelJob, ChatPort, ChatThreadKind, ContentJobKind, ContentJobPort, CreateChat, ForkChat,
-        PendingChatInput,
     },
 };
 
@@ -93,19 +92,6 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
                 owner: owner.clone(),
                 project_folder: None,
                 title: "Draft".into()
-            },
-            pre
-        );
-        invalid!(
-            queue_chat_input,
-            PendingChatInput {
-                id: PendingInputId::from_bytes([92; 16]),
-                thread: thread.clone(),
-                sender: owner.clone(),
-                body: "Draft.".into(),
-                queued_base_leaf: ThreadEntrySeq::ZERO,
-                in_flight_run: run.clone(),
-                mentions_agent: false,
             },
             pre
         );

@@ -50,9 +50,9 @@ use notarium_core::{
         ContentJobPort, CreateChat, CreateNote, DeleteDisposition, DeleteNote, DismissPending,
         EditNote, EntityId, FilenamePin, FinishChatRunOutcome, ForkChat, GetNote,
         InterceptedMutation, InterceptionResult, JobQuery, JobState, LiveCollabInterceptor,
-        Mutation, NoteWritePort, PageLimit, PendingChatInput, PortFuture, Preconditions,
-        QueueInputOutcome, RedactChatEntry, RollbackReservation, ServiceAuthority, ServicePurpose,
-        SpaceContext,
+        Mutation, NoteWritePort, PageLimit, PortFuture, Preconditions, RedactChatEntry,
+        RollbackReservation, ServiceAuthority, ServicePurpose, SpaceContext, SubmitUserChatInput,
+        SubmitUserChatOutcome,
     },
     query::ReadRequest,
     receipt::{CausalBasis, ChangeCursor, CommandIdentity, ReceiptSet},
@@ -855,7 +855,10 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         );
     }
 
-    // 3. Bounded 16-item pending input queue (`17` concurrent `queue_chat_input` -> `16` Queued + `1` Full, zero leaked CAS refs).
+    // 3. Bounded 16-item pending input queue (`17` concurrent `submit_user_chat_input` -> `16` Queued + `1` Full, zero leaked CAS refs).
+    // The current run cannot implicitly switch to a sibling branch through append,
+    // `submit_user_chat_input` rejects a stale sibling `expected_leaf`, and
+    // `consume_chat_input` rejects a mismatched branch with `BranchChanged`.
     let run_id = sample_run_id(0x55);
     let queue_agent = claim_run(
         store,
@@ -866,9 +869,6 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         cur_a,
     )
     .await;
-    // Historical queue APIs can retain a base on a sibling branch. The current
-    // run cannot implicitly switch to it through append, or consume its input.
-    let sibling_input = PendingInputId::from_bytes([0x78; 16]);
     let sibling_post = next_mutation(
         &scope,
         &owner,
@@ -893,25 +893,41 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             .await,
         Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
-    let sibling = next_mutation(
-        &scope,
-        &owner,
-        PendingChatInput {
-            id: sibling_input.clone(),
-            thread: thread.clone(),
-            sender: owner.clone(),
-            body: "Queued before the branch change".into(),
-            queued_base_leaf: branch_b_tip,
-            in_flight_run: run_id.clone(),
-            mentions_agent: false,
-        },
-    );
+    let stale_branch_input = PendingInputId::from_bytes([0x77; 16]);
     assert!(matches!(
         store
-            .queue_chat_input(owner_ctx(&scope, owner.clone()), sibling)
+            .submit_user_chat_input(
+                owner_ctx(&scope, owner.clone()),
+                SubmitUserChatInput {
+                    identity: next_mutation(&scope, &owner, ()).identity,
+                    id: stale_branch_input,
+                    thread: thread.clone(),
+                    expected_leaf: branch_b_tip,
+                    body: "Stale sibling branch submission".into(),
+                    mentions_agent: false,
+                },
+            )
             .await
             .unwrap(),
-        QueueInputOutcome::Queued(_)
+        SubmitUserChatOutcome::Changed
+    ));
+    let sibling_input = PendingInputId::from_bytes([0x78; 16]);
+    assert!(matches!(
+        store
+            .submit_user_chat_input(
+                owner_ctx(&scope, owner.clone()),
+                SubmitUserChatInput {
+                    identity: next_mutation(&scope, &owner, ()).identity,
+                    id: sibling_input.clone(),
+                    thread: thread.clone(),
+                    expected_leaf: cur_a,
+                    body: "Queued before the branch change".into(),
+                    mentions_agent: false,
+                },
+            )
+            .await
+            .unwrap(),
+        SubmitUserChatOutcome::Queued(_)
     ));
     let unchanged = store
         .consume_chat_input(
@@ -924,16 +940,14 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     input: sibling_input.clone(),
                     expected_active_run: run_id.clone(),
                     expected_run: run_id.clone(),
-                    current_leaf: cur_a,
+                    current_leaf: branch_b_tip,
                 },
             ),
         )
-        .await
-        .unwrap();
+        .await;
     assert!(matches!(
-        unchanged.value,
-        ConsumedPending::BranchChanged { queued, current }
-            if queued == branch_b_tip && current == cur_a
+        unchanged,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
     assert!(
         store
@@ -956,7 +970,6 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         let sc = scope.clone();
         let own = owner.clone();
         let th = thread.clone();
-        let run = run_id.clone();
         let input_id = PendingInputId::from_bytes([0x80 + idx; 16]);
         if idx % 2 == 0 {
             large_candidates.insert(input_id.clone());
@@ -970,30 +983,25 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             };
             let submitter = owner_ctx(&sc, own.clone());
             submitter.auth().taint().mark_external_read();
-            st.queue_chat_input(
+            st.submit_user_chat_input(
                 submitter,
-                next_mutation(
-                    &sc,
-                    &own,
-                    PendingChatInput {
-                        id: input_id,
-                        thread: th,
-                        sender: own.clone(),
-                        body,
-                        queued_base_leaf: cur_a,
-                        in_flight_run: run,
-                        mentions_agent: idx % 3 == 0,
-                    },
-                ),
+                SubmitUserChatInput {
+                    identity: next_mutation(&sc, &own, ()).identity,
+                    id: input_id,
+                    thread: th,
+                    expected_leaf: cur_a,
+                    body,
+                    mentions_agent: idx % 3 == 0,
+                },
             )
             .await
-            .expect("queue_chat_input call")
+            .expect("submit_user_chat_input call")
         });
         if idx == 0 {
-            let QueueInputOutcome::Queued(first) = handle.await.unwrap() else {
+            let SubmitUserChatOutcome::Queued(first) = handle.await.unwrap() else {
                 panic!("the first input must occupy the first FIFO slot");
             };
-            queued_ids.push(first.value.input);
+            queued_ids.push(first.id);
         } else {
             handles.push(handle);
         }
@@ -1002,11 +1010,10 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
     let mut full_count = 0usize;
     for (idx, h) in (1..).zip(handles) {
         match h.await.unwrap() {
-            QueueInputOutcome::Queued(c) => {
-                assert!((1..=16).contains(&c.value.position));
-                queued_ids.push(c.value.input);
+            SubmitUserChatOutcome::Queued(c) => {
+                queued_ids.push(c.id);
             }
-            QueueInputOutcome::Full { limit } => {
+            SubmitUserChatOutcome::Full { limit } => {
                 assert_eq!(limit, 16);
                 full_count += 1;
                 if idx % 2 == 0 {
@@ -1020,7 +1027,9 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                         .await;
                 }
             }
-            QueueInputOutcome::Changed => panic!("run claim changed before queue settled"),
+            SubmitUserChatOutcome::Changed | SubmitUserChatOutcome::Appended(_) => {
+                panic!("run claim changed before queue settled")
+            }
         }
     }
     assert_eq!(queued_ids.len(), 16);
@@ -1044,7 +1053,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         .unwrap();
     assert_eq!(
         actual_pending_refs, expected_pending_blobs,
-        "17th Full queue_chat_input must leak zero CAS blob_refs"
+        "17th Full submit_user_chat_input must leak zero CAS blob_refs"
     );
 
     // Pick a >32 KiB queued item to verify CAS ref transfer on consume!
@@ -1059,20 +1068,13 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         .unwrap();
     let shared = format!("large-pending-{shared_idx}-{}", "x".repeat(33_000));
     let never_staged = "always-full".repeat(3100);
-    let fresh_input = |body: String, id| {
-        next_mutation(
-            &scope,
-            &owner,
-            PendingChatInput {
-                id: PendingInputId::from_bytes([id; 16]),
-                thread: thread.clone(),
-                sender: owner.clone(),
-                body,
-                queued_base_leaf: cur_a,
-                in_flight_run: run_id.clone(),
-                mentions_agent: false,
-            },
-        )
+    let fresh_input = |body: String, id| SubmitUserChatInput {
+        identity: next_mutation(&scope, &owner, ()).identity,
+        id: PendingInputId::from_bytes([id; 16]),
+        thread: thread.clone(),
+        expected_leaf: cur_a,
+        body,
+        mentions_agent: false,
     };
     let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
     for request in [
@@ -1083,10 +1085,10 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         for _ in 0..2 {
             assert!(matches!(
                 store
-                    .queue_chat_input(owner_ctx(&scope, owner.clone()), request.clone())
+                    .submit_user_chat_input(owner_ctx(&scope, owner.clone()), request.clone())
                     .await
                     .unwrap(),
-                QueueInputOutcome::Full { limit: 16 }
+                SubmitUserChatOutcome::Full { limit: 16 }
             ));
         }
     }
@@ -1109,10 +1111,10 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
     );
     let denied_body = "missing-thread".repeat(2500);
     let mut missing = fresh_input(denied_body.clone(), 0xef);
-    missing.input.thread = sample_thread_id(0xde);
+    missing.thread = sample_thread_id(0xde);
     assert!(matches!(
         store
-            .queue_chat_input(owner_ctx(&scope, owner.clone()), missing)
+            .submit_user_chat_input(owner_ctx(&scope, owner.clone()), missing)
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
@@ -1160,27 +1162,31 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         let hash = blake3::hash(&prepared.s3_parts()[0].compressed);
         *audit.pause.lock().unwrap() = Some((hash, Arc::new(tokio::sync::Barrier::new(2))));
     }
-    let first = fresh_input(race_body.clone(), 0xf1);
-    let second = fresh_input(race_body.clone(), 0xf2);
+    let mut first = fresh_input(race_body.clone(), 0xf1);
+    first.expected_leaf = appended_from_queue.seq;
+    let mut second = fresh_input(race_body.clone(), 0xf2);
+    second.expected_leaf = appended_from_queue.seq;
     let (left, right) = tokio::join!(
-        store.queue_chat_input(owner_ctx(&scope, owner.clone()), first.clone()),
-        store.queue_chat_input(owner_ctx(&scope, owner.clone()), second.clone())
+        store.submit_user_chat_input(owner_ctx(&scope, owner.clone()), first.clone()),
+        store.submit_user_chat_input(owner_ctx(&scope, owner.clone()), second.clone())
     );
-    let (accepted, receipt) = match (left.unwrap(), right.unwrap()) {
-        (QueueInputOutcome::Queued(a), QueueInputOutcome::Full { limit: 16 }) => (first, a.receipt),
-        (QueueInputOutcome::Full { limit: 16 }, QueueInputOutcome::Queued(b)) => {
-            (second, b.receipt)
+    let (accepted, queued_meta) = match (left.unwrap(), right.unwrap()) {
+        (SubmitUserChatOutcome::Queued(a), SubmitUserChatOutcome::Full { limit: 16 }) => (first, a),
+        (SubmitUserChatOutcome::Full { limit: 16 }, SubmitUserChatOutcome::Queued(b)) => {
+            (second, b)
         }
         other => panic!("expected one queued input and one full result: {other:?}"),
     };
-    let QueueInputOutcome::Queued(replayed) = store
-        .queue_chat_input(owner_ctx(&scope, owner.clone()), accepted)
+    let SubmitUserChatOutcome::Queued(replayed) = store
+        .submit_user_chat_input(owner_ctx(&scope, owner.clone()), accepted)
         .await
         .unwrap()
     else {
         panic!("expected the accepted input receipt while full")
     };
-    assert_eq!(replayed.receipt, receipt);
+    assert_eq!(replayed.id, queued_meta.id);
+    assert_eq!(replayed.in_flight_run, queued_meta.in_flight_run);
+    assert_eq!(replayed.queued_base_leaf, queued_meta.queued_base_leaf);
     assert_eq!(
         store
             .read_verified_blob(&scope, prepared.digest())
@@ -3909,24 +3915,13 @@ async fn exercise_interrupted_queue_upload(
         reached,
         resume,
     });
-    let input = |id| {
-        next_mutation(
-            &scope,
-            &actor,
-            PendingChatInput {
-                id: PendingInputId::from_bytes([id; 16]),
-                thread: thread.clone(),
-                sender: actor.clone(),
-                body: body.clone(),
-                queued_base_leaf: ThreadEntrySeq::ZERO,
-                in_flight_run: if id == 0xe1 || cancel {
-                    old_run.clone()
-                } else {
-                    new_run.clone()
-                },
-                mentions_agent: false,
-            },
-        )
+    let input = |id| SubmitUserChatInput {
+        identity: next_mutation(&scope, &actor, ()).identity,
+        id: PendingInputId::from_bytes([id; 16]),
+        thread: thread.clone(),
+        expected_leaf: ThreadEntrySeq::ZERO,
+        body: body.clone(),
+        mentions_agent: false,
     };
     let backup_hold = if cancel {
         let mut backup = old
@@ -3946,7 +3941,7 @@ async fn exercise_interrupted_queue_upload(
     let old_ctx = owner_ctx(&scope, actor.clone());
     let cancellation = old_ctx.budget.cancellation.clone();
     let old_req = input(0xe1);
-    let old_task = tokio::spawn(async move { old.queue_chat_input(old_ctx, old_req).await });
+    let old_task = tokio::spawn(async move { old.submit_user_chat_input(old_ctx, old_req).await });
     let (key, version_id) = tokio::time::timeout(Duration::from_secs(10), until_put)
         .await
         .unwrap()
@@ -3995,10 +3990,10 @@ async fn exercise_interrupted_queue_upload(
         (current, Some(rt))
     };
     let accepted = current
-        .queue_chat_input(owner_ctx(&scope, actor.clone()), input(0xe2))
+        .submit_user_chat_input(owner_ctx(&scope, actor.clone()), input(0xe2))
         .await
         .unwrap();
-    assert!(matches!(accepted, QueueInputOutcome::Queued(_)));
+    assert!(matches!(accepted, SubmitUserChatOutcome::Queued(_)));
     if cancel {
         if uploaded {
             old_task.abort();

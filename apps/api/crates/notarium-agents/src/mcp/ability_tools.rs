@@ -443,108 +443,145 @@ async fn list_with_project(
         || explicit_resolved_space
             .as_ref()
             .is_some_and(|s| is_foreign_non_instance(call, s));
-    let mut filtered: Vec<(AbilitySummary, bool)> = Vec::new();
-    for item in candidates {
-        let muted = mutes.contains(&item.reference.identity);
-        if let Some(kind) = filter_kind
-            && item.kind != kind
-        {
-            continue;
-        }
-        if let Some(scope_filter) = args.scope
-            && !scope_matches_filter(&item.reference.scope, scope_filter)
-        {
-            continue;
-        }
-        if view == View::Runtime && (!item.healthy || item.lifecycle != Lifecycle::Active) {
-            continue;
-        }
-        if muted && !include_muted {
-            continue;
-        }
-        if let Some(q) = &needle {
-            if item
-                .metadata
-                .as_ref()
-                .is_some_and(|meta| is_foreign_non_instance(call, &meta.reference().space_id))
-            {
-                foreign_observed = true;
-            }
-            let name_match = item.name.to_lowercase().contains(q);
-            let desc_match = item
-                .description
-                .as_deref()
-                .is_some_and(|d| d.to_lowercase().contains(q));
-            if !name_match && !desc_match {
-                continue;
-            }
-        }
-        filtered.push((item, muted));
-    }
 
-    let items: Vec<(AbilitySummary, bool)> = if view == View::Runtime {
-        // Apply precedence Project > Space > Instance > System per (kind, name),
-        // keeping all distinct-identity winners tied at the best precedence.
-        let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
-        for (item, _) in &filtered {
-            let key = (
-                match item.kind {
-                    AbilityKind::Role => 0_u8,
-                    AbilityKind::Skill => 1_u8,
-                },
-                item.name.clone(),
-            );
-            let prec = item.reference.scope.precedence();
-            best_prec
-                .entry(key)
-                .and_modify(|p| *p = (*p).min(prec))
-                .or_insert(prec);
-        }
-        let mut seen = BTreeSet::new();
-        let mut vec: Vec<_> = filtered
-            .into_iter()
-            .filter(|(item, _)| {
-                let key = (
-                    match item.kind {
-                        AbilityKind::Role => 0_u8,
-                        AbilityKind::Skill => 1_u8,
-                    },
-                    item.name.clone(),
-                );
-                best_prec.get(&key).copied() == Some(item.reference.scope.precedence())
-                    && seen.insert(item.reference.identity.clone())
-            })
-            .collect();
-        vec.sort_by(|(a, _), (b, _)| {
-            (
-                a.reference.scope.precedence(),
-                &a.name,
-                a.reference.identity.mute_key(),
-            )
-                .cmp(&(
-                    b.reference.scope.precedence(),
-                    &b.name,
-                    b.reference.identity.mute_key(),
-                ))
-        });
-        vec.truncate(limit);
-        vec
-    } else {
-        filtered.sort_by(|(a, _), (b, _)| {
-            (
-                a.reference.scope.precedence(),
-                &a.name,
-                a.reference.identity.mute_key(),
-            )
-                .cmp(&(
-                    b.reference.scope.precedence(),
-                    &b.name,
-                    b.reference.identity.mute_key(),
-                ))
-        });
-        filtered.truncate(limit);
-        filtered
-    };
+    let items: Vec<(AbilitySummary, bool)> =
+        if view == View::Runtime {
+            // Resolve precedence (Project > Space > Instance > System) across ALL
+            // healthy active unmuted candidates FIRST, before applying `scope` and
+            // `q` filters so shadowed lower-scope abilities never resurface and
+            // muted higher-scope abilities never shadow active lower-scope winners.
+            let mut eligible: Vec<(AbilitySummary, bool)> = Vec::new();
+            let mut best_prec: BTreeMap<(u8, String), u8> = BTreeMap::new();
+            for item in candidates {
+                let muted = mutes.contains(&item.reference.identity);
+                if let Some(kind) = filter_kind
+                    && item.kind != kind
+                {
+                    continue;
+                }
+                if !item.healthy || item.lifecycle != Lifecycle::Active {
+                    continue;
+                }
+                if !muted {
+                    let key = (
+                        match item.kind {
+                            AbilityKind::Role => 0_u8,
+                            AbilityKind::Skill => 1_u8,
+                        },
+                        item.name.clone(),
+                    );
+                    let prec = item.reference.scope.precedence();
+                    best_prec
+                        .entry(key)
+                        .and_modify(|p| *p = (*p).min(prec))
+                        .or_insert(prec);
+                } else if !include_muted {
+                    continue;
+                }
+                eligible.push((item, muted));
+            }
+            let mut seen = BTreeSet::new();
+            let mut vec: Vec<(AbilitySummary, bool)> = Vec::new();
+            for (item, muted) in eligible {
+                if !muted {
+                    let key = (
+                        match item.kind {
+                            AbilityKind::Role => 0_u8,
+                            AbilityKind::Skill => 1_u8,
+                        },
+                        item.name.clone(),
+                    );
+                    if best_prec.get(&key).copied() != Some(item.reference.scope.precedence()) {
+                        continue;
+                    }
+                }
+                if let Some(scope_filter) = args.scope
+                    && !scope_matches_filter(&item.reference.scope, scope_filter)
+                {
+                    continue;
+                }
+                if let Some(q) = &needle {
+                    if item.metadata.as_ref().is_some_and(|meta| {
+                        is_foreign_non_instance(call, &meta.reference().space_id)
+                    }) {
+                        foreign_observed = true;
+                    }
+                    let name_match = item.name.to_lowercase().contains(q);
+                    let desc_match = item
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(q));
+                    if !name_match && !desc_match {
+                        continue;
+                    }
+                }
+                if seen.insert(item.reference.identity.clone()) {
+                    vec.push((item, muted));
+                }
+            }
+            vec.sort_by(|(a, _), (b, _)| {
+                (
+                    a.reference.scope.precedence(),
+                    &a.name,
+                    a.reference.identity.mute_key(),
+                )
+                    .cmp(&(
+                        b.reference.scope.precedence(),
+                        &b.name,
+                        b.reference.identity.mute_key(),
+                    ))
+            });
+            vec.truncate(limit);
+            vec
+        } else {
+            let mut filtered: Vec<(AbilitySummary, bool)> = Vec::new();
+            for item in candidates {
+                let muted = mutes.contains(&item.reference.identity);
+                if let Some(kind) = filter_kind
+                    && item.kind != kind
+                {
+                    continue;
+                }
+                if let Some(scope_filter) = args.scope
+                    && !scope_matches_filter(&item.reference.scope, scope_filter)
+                {
+                    continue;
+                }
+                if muted && !include_muted {
+                    continue;
+                }
+                if let Some(q) = &needle {
+                    if item.metadata.as_ref().is_some_and(|meta| {
+                        is_foreign_non_instance(call, &meta.reference().space_id)
+                    }) {
+                        foreign_observed = true;
+                    }
+                    let name_match = item.name.to_lowercase().contains(q);
+                    let desc_match = item
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(q));
+                    if !name_match && !desc_match {
+                        continue;
+                    }
+                }
+                filtered.push((item, muted));
+            }
+            filtered.sort_by(|(a, _), (b, _)| {
+                (
+                    a.reference.scope.precedence(),
+                    &a.name,
+                    a.reference.identity.mute_key(),
+                )
+                    .cmp(&(
+                        b.reference.scope.precedence(),
+                        &b.name,
+                        b.reference.identity.mute_key(),
+                    ))
+            });
+            filtered.truncate(limit);
+            filtered
+        };
 
     let outcome: Result<Value, PortError> = async {
         let mut rendered = Vec::with_capacity(items.len());
@@ -596,7 +633,7 @@ pub(super) async fn parse_explicit_identity(
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
         return Ok(Some(identity));
     }
-    if let Ok(note_id) = NoteId::parse(trimmed) {
+    if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         match call
             .registry
             .catalog
@@ -643,9 +680,25 @@ async fn resolve_ability(
     };
 
     if let Some(identity) = parse_explicit_identity(call, selector).await? {
+        let explicit_space_id = match explicit_space {
+            Some(sp) => {
+                let resolved = session::resolve_space(call, sp).await?;
+                let space_id = resolved.scope().space_id.clone();
+                if let Some(proj) = &project
+                    && proj.space_id != space_id
+                {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
+                Some(space_id)
+            }
+            None => None,
+        };
         let explicit_foreign = project
             .as_ref()
             .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+            || explicit_space_id
+                .as_ref()
+                .is_some_and(|s| is_foreign_non_instance(call, s))
             || matches!(
                 &identity,
                 AbilityIdentity::Note { note } if is_foreign_non_instance(call, &note.space_id)
@@ -669,6 +722,17 @@ async fn resolve_ability(
                 && summary.kind != kind
             {
                 return Err(DomainError::ResourceNotFound.into());
+            }
+            if let Some(target_space) = &explicit_space_id {
+                let in_target_space = match &summary.reference.scope {
+                    AbilityScope::Project(owner_project) => &owner_project.space_id == target_space,
+                    AbilityScope::Space(owner_space) => owner_space == target_space,
+                    AbilityScope::Instance => call.auth.is_instance_space(target_space),
+                    AbilityScope::System => false,
+                };
+                if !in_target_space {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             }
             if !allow_muted {
                 validate_summary(&summary, summary.kind)?;
@@ -1056,19 +1120,23 @@ async fn resolve_attached_skills(
                         slug_pool.insert(items)
                     }
                 };
-                let matching: Vec<AbilitySummary> = pool
+                let unmuted_refs: Vec<&AbilitySummary> = pool
                     .iter()
-                    .filter(|cand| {
-                        cand.kind == AbilityKind::Skill
-                            && cand.name == *slug
-                            && cand.healthy
-                            && cand.lifecycle == Lifecycle::Active
-                            && role.reference.scope.can_attach(&cand.reference.scope)
-                            && !mutes.contains(&cand.reference.identity)
-                    })
-                    .cloned()
+                    .filter(|cand| !mutes.contains(&cand.reference.identity))
                     .collect();
-                unique_best_precedence(matching)?
+                let winners =
+                    notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_refs);
+                let mut distinct = BTreeSet::new();
+                let mut unique = Vec::new();
+                for winner in winners {
+                    if distinct.insert(winner.reference.identity.clone()) {
+                        unique.push(winner.clone());
+                    }
+                }
+                if unique.len() > 1 {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                unique.into_iter().next()
             }
         };
         let Some(skill) = resolved else {
@@ -1088,6 +1156,53 @@ async fn resolve_attached_skills(
         }
     }
     Ok(out)
+}
+
+async fn pack_attached_skills(
+    call: &mut ToolCallContext<'_>,
+    attached: Vec<AbilitySummary>,
+    budget_tokens: usize,
+    used_tokens: &mut usize,
+    foreign_observed: &mut bool,
+) -> Result<(Vec<Value>, Vec<Value>), PortError> {
+    let mut loaded_skills = Vec::new();
+    let mut omitted_skills = Vec::new();
+    for skill in attached {
+        let checkpoint = call.egress_checkpoint();
+        match read_ability_body(call, &skill).await {
+            Ok((skill_body, skill_foreign)) => {
+                let skill_tokens = estimate_conservative_tokens(&skill_body);
+                if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
+                    *used_tokens = used_tokens.saturating_add(skill_tokens);
+                    *foreign_observed |= skill_foreign;
+                    loaded_skills.push(json!({
+                        "ref": skill.reference.identity.mute_key(),
+                        "versionToken": skill.reference.revision,
+                        "name": skill.name,
+                        "description": skill.description,
+                        "scope": scope_json(&skill.reference.scope),
+                        "instructions": skill_body,
+                    }));
+                } else {
+                    call.rollback_egress(checkpoint);
+                    if record_omitted_skill_metadata(call, &skill).await? {
+                        *foreign_observed |= skill_foreign;
+                        omitted_skills.push(json!({
+                            "ref": skill.reference.identity.mute_key(),
+                            "name": skill.name,
+                            "description": skill.description,
+                            "scope": scope_json(&skill.reference.scope),
+                        }));
+                    }
+                }
+            }
+            Err(err) if corpus::hidden(&err) => {
+                call.rollback_egress(checkpoint);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((loaded_skills, omitted_skills))
 }
 
 async fn use_ability(
@@ -1165,44 +1280,14 @@ async fn use_ability(
             .list_ability_mutes(call.account())
             .await?;
         let attached = resolve_attached_skills(call, &summary, &mutes).await?;
-
-        let mut loaded_skills = Vec::new();
-        let mut omitted_skills = Vec::new();
-        for skill in attached {
-            let checkpoint = call.egress_checkpoint();
-            match read_ability_body(call, &skill).await {
-                Ok((skill_body, skill_foreign)) => {
-                    let skill_tokens = estimate_conservative_tokens(&skill_body);
-                    if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
-                        used_tokens = used_tokens.saturating_add(skill_tokens);
-                        foreign_observed |= skill_foreign;
-                        loaded_skills.push(json!({
-                            "ref": skill.reference.identity.mute_key(),
-                            "versionToken": skill.reference.revision,
-                            "name": skill.name,
-                            "description": skill.description,
-                            "scope": scope_json(&skill.reference.scope),
-                            "instructions": skill_body,
-                        }));
-                    } else {
-                        call.rollback_egress(checkpoint);
-                        if record_omitted_skill_metadata(call, &skill).await? {
-                            foreign_observed |= skill_foreign;
-                            omitted_skills.push(json!({
-                                "ref": skill.reference.identity.mute_key(),
-                                "name": skill.name,
-                                "description": skill.description,
-                                "scope": scope_json(&skill.reference.scope),
-                            }));
-                        }
-                    }
-                }
-                Err(err) if corpus::hidden(&err) => {
-                    call.rollback_egress(checkpoint);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let (loaded_skills, omitted_skills) = pack_attached_skills(
+            call,
+            attached,
+            budget_tokens,
+            &mut used_tokens,
+            &mut foreign_observed,
+        )
+        .await?;
 
         if let Some(episode_id) = &args.session
             && !matches!(
@@ -1238,6 +1323,8 @@ async fn use_ability(
 #[derive(Deserialize, Serialize)]
 struct RoleBindPlan {
     already_active: bool,
+    role: AbilityRef,
+    project_hint: Option<FolderRef>,
 }
 
 async fn bind_episode_role_from_mcp(
@@ -1273,7 +1360,11 @@ async fn bind_episode_role_from_mcp(
                 && !episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
-            let prepared = RoleBindPlan { already_active };
+            let prepared = RoleBindPlan {
+                already_active,
+                role: role.clone(),
+                project_hint: project.cloned(),
+            };
             call.journal("bind-episode-role", || async move { Ok(prepared) })
                 .await?
         }
@@ -1289,8 +1380,8 @@ async fn bind_episode_role_from_mcp(
                 identity: call.account_identity(ControlRevision::ZERO, "activate-role-effect", 0),
                 input: EpisodeMutation::BindRole(BindEpisodeRole {
                     episode: episode_id.clone(),
-                    active_role: role.clone(),
-                    project_hint: project.cloned(),
+                    active_role: plan.role,
+                    project_hint: plan.project_hint,
                 }),
             },
         )
@@ -1339,32 +1430,51 @@ pub(super) async fn activate_session_role(
             false,
         )
         .await?;
-        if episode.active_role.as_ref() != Some(&summary.reference)
-            && call.auth.bearer_scope() != Some(BearerScope::Read)
-            && let Err(err) = call
-                .registry
-                .control
-                .update_episode(
-                    call.account(),
-                    AccountMutation {
-                        identity: call.account_identity(
-                            ControlRevision::ZERO,
-                            "start-session-bind-role",
-                            0,
-                        ),
-                        input: EpisodeMutation::BindRole(BindEpisodeRole {
-                            episode: episode.id.clone(),
-                            active_role: summary.reference.clone(),
-                            project_hint: episode.project_hint.clone(),
-                        }),
-                    },
-                )
-                .await
-        {
-            if target_foreign {
-                call.commit_external_read();
+        if call.auth.bearer_scope() != Some(BearerScope::Read) {
+            let plan = match call
+                .lookup_journal::<RoleBindPlan>("start-session-bind-role-plan")
+                .await?
+            {
+                Some(saved) => saved,
+                None => {
+                    let prepared = RoleBindPlan {
+                        already_active: episode.active_role.as_ref() == Some(&summary.reference),
+                        role: summary.reference.clone(),
+                        project_hint: episode.project_hint.clone(),
+                    };
+                    call.journal(
+                        "start-session-bind-role-plan",
+                        || async move { Ok(prepared) },
+                    )
+                    .await?
+                }
+            };
+            if !plan.already_active
+                && let Err(err) = call
+                    .registry
+                    .control
+                    .update_episode(
+                        call.account(),
+                        AccountMutation {
+                            identity: call.account_identity(
+                                ControlRevision::ZERO,
+                                "start-session-bind-role",
+                                0,
+                            ),
+                            input: EpisodeMutation::BindRole(BindEpisodeRole {
+                                episode: episode.id.clone(),
+                                active_role: plan.role,
+                                project_hint: plan.project_hint,
+                            }),
+                        },
+                    )
+                    .await
+            {
+                if target_foreign {
+                    call.commit_external_read();
+                }
+                return Err(err);
             }
-            return Err(err);
         }
         (summary, target_foreign)
     } else if let Some(active) = &episode.active_role {
@@ -1429,43 +1539,14 @@ pub(super) async fn activate_session_role(
             .list_ability_mutes(call.account())
             .await?;
         let attached = resolve_attached_skills(call, &summary, &mutes).await?;
-        let mut loaded_skills = Vec::new();
-        let mut omitted_skills = Vec::new();
-        for skill in attached {
-            let checkpoint = call.egress_checkpoint();
-            match read_ability_body(call, &skill).await {
-                Ok((skill_body, skill_foreign)) => {
-                    let skill_tokens = estimate_conservative_tokens(&skill_body);
-                    if used_tokens.saturating_add(skill_tokens) <= session_budget {
-                        used_tokens = used_tokens.saturating_add(skill_tokens);
-                        foreign_observed |= skill_foreign;
-                        loaded_skills.push(json!({
-                            "ref": skill.reference.identity.mute_key(),
-                            "versionToken": skill.reference.revision,
-                            "name": skill.name,
-                            "description": skill.description,
-                            "scope": scope_json(&skill.reference.scope),
-                            "instructions": skill_body,
-                        }));
-                    } else {
-                        call.rollback_egress(checkpoint);
-                        if record_omitted_skill_metadata(call, &skill).await? {
-                            foreign_observed |= skill_foreign;
-                            omitted_skills.push(json!({
-                                "ref": skill.reference.identity.mute_key(),
-                                "name": skill.name,
-                                "description": skill.description,
-                                "scope": scope_json(&skill.reference.scope),
-                            }));
-                        }
-                    }
-                }
-                Err(err) if corpus::hidden(&err) => {
-                    call.rollback_egress(checkpoint);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let (loaded_skills, omitted_skills) = pack_attached_skills(
+            call,
+            attached,
+            session_budget,
+            &mut used_tokens,
+            &mut foreign_observed,
+        )
+        .await?;
         Ok(Some(json!({
             "ref": summary.reference.identity.mute_key(),
             "versionToken": summary.reference.revision,
@@ -1530,7 +1611,7 @@ pub async fn bind_chat_role(
     let trimmed = selector.trim();
     let explicit_identity = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
         Some(identity)
-    } else if let Ok(note_id) = NoteId::parse(trimmed) {
+    } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         match registry
             .catalog
             .locate_note(owner_account.clone(), note_id)

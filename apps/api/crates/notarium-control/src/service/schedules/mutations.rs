@@ -45,15 +45,22 @@ impl ControlService {
             command.require(ctx.auth().principal(), ctx.auth().principal())?;
             let budget = OperationBudget::new(ctx.budget.clone());
             let prechecked = match &change {
-                Change::Create(input) => self
-                    .precheck_schedule_definition(
+                Change::Create(input) => {
+                    validate(
+                        &input.definition,
+                        Some(input.next_slot),
+                        self.config.schedule_limits,
+                        false,
+                    )?;
+                    self.precheck_schedule_definition(
                         &ctx,
                         &budget,
                         &input.definition,
                         &input.approved_skills,
                     )
                     .await
-                    .map(Some),
+                    .map(Some)
+                }
                 Change::Update(input) => {
                     async {
                         let row = self.observe_schedule(&budget, &input.schedule).await?;
@@ -66,6 +73,16 @@ impl ControlService {
                         if pause_only(input, &previous) {
                             return Ok(None);
                         }
+                        let calendar_unchanged = input.definition.cron == previous.definition.cron
+                            && input.definition.timezone == previous.definition.timezone;
+                        let unchanged_due =
+                            calendar_unchanged && input.next_slot == previous.next_slot;
+                        validate(
+                            &input.definition,
+                            input.next_slot,
+                            self.config.schedule_limits,
+                            unchanged_due,
+                        )?;
                         let skills = input
                             .approved_skills
                             .as_deref()

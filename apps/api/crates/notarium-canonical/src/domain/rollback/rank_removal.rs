@@ -14,7 +14,7 @@ use crate::{
         RevisionMetadataPayload, decode_msgpack_bounded, internal_not_committed, lifecycle_from_db,
     },
     domain::board::rank_entity_key,
-    runtime::insert_revision_row,
+    runtime::{RevisionInsertItem, insert_revision_rows_batch_tx},
     sql_exec::BackendConn,
     writer::BatchEventDraft,
 };
@@ -28,17 +28,18 @@ macro_rules! rank_rows {
          WHERE o.space_id = $1 AND h.space_id = o.space_id AND h.note_id = o.target_note_id AND "
     };
 }
-// Use separate key ranges in SQLite. The CROSS JOIN keeps the indexed overlay
-// lookup outside the target head probe.
-const RANKS_BY_ENDPOINT: &str = concat!(
+const RANKS_BY_ENDPOINTS_SQLITE: &str = concat!(
     rank_rows!(),
-    "o.target_note_id = $2 UNION ALL ",
+    "o.target_note_id IN (SELECT value FROM json_each($2)) UNION ALL ",
     rank_rows!(),
-    "o.view_note_id = $2 AND o.target_note_id <> $2"
+    "o.view_note_id IN (SELECT value FROM json_each($2)) AND o.target_note_id NOT IN (SELECT value FROM json_each($2))"
 );
-const DELETE_RANK: &str = "DELETE FROM view_rank_overlays
-    WHERE space_id = $1 AND view_note_id = $2 AND view_key = $3
-          AND target_note_id = $4 AND rank_rev_id = $5";
+const RANKS_BY_ENDPOINTS_PG: &str = concat!(
+    rank_rows!(),
+    "o.target_note_id = ANY($2::text[]) UNION ALL ",
+    rank_rows!(),
+    "o.view_note_id = ANY($2::text[]) AND NOT (o.target_note_id = ANY($2::text[]))"
+);
 
 type RawRank = (
     String,
@@ -124,29 +125,36 @@ pub(super) async fn plan_tx(
     space: &SpaceId,
     eligible: &BTreeMap<NoteId, CandidateAction>,
 ) -> Result<Vec<RankRemoval>, PortError> {
+    let endpoints: Vec<&str> = select_endpoints(eligible).map(NoteId::as_str).collect();
+    if endpoints.is_empty() {
+        return Ok(Vec::new());
+    }
     let err = |e: sqlx::Error| internal_not_committed("rollback_rank_read", e.to_string());
     let mut removals = BTreeMap::new();
-    macro_rules! load {
-        ($conn:expr) => {
-            for note in select_endpoints(eligible) {
-                let rows: Vec<RawRank> = sqlx::query_as(RANKS_BY_ENDPOINT)
+    for chunk in endpoints.chunks(200) {
+        let rows: Vec<RawRank> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let json = serde_json::to_string(chunk)
+                    .map_err(|e| internal_not_committed("rollback_rank_encode", e.to_string()))?;
+                sqlx::query_as(RANKS_BY_ENDPOINTS_SQLITE)
                     .bind(space.as_str())
-                    .bind(note.as_str())
-                    .fetch_all(&mut **$conn)
+                    .bind(json)
+                    .fetch_all(&mut **conn)
                     .await
-                    .map_err(err)?;
-                for row in rows {
-                    add_removal(&mut removals, eligible, row)?;
-                }
+                    .map_err(err)?
+            }
+            BackendConn::Postgres(conn) => {
+                let ids: Vec<String> = chunk.iter().map(|s| (*s).to_owned()).collect();
+                sqlx::query_as(RANKS_BY_ENDPOINTS_PG)
+                    .bind(space.as_str())
+                    .bind(&ids)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(err)?
             }
         };
-    }
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            load!(conn);
-        }
-        BackendConn::Postgres(conn) => {
-            load!(conn);
+        for row in rows {
+            add_removal(&mut removals, eligible, row)?;
         }
     }
     Ok(removals.into_values().collect())
@@ -174,8 +182,8 @@ impl RankRemoval {
         }
     }
 
-    fn check_deleted(affected: u64) -> Result<(), PortError> {
-        if affected == 1 {
+    fn check_deleted_batch(affected: u64, expected: usize) -> Result<(), PortError> {
+        if affected == expected as u64 {
             return Ok(());
         }
         Err(internal_not_committed(
@@ -184,54 +192,117 @@ impl RankRemoval {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn write_tx(
-        &self,
+    pub(super) async fn write_batch_tx(
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
-        seq: SpaceSeq,
         cut: SpaceSeq,
-        revision: &RevisionId,
+        entries: &[(RankRemoval, SpaceSeq, RevisionId)],
         actor: &PrincipalId,
         now: Timestamp,
     ) -> Result<(), PortError> {
-        let rank = &self.metadata;
-        macro_rules! delete {
-            ($conn:expr) => {
-                sqlx::query(DELETE_RANK)
+        if entries.is_empty() {
+            return Ok(());
+        }
+        match tx {
+            BackendConn::Sqlite(conn) => {
+                for chunk in entries.chunks(50) {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "DELETE FROM view_rank_overlays WHERE space_id = ",
+                    );
+                    qb.push_bind(scope.space_id.as_str());
+                    qb.push(" AND (");
+                    for (idx, (removal, _, _)) in chunk.iter().enumerate() {
+                        if idx > 0 {
+                            qb.push(" OR ");
+                        }
+                        let rank = &removal.metadata;
+                        qb.push("(view_note_id = ")
+                            .push_bind(rank.view_note_id.as_str())
+                            .push(" AND view_key = ")
+                            .push_bind(rank.view_key.as_str())
+                            .push(" AND target_note_id = ")
+                            .push_bind(rank.target_note_id.as_str())
+                            .push(" AND rank_rev_id = ")
+                            .push_bind(removal.previous.as_str())
+                            .push(")");
+                    }
+                    qb.push(")");
+                    let affected = qb
+                        .build()
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|e| internal_not_committed("rollback_rank_delete", e.to_string()))?
+                        .rows_affected();
+                    Self::check_deleted_batch(affected, chunk.len())?;
+                }
+            }
+            BackendConn::Postgres(conn) => {
+                for chunk in entries.chunks(200) {
+                    let view_ids: Vec<&str> = chunk
+                        .iter()
+                        .map(|(r, _, _)| r.metadata.view_note_id.as_str())
+                        .collect();
+                    let view_keys: Vec<&str> = chunk
+                        .iter()
+                        .map(|(r, _, _)| r.metadata.view_key.as_str())
+                        .collect();
+                    let target_ids: Vec<&str> = chunk
+                        .iter()
+                        .map(|(r, _, _)| r.metadata.target_note_id.as_str())
+                        .collect();
+                    let prev_revs: Vec<&str> =
+                        chunk.iter().map(|(r, _, _)| r.previous.as_str()).collect();
+                    let affected = sqlx::query(
+                        "DELETE FROM view_rank_overlays o
+                         USING UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
+                               AS t(view_note_id, view_key, target_note_id, rank_rev_id)
+                         WHERE o.space_id = $1
+                           AND o.view_note_id = t.view_note_id
+                           AND o.view_key = t.view_key
+                           AND o.target_note_id = t.target_note_id
+                           AND o.rank_rev_id = t.rank_rev_id",
+                    )
                     .bind(scope.space_id.as_str())
-                    .bind(rank.view_note_id.as_str())
-                    .bind(rank.view_key.as_str())
-                    .bind(rank.target_note_id.as_str())
-                    .bind(self.previous.as_str())
-                    .execute(&mut **$conn)
+                    .bind(&view_ids)
+                    .bind(&view_keys)
+                    .bind(&target_ids)
+                    .bind(&prev_revs)
+                    .execute(&mut **conn)
                     .await
-                    .map(|r| r.rows_affected())
-            };
+                    .map_err(|e| internal_not_committed("rollback_rank_delete", e.to_string()))?
+                    .rows_affected();
+                    Self::check_deleted_batch(affected, chunk.len())?;
+                }
+            }
         }
-        let affected = match tx {
-            BackendConn::Sqlite(conn) => delete!(conn),
-            BackendConn::Postgres(conn) => delete!(conn),
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (removal, seq, revision) in entries {
+            prepared.push((
+                removal.entity_key(),
+                removal.revision_metadata()?,
+                *seq,
+                revision,
+                &removal.previous,
+            ));
         }
-        .map_err(|e| internal_not_committed("rollback_rank_delete", e.to_string()))?;
-        Self::check_deleted(affected)?;
-        insert_revision_row(
-            tx,
-            scope,
-            revision,
-            "rank",
-            &self.entity_key(),
-            seq,
-            cut,
-            Some(&self.previous),
-            None,
-            None,
-            &self.revision_metadata()?,
-            actor,
-            None,
-            now,
-        )
-        .await
+        let items: Vec<RevisionInsertItem<'_>> = prepared
+            .iter()
+            .map(|(entity_key, meta, seq, rev, prev)| RevisionInsertItem {
+                rev_id: rev,
+                entity_type: "rank",
+                entity_key: entity_key.as_str(),
+                space_seq: *seq,
+                visibility_seq: cut,
+                parent_rev_id: Some(prev),
+                restored_from_rev_id: None,
+                content_blake3: None,
+                metadata_msgpack: meta.as_slice(),
+                actor_id: actor,
+                agent_run_id: None,
+                created_at: now,
+            })
+            .collect();
+        insert_revision_rows_batch_tx(tx, scope, &items).await
     }
 
     pub(crate) fn owners(&self) -> [&NoteId; 2] {

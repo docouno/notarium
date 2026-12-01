@@ -642,8 +642,19 @@ async fn replay_keeps_forward_link_receipt(
 }
 
 #[tokio::test]
-async fn session_relative_folder_mutations_target_the_listed_folder() {
-    let fixture = RuntimeFixture::open_named(false, "session_folder_scope").await;
+async fn sqlite_session_relative_folder_mutations_target_the_listed_folder() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_relative_folder_mutations_target_the_listed_folder(false).await;
+}
+
+#[tokio::test]
+async fn postgres_session_relative_folder_mutations_target_the_listed_folder() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_session_relative_folder_mutations_target_the_listed_folder(true).await;
+}
+
+async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "session_folder_scope").await;
     let human = &fixture.human;
     let space = fixture.personal_scope().await;
     let store = fixture

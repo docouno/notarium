@@ -379,5 +379,5 @@ async fn admit_receipt_metadata(
         return Err(DomainError::AccessDenied.into());
     }
     let _ = ClassEgressFence::provider_note_metadata(&metadata, scope.auth(), &selection.policy)?;
-    call.record_note_metadata(&metadata, project)
+    call.record_note_metadata(&metadata, selection.project_only)
 }

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -63,9 +63,30 @@ impl Default for CancellationRegistry {
     }
 }
 
+enum SubscriberSlot {
+    Strong(Arc<dyn RevocationSubscriber>),
+    Weak(Weak<dyn RevocationSubscriber>),
+}
+
+impl SubscriberSlot {
+    fn upgrade(&self) -> Option<Arc<dyn RevocationSubscriber>> {
+        match self {
+            Self::Strong(sub) => Some(Arc::clone(sub)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Strong(_) => true,
+            Self::Weak(weak) => weak.strong_count() > 0,
+        }
+    }
+}
+
 struct RegistryInner {
     state: Mutex<RegistryState>,
-    subscribers: RwLock<Vec<Arc<dyn RevocationSubscriber>>>,
+    subscribers: RwLock<Vec<SubscriberSlot>>,
     listener_failures: AtomicU64,
 }
 
@@ -271,6 +292,18 @@ impl CancellationRegistry {
 
     pub fn listener_failures(&self) -> u64 {
         self.inner.listener_failures.load(Ordering::Relaxed)
+    }
+
+    /// Attach a weak revocation subscriber that is automatically pruned once
+    /// its owner drops, preventing leaked callbacks across hub generations.
+    pub fn subscribe_weak(&self, subscriber: Weak<dyn RevocationSubscriber>) {
+        let mut guard = self
+            .inner
+            .subscribers
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.retain(SubscriberSlot::is_live);
+        guard.push(SubscriberSlot::Weak(subscriber));
     }
 
     fn record_listener_failure(&self) {
@@ -522,12 +555,30 @@ impl SessionRevocationPort for CancellationRegistry {
                 .checked_add(ctx.budget.remaining)
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             self.apply_local_revocation(&selector, authority_version)?;
-            let subscribers = self
-                .inner
-                .subscribers
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone();
+            let (subscribers, has_dead) = {
+                let guard = self
+                    .inner
+                    .subscribers
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner());
+                let mut live = Vec::with_capacity(guard.len());
+                let mut dead = false;
+                for slot in guard.iter() {
+                    if let Some(sub) = slot.upgrade() {
+                        live.push(sub);
+                    } else {
+                        dead = true;
+                    }
+                }
+                (live, dead)
+            };
+            if has_dead {
+                self.inner
+                    .subscribers
+                    .write()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .retain(SubscriberSlot::is_live);
+            }
             if subscribers.is_empty() {
                 return Ok(());
             }
@@ -577,11 +628,13 @@ impl SessionRevocationPort for CancellationRegistry {
     }
 
     fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
-        self.inner
+        let mut guard = self
+            .inner
             .subscribers
             .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(subscriber);
+            .unwrap_or_else(|err| err.into_inner());
+        guard.retain(SubscriberSlot::is_live);
+        guard.push(SubscriberSlot::Strong(subscriber));
     }
 }
 

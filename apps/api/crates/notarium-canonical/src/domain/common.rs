@@ -1542,6 +1542,324 @@ pub(crate) async fn load_note_heads_batch_tx(
     Ok(out)
 }
 
+pub(crate) async fn load_purge_fenced_notes_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_ids: &[NoteId],
+) -> Result<std::collections::BTreeSet<NoteId>, PortError> {
+    let mut fenced = std::collections::BTreeSet::new();
+    if note_ids.is_empty() {
+        return Ok(fenced);
+    }
+    for chunk in note_ids.chunks(200) {
+        let rows: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let ids: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
+                let encoded = serde_json::to_string(&ids).map_err(|err| {
+                    internal_not_committed("encode_purge_fence_batch", err.to_string())
+                })?;
+                sqlx::query_scalar(
+                    "SELECT note_id FROM revision_purge_fences
+                     WHERE space_id = ?1
+                       AND note_id IN (SELECT value FROM json_each(?2))",
+                )
+                .bind(space_id.as_str())
+                .bind(encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_purge_fence_batch", err.to_string())
+                })?
+            }
+            BackendConn::Postgres(conn) => {
+                let ids: Vec<&str> = chunk.iter().map(NoteId::as_str).collect();
+                sqlx::query_scalar(
+                    "SELECT note_id FROM revision_purge_fences
+                     WHERE space_id = $1 AND note_id = ANY($2::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_purge_fence_batch", err))?
+            }
+        };
+        for raw in rows {
+            fenced.insert(
+                NoteId::parse(&raw).map_err(|_| {
+                    internal_not_committed("corrupt_fenced_note", "invalid note_id")
+                })?,
+            );
+        }
+    }
+    Ok(fenced)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) async fn load_folder_heads_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    folder_ids: &[FolderId],
+) -> Result<BTreeMap<FolderId, crate::runtime::FolderHeadRow>, PortError> {
+    let mut out = BTreeMap::new();
+    if folder_ids.is_empty() {
+        return Ok(out);
+    }
+    type RawFolderTuple = (
+        String,
+        Option<String>,
+        i32,
+        String,
+        String,
+        String,
+        i32,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        i64,
+    );
+    for chunk in folder_ids.chunks(200) {
+        let rows: Vec<RawFolderTuple> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let ids: Vec<&str> = chunk.iter().map(FolderId::as_str).collect();
+                let encoded = serde_json::to_string(&ids).map_err(|err| {
+                    internal_not_committed("encode_folder_heads_batch", err.to_string())
+                })?;
+                let fetched = sqlx::query(
+                    "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                            is_project, project_slug, project_slug_fold, description,
+                            cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                     FROM folder_heads
+                     WHERE space_id = ?1
+                       AND folder_id IN (SELECT value FROM json_each(?2))",
+                )
+                .bind(space_id.as_str())
+                .bind(encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_folder_heads_batch", err.to_string())
+                })?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("folder_id"),
+                            r.get("parent_folder_id"),
+                            r.get::<i64, _>("is_root") as i32,
+                            r.get("slug"),
+                            r.get("slug_fold"),
+                            r.get("display_name"),
+                            r.get::<i64, _>("is_project") as i32,
+                            r.get("project_slug"),
+                            r.get("project_slug_fold"),
+                            r.get("description"),
+                            r.get("cover_note_id"),
+                            r.get("write_lock_json"),
+                            r.get("lifecycle_state"),
+                            r.get("head_rev_id"),
+                            r.get("updated_seq"),
+                        )
+                    })
+                    .collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let ids: Vec<&str> = chunk.iter().map(FolderId::as_str).collect();
+                let fetched = sqlx::query(
+                    "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                            is_project, project_slug, project_slug_fold, description,
+                            cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                     FROM folder_heads
+                     WHERE space_id = $1 AND folder_id = ANY($2::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_folder_heads_batch", err))?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("folder_id"),
+                            r.get("parent_folder_id"),
+                            r.get("is_root"),
+                            r.get("slug"),
+                            r.get("slug_fold"),
+                            r.get("display_name"),
+                            r.get("is_project"),
+                            r.get("project_slug"),
+                            r.get("project_slug_fold"),
+                            r.get("description"),
+                            r.get("cover_note_id"),
+                            r.get("write_lock_json"),
+                            r.get("lifecycle_state"),
+                            r.get("head_rev_id"),
+                            r.get("updated_seq"),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        for (
+            fid_raw,
+            parent_raw,
+            is_root_raw,
+            slug,
+            slug_fold,
+            display_name,
+            is_proj_raw,
+            project_slug,
+            project_slug_fold,
+            description,
+            cover_raw,
+            write_lock_json,
+            lc_raw,
+            head_rev_raw,
+            updated_seq_raw,
+        ) in rows
+        {
+            let folder_id = FolderId::parse(&fid_raw)
+                .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
+            let parent_folder_id = parent_raw
+                .as_deref()
+                .map(FolderId::parse)
+                .transpose()
+                .map_err(|_| {
+                    internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
+                })?;
+            let cover_note_id = cover_raw
+                .as_deref()
+                .map(NoteId::parse)
+                .transpose()
+                .map_err(|_| {
+                    internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
+                })?;
+            let head_rev_id = RevisionId::parse(&head_rev_raw)
+                .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
+            let lifecycle = lifecycle_from_db(&lc_raw)?;
+            let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
+            out.insert(
+                folder_id.clone(),
+                crate::runtime::FolderHeadRow {
+                    folder_id,
+                    parent_folder_id,
+                    is_root: is_root_raw != 0,
+                    slug,
+                    slug_fold,
+                    display_name,
+                    is_project: is_proj_raw != 0,
+                    project_slug,
+                    project_slug_fold,
+                    description,
+                    cover_note_id,
+                    write_locked: write_lock_json.is_some(),
+                    lifecycle,
+                    head_rev_id,
+                    updated_seq: Some(updated_seq),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) async fn load_note_revisions_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    rev_ids: &[RevisionId],
+    incarnation: Option<&[u8]>,
+) -> Result<BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>, PortError> {
+    let mut out = BTreeMap::new();
+    if rev_ids.is_empty() {
+        return Ok(out);
+    }
+    type RawRev = (String, String, Vec<u8>, i64, String, i64, i32);
+    for chunk in rev_ids.chunks(200) {
+        let rows: Vec<RawRev> = match (&mut *tx, incarnation) {
+            (BackendConn::Sqlite(conn), Some(inc)) => {
+                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
+                let encoded = serde_json::to_string(&ids)
+                    .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
+                sqlx::query_as(
+                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+                            created_at_sec, created_at_nsec
+                     FROM revisions
+                     WHERE space_id = ?1 AND history_incarnation = ?2
+                       AND entity_type = 'note'
+                       AND rev_id IN (SELECT value FROM json_each(?3))",
+                )
+                .bind(space_id.as_str())
+                .bind(inc)
+                .bind(encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("sqlite_note_revs_batch", err.to_string()))?
+            }
+            (BackendConn::Sqlite(conn), None) => {
+                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
+                let encoded = serde_json::to_string(&ids)
+                    .map_err(|err| internal_not_committed("encode_rev_batch", err.to_string()))?;
+                sqlx::query_as(
+                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+                            created_at_sec, created_at_nsec
+                     FROM revisions
+                     WHERE space_id = ?1 AND entity_type = 'note'
+                       AND rev_id IN (SELECT value FROM json_each(?2))",
+                )
+                .bind(space_id.as_str())
+                .bind(encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("sqlite_note_revs_batch", err.to_string()))?
+            }
+            (BackendConn::Postgres(conn), Some(inc)) => {
+                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
+                sqlx::query_as(
+                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+                            created_at_sec, created_at_nsec
+                     FROM revisions
+                     WHERE space_id = $1 AND history_incarnation = $2
+                       AND entity_type = 'note'
+                       AND rev_id = ANY($3::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(inc)
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_note_revs_batch", err))?
+            }
+            (BackendConn::Postgres(conn), None) => {
+                let ids: Vec<&str> = chunk.iter().map(RevisionId::as_str).collect();
+                sqlx::query_as(
+                    "SELECT rev_id, entity_key, metadata_msgpack, visibility_seq, actor_id,
+                            created_at_sec, created_at_nsec
+                     FROM revisions
+                     WHERE space_id = $1 AND entity_type = 'note'
+                       AND rev_id = ANY($2::text[])",
+                )
+                .bind(space_id.as_str())
+                .bind(&ids)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_note_revs_batch", err))?
+            }
+        };
+        for (rev_raw, entity_key, meta, vis, actor, sec, nsec) in rows {
+            let rev_id = RevisionId::parse(&rev_raw)
+                .map_err(|_| internal_not_committed("corrupt_note_rev_batch", "invalid rev_id"))?;
+            out.insert(rev_id, (entity_key, meta, vis, actor, sec, nsec));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn combine_lifecycle(a: Lifecycle, b: Lifecycle) -> Lifecycle {
     match (a, b) {
         (Lifecycle::Purged, _) | (_, Lifecycle::Purged) => Lifecycle::Purged,

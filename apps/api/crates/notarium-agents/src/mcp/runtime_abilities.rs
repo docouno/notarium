@@ -83,7 +83,7 @@ pub async fn interactive(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let skills = reader.resolve_role_skills(&role, &mutes, hint).await?;
+    let skills = reader.resolve_role_skills(&role, &mutes).await?;
     reader.load(role, skills, hint, true).await
 }
 
@@ -147,7 +147,12 @@ pub async fn keeper(
         }
         skill_summaries.push(summary);
     }
-    if !links_match_approved(&role_summary, &skill_summaries) {
+    let skill_refs: Vec<&AbilitySummary> = skill_summaries.iter().collect();
+    if !notarium_core::ports::attached_skills_match_links(
+        &role_summary,
+        &skill_refs,
+        primary.auth().instance_space(),
+    ) {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     reader
@@ -203,75 +208,6 @@ fn role_scope_matches_interactive(
         AbilityScope::Project(folder) => {
             (!is_shared || &folder.space_id == primary_space) && project == Some(folder)
         }
-    }
-}
-
-fn links_match_approved(role: &AbilitySummary, skills: &[AbilitySummary]) -> bool {
-    if role.skill_links.is_empty() {
-        return skills.is_empty();
-    }
-    let mut matched = vec![false; skills.len()];
-    for link in &role.skill_links {
-        match link {
-            AbilitySkillLink::Slug(_) => {
-                let matching: Vec<(usize, &AbilitySummary)> = skills
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, skill)| link_matches_summary(link, &role.reference.scope, skill))
-                    .collect();
-                let Some(best_prec) = matching
-                    .iter()
-                    .map(|(_, skill)| skill.reference.scope.precedence())
-                    .min()
-                else {
-                    return false;
-                };
-                let winners: Vec<usize> = matching
-                    .into_iter()
-                    .filter(|(_, skill)| skill.reference.scope.precedence() == best_prec)
-                    .map(|(idx, _)| idx)
-                    .collect();
-                if winners.len() != 1 {
-                    return false;
-                }
-                matched[winners[0]] = true;
-            }
-            AbilitySkillLink::Note { .. } | AbilitySkillLink::System(_) => {
-                let mut found = false;
-                for (idx, skill) in skills.iter().enumerate() {
-                    if link_matches_summary(link, &role.reference.scope, skill) {
-                        matched[idx] = true;
-                        found = true;
-                    }
-                }
-                if !found {
-                    return false;
-                }
-            }
-        }
-    }
-    matched.into_iter().all(|v| v)
-}
-
-fn link_matches_summary(
-    link: &AbilitySkillLink,
-    role_scope: &AbilityScope,
-    skill: &AbilitySummary,
-) -> bool {
-    if !role_scope.can_attach(&skill.reference.scope) {
-        return false;
-    }
-    match link {
-        AbilitySkillLink::System(name) => {
-            matches!(&skill.reference.identity, AbilityIdentity::System { name: n } if n == name)
-        }
-        AbilitySkillLink::Note { space_id, note_id } => matches!(
-            &skill.reference.identity,
-            AbilityIdentity::Note { note }
-                if &note.note_id == note_id
-                    && space_id.as_ref().is_none_or(|space| space == &note.space_id)
-        ),
-        AbilitySkillLink::Slug(slug) => skill.name == *slug,
     }
 }
 
@@ -386,7 +322,6 @@ impl<'a> Reader<'a> {
         &self,
         role: &AbilitySummary,
         mutes: &BTreeSet<AbilityIdentity>,
-        hint: Option<&FolderRef>,
     ) -> Result<Vec<AbilitySummary>, PortError> {
         if role.skill_links.is_empty() {
             return Ok(Vec::new());
@@ -421,17 +356,25 @@ impl<'a> Reader<'a> {
                         Some(pool) => pool,
                         None => {
                             let loaded = self
-                                .load_visible_skills(&role.reference.scope, mutes, hint)
+                                .load_visible_skills(&role.reference.scope, mutes)
                                 .await?;
                             slug_pool.insert(loaded)
                         }
                     };
-                    let matching: Vec<AbilitySummary> = pool
-                        .iter()
-                        .filter(|cand| cand.name == *slug)
-                        .cloned()
-                        .collect();
-                    super::ability_tools::unique_best_precedence(matching)?
+                    let pool_refs: Vec<&AbilitySummary> = pool.iter().collect();
+                    let winners =
+                        notarium_core::ports::select_best_slug_matches(role, slug, &pool_refs);
+                    let mut distinct = BTreeSet::new();
+                    let mut unique = Vec::new();
+                    for winner in winners {
+                        if distinct.insert(winner.reference.identity.clone()) {
+                            unique.push(winner.clone());
+                        }
+                    }
+                    if unique.len() > 1 {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    unique.into_iter().next()
                 }
             };
             let Some(skill) = resolved else {
@@ -503,7 +446,6 @@ impl<'a> Reader<'a> {
         &self,
         role_scope: &AbilityScope,
         mutes: &BTreeSet<AbilityIdentity>,
-        hint: Option<&FolderRef>,
     ) -> Result<Vec<AbilitySummary>, PortError> {
         let mut out = Vec::new();
         for sys in list_system_abilities(&self.account()) {
@@ -536,11 +478,9 @@ impl<'a> Reader<'a> {
             AbilityScope::Project(project) => {
                 Some((project.space_id.clone(), Some(project.folder_id.clone())))
             }
-            AbilityScope::Space(space) => Some((
-                space.clone(),
-                hint.filter(|p| &p.space_id == space)
-                    .map(|p| p.folder_id.clone()),
-            )),
+            // Space-scoped roles cannot attach Project-scoped skills, so avoid scanning
+            // any caller project's `.abilities/` folder unnecessarily.
+            AbilityScope::Space(space) => Some((space.clone(), None)),
             AbilityScope::Instance | AbilityScope::System => None,
         };
         if let Some((space, project)) = space_and_project {

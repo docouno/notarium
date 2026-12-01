@@ -578,6 +578,7 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
         in_space_abilities: false,
     });
     let make_pair = |scope: BranchEgressScope| {
+        let scope = std::sync::Arc::new(scope);
         let current = ProviderCurrentContent::Chat {
             space: space_obj.clone(),
             thread: thread.clone(),
@@ -643,6 +644,59 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
         )
         .await
         .is_ok()
+    );
+    // Collapsed NoteBucketEgressWitness enforces the exact same class fence as individual witnesses.
+    let mut forbidden_bucket_scope = BranchEgressScope::default();
+    forbidden_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::Skill,
+            project: None,
+            project_only: None,
+            in_space_abilities: false,
+        });
+    let mut allowed_bucket_scope = BranchEgressScope::default();
+    allowed_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::UserDoc,
+            project: None,
+            project_only: None,
+            in_space_abilities: false,
+        });
+    let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
+    let (allowed_b_cur, allowed_b_sum) = make_pair(allowed_bucket_scope);
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(forbidden_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(33, &forbidden_b_sum),
+        )
+        .await
+        .is_err(),
+        "unconsented collapsed NoteBucketEgressWitness must be rejected"
+    );
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(34, &allowed_b_sum),
+        )
+        .await
+        .is_ok(),
+        "consented collapsed NoteBucketEgressWitness must be admitted"
     );
 }
 
@@ -881,7 +935,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
     );
     let before_history = requests.lock().unwrap().len();
     compacted_history_dispatches_only_with_its_transitive_proof(&setup).await;
-    assert_eq!(requests.lock().unwrap().len(), before_history + 1);
+    assert_eq!(requests.lock().unwrap().len(), before_history + 2);
     let query = |intent, class| {
         EmbeddingRequest::query(
             CommandKey::from_bytes([intent; 16]),

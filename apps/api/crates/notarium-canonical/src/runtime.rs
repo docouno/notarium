@@ -123,15 +123,11 @@ pub(crate) enum SqlDriverState {
         disclosures: disclosure::DisclosureLocks,
         fast_read_pool: crate::sqlite_fast::SqliteFastReadPool,
         read_pool: SqlitePool,
-        #[allow(dead_code)]
-        read_deadline: Duration,
     },
     Postgres {
         pool: StorePgPool,
         fast_read_conn: std::sync::Mutex<Option<StorePgConnection>>,
         can_cache_fast_conn: bool,
-        #[allow(dead_code)]
-        schema: String,
         statement_timeout: Duration,
     },
 }
@@ -502,7 +498,6 @@ impl CanonicalRuntime {
             SqlBackendConfig::Sqlite {
                 data_root,
                 read_pool_size,
-                read_deadline,
                 ..
             } => {
                 let (writer, fast_readers, read_pool, witness) =
@@ -518,7 +513,6 @@ impl CanonicalRuntime {
                             fast_readers,
                         ),
                         read_pool,
-                        read_deadline: *read_deadline,
                     },
                     witness,
                 )
@@ -529,7 +523,7 @@ impl CanonicalRuntime {
                 pool_size,
                 statement_timeout,
             } => {
-                let (pool, witness, validated_schema) = open_and_bootstrap_postgres(
+                let (pool, witness, _validated_schema) = open_and_bootstrap_postgres(
                     connect,
                     schema,
                     &config.installation_id,
@@ -541,7 +535,6 @@ impl CanonicalRuntime {
                         pool,
                         fast_read_conn: std::sync::Mutex::new(None),
                         can_cache_fast_conn: *pool_size > 2,
-                        schema: validated_schema,
                         statement_timeout: *statement_timeout,
                     },
                     witness,
@@ -2007,6 +2000,28 @@ impl CanonicalStore {
                         (Lifecycle::Trashed, Lifecycle::Active) => {
                             ensure_active_folder_in_space(tx, &scope_cl.space_id, &parent_id)
                                 .await?;
+                            let parent_anc = crate::domain::common::load_folder_ancestry_tx(
+                                tx,
+                                &scope_cl.space_id,
+                                &parent_id,
+                                true,
+                            )
+                            .await?;
+                            let restored_depth = parent_anc.ancestors.len();
+                            if restored_depth > crate::domain::common::MAX_FOLDER_DEPTH
+                                || crate::domain::folders::subtree_reaches_depth_tx(
+                                    tx,
+                                    &scope_cl.space_id,
+                                    &folder_cl,
+                                    crate::domain::common::MAX_FOLDER_DEPTH - restored_depth + 1,
+                                )
+                                .await?
+                            {
+                                return Err(DomainError::validation(
+                                    ValidationReason::InvalidState,
+                                )
+                                .into());
+                            }
                             if active_folder_sibling_exists(
                                 tx,
                                 &scope_cl.space_id,
@@ -2737,6 +2752,7 @@ pub(crate) async fn load_space_record_for_update_opt(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn bump_space_seq_checked(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,

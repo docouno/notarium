@@ -39,7 +39,7 @@ use std::sync::{
 };
 
 pub(crate) use content::{
-    DerivedChatEntryMeta, load_current_chat_for_egress_tx, verify_confirmed_chat_step_tx,
+    DerivedChatEntryMeta, load_current_chats_for_egress_batch_tx, verify_confirmed_chat_step_tx,
 };
 use notarium_core::{
     DomainError,
@@ -55,12 +55,12 @@ use notarium_core::{
         ChatEntryKind, ChatInputBody, ChatPort, ChatProposalRead, ChatRead, ChatRunRequest,
         ChatThread, ChatThreadKind, ClaimChatRun, ClaimChatRunOutcome, Committed, ConsumePending,
         ConsumedPending, CreateChat, DismissPending, FinishChatRunOutcome, ForkChat,
-        HydratedChatEntry, Mutation, PendingChatInput, PortFuture, Preconditions,
-        QueueInputOutcome, QueuedChatInput, QueuedInput, RedactChatEntry, RedactedChat,
-        SpaceContext, SubmitUserChatInput, SubmitUserChatOutcome,
+        HydratedChatEntry, Mutation, PortFuture, Preconditions, QueuedChatInput, RedactChatEntry,
+        RedactedChat, SpaceContext, SubmitUserChatInput, SubmitUserChatOutcome,
     },
     receipt::MutationReceiptToken,
 };
+pub(crate) use search::jump_to_ancestors_at_depth_batch_tx;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
@@ -304,28 +304,14 @@ impl StoredCommittedChatEntryV1 {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredQueuedInputV1 {
-    input: PendingInputId,
-    position: u8,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct StoredCommittedQueuedInputV1 {
-    value: StoredQueuedInputV1,
-    receipt: MutationReceiptToken,
-}
-
-impl StoredCommittedQueuedInputV1 {
-    fn into_committed(self) -> Committed<QueuedInput> {
-        Committed {
-            value: QueuedInput {
-                input: self.value.input,
-                position: self.value.position,
-            },
-            receipt: self.receipt,
-        }
-    }
+struct PendingChatInput {
+    id: PendingInputId,
+    thread: ChatThreadId,
+    sender: PrincipalId,
+    body: String,
+    queued_base_leaf: ThreadEntrySeq,
+    in_flight_run: AgentRunId,
+    mentions_agent: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -518,15 +504,6 @@ impl ChatPort for CanonicalStore {
     ) -> PortFuture<'_, Option<SubmitUserChatOutcome>> {
         let idemp = submission::identity(&ctx, request);
         Box::pin(async move { submission::lookup(self, ctx, idemp?).await })
-    }
-
-    fn queue_chat_input(
-        &self,
-        ctx: SpaceContext,
-        request: Mutation<PendingChatInput>,
-    ) -> PortFuture<'_, QueueInputOutcome> {
-        let store = self.clone();
-        Box::pin(async move { queue_chat_input_impl(&store, ctx, request).await })
     }
 
     fn consume_chat_input(
@@ -2010,7 +1987,8 @@ async fn append_chat_impl(
     let ChatInputBody::Text(text) = &request.input.body;
     let large_text = if text.len() as u64 > ChatInputBody::INLINE_MAX_BYTES {
         authorize_chat_write_on_space(ctx.auth(), &space_rec.space)?;
-        let prepared = PreparedBlobSource::prepare(text.as_bytes(), store.blob_codec())?;
+        let prepared =
+            PreparedBlobSource::prepare_async(text.as_bytes(), store.blob_codec()).await?;
         let ticket = deadline
             .prepare(&ctx.budget, || {
                 store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared)
@@ -2147,52 +2125,89 @@ async fn validate_compaction_cut_tx(
         }
         // Verify the first live successor after `through` (if any) is not a
         // `Tool` entry so we never split a `Model(tool_calls) -> Tool*` group.
-        let mut next_depth = cut_depth + 1;
-        while next_depth <= parent_depth {
-            let Some(next_seq) =
-                jump_to_ancestor_at_depth_tx(tx, space_id, thread_id, parent, next_depth).await?
-            else {
-                return Err(mismatch());
+        // Walk up from bounded windows of up to 256 depths above `cut_depth`
+        // in one recursive CTE per window instead of 2K sequential queries.
+        let mut window_lo = cut_depth + 1;
+        while window_lo <= parent_depth {
+            let window_hi = parent_depth.min(window_lo.saturating_add(255));
+            let window_top = if window_hi == parent_depth {
+                parent
+            } else {
+                jump_to_ancestor_at_depth_tx(tx, space_id, thread_id, parent, window_hi)
+                    .await?
+                    .ok_or_else(mismatch)?
             };
-            let next_row: Option<(String, Option<String>)> = match tx {
-                BackendConn::Sqlite(conn) => sqlx::query_as(
-                    "SELECT CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, inline_text
-                     FROM chat_entries
-                     WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+            let first_live_kind: Option<String> = match tx {
+                BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                    "WITH RECURSIVE chain(entry_seq, parent_seq, branch_depth, eff_kind, inline_text, hops) AS (
+                         SELECT entry_seq, parent_seq, branch_depth,
+                                CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
+                                inline_text, 0
+                         FROM chat_entries
+                         WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3
+                         UNION ALL
+                         SELECT e.entry_seq, e.parent_seq, e.branch_depth,
+                                CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END,
+                                e.inline_text, c.hops + 1
+                         FROM chain c
+                         JOIN chat_entries e
+                           ON e.space_id = ?1 AND e.thread_id = ?2 AND e.entry_seq = c.parent_seq
+                         WHERE c.branch_depth > ?4 AND c.hops < 256
+                     )
+                     SELECT eff_kind FROM chain
+                     WHERE branch_depth >= ?4
+                       AND eff_kind NOT IN ('redacted', 'compaction')
+                       AND NOT (eff_kind = 'human' AND inline_text = '')
+                     ORDER BY branch_depth ASC
+                     LIMIT 1",
                 )
                 .bind(space_id.as_str())
                 .bind(thread_id.as_str())
-                .bind(next_seq.get() as i64)
+                .bind(window_top.get() as i64)
+                .bind(i64::from(window_lo))
                 .fetch_optional(&mut **conn)
                 .await
                 .map_err(|err| {
                     internal_not_committed("sqlite_compaction_next", err.to_string())
                 })?,
-                BackendConn::Postgres(conn) => sqlx::query_as(
-                    "SELECT CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, inline_text
-                     FROM chat_entries
-                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+                BackendConn::Postgres(conn) => sqlx::query_scalar(
+                    "WITH RECURSIVE chain(entry_seq, parent_seq, branch_depth, eff_kind, inline_text, hops) AS (
+                         SELECT entry_seq, parent_seq, branch_depth,
+                                CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
+                                inline_text, 0
+                         FROM chat_entries
+                         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
+                         UNION ALL
+                         SELECT e.entry_seq, e.parent_seq, e.branch_depth,
+                                CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END,
+                                e.inline_text, c.hops + 1
+                         FROM chain c
+                         JOIN chat_entries e
+                           ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = c.parent_seq
+                         WHERE c.branch_depth > $4 AND c.hops < 256
+                     )
+                     SELECT eff_kind FROM chain
+                     WHERE branch_depth >= $4
+                       AND eff_kind NOT IN ('redacted', 'compaction')
+                       AND NOT (eff_kind = 'human' AND inline_text = '')
+                     ORDER BY branch_depth ASC
+                     LIMIT 1",
                 )
                 .bind(space_id.as_str())
                 .bind(thread_id.as_str())
-                .bind(next_seq.get() as i64)
+                .bind(window_top.get() as i64)
+                .bind(i32::try_from(window_lo).unwrap_or(i32::MAX))
                 .fetch_optional(&mut **conn)
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_compaction_next", err))?,
             };
-            let Some((next_kind, next_inline)) = next_row else {
-                return Err(mismatch());
-            };
-            let skip = next_kind == "redacted"
-                || next_kind == "compaction"
-                || (next_kind == "human" && next_inline.as_deref() == Some(""));
-            if !skip {
-                if next_kind == "tool" {
+            if let Some(kind) = first_live_kind {
+                if kind == "tool" {
                     return Err(mismatch());
                 }
                 break;
             }
-            next_depth += 1;
+            window_lo = window_hi + 1;
         }
     }
 
@@ -2202,7 +2217,7 @@ async fn validate_compaction_cut_tx(
         let candidates: Vec<(i64, i32, Option<i64>)> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER), compacts_through
-                 FROM chat_entries
+                 FROM chat_entries INDEXED BY idx_chat_entries_compaction
                  WHERE space_id = ? AND thread_id = ?
                    AND kind = 'compaction' AND checkpoint_stale = 0
                    AND entry_seq <= ?
@@ -2233,6 +2248,20 @@ async fn validate_compaction_cut_tx(
         };
         let page_len = candidates.len();
         let mut last_seq = cursor_max;
+        let jump_reqs: Vec<(ChatThreadId, ThreadEntrySeq, u32)> = candidates
+            .iter()
+            .filter_map(|(cand_seq, cand_depth, _)| {
+                if *cand_depth >= 0
+                    && (*cand_depth as u32) <= parent_depth
+                    && *cand_seq != parent.get() as i64
+                {
+                    Some((thread_id.clone(), parent, *cand_depth as u32))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
         for (cand_seq, cand_depth, prev_through) in candidates {
             last_seq = cand_seq;
             if cand_depth < 0 || cand_depth as u32 > parent_depth {
@@ -2241,8 +2270,8 @@ async fn validate_compaction_cut_tx(
             let is_ancestor = if cand_seq == parent.get() as i64 {
                 true
             } else {
-                jump_to_ancestor_at_depth_tx(tx, space_id, thread_id, parent, cand_depth as u32)
-                    .await?
+                jumped
+                    .get(&(thread_id.clone(), parent, cand_depth as u32))
                     .map(|seq| seq.get() as i64)
                     == Some(cand_seq)
             };
@@ -2869,41 +2898,6 @@ async fn update_thread_after_append_tx(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn check_queue_admission_tx(
-    store: &CanonicalStore,
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    auth: &EngineAuthContext,
-    thread: &ChatThreadId,
-    id: &PendingInputId,
-    base: ThreadEntrySeq,
-    expected_run: &AgentRunId,
-) -> Result<Option<i64>, PortError> {
-    let live_space = load_space_record(tx, &scope.space_id).await?;
-    live_space.scope.check(scope)?;
-    forbid_project_agent_run(auth, &live_space.space)?;
-    authorize_chat_replay_tx(tx, &live_space.space, auth, thread, Some(base)).await?;
-    let head = load_thread_head_tx(tx, &scope.space_id, thread).await?;
-    if head.kind == ChatThreadKind::KeeperLog {
-        return Err(DomainError::SpaceReadOnly.into());
-    }
-    if queue::authorize_run_claim(store, &live_space, &head, expected_run).is_err() {
-        return Ok(None);
-    }
-
-    if base != ThreadEntrySeq::ZERO
-        && load_entry_depth_and_taint_tx(tx, &scope.space_id, thread, base)
-            .await?
-            .is_none()
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    queue_admission_count_tx(tx, &scope.space_id, thread, id)
-        .await
-        .map(Some)
-}
-
 async fn queue_admission_count_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
@@ -2936,209 +2930,6 @@ async fn queue_admission_count_tx(
         return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
     }
     Ok(pending)
-}
-
-async fn queue_chat_input_impl(
-    store: &CanonicalStore,
-    mut ctx: SpaceContext,
-    request: Mutation<PendingChatInput>,
-) -> Result<QueueInputOutcome, PortError> {
-    let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "queue_chat_input");
-    validate_mutation_identity(&ctx, &request.identity)?;
-    forbid_keeper_chat_mutation(ctx.auth())?;
-    if ctx.auth().kind() != &PrincipalKind::DirectHuman {
-        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-    }
-    if request.input.body.contains('\0')
-        || request.input.body.len() > ChatInputBody::MAX_ENTRY_BYTES
-    {
-        return Err(DomainError::validation(ValidationReason::InvalidRange).into());
-    }
-    if request.input.sender != *ctx.auth().principal() {
-        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-    }
-    crate::domain::common::require_empty_preconditions(&request.preconditions)?;
-
-    let space_rec = deadline
-        .prepare(&ctx.budget, || {
-            store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
-        })
-        .await?;
-    space_rec.scope.check(ctx.scope())?;
-    forbid_agent_run_chat_mutation(ctx.auth())?;
-    forbid_project_agent_run(ctx.auth(), &space_rec.space)?;
-
-    let mut fp = blake3::Hasher::new();
-    fp.update(request.input.id.as_str().as_bytes());
-    fp.update(&[0]);
-    fp.update(request.input.thread.as_str().as_bytes());
-    fp.update(&[0]);
-    fp.update(request.input.sender.as_str().as_bytes());
-    fp.update(&[0]);
-    fp.update(request.input.body.as_bytes());
-    fp.update(&[0]);
-    fp.update(&request.input.queued_base_leaf.get().to_be_bytes());
-    fp.update(&[0]);
-    fp.update(request.input.in_flight_run.as_str().as_bytes());
-    fp.update(&[u8::from(request.input.mentions_agent)]);
-    let idemp = derive_command_identity_spec(
-        &ctx,
-        &request.identity,
-        "queue_chat_input",
-        fp.finalize().as_bytes(),
-    )
-    .for_chat_leaf(
-        ctx.auth(),
-        &request.input.thread,
-        request.input.queued_base_leaf,
-    );
-
-    // A concurrent retry can commit between these reads. Resolve its receipt before
-    // returning a duplicate or full result from admission.
-    let check_scope = space_rec.scope.clone();
-    let check_auth = ctx.auth().clone();
-    let check_thread = request.input.thread.clone();
-    let check_id = request.input.id.clone();
-    let base = request.input.queued_base_leaf;
-    let expected_run = request.input.in_flight_run.clone();
-    let precheck_store = store.clone();
-    let admission = deadline
-        .prepare(&ctx.budget, || {
-            store.with_read_tx_budget(Some(&ctx.budget), |tx| {
-                Box::pin(async move {
-                    check_queue_admission_tx(
-                        &precheck_store,
-                        tx,
-                        &check_scope,
-                        &check_auth,
-                        &check_thread,
-                        &check_id,
-                        base,
-                        &expected_run,
-                    )
-                    .await
-                })
-            })
-        })
-        .await;
-    if let Some(replayed) = deadline
-        .prepare(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedQueuedInputV1>(
-                store,
-                &space_rec.scope,
-                &idemp,
-                Some(&ctx.budget),
-            )
-        })
-        .await?
-    {
-        return Ok(QueueInputOutcome::Queued(replayed.into_committed()));
-    }
-
-    content::require_human_text(&request.input.body)?;
-    let Some(admission) = admission? else {
-        return Ok(QueueInputOutcome::Changed);
-    };
-    if admission >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
-        return Ok(QueueInputOutcome::Full {
-            limit: PENDING_CHAT_QUEUE_LIMIT,
-        });
-    }
-
-    let staged_opt = if (request.input.body.len() as u64) > ChatInputBody::INLINE_MAX_BYTES {
-        let prepared =
-            PreparedBlobSource::prepare(request.input.body.as_bytes(), store.blob_codec())?;
-        let ticket = tokio::select! {
-            biased;
-            () = ctx.budget.cancellation.cancelled() => return Err(crate::codec::cancelled_not_committed("queue_upload_cancelled", "queue upload cancelled before writer admission")),
-            () = tokio::time::sleep_until(deadline.at) => return Err(crate::codec::deadline_not_committed("queue_upload_deadline", "queue upload deadline before writer admission")),
-            result = store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared) => result?,
-        };
-        Some(ticket)
-    } else {
-        None
-    };
-
-    let discard = staged_opt.as_ref().and_then(StagedBlobTicket::discard);
-    let queue_full_flag = Arc::new(AtomicBool::new(false));
-    let flag_cl = Arc::clone(&queue_full_flag);
-    let queue_changed = Arc::new(AtomicBool::new(false));
-    let changed = Arc::clone(&queue_changed);
-    let owner_store = store.clone();
-    let scope = space_rec.scope.clone();
-    let active_epoch = space_rec.active_epoch;
-    let auth = ctx.auth().clone();
-    let input = request.input;
-    let staged_bytes = staged_opt
-        .as_ref()
-        .map_or(0, |ticket| ticket.compressed_size);
-
-    let intent = PreparedWriteIntent {
-        scope: scope.clone(),
-        active_epoch,
-        idempotency: Some(idemp),
-        source_note_ids: Vec::new(),
-        staged_bytes,
-        required_semantic_cut: None,
-        execute: Box::new(move |tx, item_ctx| {
-            Box::pin(async move {
-                let Some(active_pending) = check_queue_admission_tx(
-                    &owner_store,
-                    tx,
-                    &scope,
-                    &auth,
-                    &input.thread,
-                    &input.id,
-                    input.queued_base_leaf,
-                    &input.in_flight_run,
-                )
-                .await?
-                else {
-                    changed.store(true, Ordering::SeqCst);
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                };
-                if active_pending >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
-                    flag_cl.store(true, Ordering::SeqCst);
-                    return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-                }
-
-                enqueue_chat_tx(
-                    tx,
-                    item_ctx,
-                    input,
-                    auth.taint().is_tainted(),
-                    active_pending,
-                    staged_opt,
-                    UserInputReceipt::Standalone,
-                )
-                .await
-            })
-        }),
-    };
-
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let result = deadline
-        .submit::<StoredCommittedQueuedInputV1>(store, &ctx.budget, intent)
-        .await;
-    settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
-    match result {
-        Ok(stored) => Ok(QueueInputOutcome::Queued(stored.into_committed())),
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidLimit
-                && queue_full_flag.load(Ordering::SeqCst) =>
-        {
-            Ok(QueueInputOutcome::Full {
-                limit: PENDING_CHAT_QUEUE_LIMIT,
-            })
-        }
-        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidState
-                && queue_changed.load(Ordering::SeqCst) =>
-        {
-            Ok(QueueInputOutcome::Changed)
-        }
-        Err(other) => Err(other),
-    }
 }
 
 async fn settle_queue_upload<T>(
@@ -3178,9 +2969,7 @@ async fn enqueue_chat_tx(
     item_ctx: &mut ItemExecCtx,
     input: PendingChatInput,
     tainted: bool,
-    active_pending: i64,
     staged: Option<StagedBlobTicket>,
-    receipt_kind: UserInputReceipt,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = item_ctx.scope.clone();
     let next_ordinal: i64 = match tx {
@@ -3207,7 +2996,6 @@ async fn enqueue_chat_tx(
     let seq = item_ctx.alloc_next_seq()?;
     let ev_rev = new_revision_id()?;
     let seq_i64 = seq.get() as i64;
-    let position = u8::try_from(active_pending + 1).unwrap_or(PENDING_CHAT_QUEUE_LIMIT);
 
     let (inline_opt, payload_opt) = match staged {
         None => (Some(input.body.as_str()), None),
@@ -3287,26 +3075,15 @@ async fn enqueue_chat_tx(
         }
     }
 
-    let resp_bytes = match receipt_kind {
-        UserInputReceipt::Standalone => {
-            CanonicalStore::encode_command_outcome(&StoredCommittedQueuedInputV1 {
-                value: StoredQueuedInputV1 {
-                    input: input.id,
-                    position,
-                },
-                receipt: MutationReceiptToken::new(scope.clone(), seq)?,
-            })?
-        }
-        UserInputReceipt::Submission => CanonicalStore::encode_command_outcome(
-            &StoredUserChatSubmissionV1::Queued(StoredQueuedChatMetadataV1 {
-                id: input.id,
-                sender: input.sender,
-                queued_base_leaf: input.queued_base_leaf,
-                in_flight_run: input.in_flight_run,
-                mentions_agent: input.mentions_agent,
-            }),
-        )?,
-    };
+    let resp_bytes = CanonicalStore::encode_command_outcome(&StoredUserChatSubmissionV1::Queued(
+        StoredQueuedChatMetadataV1 {
+            id: input.id,
+            sender: input.sender,
+            queued_base_leaf: input.queued_base_leaf,
+            in_flight_run: input.in_flight_run,
+            mentions_agent: input.mentions_agent,
+        },
+    ))?;
     let cmd_id = new_prefixed_hex_id("cmd_")?;
     let payload_id = format!("eff:{cmd_id}");
     let range = notarium_core::ports::CommandSeqRange::new(seq, seq)?;
@@ -4551,7 +4328,7 @@ async fn mark_descendant_compactions_stale_tx(
     let candidates: Vec<(i64, i32)> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-             FROM chat_entries
+             FROM chat_entries INDEXED BY idx_chat_entries_compaction
              WHERE space_id = ? AND thread_id = ?
                AND kind = 'compaction' AND checkpoint_stale = 0
                AND entry_seq > ?
@@ -4579,15 +4356,20 @@ async fn mark_descendant_compactions_stale_tx(
         .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
     };
 
-    let mut raw_seqs = Vec::new();
+    let mut eligible = Vec::new();
+    let mut jump_reqs = Vec::new();
     for (cand_raw, cand_depth) in candidates {
         if cand_depth < 0 || (cand_depth as u32) <= target_depth {
             continue;
         }
         let cand_seq = queue::seq_from_db(cand_raw)?;
-        if jump_to_ancestor_at_depth_tx(tx, space_id, thread_id, cand_seq, target_depth).await?
-            == Some(target_entry_seq)
-        {
+        eligible.push((cand_raw, cand_seq));
+        jump_reqs.push((thread_id.clone(), cand_seq, target_depth));
+    }
+    let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
+    let mut raw_seqs = Vec::new();
+    for (cand_raw, cand_seq) in eligible {
+        if jumped.get(&(thread_id.clone(), cand_seq, target_depth)) == Some(&target_entry_seq) {
             raw_seqs.push(cand_raw);
         }
     }

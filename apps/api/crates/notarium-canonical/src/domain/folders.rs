@@ -1854,7 +1854,7 @@ pub(crate) async fn authorize_folder_subtree_tx(
     authorize_folder_subtree_mask(space_id, auth, mask)
 }
 
-async fn subtree_reaches_depth_tx(
+pub(crate) async fn subtree_reaches_depth_tx(
     tx: &mut BackendConn<'_>,
     space_id: &notarium_core::ids::SpaceId,
     root_of_move: &FolderId,

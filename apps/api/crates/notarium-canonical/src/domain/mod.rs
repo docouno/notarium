@@ -358,6 +358,29 @@ impl CanonicalStore {
         result
     }
 
+    pub async fn get_note_metadata_batch(
+        &self,
+        ctx: SpaceContext,
+        requests: Vec<GetNote>,
+    ) -> Result<Vec<Option<notarium_core::ports::NoteMetadataSnapshot>>, PortError> {
+        let budget = ctx.budget.clone();
+        let deadline = common::CommandDeadline::start(&budget, "get_note_metadata_batch");
+        if self.is_postgres() {
+            return Self::run_pg_read_request(
+                budget,
+                notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline),
+            )
+            .await;
+        }
+        let result = deadline
+            .wait(&budget, || {
+                notes::get_note_metadata_batch_impl(self, ctx, requests, &deadline)
+            })
+            .await?;
+        deadline.remaining(&budget)?;
+        result
+    }
+
     pub async fn read_changes(
         &self,
         ctx: SpaceContext,

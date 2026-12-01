@@ -221,9 +221,7 @@ impl SqliteFastReadPool {
             None => open_rusqlite_readonly_connection(&self.db_path)?,
         };
 
-        let is_multi_thread = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let inline = is_multi_thread && !force_blocking;
+        let _ = force_blocking;
         let caller_deadline = caller_deadline_tokio.into_std();
         let caller_cancel = budget.map(|b| b.cancellation.clone());
 
@@ -260,7 +258,7 @@ impl SqliteFastReadPool {
                 let cancel_token = caller_cancel.clone();
                 let drop_state = state.clone();
                 conn.progress_handler(
-                    if inline { 1024 } else { 256 },
+                    256,
                     Some(move || {
                         cancel_token.as_ref().is_some_and(|c| c.is_cancelled())
                             || drop_state
@@ -349,9 +347,6 @@ impl SqliteFastReadPool {
             result
         };
 
-        if inline {
-            return run(wal, &self.conns, &self.db_path, None);
-        }
         let state = Arc::new(WorkerReadState::default());
         let _cancel_on_drop = OuterReadCancelGuard(Arc::clone(&state));
         let (started, start) = tokio::sync::oneshot::channel();

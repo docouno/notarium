@@ -56,7 +56,7 @@ impl PerimeterAttestation {
     pub fn human_management(&self) -> bool {
         self.human_management
     }
-    /// The transport has also admitted interactive ability package authoring.
+    /// The transport has also admitted interactive ability note authoring.
     pub fn with_ability_write(mut self) -> Self {
         self.ability_write = true;
         self

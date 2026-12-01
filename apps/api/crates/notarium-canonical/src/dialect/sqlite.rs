@@ -104,7 +104,7 @@ pub fn open_rusqlite_readonly_connection(
     )
     .map_err(|err| internal_not_committed("rusqlite_readonly_connect", err.to_string()))?;
 
-    conn.busy_timeout(Duration::from_secs(5))
+    conn.busy_timeout(Duration::from_millis(250))
         .map_err(|err| internal_not_committed("rusqlite_readonly_busy_timeout", err.to_string()))?;
     conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch(

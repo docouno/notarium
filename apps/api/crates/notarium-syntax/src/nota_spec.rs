@@ -482,6 +482,14 @@ fn parse_sort(value: &YamlValue, schema: &BTreeMap<String, FieldSchema>) -> Doma
             _ => return Err(invalid_view()),
         };
         let column = if name == "updated_at" {
+            if let Some(explicit) = optional_string(key, "type")?
+                && parse_scalar_type(explicit)? != ScalarType::Timestamp
+            {
+                return Err(unsupported_sort());
+            }
+            if key.get("nullable").map(boolean).transpose()? == Some(true) {
+                return Err(unsupported_sort());
+            }
             SortColumn::UpdatedAt
         } else {
             let declared = schema.get(name);
@@ -536,11 +544,15 @@ fn parse_columns(
     value: Option<&YamlValue>,
     schema: Option<&FieldSchema>,
 ) -> DomainResult<Vec<GroupKey>> {
-    let Some(YamlValue::Mapping(options)) = value else {
-        return Ok(Vec::new());
+    let options = match value {
+        None | Some(YamlValue::Null) => return Ok(Vec::new()),
+        Some(YamlValue::Mapping(options)) => options,
+        Some(_) => return Err(invalid_view()),
     };
-    let Some(YamlValue::Sequence(columns)) = options.get("columns") else {
-        return Ok(Vec::new());
+    let columns = match options.get("columns") {
+        None | Some(YamlValue::Null) => return Ok(Vec::new()),
+        Some(YamlValue::Sequence(columns)) => columns,
+        Some(_) => return Err(invalid_view()),
     };
     if columns.len() > MAX_VIEW_COLUMNS {
         return Err(DomainError::validation(ValidationReason::InvalidLimit));
@@ -744,5 +756,75 @@ fn scalar(
             Ok(ScalarValue::Number(value.clone()))
         }
         _ => Err(invalid_query()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::yaml;
+
+    #[test]
+    fn board_options_columns_rejects_non_sequence_values() {
+        let schema = BTreeMap::new();
+        let id = ViewKey::from_bytes([1; 16]);
+        let bad_str = yaml::parse(&format!(
+            "id: {}\ntype: board\ngroup_by: status\noptions:\n  columns: todo\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert_eq!(
+            validate_view_config(&bad_str, &id, &schema),
+            Err(DomainError::validation(ValidationReason::InvalidView))
+        );
+        let bad_map = yaml::parse(&format!(
+            "id: {}\ntype: board\ngroup_by: status\noptions:\n  columns:\n    value: todo\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert_eq!(
+            validate_view_config(&bad_map, &id, &schema),
+            Err(DomainError::validation(ValidationReason::InvalidView))
+        );
+        let null_clear = yaml::parse(&format!(
+            "id: {}\ntype: board\ngroup_by: status\noptions:\n  columns: null\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert!(validate_view_config(&null_clear, &id, &schema).is_ok());
+    }
+
+    #[test]
+    fn updated_at_sort_rejects_invalid_type_or_nullable() {
+        let schema = BTreeMap::new();
+        let id = ViewKey::from_bytes([2; 16]);
+        let bad_type = yaml::parse(&format!(
+            "id: {}\ntype: list\nsort:\n  - field: updated_at\n    type: bogus\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert_eq!(
+            validate_view_config(&bad_type, &id, &schema),
+            Err(DomainError::validation(
+                ValidationReason::UnsupportedSortType
+            ))
+        );
+        let bad_nullable = yaml::parse(&format!(
+            "id: {}\ntype: list\nsort:\n  - field: updated_at\n    nullable: true\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert_eq!(
+            validate_view_config(&bad_nullable, &id, &schema),
+            Err(DomainError::validation(
+                ValidationReason::UnsupportedSortType
+            ))
+        );
+        let ok_explicit = yaml::parse(&format!(
+            "id: {}\ntype: list\nsort:\n  - field: updated_at\n    type: timestamp\n    nullable: false\n",
+            id.as_str()
+        ))
+        .unwrap();
+        assert!(validate_view_config(&ok_explicit, &id, &schema).is_ok());
     }
 }

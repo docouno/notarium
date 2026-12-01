@@ -562,6 +562,33 @@ pub struct HydratedChatEntry {
     pub interruption: Option<super::CompletionFinish>,
     pub tool_calls: Vec<super::ProviderToolCall>,
 }
+/// Conservative bucket-level note witness formed when a branch accumulates
+/// many exact note witnesses inside the same `(space_id, class, project,
+/// project_only, in_space_abilities)` tuple.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct NoteBucketEgressWitness {
+    pub space_id: SpaceId,
+    pub class: DocClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_only: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_space_abilities: bool,
+}
+impl NoteBucketEgressWitness {
+    pub fn matches_project(&self, project: &FolderRef) -> bool {
+        if self.space_id != project.space_id {
+            return false;
+        }
+        if self.class == DocClass::Skill && self.project.is_none() && self.in_space_abilities {
+            return true;
+        }
+        self.project.as_ref() == Some(&project.folder_id)
+            || self.project_only.as_ref() == Some(&project.folder_id)
+    }
+}
+
 /// Live note witness recorded in a chat branch's monotonic egress scope.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NoteEgressWitness {
@@ -575,6 +602,16 @@ pub struct NoteEgressWitness {
     pub in_space_abilities: bool,
 }
 impl NoteEgressWitness {
+    pub fn bucket(&self) -> NoteBucketEgressWitness {
+        NoteBucketEgressWitness {
+            space_id: self.reference.space_id.clone(),
+            class: self.class,
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+            in_space_abilities: self.in_space_abilities,
+        }
+    }
+
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         if self.reference.space_id != project.space_id {
             return false;
@@ -584,6 +621,25 @@ impl NoteEgressWitness {
         }
         self.project.as_ref() == Some(&project.folder_id)
             || self.project_only.as_ref() == Some(&project.folder_id)
+    }
+}
+
+/// Conservative bucket-level folder witness formed when a branch accumulates
+/// many exact folder witnesses inside the same `(space_id, project,
+/// project_only)` tuple.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct FolderBucketEgressWitness {
+    pub space_id: SpaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_only: Option<FolderId>,
+}
+impl FolderBucketEgressWitness {
+    pub fn matches_project(&self, project: &FolderRef) -> bool {
+        self.space_id == project.space_id
+            && (self.project.as_ref() == Some(&project.folder_id)
+                || self.project_only.as_ref() == Some(&project.folder_id))
     }
 }
 
@@ -597,6 +653,14 @@ pub struct FolderEgressWitness {
     pub project_only: Option<FolderId>,
 }
 impl FolderEgressWitness {
+    pub fn bucket(&self) -> FolderBucketEgressWitness {
+        FolderBucketEgressWitness {
+            space_id: self.reference.space_id.clone(),
+            project: self.project.clone(),
+            project_only: self.project_only.clone(),
+        }
+    }
+
     pub fn matches_project(&self, project: &FolderRef) -> bool {
         self.reference.space_id == project.space_id
             && (self.reference.folder_id == project.folder_id
@@ -609,14 +673,21 @@ impl FolderEgressWitness {
 ///
 /// Stores only opaque identifiers and document classes (never user text,
 /// titles, or digests). Canonical storage inherits and merges this scope
-/// monotonically along `parent_seq`, and `acquire_egress` revalidates every
-/// referenced Space, project, note, and folder live before dispatch.
+/// monotonically along `parent_seq`, collapsing dense per-note/per-folder
+/// witnesses into conservative `(space, project, doc_class)` buckets so long
+/// branches remain O(1) to update and never hit `MAX_BYTES`, while
+/// `acquire_egress` revalidates every referenced Space, project, note, folder,
+/// and collapsed bucket live before dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub struct BranchEgressScope {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub notes: BTreeSet<NoteEgressWitness>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub note_buckets: BTreeSet<NoteBucketEgressWitness>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub folders: BTreeSet<FolderEgressWitness>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub folder_buckets: BTreeSet<FolderBucketEgressWitness>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub space_metadata: BTreeSet<SpaceId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -630,10 +701,19 @@ impl BranchEgressScope {
     pub const MAX_WITNESSES: usize = super::MAX_PROVIDER_ORIGINS;
     pub const MAX_TOOL_WITNESSES: usize = 256;
     pub const MAX_BYTES: usize = 256 * 1024;
+    /// Exact witnesses in one `(space, class, project, project_only, abilities)`
+    /// bucket collapse into a conservative bucket witness at this threshold.
+    pub const BUCKET_COLLAPSE_THRESHOLD: usize = 64;
+    /// Maximum total exact note witnesses kept before collapsing the densest bucket.
+    pub const MAX_EXACT_NOTES: usize = 256;
+    /// Maximum total exact folder witnesses kept before collapsing the densest bucket.
+    pub const MAX_EXACT_FOLDERS: usize = 128;
 
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+            && self.note_buckets.is_empty()
             && self.folders.is_empty()
+            && self.folder_buckets.is_empty()
             && self.space_metadata.is_empty()
             && self.space_projects.is_empty()
             && !self.system_ability
@@ -641,7 +721,11 @@ impl BranchEgressScope {
     }
 
     pub fn witness_count(&self) -> usize {
-        self.notes.len().saturating_add(self.folders.len())
+        self.notes
+            .len()
+            .saturating_add(self.note_buckets.len())
+            .saturating_add(self.folders.len())
+            .saturating_add(self.folder_buckets.len())
     }
 
     pub fn spaces(&self) -> BTreeSet<SpaceId> {
@@ -649,8 +733,14 @@ impl BranchEgressScope {
         for note in &self.notes {
             spaces.insert(note.reference.space_id.clone());
         }
+        for bucket in &self.note_buckets {
+            spaces.insert(bucket.space_id.clone());
+        }
         for folder in &self.folders {
             spaces.insert(folder.reference.space_id.clone());
+        }
+        for bucket in &self.folder_buckets {
+            spaces.insert(bucket.space_id.clone());
         }
         for space in &self.space_metadata {
             spaces.insert(space.clone());
@@ -681,6 +771,16 @@ impl BranchEgressScope {
                 });
             }
         }
+        for bucket in &self.note_buckets {
+            if let Some(folder_id) = &bucket.project_only
+                && &bucket.space_id != primary
+            {
+                out.insert(FolderRef {
+                    space_id: bucket.space_id.clone(),
+                    folder_id: folder_id.clone(),
+                });
+            }
+        }
         for folder in &self.folders {
             if let Some(folder_id) = &folder.project_only
                 && &folder.reference.space_id != primary
@@ -691,27 +791,151 @@ impl BranchEgressScope {
                 });
             }
         }
+        for bucket in &self.folder_buckets {
+            if let Some(folder_id) = &bucket.project_only
+                && &bucket.space_id != primary
+            {
+                out.insert(FolderRef {
+                    space_id: bucket.space_id.clone(),
+                    folder_id: folder_id.clone(),
+                });
+            }
+        }
         out
+    }
+
+    pub fn insert_note_witness(&mut self, witness: NoteEgressWitness) {
+        if !self.note_buckets.contains(&witness.bucket()) {
+            self.notes.insert(witness);
+            self.collapse_oversized_buckets();
+        }
+    }
+
+    pub fn insert_folder_witness(&mut self, witness: FolderEgressWitness) {
+        if !self.folder_buckets.contains(&witness.bucket()) {
+            self.folders.insert(witness);
+            self.collapse_oversized_buckets();
+        }
+    }
+
+    pub fn collapse_oversized_buckets(&mut self) {
+        if !self.note_buckets.is_empty() {
+            self.notes
+                .retain(|note| !self.note_buckets.contains(&note.bucket()));
+        }
+        if self.notes.len() >= Self::BUCKET_COLLAPSE_THRESHOLD {
+            let mut counts = BTreeMap::<NoteBucketEgressWitness, usize>::new();
+            for note in &self.notes {
+                *counts.entry(note.bucket()).or_default() += 1;
+            }
+            for (bucket, count) in &counts {
+                if *count >= Self::BUCKET_COLLAPSE_THRESHOLD {
+                    self.note_buckets.insert(bucket.clone());
+                }
+            }
+            if !self.note_buckets.is_empty() {
+                self.notes
+                    .retain(|note| !self.note_buckets.contains(&note.bucket()));
+            }
+            while self.notes.len() > Self::MAX_EXACT_NOTES {
+                let mut rem_counts = BTreeMap::<NoteBucketEgressWitness, usize>::new();
+                for note in &self.notes {
+                    *rem_counts.entry(note.bucket()).or_default() += 1;
+                }
+                let Some((densest, _)) = rem_counts
+                    .into_iter()
+                    .max_by(|(b1, c1), (b2, c2)| c1.cmp(c2).then_with(|| b2.cmp(b1)))
+                else {
+                    break;
+                };
+                self.note_buckets.insert(densest);
+                self.notes
+                    .retain(|note| !self.note_buckets.contains(&note.bucket()));
+            }
+        }
+
+        if !self.folder_buckets.is_empty() {
+            self.folders
+                .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
+        }
+        if self.folders.len() >= Self::BUCKET_COLLAPSE_THRESHOLD {
+            let mut counts = BTreeMap::<FolderBucketEgressWitness, usize>::new();
+            for folder in &self.folders {
+                *counts.entry(folder.bucket()).or_default() += 1;
+            }
+            for (bucket, count) in &counts {
+                if *count >= Self::BUCKET_COLLAPSE_THRESHOLD {
+                    self.folder_buckets.insert(bucket.clone());
+                }
+            }
+            if !self.folder_buckets.is_empty() {
+                self.folders
+                    .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
+            }
+            while self.folders.len() > Self::MAX_EXACT_FOLDERS {
+                let mut rem_counts = BTreeMap::<FolderBucketEgressWitness, usize>::new();
+                for folder in &self.folders {
+                    *rem_counts.entry(folder.bucket()).or_default() += 1;
+                }
+                let Some((densest, _)) = rem_counts
+                    .into_iter()
+                    .max_by(|(b1, c1), (b2, c2)| c1.cmp(c2).then_with(|| b2.cmp(b1)))
+                else {
+                    break;
+                };
+                self.folder_buckets.insert(densest);
+                self.folders
+                    .retain(|folder| !self.folder_buckets.contains(&folder.bucket()));
+            }
+        }
     }
 
     pub fn contains_all(&self, other: &Self) -> bool {
         (!other.system_ability || self.system_ability)
-            && other.notes.is_subset(&self.notes)
-            && other.folders.is_subset(&self.folders)
+            && other.note_buckets.is_subset(&self.note_buckets)
+            && other
+                .notes
+                .iter()
+                .all(|n| self.notes.contains(n) || self.note_buckets.contains(&n.bucket()))
+            && other.folder_buckets.is_subset(&self.folder_buckets)
+            && other
+                .folders
+                .iter()
+                .all(|f| self.folders.contains(f) || self.folder_buckets.contains(&f.bucket()))
             && other.space_metadata.is_subset(&self.space_metadata)
             && other.space_projects.is_subset(&self.space_projects)
             && other.projects.is_subset(&self.projects)
     }
 
     pub fn merge_from(&mut self, other: &Self) {
-        self.notes.extend(other.notes.iter().cloned());
-        self.folders.extend(other.folders.iter().cloned());
+        self.note_buckets.extend(other.note_buckets.iter().cloned());
+        if !self.note_buckets.is_empty() {
+            self.notes
+                .retain(|n| !self.note_buckets.contains(&n.bucket()));
+        }
+        for note in &other.notes {
+            if !self.note_buckets.contains(&note.bucket()) {
+                self.notes.insert(note.clone());
+            }
+        }
+        self.folder_buckets
+            .extend(other.folder_buckets.iter().cloned());
+        if !self.folder_buckets.is_empty() {
+            self.folders
+                .retain(|f| !self.folder_buckets.contains(&f.bucket()));
+        }
+        for folder in &other.folders {
+            if !self.folder_buckets.contains(&folder.bucket()) {
+                self.folders.insert(folder.clone());
+            }
+        }
         self.space_metadata
             .extend(other.space_metadata.iter().cloned());
         self.space_projects
             .extend(other.space_projects.iter().cloned());
         self.system_ability |= other.system_ability;
         self.projects.extend(other.projects.iter().cloned());
+        self.collapse_oversized_buckets();
     }
 
     pub fn validate(&self, max_witnesses: usize) -> DomainResult<()> {
@@ -719,6 +943,10 @@ impl BranchEgressScope {
             .notes
             .iter()
             .any(|note| note.class == DocClass::EncryptedNote)
+            || self
+                .note_buckets
+                .iter()
+                .any(|bucket| bucket.class == DocClass::EncryptedNote)
         {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
@@ -768,16 +996,6 @@ pub struct AppendChat {
 impl AppendChat {
     pub const MAX_STRUCTURED_BODY_BYTES: usize = 256 * 1024;
 }
-#[derive(Clone, Debug)]
-pub struct PendingChatInput {
-    pub id: PendingInputId,
-    pub thread: ChatThreadId,
-    pub sender: PrincipalId,
-    pub body: String,
-    pub queued_base_leaf: ThreadEntrySeq,
-    pub in_flight_run: AgentRunId,
-    pub mentions_agent: bool,
-}
 /// Queue metadata visible to the supervisor. The pending body is transferred
 /// inside the consume transaction, after the sender's live admission.
 #[derive(Clone, Debug)]
@@ -787,17 +1005,6 @@ pub struct QueuedChatInput {
     pub queued_base_leaf: ThreadEntrySeq,
     pub in_flight_run: AgentRunId,
     pub mentions_agent: bool,
-}
-#[derive(Clone, Debug)]
-pub enum QueueInputOutcome {
-    Queued(Committed<QueuedInput>),
-    Full { limit: u8 },
-    Changed,
-}
-#[derive(Clone, Debug)]
-pub struct QueuedInput {
-    pub input: PendingInputId,
-    pub position: u8,
 }
 /// A human input whose durable receipt covers both direct append and FIFO admission.
 #[derive(Clone, Debug)]

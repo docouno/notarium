@@ -253,6 +253,45 @@ pub(super) async fn check(store: &CanonicalStore) {
         b,
     )
     .await;
+    assert!(matches!(
+        store
+            .submit_user_chat_input(
+                admitted.clone(),
+                SubmitUserChatInput {
+                    identity: next_mutation(&scope, &owner, ()).identity,
+                    id: PendingInputId::from_bytes([225; 16]),
+                    thread: thread.clone(),
+                    expected_leaf: a,
+                    body: "stale sibling branch".into(),
+                    mentions_agent: false,
+                },
+            )
+            .await
+            .unwrap(),
+        SubmitUserChatOutcome::Changed
+    ));
+    let pending_a = PendingInputId::from_bytes([226; 16]);
+    let pending_b = PendingInputId::from_bytes([227; 16]);
+    let pending_c = PendingInputId::from_bytes([228; 16]);
+    for pending in [&pending_a, &pending_b, &pending_c] {
+        assert!(matches!(
+            store
+                .submit_user_chat_input(
+                    admitted.clone(),
+                    SubmitUserChatInput {
+                        identity: next_mutation(&scope, &owner, ()).identity,
+                        id: pending.clone(),
+                        thread: thread.clone(),
+                        expected_leaf: b,
+                        body: "pending".into(),
+                        mentions_agent: false,
+                    },
+                )
+                .await
+                .unwrap(),
+            SubmitUserChatOutcome::Queued(_)
+        ));
+    }
     let consume = |pending: &PendingInputId, leaf| {
         next_mutation(
             &scope,
@@ -268,44 +307,20 @@ pub(super) async fn check(store: &CanonicalStore) {
     };
     let tainted = owner_ctx(&scope, owner.clone());
     tainted.auth().taint().mark_external_read();
-    for (seed, base, already_consumed) in [(226, a, false), (227, b, true)] {
-        let pending = PendingInputId::from_bytes([seed; 16]);
-        assert!(matches!(
-            store
-                .queue_chat_input(
-                    admitted.clone(),
-                    next_mutation(
-                        &scope,
-                        &owner,
-                        PendingChatInput {
-                            id: pending.clone(),
-                            thread: thread.clone(),
-                            sender: owner.clone(),
-                            body: "pending".into(),
-                            queued_base_leaf: base,
-                            in_flight_run: run.clone(),
-                            mentions_agent: false,
-                        },
-                    ),
-                )
-                .await
-                .unwrap(),
-            QueueInputOutcome::Queued(_)
-        ));
-        let leaf = if already_consumed {
+    let mut current_leaf = b;
+    for (pending, already_consumed) in [(pending_a, false), (pending_b, true)] {
+        if already_consumed {
             let appended = store
-                .consume_chat_input(admitted.clone(), consume(&pending, b))
+                .consume_chat_input(admitted.clone(), consume(&pending, current_leaf))
                 .await
                 .unwrap()
                 .value;
             let ConsumedPending::Appended { entry, .. } = appended else {
                 panic!("expected a human post on the current branch");
             };
-            entry.seq
-        } else {
-            b
-        };
-        let request = consume(&pending, leaf);
+            current_leaf = entry.seq;
+        }
+        let request = consume(&pending, current_leaf);
         let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
         assert!(matches!(
             store
@@ -324,10 +339,13 @@ pub(super) async fn check(store: &CanonicalStore) {
         if already_consumed {
             assert!(matches!(clean.value, ConsumedPending::AlreadyConsumed));
         } else {
-            assert!(matches!(
-                clean.value,
-                ConsumedPending::BranchChanged { queued, current } if queued == a && current == b
-            ));
+            let ConsumedPending::Appended { entry, .. } = &clean.value else {
+                panic!(
+                    "expected Appended on live pending input, got {:?}",
+                    clean.value
+                );
+            };
+            current_leaf = entry.seq;
         }
         assert_eq!(
             store
@@ -341,21 +359,19 @@ pub(super) async fn check(store: &CanonicalStore) {
             store.consume_chat_input(tainted.clone(), request).await,
             Err(PortError::Domain(DomainError::CrossSpaceTainted))
         ));
-        if !already_consumed {
-            assert!(
-                store
-                    .dismiss_chat_input(
-                        agent.clone(),
-                        DismissPending {
-                            thread: thread.clone(),
-                            input: pending,
-                        },
-                    )
-                    .await
-                    .unwrap()
-            );
-        }
     }
+    assert!(
+        store
+            .dismiss_chat_input(
+                agent.clone(),
+                DismissPending {
+                    thread: thread.clone(),
+                    input: pending_c,
+                },
+            )
+            .await
+            .unwrap()
+    );
 }
 
 async fn keeper_log_visibility(store: &CanonicalStore, owner: &SpaceContext) {

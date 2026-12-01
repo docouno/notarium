@@ -665,7 +665,9 @@ pub(crate) async fn mint_and_purge_impl(
         .await?;
     space_rec.scope.check(ctx.scope())?;
 
-    let prepared_blob = store.prepare_blob(request.input.encrypted_carrier.as_bytes())?;
+    let prepared_blob = store
+        .prepare_blob_async(request.input.encrypted_carrier.as_bytes())
+        .await?;
     let encrypted_byte_size = request.input.encrypted_carrier.len() as u64;
     let encrypted_digest = prepared_blob.digest;
 

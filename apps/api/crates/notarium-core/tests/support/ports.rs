@@ -157,11 +157,6 @@ impl ChatPort for RejectingPorts {
         ) -> PortFuture<'_, Committed<ChatEntry>>;
     fn submit_user_chat_input(&self, ctx: SpaceContext, request: SubmitUserChatInput) -> PortFuture<'_, SubmitUserChatOutcome>;
     fn lookup_user_chat_input(&self, ctx: SpaceContext, request: &SubmitUserChatInput) -> PortFuture<'_, Option<SubmitUserChatOutcome>>;
-    fn queue_chat_input(
-            &self,
-            ctx: SpaceContext,
-            request: Mutation<PendingChatInput>,
-        ) -> PortFuture<'_, QueueInputOutcome>;
     fn consume_chat_input(
             &self,
             ctx: SpaceContext,

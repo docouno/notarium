@@ -161,37 +161,10 @@ fn valid_skill_set(skills: &[AbilityRef]) -> bool {
         })
 }
 
-fn package_refs(role: &AbilityRef, skills: &[AbilityRef]) -> Vec<AbilityRef> {
+fn ability_refs(role: &AbilityRef, skills: &[AbilityRef]) -> Vec<AbilityRef> {
     std::iter::once(role.clone())
         .chain(skills.iter().cloned())
         .collect()
-}
-
-fn link_matches_summary(
-    role: &AbilitySummary,
-    link: &AbilitySkillLink,
-    skill: &AbilitySummary,
-    instance_space: Option<&SpaceId>,
-) -> bool {
-    match link {
-        AbilitySkillLink::System(name) => {
-            matches!(&skill.reference.identity, AbilityIdentity::System { name: s } if s == name)
-        }
-        AbilitySkillLink::Note { space_id, note_id } => match &skill.reference.identity {
-            AbilityIdentity::Note { note } if &note.note_id == note_id => {
-                if let Some(explicit) = space_id {
-                    &note.space_id == explicit
-                } else {
-                    role.reference
-                        .note_ref()
-                        .is_some_and(|n| n.space_id == note.space_id)
-                        || instance_space.is_some_and(|inst| *inst == note.space_id)
-                }
-            }
-            _ => false,
-        },
-        AbilitySkillLink::Slug(slug) => skill.name == *slug,
-    }
 }
 
 struct ApprovalRefs<'a> {
@@ -232,20 +205,7 @@ impl ApprovalRefs<'_> {
             }
             skill_summaries.push(summary);
         }
-        let mut matched_skills = vec![false; skill_summaries.len()];
-        for link in &role.skill_links {
-            let mut matched_any = false;
-            for (idx, summary) in skill_summaries.iter().enumerate() {
-                if link_matches_summary(role, link, summary, instance_space) {
-                    matched_skills[idx] = true;
-                    matched_any = true;
-                }
-            }
-            if !matched_any {
-                return false;
-            }
-        }
-        matched_skills.into_iter().all(|matched| matched)
+        notarium_core::ports::attached_skills_match_links(role, &skill_summaries, instance_space)
     }
 }
 
@@ -544,7 +504,7 @@ impl ControlService {
         let instance_space = ctx.auth().instance_space().cloned();
         let mut lease = match self
             .catalog
-            .pin_schedule_abilities(ctx, package_refs(role, skills), muted)
+            .pin_schedule_abilities(ctx, ability_refs(role, skills), muted)
             .await
         {
             Ok(lease) => lease,
@@ -590,7 +550,7 @@ impl ControlService {
         skills: &[AbilityRef],
     ) -> Result<Vec<AbilitySummary>, PortError> {
         let mut summaries = Vec::with_capacity(skills.len() + 1);
-        for reference in package_refs(role, skills) {
+        for reference in ability_refs(role, skills) {
             let current = self
                 .catalog
                 .ability_summary(ctx.clone(), reference.identity.clone())

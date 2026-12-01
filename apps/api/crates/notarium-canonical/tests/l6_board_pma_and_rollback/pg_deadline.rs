@@ -190,15 +190,17 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let (locked, wait_for_first) = tokio::sync::oneshot::channel();
     let release = async {
         wait_for_blocked_session(&mut spaces).await;
-        let hold_origin = tokio::time::Instant::now();
         locked.send(()).unwrap();
-        tokio::time::sleep_until(hold_origin + Duration::from_millis(46)).await;
+        let step1 = tokio::time::Instant::now();
+        tokio::time::sleep_until(step1 + Duration::from_millis(50)).await;
         sqlx::raw_sql("COMMIT").execute(&mut spaces).await.unwrap();
         wait_for_blocked_session(&mut fences).await;
-        tokio::time::sleep_until(hold_origin + Duration::from_millis(92)).await;
+        let step2 = tokio::time::Instant::now();
+        tokio::time::sleep_until(step2 + Duration::from_millis(50)).await;
         sqlx::raw_sql("COMMIT").execute(&mut fences).await.unwrap();
         wait_for_blocked_session(&mut notes).await;
-        tokio::time::sleep_until(hold_origin + Duration::from_millis(138)).await;
+        let step3 = tokio::time::Instant::now();
+        tokio::time::sleep_until(step3 + Duration::from_millis(50)).await;
         sqlx::raw_sql("COMMIT").execute(&mut notes).await.unwrap();
     };
     let wait_for_pool = async {

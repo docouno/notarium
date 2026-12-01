@@ -228,6 +228,19 @@ impl PreparedBlobSource {
             }
         }
     }
+
+    /// Offloads Zstd-3 + BLAKE3 preparation above 64 KiB to `spawn_blocking`
+    /// so large carriers never stall Tokio async worker threads.
+    pub async fn prepare_async(raw: &[u8], codec: BlobCodecTag) -> Result<Self, PortError> {
+        const ASYNC_PREPARE_THRESHOLD_BYTES: usize = 64 * 1024;
+        if raw.len() <= ASYNC_PREPARE_THRESHOLD_BYTES {
+            return Self::prepare(raw, codec);
+        }
+        let owned = raw.to_vec();
+        tokio::task::spawn_blocking(move || Self::prepare(&owned, codec))
+            .await
+            .map_err(|err| internal_not_committed("blob_prepare_join", err.to_string()))?
+    }
 }
 
 fn check_s3_frame_bounds(compressed_len: usize) -> Result<(), PortError> {
@@ -613,6 +626,10 @@ impl crate::CanonicalStore {
 
     pub fn prepare_blob(&self, raw: &[u8]) -> Result<PreparedBlobSource, PortError> {
         PreparedBlobSource::prepare(raw, self.blob_codec())
+    }
+
+    pub async fn prepare_blob_async(&self, raw: &[u8]) -> Result<PreparedBlobSource, PortError> {
+        PreparedBlobSource::prepare_async(raw, self.blob_codec()).await
     }
 
     /// Flushes deduplicated local CAS directories (`fsync`) before SQL metadata `COMMIT`.
@@ -1254,8 +1271,17 @@ impl crate::CanonicalStore {
 
                 let deferred = if presync_in_phase1 {
                     let sp_str = scope.space_id.as_str().to_owned();
-                    let (item_dirs, temp_file) =
-                        local.stage_physical_file_deferred(&scope.space_id, &pub_id, &frame)?;
+                    let local_cl = Arc::clone(local);
+                    let space_cl = scope.space_id.clone();
+                    let pub_cl = pub_id.clone();
+                    let frame_cl = Arc::clone(&frame);
+                    let (item_dirs, temp_file) = tokio::task::spawn_blocking(move || {
+                        local_cl.stage_physical_file_deferred(&space_cl, &pub_cl, &frame_cl)
+                    })
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("local_presync_join", err.to_string())
+                    })??;
                     DeferredLocalStaging::new_presynced(
                         Arc::clone(local),
                         scope.space_id.clone(),

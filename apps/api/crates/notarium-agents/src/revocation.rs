@@ -44,6 +44,9 @@ pub struct RevocationHub {
 struct Inner {
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    /// Held strongly for this hub's lifetime so the weak callback registered
+    /// on `CancellationRegistry` is automatically pruned once the hub drops.
+    _cleanup_subscriber: Arc<dyn RevocationSubscriber>,
 }
 
 #[derive(Default)]
@@ -189,11 +192,16 @@ impl RevocationHub {
     /// PostgreSQL `LISTEN/NOTIFY` across service pods).
     pub fn from_registry(registry: CancellationRegistry) -> Self {
         let (changed, _) = watch::channel(());
-        let inner = Arc::new(Inner {
-            state: Mutex::new(State::default()),
-            changed,
+        let inner = Arc::new_cyclic(|weak| {
+            let subscriber: Arc<dyn RevocationSubscriber> =
+                Arc::new(PendingCleanupSubscriber(weak.clone()));
+            registry.subscribe_weak(Arc::downgrade(&subscriber));
+            Inner {
+                state: Mutex::new(State::default()),
+                changed,
+                _cleanup_subscriber: subscriber,
+            }
         });
-        registry.subscribe(Arc::new(PendingCleanupSubscriber(Arc::downgrade(&inner))));
         Self { registry, inner }
     }
 
@@ -435,6 +443,7 @@ impl RevocationHub {
             .cloned()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_pending(
         &self,
         scope: &HistoryScope,
@@ -781,6 +790,9 @@ impl RunRevocationLease {
 impl RevocationLease for RunRevocationLease {
     fn check(&self) -> Result<(), PortError> {
         self.hub.inner.lock().ensure_open()?;
+        if self.hub.registry.is_closed() || self.hub.registry.is_authority_lost() {
+            return Err(revocation_unavailable());
+        }
         if self.cancellation.is_cancelled() {
             return Err(cancelled());
         }

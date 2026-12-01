@@ -64,6 +64,130 @@ pub struct AbilitySummary {
     pub metadata: Option<ClassifiedMetadata>,
 }
 
+/// Shared pure predicate checking whether an attached skill link on `role`
+/// matches a candidate `skill` summary under directional scope rules.
+pub fn ability_link_matches_summary(
+    role: &AbilitySummary,
+    link: &AbilitySkillLink,
+    skill: &AbilitySummary,
+    instance_space: Option<&SpaceId>,
+) -> bool {
+    if skill.kind != AbilityKind::Skill || !role.reference.scope.can_attach(&skill.reference.scope)
+    {
+        return false;
+    }
+    match link {
+        AbilitySkillLink::System(name) => {
+            matches!(&skill.reference.identity, AbilityIdentity::System { name: s } if s == name)
+        }
+        AbilitySkillLink::Note { space_id, note_id } => match &skill.reference.identity {
+            AbilityIdentity::Note { note } if &note.note_id == note_id => {
+                if let Some(explicit) = space_id {
+                    &note.space_id == explicit
+                } else {
+                    skill.reference.scope == AbilityScope::Instance
+                        || role
+                            .reference
+                            .note_ref()
+                            .is_some_and(|n| n.space_id == note.space_id)
+                        || instance_space.is_some_and(|inst| *inst == note.space_id)
+                }
+            }
+            _ => false,
+        },
+        AbilitySkillLink::Slug(slug) => skill.name == *slug,
+    }
+}
+
+/// Select all highest-precedence healthy active skills matching a `Slug` link
+/// attached to `role` under `can_attach` rules.
+pub fn select_best_slug_matches<'a>(
+    role: &AbilitySummary,
+    slug: &str,
+    candidates: &[&'a AbilitySummary],
+) -> Vec<&'a AbilitySummary> {
+    let matching: Vec<&'a AbilitySummary> = candidates
+        .iter()
+        .copied()
+        .filter(|skill| {
+            skill.kind == AbilityKind::Skill
+                && skill.healthy
+                && skill.lifecycle == Lifecycle::Active
+                && skill.name == slug
+                && role.reference.scope.can_attach(&skill.reference.scope)
+        })
+        .collect();
+    let Some(best_prec) = matching
+        .iter()
+        .map(|skill| skill.reference.scope.precedence())
+        .min()
+    else {
+        return Vec::new();
+    };
+    matching
+        .into_iter()
+        .filter(|skill| skill.reference.scope.precedence() == best_prec)
+        .collect()
+}
+
+/// Verify that an approved/resolved set of `skills` matches `role.skill_links`
+/// exactly: every link resolves, `Slug` links resolve to a unique highest-
+/// precedence winner (rejecting shadowed lower-precedence duplicates), and no
+/// unreferenced extra skill is included.
+pub fn attached_skills_match_links(
+    role: &AbilitySummary,
+    skills: &[&AbilitySummary],
+    instance_space: Option<&SpaceId>,
+) -> bool {
+    if role.skill_links.is_empty() {
+        return skills.is_empty();
+    }
+    let mut matched = vec![false; skills.len()];
+    for link in &role.skill_links {
+        match link {
+            AbilitySkillLink::Slug(_) => {
+                let matching: Vec<(usize, &AbilitySummary)> = skills
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, skill)| {
+                        ability_link_matches_summary(role, link, skill, instance_space)
+                    })
+                    .collect();
+                let Some(best_prec) = matching
+                    .iter()
+                    .map(|(_, skill)| skill.reference.scope.precedence())
+                    .min()
+                else {
+                    return false;
+                };
+                let winners: Vec<usize> = matching
+                    .into_iter()
+                    .filter(|(_, skill)| skill.reference.scope.precedence() == best_prec)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if winners.len() != 1 {
+                    return false;
+                }
+                matched[winners[0]] = true;
+            }
+            AbilitySkillLink::Note { .. } | AbilitySkillLink::System(_) => {
+                let mut found = false;
+                for (idx, skill) in skills.iter().copied().enumerate() {
+                    if ability_link_matches_summary(role, link, skill, instance_space) {
+                        matched[idx] = true;
+                        found = true;
+                    }
+                }
+                if !found {
+                    return false;
+                }
+            }
+        }
+    }
+    matched.into_iter().all(|v| v)
+}
+
 /// The owner holds these current ability note tips stable for the lifetime of the
 /// lease. Control uses it through the commit that binds scheduling authority.
 pub trait ScheduleAbilityLease: Send {

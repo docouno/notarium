@@ -270,7 +270,7 @@ impl CanonicalStore {
 
     async fn read_search_targets(
         &self,
-        mut budget: CallBudget,
+        budget: CallBudget,
         scope: HistoryScope,
         targets: Vec<SearchDocumentTarget>,
         auth: EngineAuthContext,
@@ -366,20 +366,33 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        let mut rows = Vec::with_capacity(pending.len());
-        for (key, row) in pending {
-            budget.remaining = deadline.remaining(&budget)?;
-            let row = match row {
-                Some((mut pending, path)) => {
-                    let fields = std::mem::take(&mut pending.meta.evaluated_fields);
-                    self.load_search_carrier(&scope, &budget, pending)
-                        .await?
-                        .map(|note| SearchTargetNote { note, path, fields })
-                }
-                None => None,
-            };
-            rows.push((key, row));
+        use futures_util::stream::{self, StreamExt};
+        const BLOB_FETCH_CONCURRENCY: usize = 8;
+        let mut rows: Vec<(NoteId, Option<SearchTargetNote>)> = Vec::with_capacity(pending.len());
+        let mut fetched = stream::iter(pending.into_iter().map(|(key, row)| {
+            let scope_cl = scope.clone();
+            let budget_cl = budget.clone();
+            let deadline_ref = &deadline;
+            async move {
+                let mut item_budget = budget_cl;
+                item_budget.remaining = deadline_ref.remaining(&item_budget)?;
+                let loaded = match row {
+                    Some((mut pending, path)) => {
+                        let fields = std::mem::take(&mut pending.meta.evaluated_fields);
+                        self.load_search_carrier(&scope_cl, &item_budget, pending)
+                            .await?
+                            .map(|note| SearchTargetNote { note, path, fields })
+                    }
+                    None => None,
+                };
+                Ok::<_, PortError>((key, loaded))
+            }
+        }))
+        .buffered(BLOB_FETCH_CONCURRENCY);
+        while let Some(item) = fetched.next().await {
+            rows.push(item?);
         }
+        drop(fetched);
         tx_budget.remaining = deadline.remaining(&budget)?.min(Duration::from_millis(250));
         self.with_read_tx_budget(Some(&tx_budget), |tx| {
             Box::pin(async move {

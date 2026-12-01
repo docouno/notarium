@@ -134,8 +134,7 @@ async fn authority_guard_enforces_revocation_and_credential_deadline() {
         .await
         .unwrap();
     let now = std::time::Instant::now();
-    let expired_guard =
-        AuthorityGuard::new(cancel.clone(), cancel.clone(), Some(now), Arc::from(lease));
+    let expired_guard = AuthorityGuard::new(cancel, Some(now), Arc::from(lease));
     assert!(matches!(
         expired_guard.check(),
         Err(PortError::DeadlineExceeded(_))
@@ -151,7 +150,6 @@ async fn authority_guard_enforces_revocation_and_credential_deadline() {
         .await
         .unwrap();
     let live_guard = AuthorityGuard::new(
-        live_cancel.clone(),
         live_cancel.clone(),
         Some(now + Duration::from_secs(10)),
         Arc::from(live_lease),
@@ -680,4 +678,56 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
             .contains_key(&(scope, thread2)),
         "RunRevocationLease::drop must prune dead thread_redactions keys"
     );
+}
+
+#[tokio::test]
+async fn run_lease_fails_closed_on_authority_lost_and_weak_subscribers_prune_on_hub_drop() {
+    let registry = notarium_control::CancellationRegistry::new();
+    let hub = RevocationHub::from_registry(registry.clone());
+    let space = SpaceId::from_bytes([0x71; 16]);
+    let human = caller(0x72, &space, AuthenticatedCredential::TrustedNone);
+    let run = AgentRunId::from_bytes([0x73; 16]);
+    let run_auth = human
+        .for_agent_run(
+            run,
+            space.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            human.spaces().clone(),
+        )
+        .unwrap();
+    let run_lease = hub
+        .register_run_with_sender(
+            context(10),
+            &run_auth,
+            None,
+            Cancellation::default(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(run_lease.check().is_ok());
+    registry.mark_authority_lost();
+    assert!(
+        matches!(run_lease.check(), Err(PortError::Unavailable(_))),
+        "RunRevocationLease::check must fail closed when registry authority is lost"
+    );
+    registry.mark_authority_healthy();
+    drop(run_lease);
+    drop(hub);
+
+    // Repeated ephemeral hub generations over one shared registry must prune
+    // dropped weak subscribers on subsequent registrations/revocations.
+    for _ in 0..32 {
+        let ephemeral = RevocationHub::from_registry(registry.clone());
+        drop(ephemeral);
+    }
+    registry
+        .revoke(
+            context(11),
+            RevocationSelector::Space(space),
+            1,
+            RevocationReason::PermissionChanged,
+        )
+        .await
+        .unwrap();
 }

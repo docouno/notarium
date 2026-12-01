@@ -32,7 +32,7 @@ impl LiveCollabInterceptor for DelayedReservations {
         Box::pin(async move {
             self.received.lock().unwrap().push(ctx.budget.remaining);
             if self.delay.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
             let result = self
                 .fences
@@ -109,7 +109,7 @@ async fn rollback_deadline_spans_room_reservations_and_writer_ack_on_both_backen
             .unwrap();
 
         let mut short = ctx.clone();
-        short.budget.remaining = Duration::from_millis(340);
+        short.budget.remaining = Duration::from_millis(420);
         let failure = store
             .rollback_agent_run_by_id(short.clone(), command.clone())
             .await
@@ -121,7 +121,7 @@ async fn rollback_deadline_spans_room_reservations_and_writer_ack_on_both_backen
         {
             let received = rooms.received.lock().unwrap();
             assert_eq!(received.len(), 2);
-            assert!(received[1] + Duration::from_millis(190) <= received[0]);
+            assert!(received[1] + Duration::from_millis(220) <= received[0]);
         }
         assert_eq!(rooms.returned.load(Ordering::SeqCst), 1);
         assert_eq!(

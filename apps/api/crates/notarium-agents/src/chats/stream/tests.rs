@@ -567,3 +567,39 @@ proptest! {
         prop_assert_eq!(rebuilt, expected);
     }
 }
+
+#[tokio::test]
+async fn reconcile_committed_updates_revision_at_same_committed_leaf() {
+    let run = AgentRunId::from_bytes([0x91; 16]);
+    let rev1 = RevisionId::from_bytes([0x93; 16]);
+    let rev2 = RevisionId::from_bytes([0x94; 16]);
+    let (redaction_tx, _rx) = tokio::sync::watch::channel(ThreadRedactionState::default());
+    let stream = RunStream::new(
+        run.clone(),
+        thread(),
+        ThreadEntrySeq::new(1).unwrap(),
+        rev1.clone(),
+        BranchTaint::default(),
+        Arc::new(redaction_tx),
+    );
+    let mut sub = stream.subscribe(None);
+    let initial = snapshot(&mut sub).await;
+    assert_eq!(initial.revision, rev1);
+
+    let same_leaf_entry = entry(&stream, 0, 1, ChatEntryKind::Model);
+    assert!(
+        !stream
+            .reconcile_committed(&same_leaf_entry, Some(&rev1))
+            .unwrap(),
+        "unchanged revision at same committed_leaf must be a no-op"
+    );
+    assert!(
+        stream
+            .reconcile_committed(&same_leaf_entry, Some(&rev2))
+            .unwrap(),
+        "updated revision at same committed_leaf must advance stream state"
+    );
+    let updated = snapshot(&mut sub).await;
+    assert_eq!(updated.committed_leaf, ThreadEntrySeq::new(1).unwrap());
+    assert_eq!(updated.revision, rev2);
+}

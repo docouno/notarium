@@ -35,7 +35,6 @@ use notarium_core::{
     receipt::{AccountCommandIdentity, CausalBasis, CommandIdentity},
     value::Timestamp,
 };
-use notarium_projections::{ProjectionConfig, ProjectorRuntime};
 use notarium_search::{
     SearchDependencies, SearchEngine,
     config::{SearchConfig, VectorMode},
@@ -701,20 +700,15 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
     );
     let agent_queue = fixture
         .canonical
-        .queue_chat_input(
+        .submit_user_chat_input(
             run_a_ctx,
-            Mutation {
+            SubmitUserChatInput {
                 identity: cmd(11),
-                preconditions: Preconditions::default(),
-                input: PendingChatInput {
-                    id: PendingInputId::from_bytes([0x6B; 16]),
-                    thread: thread_a.clone(),
-                    sender: actor.clone(),
-                    body: "agent forged queue input".into(),
-                    queued_base_leaf: ThreadEntrySeq::ZERO,
-                    in_flight_run: run_a_id.clone(),
-                    mentions_agent: false,
-                },
+                id: PendingInputId::from_bytes([0x6B; 16]),
+                thread: thread_a.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "agent forged queue input".into(),
+                mentions_agent: false,
             },
         )
         .await;
@@ -724,7 +718,7 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidAuthority
         ),
-        "AgentRun must not call queue_chat_input, got {agent_queue:?}"
+        "AgentRun must not call submit_user_chat_input, got {agent_queue:?}"
     );
     let pat = fixture.pat(BearerScope::Write, false).await;
     let pat_space = SpaceContext::new(pat.auth().clone(), scope.clone(), budget()).unwrap();
@@ -762,20 +756,15 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
     );
     let pat_queue = fixture
         .canonical
-        .queue_chat_input(
+        .submit_user_chat_input(
             pat_space,
-            Mutation {
+            SubmitUserChatInput {
                 identity: cmd(12),
-                preconditions: Preconditions::default(),
-                input: PendingChatInput {
-                    id: PendingInputId::from_bytes([0x6C; 16]),
-                    thread: thread_a,
-                    sender: actor.clone(),
-                    body: "pat forged queue input".into(),
-                    queued_base_leaf: ThreadEntrySeq::ZERO,
-                    in_flight_run: run_a_id,
-                    mentions_agent: false,
-                },
+                id: PendingInputId::from_bytes([0x6C; 16]),
+                thread: thread_a,
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "pat forged queue input".into(),
+                mentions_agent: false,
             },
         )
         .await;
@@ -785,7 +774,7 @@ async fn project_scoped_chat_starts_ai_and_blocks_foreign_project(
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidAuthority
         ),
-        "PAT bearer must not call queue_chat_input, got {pat_queue:?}"
+        "PAT bearer must not call submit_user_chat_input, got {pat_queue:?}"
     );
 
     // Non-Keepers (including the Space owner) must NOT append to or fork a KeeperLog,
@@ -2143,42 +2132,41 @@ async fn remote_embedding_query_blocks_unconsented_model_sources(
     assert_eq!(emb_hits.load(Ordering::SeqCst), 2);
     drop(narrow_run_ctx);
 
-    // 3. On SQLite, wire real SearchEngine (VectorMode::RemoteOnly) + ToolRegistry
-    //    against `provider_svc` and verify BOTH:
+    // 3. On both SQLite and PostgreSQL 16, wire real SearchEngine (VectorMode::RemoteOnly)
+    //    + ToolRegistry against `provider_svc` and verify BOTH:
     //    (a) `wide_run_ctx` degrades to ProviderUnavailable + lexical hit with 0 query calls;
     //    (b) an unlogged AgentRun using `InAppProvider(chat_wide_res)` is ALSO blocked from
     //        sending query text to the UserDoc-only embedder (0 query calls, lexical hit ok);
     //    (c) an unlogged AgentRun using `InAppProvider(chat_narrow_res)` DOES invoke the
     //        remote embedder (+1 query call).
-    if !pg {
-        box_step(|| {
-            remote_embedding_sqlite_search_and_probes(
-                fixture,
-                personal,
-                &owner,
-                &actor,
-                &scope,
-                provider_svc,
-                catalog,
-                &emb_res,
-                &emb_hits,
-                wide_run_ctx,
-                &chat_wide_res,
-                &chat_wide_model,
-                &chat_narrow_res,
-                &chat_narrow_model,
-                &emb_shared,
-            )
-        })
-        .await;
-    }
+    let _ = pg;
+    box_step(|| {
+        remote_embedding_search_and_probes(
+            fixture,
+            personal,
+            &owner,
+            &actor,
+            &scope,
+            provider_svc,
+            catalog,
+            &emb_res,
+            &emb_hits,
+            wide_run_ctx,
+            &chat_wide_res,
+            &chat_wide_model,
+            &chat_narrow_res,
+            &chat_narrow_model,
+            &emb_shared,
+        )
+    })
+    .await;
 
     emb_server.abort();
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-async fn remote_embedding_sqlite_search_and_probes(
+async fn remote_embedding_search_and_probes(
     fixture: &RuntimeFixture,
     personal: &SpaceContext,
     owner: &AccountContext,
@@ -2206,20 +2194,9 @@ async fn remote_embedding_sqlite_search_and_probes(
         .unwrap()
         .expect("resolve_search_embedding_model must resolve personal embedding provider");
     assert_eq!(resolved_model.provider, *emb_res);
-    let root = DataRoot::new(fixture.storage.root.as_ref().unwrap());
-    let projector = ProjectorRuntime::start_sqlite(
-        fixture.canonical.clone(),
-        MaintenanceContext {
-            authority: ServiceAuthority::admit(ServicePurpose::Projection),
-            budget: budget(),
-        },
-        root.clone(),
-        ProjectionGeneration::new(1).unwrap(),
-        ProjectionConfig::default(),
-    )
-    .await
-    .unwrap();
-    let proj = projector.engine();
+    let proj_harness = super::real_reads::ProjectorHarness::open(fixture, "proj_remote_emb").await;
+    let root = proj_harness.root.clone();
+    let proj = proj_harness.projector.engine();
     let mut deps = SearchDependencies::new(Arc::new(fixture.canonical.clone()), proj.clone());
     deps.model_resolver = Some(Arc::new(SeamSearchModelResolver(provider_svc.clone())));
     deps.providers = Some(provider_svc.clone());
@@ -2326,7 +2303,7 @@ async fn remote_embedding_sqlite_search_and_probes(
     .await;
 
     search.shutdown().await;
-    projector.shutdown().await.unwrap();
+    proj_harness.shutdown().await;
 }
 
 #[inline(never)]
@@ -4889,7 +4866,7 @@ async fn rollback_canonical_replay_and_archived_finish(
         )
         .await
         .unwrap();
-    let ro_effect = AuthorityGuard::new(ro_cancel.clone(), ro_cancel, None, Arc::from(ro_lease));
+    let ro_effect = AuthorityGuard::new(ro_cancel, None, Arc::from(ro_lease));
     let ro_rb_fenced_ctx = ro_rb_ctx
         .with_canonical_effect(&ro_rb_pat, ro_effect)
         .unwrap();
@@ -4916,13 +4893,13 @@ async fn rollback_canonical_replay_and_archived_finish(
             ro_rb_fenced,
             Err(PortError::Domain(DomainError::SpaceReadOnly))
         ),
-        "fenced read-only bearer rollback (`direct_by_id == true`) must ALSO return SpaceReadOnly before active-run check, got {ro_rb_fenced:?}"
+        "fenced read-only bearer rollback must also return SpaceReadOnly before active-run check, got {ro_rb_fenced:?}"
     );
 
-    // 4c. On the `!direct_by_id` path, reusing an already-committed rollback CommandKey
-    //     with a different command hash against a STILL-ACTIVE chat run (`chat_run`,
-    //     which has an `agent_run_heads` row and `active_run_id = chat_run`) must
-    //     report IdempotencyKeyReused BEFORE `prepare_agent_run_rollback` rejects the
+    // 4c. Reusing an already-committed rollback CommandKey with a different
+    //     command hash against a STILL-ACTIVE chat run (`chat_run`, which has
+    //     an `agent_run_heads` row and `active_run_id = chat_run`) must report
+    //     IdempotencyKeyReused BEFORE `prepare_agent_run_rollback` rejects the
     //     active run with InvalidState.
     let finished_run =
         AgentRunId::from_bytes([0xCE, 0xCC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);

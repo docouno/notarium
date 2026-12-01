@@ -120,12 +120,7 @@ impl ControlService {
                 .remaining
                 .min(deadline.saturating_duration_since(std::time::Instant::now()));
         }
-        let guard = AuthorityGuard::new(
-            caller_cancel.clone(),
-            caller_cancel,
-            effective_deadline,
-            Arc::from(lease),
-        );
+        let guard = AuthorityGuard::new(caller_cancel, effective_deadline, Arc::from(lease));
         guard.check()?;
         let current = AccountContext::new(auth, remaining);
         let ctx = ctx.with_canonical_effect(&current, guard)?;

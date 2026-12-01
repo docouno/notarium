@@ -577,6 +577,7 @@ impl ProviderService {
                 Ok(candidates)
             };
         let mut used = BTreeSet::new();
+        let mut seen_scope_ptrs = std::collections::HashSet::new();
         let mut chat_scopes = Vec::new();
         for part in parts {
             let origin = json(&part.origin())?;
@@ -612,8 +613,10 @@ impl ProviderService {
             if !admitted_ok {
                 return Err(last_error.unwrap_or_else(selection::unavailable));
             }
-            if let Some(scope) = metadata.egress_scope() {
-                chat_scopes.push(scope);
+            if let Some(scope) = metadata.egress_scope_arc()
+                && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+            {
+                chat_scopes.push(scope.as_ref());
             }
         }
         if !chat_scopes.is_empty() {
@@ -711,12 +714,43 @@ impl ProviderService {
                         },
                     )?;
                 }
+                for bucket in &scope.note_buckets {
+                    let space = lookup_space(&bucket.space_id)?;
+                    if space.kind == notarium_core::auth::SpaceKind::Instance
+                        && bucket.class != DocClass::Skill
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    check_scope_policies(
+                        space,
+                        true,
+                        &|proj| bucket.matches_project(proj),
+                        &|admitted| {
+                            ClassEgressFence::validate_scope_class(
+                                space,
+                                bucket.class,
+                                &admitted.policy,
+                            )
+                        },
+                    )?;
+                }
                 for witness in &scope.folders {
                     let space = lookup_space(&witness.reference.space_id)?;
                     check_scope_policies(
                         space,
                         true,
                         &|proj| witness.matches_project(proj),
+                        &|admitted| {
+                            ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
+                        },
+                    )?;
+                }
+                for bucket in &scope.folder_buckets {
+                    let space = lookup_space(&bucket.space_id)?;
+                    check_scope_policies(
+                        space,
+                        true,
+                        &|proj| bucket.matches_project(proj),
                         &|admitted| {
                             ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
                         },

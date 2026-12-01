@@ -1672,24 +1672,39 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
             .unwrap();
     }
     let source = sample_note_id(0x61);
+    let secret_note = sample_note_id(0xef);
+    let encrypted_spec = notarium_canonical::changes::SyntheticNoteSpec {
+        note_id: secret_note.clone(),
+        parent_folder: Some(folder.clone()),
+        slug: "secret-encrypted-remote".to_owned(),
+        title: "Secret Encrypted Remote".to_owned(),
+        doc_class: DocClass::EncryptedNote,
+        lifecycle: notarium_core::model::Lifecycle::Active,
+        carrier: crate::ARMOR.to_owned(),
+        fields: BTreeMap::new(),
+    };
     let (range, _) = store
         .commit_synthetic_note_batch_for_test(
             &space.scope,
             lease,
             &owner,
-            vec![note(&source, &folder, "Local result", "evidencekeyword")],
+            vec![
+                note(&source, &folder, "Local result", "evidencekeyword"),
+                encrypted_spec,
+            ],
         )
         .await
         .unwrap();
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.folder(home.clone(), folder.clone());
     view.folder(foreign.clone(), folder.clone());
-    view.index(source.clone(), folder);
+    view.index(source.clone(), folder.clone());
+    view.index(secret_note.clone(), folder);
     view.advance(range.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::from([source])),
+        live: RwLock::new(BTreeSet::from([source, secret_note.clone()])),
     });
     let provider = Arc::new(SlowProvider::default());
     let mut deps = SearchDependencies::new(store.clone(), projection);
@@ -1750,7 +1765,12 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         "search-fallback-elapsed-us {}",
         started.elapsed().as_micros()
     );
+    assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].card.title, "Local result");
+    assert_ne!(
+        hits.hits[0].card.document.provenance().reference().note_id,
+        secret_note
+    );
     assert!(matches!(
         hits.degraded,
         Some(SearchDegradation::BudgetExceeded)
@@ -1760,7 +1780,12 @@ pub async fn lexical_fallback(store: Arc<CanonicalStore>, root: DataRoot) {
         .unwrap();
     ctx.auth().taint().mark_external_read();
     let hits = engine.search(ctx, query("evidencekeyword")).await.unwrap();
+    assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].card.title, "Local result");
+    assert_ne!(
+        hits.hits[0].card.document.provenance().reference().note_id,
+        secret_note
+    );
     assert!(matches!(
         hits.degraded,
         Some(SearchDegradation::ProviderUnavailable)

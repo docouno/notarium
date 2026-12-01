@@ -78,13 +78,12 @@ async fn original_human_classifier(store: &CanonicalStore) {
         thread: thread.clone(),
         expected_run: run.clone(),
     };
-    let pending = |sender: &PrincipalId, seed, base| PendingChatInput {
+    let pending = |sender: &PrincipalId, seed, base| SubmitUserChatInput {
+        identity: next_mutation(&scope, sender, ()).identity,
         id: PendingInputId::from_bytes([seed; 16]),
         thread: thread.clone(),
-        sender: sender.clone(),
+        expected_leaf: base,
         body: "A pending message".into(),
-        queued_base_leaf: base,
-        in_flight_run: run.clone(),
         mentions_agent: true,
     };
     let bob_pending = pending(&bob, 0xa2, ThreadEntrySeq::ZERO);
@@ -92,21 +91,16 @@ async fn original_human_classifier(store: &CanonicalStore) {
     let mut empty = bob_pending.clone();
     empty.body.clear();
     assert_validation_err(
-        &store
-            .queue_chat_input(thread_ctx(&bob), next_mutation(&scope, &bob, empty))
-            .await,
+        &store.submit_user_chat_input(thread_ctx(&bob), empty).await,
         ValidationReason::InvalidRange,
     );
-    for item in [&bob_pending, &carol_pending] {
+    for (sender, item) in [(&bob, &bob_pending), (&carol, &carol_pending)] {
         assert!(matches!(
             store
-                .queue_chat_input(
-                    thread_ctx(&item.sender),
-                    next_mutation(&scope, &item.sender, item.clone()),
-                )
+                .submit_user_chat_input(thread_ctx(sender), item.clone())
                 .await
                 .unwrap(),
-            QueueInputOutcome::Queued(_)
+            SubmitUserChatOutcome::Queued(_)
         ));
     }
     assert_eq!(
@@ -180,10 +174,10 @@ async fn original_human_classifier(store: &CanonicalStore) {
         .await
         .unwrap();
 
-    let consume = |item: &PendingChatInput, leaf| {
+    let consume = |sender: &PrincipalId, item: &SubmitUserChatInput, leaf| {
         next_mutation(
             &scope,
-            &item.sender,
+            sender,
             ConsumePending {
                 thread: thread.clone(),
                 input: item.id.clone(),
@@ -194,7 +188,7 @@ async fn original_human_classifier(store: &CanonicalStore) {
         )
     };
     let from_bob = store
-        .consume_chat_input(thread_ctx(&bob), consume(&bob_pending, model.seq))
+        .consume_chat_input(thread_ctx(&bob), consume(&bob, &bob_pending, model.seq))
         .await
         .unwrap()
         .value;
@@ -217,7 +211,10 @@ async fn original_human_classifier(store: &CanonicalStore) {
         .await
         .unwrap();
     let from_carol = store
-        .consume_chat_input(thread_ctx(&carol), consume(&carol_pending, other_human.seq))
+        .consume_chat_input(
+            thread_ctx(&carol),
+            consume(&carol, &carol_pending, other_human.seq),
+        )
         .await
         .unwrap()
         .value;
@@ -253,16 +250,13 @@ async fn original_human_classifier(store: &CanonicalStore) {
         .unwrap();
     assert_eq!(attempted_handoff, ClaimChatRunOutcome::Changed);
 
-    let queued = pending(&bob, 0xa4, other_human.seq);
+    let queued = pending(&bob, 0xa4, carol_entry.seq);
     assert!(matches!(
         store
-            .queue_chat_input(
-                thread_ctx(&bob),
-                next_mutation(&scope, &bob, queued.clone())
-            )
+            .submit_user_chat_input(thread_ctx(&bob), queued.clone())
             .await
             .unwrap(),
-        QueueInputOutcome::Queued(_)
+        SubmitUserChatOutcome::Queued(_)
     ));
     assert!(
         store
@@ -286,10 +280,10 @@ async fn original_human_classifier(store: &CanonicalStore) {
     let after = pending(&bob, 0xa5, other_human.seq);
     assert!(matches!(
         store
-            .queue_chat_input(thread_ctx(&bob), next_mutation(&scope, &bob, after))
+            .submit_user_chat_input(thread_ctx(&bob), after)
             .await
             .unwrap(),
-        QueueInputOutcome::Changed
+        SubmitUserChatOutcome::Changed
     ));
 }
 
@@ -409,37 +403,37 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         ThreadEntrySeq::ZERO,
     )
     .await;
-    let new_input = |sender: &PrincipalId, seed, run: &AgentRunId, base| PendingChatInput {
+    let new_input = |sender: &PrincipalId, seed, base| SubmitUserChatInput {
+        identity: next_mutation(&scope, sender, ()).identity,
         id: PendingInputId::from_bytes([seed; 16]),
         thread: thread.clone(),
-        sender: sender.clone(),
+        expected_leaf: base,
         body: "A queued message with a staged body. ".repeat(1000),
-        queued_base_leaf: base,
-        in_flight_run: run.clone(),
         mentions_agent: true,
     };
-    let bob_queued = new_input(&bob, 0xa7, &initial, ThreadEntrySeq::ZERO);
-    let alice_queued = new_input(&alice, 0xa8, &initial, ThreadEntrySeq::ZERO);
-    for input in [&bob_queued, &alice_queued] {
+    let bob_queued = new_input(&bob, 0xa7, ThreadEntrySeq::ZERO);
+    let alice_queued = new_input(&alice, 0xa8, ThreadEntrySeq::ZERO);
+    for (sender, input) in [(&bob, &bob_queued), (&alice, &alice_queued)] {
         assert!(matches!(
             store
-                .queue_chat_input(
-                    owner_ctx(&scope, input.sender.clone()),
-                    next_mutation(&scope, &input.sender, input.clone()),
-                )
+                .submit_user_chat_input(owner_ctx(&scope, sender.clone()), input.clone())
                 .await
                 .unwrap(),
-            QueueInputOutcome::Queued(_)
+            SubmitUserChatOutcome::Queued(_)
         ));
     }
-    let consume = |item: &PendingChatInput, active: &AgentRunId, leaf| {
+    let consume = |sender: &PrincipalId,
+                   item: &SubmitUserChatInput,
+                   expected_run: &AgentRunId,
+                   active: &AgentRunId,
+                   leaf| {
         next_mutation(
             &scope,
-            &item.sender,
+            sender,
             ConsumePending {
                 thread: thread.clone(),
                 input: item.id.clone(),
-                expected_run: item.in_flight_run.clone(),
+                expected_run: expected_run.clone(),
                 expected_active_run: active.clone(),
                 current_leaf: leaf,
             },
@@ -449,7 +443,13 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         &store
             .consume_chat_input(
                 owner_ctx(&scope, alice.clone()),
-                consume(&alice_queued, &initial, ThreadEntrySeq::ZERO),
+                consume(
+                    &alice,
+                    &alice_queued,
+                    &initial,
+                    &initial,
+                    ThreadEntrySeq::ZERO,
+                ),
             )
             .await,
         ValidationReason::InvalidState,
@@ -457,7 +457,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
     let accepted = store
         .consume_chat_input(
             owner_ctx(&scope, bob.clone()),
-            consume(&bob_queued, &initial, ThreadEntrySeq::ZERO),
+            consume(&bob, &bob_queued, &initial, &initial, ThreadEntrySeq::ZERO),
         )
         .await
         .unwrap()
@@ -500,7 +500,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
         &store
             .consume_chat_input(
                 owner_ctx(&scope, alice.clone()),
-                consume(&alice_queued, &initial, entry.seq),
+                consume(&alice, &alice_queued, &initial, &initial, entry.seq),
             )
             .await,
         ValidationReason::InvalidAuthority,
@@ -508,7 +508,7 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
     let accepted = store
         .consume_chat_input(
             owner_ctx(&scope, alice.clone()),
-            consume(&alice_queued, &successor, entry.seq),
+            consume(&alice, &alice_queued, &initial, &successor, entry.seq),
         )
         .await
         .unwrap()
@@ -522,16 +522,13 @@ async fn handoff_and_archive_fence(store: &CanonicalStore) {
     };
     assert_eq!(entry.run.as_ref(), Some(&successor));
 
-    let abandoned = new_input(&bob, 0xa9, &successor, entry.seq);
+    let abandoned = new_input(&bob, 0xa9, entry.seq);
     assert!(matches!(
         store
-            .queue_chat_input(
-                owner_ctx(&scope, bob.clone()),
-                next_mutation(&scope, &bob, abandoned),
-            )
+            .submit_user_chat_input(owner_ctx(&scope, bob.clone()), abandoned)
             .await
             .unwrap(),
-        QueueInputOutcome::Queued(_)
+        SubmitUserChatOutcome::Queued(_)
     ));
     let stage = |key| AccountCommandIdentity {
         owner: alice.clone(),

@@ -1,8 +1,10 @@
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
+use cron::TimeUnitSpec;
 use notarium_core::{DomainError, DomainResult, error::ValidationReason, value::Timestamp};
 
 const MIN_INTERVAL_MS: i64 = 60_000;
+const MAX_CALENDAR_SCAN_CANDIDATES: usize = 4096;
 
 pub(super) struct Calendar {
     cron: cron::Schedule,
@@ -15,8 +17,14 @@ impl Calendar {
         if cron.len() > 256 || zone.len() > 128 {
             return Err(bad_query());
         }
+        let parsed: cron::Schedule = cron.parse().map_err(|_| bad_query())?;
+        // Sub-minute schedules can never satisfy the 60-second minimum interval
+        // and would otherwise inflate DST-gap scans by up to 60x.
+        if parsed.seconds().count() > 1 {
+            return Err(bad_query());
+        }
         Ok(Self {
-            cron: cron.parse().map_err(|_| bad_query())?,
+            cron: parsed,
             zone: zone.parse().map_err(|_| bad_query())?,
         })
     }
@@ -33,13 +41,15 @@ impl Calendar {
     fn after(&self, instant: Timestamp) -> DomainResult<impl Iterator<Item = i64> + '_> {
         // Cron steps through civil fields carried by UTC. Normalizing each
         // candidate independently gives one window during autumn's fold and
-        // no window for a nonexistent local time in the spring.
+        // no window for a nonexistent local time in the spring. Cap raw
+        // candidates so degenerate DST gaps cannot spin indefinitely.
         let date =
             DateTime::from_timestamp(instant.unix_seconds(), 0).ok_or_else(invalid_timestamp)?;
         let civil = date.with_timezone(&self.zone).naive_local().and_utc();
         Ok(self
             .cron
             .after_owned(civil)
+            .take(MAX_CALENDAR_SCAN_CANDIDATES)
             .filter_map(move |candidate| self.utc(candidate.naive_utc()))
             .map(|candidate| candidate.timestamp_millis())
             .filter(move |candidate| candidate.div_euclid(1000) > instant.unix_seconds()))
@@ -78,8 +88,7 @@ impl Calendar {
         let at = Timestamp::from_unix_parts(slot.div_euclid(1000), 0)?;
         if active {
             let mut previous = slot;
-            let check_count = if allow_legacy_fold { 1 } else { 2 };
-            for following in self.after(at)?.take(check_count) {
+            for following in self.after(at)?.take(2) {
                 if following.saturating_sub(previous) < MIN_INTERVAL_MS {
                     return Err(DomainError::validation(ValidationReason::InvalidQuery));
                 }
@@ -170,6 +179,34 @@ mod tests {
                 tick("2026-11-19T12:00:00.900Z"),
             ),
             Ok(Some(tick("2026-11-22T03:00:00Z")))
+        );
+    }
+
+    #[test]
+    fn sub_minute_cron_is_rejected_and_dst_scan_is_bounded() {
+        for sub_minute in ["* * * * * * *", "*/10 * * * * * *", "0,30 * * * * * *"] {
+            assert!(
+                Calendar::parse(sub_minute, "UTC").is_err(),
+                "sub-minute cron `{sub_minute}` must be rejected at parse time"
+            );
+        }
+        // Valid 60s-interval cron parses and validates both consecutive intervals
+        // even under allow_legacy_fold=true.
+        let cal = Calendar::parse("0 * * * * * *", "UTC").unwrap();
+        let slot = Timestamp::parse("2026-11-01T06:00:00Z")
+            .unwrap()
+            .unix_seconds()
+            * 1000;
+        assert!(cal.validate_slot(slot, true, true).is_ok());
+
+        // Degenerate spring-forward DST gap scan stays bounded (never spins).
+        let gap_cal = Calendar::parse("0 30 2 1-14 3 Sun *", "America/New_York").unwrap();
+        let start = Timestamp::parse("2026-03-08T06:00:00Z").unwrap();
+        let started = std::time::Instant::now();
+        let _ = gap_cal.next_ms(start).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "DST gap scan must remain bounded"
         );
     }
 }

@@ -181,7 +181,8 @@ pub(super) async fn submit(
         if let Some(outcome) = precheck? {
             return Ok(outcome);
         }
-        let prepared = PreparedBlobSource::prepare(request.body.as_bytes(), store.blob_codec())?;
+        let prepared =
+            PreparedBlobSource::prepare_async(request.body.as_bytes(), store.blob_codec()).await?;
         Some(
             deadline
                 .prepare(&ctx.budget, || {
@@ -281,16 +282,7 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        return enqueue_chat_tx(
-            tx,
-            item_ctx,
-            input,
-            auth.taint().is_tainted(),
-            count,
-            staged,
-            UserInputReceipt::Submission,
-        )
-        .await;
+        return enqueue_chat_tx(tx, item_ctx, input, auth.taint().is_tainted(), staged).await;
     }
 
     append_chat_tx(

@@ -495,7 +495,8 @@ impl AgentRunSupervisor {
                                     Err(error)
                                         if !self.inner.shutdown.is_cancelled()
                                             && !sender.cancellation().is_cancelled()
-                                            && retry_handoff(&error).is_some() =>
+                                            && (retry_cleanup(&error)
+                                                || concurrency_retry_delay(&error).is_some()) =>
                                     {
                                         return Err(error);
                                     }
@@ -505,7 +506,8 @@ impl AgentRunSupervisor {
                             Err(error)
                                 if !self.inner.shutdown.is_cancelled()
                                     && !sender.cancellation().is_cancelled()
-                                    && retry_handoff(&error).is_some() =>
+                                    && (retry_cleanup(&error)
+                                        || concurrency_retry_delay(&error).is_some()) =>
                             {
                                 return Err(error);
                             }

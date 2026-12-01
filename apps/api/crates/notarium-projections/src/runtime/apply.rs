@@ -140,6 +140,7 @@ async fn recover_cut(
         )
         .await?;
         if let Some((base, graph_seq)) = reopened
+            && base.identity().seq >= purge_floor
             && let Some(delta) = replay::restore(store, &watermark, graph_seq, stop).await?
         {
             reclaim_unpublished_head(engine, store, &watermark).await?;

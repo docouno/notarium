@@ -747,7 +747,7 @@ impl ProviderService {
         // Local SQLite keeps its in-memory Space disclosure pin across DNS/TCP/TLS,
         // preflight(), and request-body upload before releasing in `mark_dispatched()`
         // prior to upstream TTFB. Cloud PostgreSQL verifies sources atomically under a
-        // short read-only snapshot at `acquire_egress` and relies on `RevocationHub`
+        // short read-only snapshot at `acquire_egress` and relies on `CancellationRegistry`
         // cancellation during upload so network I/O never holds PG connections or locks.
         let response = progress.response.as_mut().expect("started transport");
         let uploaded = progress

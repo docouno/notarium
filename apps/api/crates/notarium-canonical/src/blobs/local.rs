@@ -794,6 +794,18 @@ impl LocalBlobStore {
                 name,
             ));
         }
+        const MAX_LOCAL_COMPRESSED_READ_BYTES: u64 = crate::blobs::MAX_BLOB_DECODE_BYTES
+            + (crate::blobs::MAX_BLOB_DECODE_BYTES / 128)
+            + 1024;
+        if meta.len() > MAX_LOCAL_COMPRESSED_READ_BYTES {
+            return Err(internal_not_committed(
+                "local_cas_read_too_large",
+                format!(
+                    "blob compressed size {} exceeds ceiling {MAX_LOCAL_COMPRESSED_READ_BYTES}",
+                    meta.len()
+                ),
+            ));
+        }
         let len = usize::try_from(meta.len()).map_err(|_| {
             internal_not_committed("local_cas_read_too_large", "blob exceeds usize")
         })?;

@@ -537,6 +537,107 @@ async fn snapshot(
         }
     }
 
+    // Pre-batch chat origins by (space_id, thread_id) and note origins by space_id
+    // so acquire_egress runs O(spaces + threads) SQL queries instead of O(origins).
+    let mut chats_by_thread: BTreeMap<
+        (SpaceId, notarium_core::ids::ChatThreadId),
+        Vec<notarium_core::ids::ThreadEntrySeq>,
+    > = BTreeMap::new();
+    let mut notes_by_space: BTreeMap<SpaceId, (Vec<NoteId>, Vec<RevisionId>)> = BTreeMap::new();
+    for origin in &request.origins {
+        match origin {
+            ProviderOrigin::Chat {
+                space,
+                thread,
+                entry,
+                ..
+            } => {
+                chats_by_thread
+                    .entry((space.clone(), thread.clone()))
+                    .or_default()
+                    .push(*entry);
+            }
+            ProviderOrigin::Note {
+                reference,
+                revision,
+                ..
+            } => {
+                let entry = notes_by_space
+                    .entry(reference.space_id.clone())
+                    .or_default();
+                entry.0.push(reference.note_id.clone());
+                entry.1.push(revision.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut preloaded_chats: BTreeMap<
+        (
+            SpaceId,
+            notarium_core::ids::ChatThreadId,
+            notarium_core::ids::ThreadEntrySeq,
+        ),
+        (ProviderCurrentContent, Option<DerivedChatEntryMeta>),
+    > = BTreeMap::new();
+    for ((space_id, thread_id), entries) in chats_by_thread {
+        let record = records
+            .get(&space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let batch = crate::chats::load_current_chats_for_egress_batch_tx(
+            tx,
+            ctx.auth(),
+            record,
+            &thread_id,
+            &entries,
+        )
+        .await?;
+        for (seq, pair) in batch {
+            preloaded_chats.insert((space_id.clone(), thread_id.clone(), seq), pair);
+        }
+    }
+
+    let mut preloaded_note_fences: BTreeMap<SpaceId, BTreeSet<NoteId>> = BTreeMap::new();
+    let mut preloaded_note_heads: BTreeMap<
+        SpaceId,
+        BTreeMap<NoteId, crate::domain::common::NoteHeadRow>,
+    > = BTreeMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut preloaded_note_revs: BTreeMap<
+        SpaceId,
+        BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>,
+    > = BTreeMap::new();
+    for (space_id, (mut note_ids, mut rev_ids)) in notes_by_space {
+        let record = records
+            .get(&space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if !ctx.auth().spaces().contains_key(&space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        note_ids.sort();
+        note_ids.dedup();
+        rev_ids.sort();
+        rev_ids.dedup();
+        let fenced =
+            crate::domain::common::load_purge_fenced_notes_batch_tx(tx, &space_id, &note_ids)
+                .await?;
+        if !fenced.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let heads =
+            crate::domain::common::load_note_heads_batch_tx(tx, &space_id, &note_ids).await?;
+        let revs = crate::domain::common::load_note_revisions_batch_tx(
+            tx,
+            &space_id,
+            &rev_ids,
+            Some(record.scope.incarnation.as_bytes().as_slice()),
+        )
+        .await?;
+        preloaded_note_fences.insert(space_id.clone(), fenced);
+        preloaded_note_heads.insert(space_id.clone(), heads);
+        preloaded_note_revs.insert(space_id, revs);
+    }
+
     let mut result = Vec::with_capacity(request.origins.len());
     let mut derived_entries: Vec<DerivedChatEntryMeta> = Vec::new();
     for origin in &request.origins {
@@ -549,30 +650,39 @@ async fn snapshot(
                 revision,
                 ..
             } => {
-                note_current(
+                note_current_batched(
                     tx,
                     ctx.auth(),
                     record,
                     reference,
                     revision,
+                    preloaded_note_fences.get(&reference.space_id),
+                    preloaded_note_heads.get(&reference.space_id),
+                    preloaded_note_revs.get(&reference.space_id),
                     &mut live_ancestry,
                     &mut historical_ancestry,
                 )
                 .await?
             }
-            ProviderOrigin::Chat { thread, entry, .. } => {
-                let (current, derived) = crate::chats::load_current_chat_for_egress_tx(
-                    tx,
-                    ctx.auth(),
-                    record,
-                    thread,
-                    *entry,
-                )
-                .await?;
+            ProviderOrigin::Chat {
+                space,
+                thread,
+                entry,
+                ..
+            } => {
+                let (current, derived) = preloaded_chats
+                    .get(&(space.clone(), thread.clone(), *entry))
+                    .ok_or(DomainError::ResourceNotFound)?;
                 if let Some(meta) = derived {
-                    derived_entries.push(meta);
+                    derived_entries.push(DerivedChatEntryMeta {
+                        space_id: meta.space_id.clone(),
+                        thread_id: meta.thread_id.clone(),
+                        entry_seq: meta.entry_seq,
+                        created_space_seq: meta.created_space_seq,
+                        branch_depth: meta.branch_depth,
+                    });
                 }
-                current
+                current.clone()
             }
             ProviderOrigin::Folder { reference, .. } => folder_content(
                 tx,
@@ -625,16 +735,26 @@ async fn verify_chat_branch_egress_scopes_tx(
     use notarium_core::{
         auth::SpaceKind,
         classes::DocClass,
-        ports::{FolderEgressWitness, NoteEgressWitness},
+        ports::{
+            FolderBucketEgressWitness, FolderEgressWitness, NoteBucketEgressWitness,
+            NoteEgressWitness,
+        },
     };
     let mismatch = || PortError::from(DomainError::validation(ValidationReason::SourceMismatch));
+    let mut seen_ptrs = BTreeSet::<usize>::new();
     let mut notes = BTreeSet::<&NoteEgressWitness>::new();
+    let mut note_buckets = BTreeSet::<&NoteBucketEgressWitness>::new();
     let mut folders = BTreeSet::<&FolderEgressWitness>::new();
+    let mut folder_buckets = BTreeSet::<&FolderBucketEgressWitness>::new();
     let mut space_wide = BTreeSet::<&SpaceId>::new();
     for item in current {
-        let Some(scope) = item.egress_scope() else {
+        let Some(scope_arc) = item.egress_scope_arc() else {
             continue;
         };
+        if !seen_ptrs.insert(std::sync::Arc::as_ptr(scope_arc) as usize) {
+            continue;
+        }
+        let scope = scope_arc.as_ref();
         scope.validate(notarium_core::ports::BranchEgressScope::MAX_WITNESSES)?;
         for space_id in scope.spaces() {
             if !records.contains_key(&space_id) {
@@ -647,7 +767,9 @@ async fn verify_chat_branch_egress_scopes_tx(
             }
         }
         notes.extend(scope.notes.iter());
+        note_buckets.extend(scope.note_buckets.iter());
         folders.extend(scope.folders.iter());
+        folder_buckets.extend(scope.folder_buckets.iter());
         space_wide.extend(scope.space_metadata.iter());
         space_wide.extend(scope.space_projects.iter());
     }
@@ -655,6 +777,78 @@ async fn verify_chat_branch_egress_scopes_tx(
     for space_id in space_wide {
         let record = records.get(space_id).ok_or_else(mismatch)?;
         auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
+    }
+
+    // Batch-load purge fences and note_heads for all exact note witnesses per Space.
+    let mut witness_notes_by_space: BTreeMap<&SpaceId, Vec<NoteId>> = BTreeMap::new();
+    for witness in &notes {
+        witness_notes_by_space
+            .entry(&witness.reference.space_id)
+            .or_default()
+            .push(witness.reference.note_id.clone());
+    }
+    let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::NoteHeadRow> =
+        BTreeMap::new();
+    for (space_id, mut note_ids) in witness_notes_by_space {
+        note_ids.sort();
+        note_ids.dedup();
+        let fenced =
+            crate::domain::common::load_purge_fenced_notes_batch_tx(tx, space_id, &note_ids)
+                .await?;
+        if !fenced.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let heads =
+            crate::domain::common::load_note_heads_batch_tx(tx, space_id, &note_ids).await?;
+        for (nid, head) in heads {
+            witness_heads.insert((space_id, nid), head);
+        }
+    }
+
+    // Batch-load folder_heads for exact folder witnesses and bucket anchors per Space.
+    let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
+    for witness in &folders {
+        witness_folders_by_space
+            .entry(&witness.reference.space_id)
+            .or_default()
+            .push(witness.reference.folder_id.clone());
+    }
+    for bucket in &note_buckets {
+        if let Some(proj) = &bucket.project {
+            witness_folders_by_space
+                .entry(&bucket.space_id)
+                .or_default()
+                .push(proj.clone());
+        }
+        if let Some(po) = &bucket.project_only {
+            witness_folders_by_space
+                .entry(&bucket.space_id)
+                .or_default()
+                .push(po.clone());
+        }
+    }
+    for bucket in &folder_buckets {
+        if let Some(proj) = &bucket.project {
+            witness_folders_by_space
+                .entry(&bucket.space_id)
+                .or_default()
+                .push(proj.clone());
+        }
+        if let Some(po) = &bucket.project_only {
+            witness_folders_by_space
+                .entry(&bucket.space_id)
+                .or_default()
+                .push(po.clone());
+        }
+    }
+    for (space_id, mut folder_ids) in witness_folders_by_space {
+        folder_ids.sort();
+        folder_ids.dedup();
+        let rows =
+            crate::domain::common::load_folder_heads_batch_tx(tx, space_id, &folder_ids).await?;
+        for (_, row) in rows {
+            live_ancestry.insert_preloaded_row(space_id.clone(), row);
+        }
     }
 
     let mut note_facts_cache = BTreeMap::<&NoteRef, notarium_core::auth::ResourceFacts>::new();
@@ -665,18 +859,12 @@ async fn verify_chat_branch_egress_scopes_tx(
         let live_facts = if let Some(cached) = note_facts_cache.get(&witness.reference) {
             cached
         } else {
-            if crate::runtime::is_note_purge_fenced_tx(
-                tx,
-                &witness.reference.space_id,
-                witness.reference.note_id.as_str(),
-            )
-            .await?
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let live_row =
-                load_note_head_row_tx(tx, &witness.reference.space_id, &witness.reference.note_id)
-                    .await?;
+            let live_row = witness_heads
+                .get(&(
+                    &witness.reference.space_id,
+                    witness.reference.note_id.clone(),
+                ))
+                .ok_or(DomainError::ResourceNotFound)?;
             if live_row.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -719,6 +907,48 @@ async fn verify_chat_branch_egress_scopes_tx(
         }
     }
 
+    // Revalidate collapsed conservative note buckets against live Space/project grants.
+    for bucket in note_buckets {
+        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+        if bucket.class == DocClass::EncryptedNote {
+            return Err(DomainError::validation(ValidationReason::ClassEgressForbidden).into());
+        }
+        if record.space.kind == SpaceKind::Instance && bucket.class != DocClass::Skill {
+            return Err(DomainError::AccessDenied.into());
+        }
+        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
+        let ancestry = live_ancestry
+            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
+            .await?;
+        if ancestry.project != bucket.project {
+            return Err(mismatch());
+        }
+        let facts = notarium_core::auth::ResourceFacts {
+            space: record.space.clone(),
+            note: None,
+            class: bucket.class,
+            project: ancestry.project,
+            ancestor_folders: ancestry.ancestors,
+            folder_write_locked: ancestry.write_locked,
+            in_space_abilities: bucket.in_space_abilities,
+        };
+        auth.can_view_resource(&facts)?;
+        auth.authorize_read(&facts)?;
+        if let Some(po) = &bucket.project_only {
+            let space_ability_in_proj = bucket.class == DocClass::Skill
+                && bucket.project.is_none()
+                && bucket.in_space_abilities;
+            if space_ability_in_proj {
+                let po_anc = live_ancestry
+                    .load_ancestry_tx(tx, &bucket.space_id, po, true)
+                    .await?;
+                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
+            } else if !facts.ancestor_folders.contains(po) {
+                return Err(mismatch());
+            }
+        }
+    }
+
     let mut folder_cache = BTreeMap::<&FolderRef, (Option<FolderId>, Vec<FolderId>)>::new();
     for witness in folders {
         let record = records
@@ -728,16 +958,6 @@ async fn verify_chat_branch_egress_scopes_tx(
             if let Some(cached) = folder_cache.get(&witness.reference) {
                 cached
             } else {
-                let row = load_folder_head_row(
-                    tx,
-                    &witness.reference.space_id,
-                    &witness.reference.folder_id,
-                )
-                .await?;
-                if row.lifecycle != Lifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                live_ancestry.insert_preloaded_row(record.space.id.clone(), row);
                 let ancestry = live_ancestry
                     .load_ancestry_tx(
                         tx,
@@ -762,6 +982,24 @@ async fn verify_chat_branch_egress_scopes_tx(
         if let Some(po) = &witness.project_only
             && &witness.reference.folder_id != po
             && !live_ancestors.contains(po)
+        {
+            return Err(mismatch());
+        }
+    }
+
+    for bucket in folder_buckets {
+        let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+        let anchor_folder = bucket.project.as_ref().unwrap_or(&record.root_folder_id);
+        let ancestry = live_ancestry
+            .load_ancestry_tx(tx, &bucket.space_id, anchor_folder, true)
+            .await?;
+        auth.authorize_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?;
+        if ancestry.project != bucket.project {
+            return Err(mismatch());
+        }
+        if let Some(po) = &bucket.project_only
+            && anchor_folder != po
+            && !ancestry.ancestors.contains(po)
         {
             return Err(mismatch());
         }
@@ -792,16 +1030,25 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             .map(|e| e.created_space_seq)
             .min()
             .unwrap_or(i64::MAX);
+        let max_entry_seq = entries
+            .iter()
+            .map(|e| e.entry_seq.get() as i64)
+            .max()
+            .unwrap_or(0);
+        let max_branch_depth = entries.iter().map(|e| e.branch_depth).max().unwrap_or(0);
         // Uses idx_chat_entries_redacted_change: returns 0 rows on the common non-redacted path.
         let redacted: Vec<(i64, i32, i64)> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
                  FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND redacted_at_seq > ?",
+                 WHERE space_id = ? AND thread_id = ? AND redacted_at_seq > ?
+                   AND entry_seq < ? AND branch_depth < ?",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
             .bind(min_created)
+            .bind(max_entry_seq)
+            .bind(max_branch_depth)
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| {
@@ -810,11 +1057,14 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             BackendConn::Postgres(conn) => sqlx::query_as(
                 "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
                  FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND redacted_at_seq > $3",
+                 WHERE space_id = $1 AND thread_id = $2 AND redacted_at_seq > $3
+                   AND entry_seq < $4 AND branch_depth < $5",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
             .bind(min_created)
+            .bind(max_entry_seq)
+            .bind(max_branch_depth)
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| pg_read_error("pg_egress_redacted", err))?,
@@ -822,51 +1072,120 @@ async fn verify_derived_chat_redacted_ancestors_tx(
         if redacted.is_empty() {
             continue;
         }
+        // Check in one batched CTE whether all derived entries share a single
+        // ancestor chain terminating at the deepest entry. On a single prompt
+        // branch, this collapses O(|redacted| * |derived|) jumps to O(|redacted|)
+        // in one batched CTE query with identical tree-ancestry semantics.
+        let tip = entries
+            .iter()
+            .copied()
+            .max_by_key(|e| (e.branch_depth, e.entry_seq))
+            .expect("non-empty derived entries");
+        let chain_reqs: Vec<(
+            notarium_core::ids::ChatThreadId,
+            notarium_core::ids::ThreadEntrySeq,
+            u32,
+        )> = entries
+            .iter()
+            .filter(|e| e.entry_seq != tip.entry_seq && e.branch_depth >= 0)
+            .map(|e| (thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
+            .collect();
+        let single_chain = if chain_reqs.is_empty() {
+            true
+        } else {
+            let resolved =
+                crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &chain_reqs)
+                    .await?;
+            entries.iter().all(|e| {
+                e.entry_seq == tip.entry_seq
+                    || (e.branch_depth >= 0
+                        && resolved.get(&(thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
+                            == Some(&e.entry_seq))
+            })
+        };
+
+        let mut checks: BTreeSet<(
+            notarium_core::ids::ChatThreadId,
+            notarium_core::ids::ThreadEntrySeq,
+            u32,
+        )> = BTreeSet::new();
+        let mut expected_by_depth_and_start: BTreeMap<
+            (notarium_core::ids::ThreadEntrySeq, u32),
+            BTreeSet<notarium_core::ids::ThreadEntrySeq>,
+        > = BTreeMap::new();
         for (r_seq_raw, r_depth, r_redacted_at) in redacted {
             if r_depth < 0 || r_seq_raw <= 0 {
                 continue;
             }
             let r_seq = notarium_core::ids::ThreadEntrySeq::new(r_seq_raw as u64)?;
-            for derived in &entries {
-                if r_seq < derived.entry_seq
-                    && r_redacted_at > derived.created_space_seq
-                    && r_depth < derived.branch_depth
-                    && crate::chats::jump_to_ancestor_at_depth_tx(
-                        tx,
-                        space_id,
-                        thread_id,
-                        derived.entry_seq,
-                        r_depth as u32,
-                    )
-                    .await?
-                        == Some(r_seq)
-                {
-                    return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+            let depth_u32 = r_depth as u32;
+            if single_chain {
+                let any_affected = entries.iter().any(|derived| {
+                    r_seq < derived.entry_seq
+                        && r_redacted_at > derived.created_space_seq
+                        && r_depth < derived.branch_depth
+                });
+                if any_affected {
+                    checks.insert((thread_id.clone(), tip.entry_seq, depth_u32));
+                    expected_by_depth_and_start
+                        .entry((tip.entry_seq, depth_u32))
+                        .or_default()
+                        .insert(r_seq);
                 }
+            } else {
+                for derived in &entries {
+                    if r_seq < derived.entry_seq
+                        && r_redacted_at > derived.created_space_seq
+                        && r_depth < derived.branch_depth
+                    {
+                        checks.insert((thread_id.clone(), derived.entry_seq, depth_u32));
+                        expected_by_depth_and_start
+                            .entry((derived.entry_seq, depth_u32))
+                            .or_default()
+                            .insert(r_seq);
+                    }
+                }
+            }
+        }
+        if checks.is_empty() {
+            continue;
+        }
+        let check_vec: Vec<_> = checks.into_iter().collect();
+        let jumped =
+            crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &check_vec).await?;
+        for ((start_seq, depth_u32), forbidden_seqs) in expected_by_depth_and_start {
+            if let Some(landed) = jumped.get(&(thread_id.clone(), start_seq, depth_u32))
+                && forbidden_seqs.contains(landed)
+            {
+                return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
             }
         }
     }
     Ok(())
 }
 
-async fn note_current(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn note_current_batched(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     reference: &NoteRef,
     revision: &RevisionId,
+    fenced: Option<&BTreeSet<NoteId>>,
+    heads: Option<&BTreeMap<NoteId, crate::domain::common::NoteHeadRow>>,
+    revs: Option<&BTreeMap<RevisionId, (String, Vec<u8>, i64, String, i64, i32)>>,
     live_ancestry: &mut FolderAncestryCache,
     historical_ancestry: &mut crate::domain::common::HistoricalFolderCache,
 ) -> Result<ProviderCurrentContent, PortError> {
     if !auth.spaces().contains_key(&reference.space_id) || reference.space_id != space.space.id {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if crate::runtime::is_note_purge_fenced_tx(tx, &reference.space_id, reference.note_id.as_str())
-        .await?
-    {
+    if fenced.is_some_and(|set| set.contains(&reference.note_id)) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let live_row = load_note_head_row_tx(tx, &reference.space_id, &reference.note_id).await?;
+    let live_row = heads
+        .and_then(|map| map.get(&reference.note_id))
+        .ok_or(DomainError::ResourceNotFound)?;
     if live_row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -881,29 +1200,21 @@ async fn note_current(
         )
         .await?;
     auth.can_view_resource(&live_facts)?;
-    let (raw_metadata, visible): (Vec<u8>, i64) = db!(
-        read tx,
-        sqlx::query_as(
-            "SELECT metadata_msgpack, visibility_seq FROM revisions
-            WHERE space_id=$1 AND rev_id=$2 AND history_incarnation=$3
-            AND entity_type='note' AND entity_key=$4"
-        ),
-        fetch_optional,
-        space.space.id.as_str(),
-        revision.as_str(),
-        space.scope.incarnation.as_bytes().as_slice(),
-        reference.note_id.as_str(),
-    )?
-    .ok_or(DomainError::ResourceNotFound)?;
+    let (entity_key, raw_metadata, visible, _, _, _) = revs
+        .and_then(|map| map.get(revision))
+        .ok_or(DomainError::ResourceNotFound)?;
+    if entity_key != reference.note_id.as_str() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let RevisionMetadataPayload::Note(snapshot) =
-        RevisionMetadataEnvelope::decode(&raw_metadata)?.payload
+        RevisionMetadataEnvelope::decode(raw_metadata)?.payload
     else {
         return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
     };
     let digest = snapshot
         .content_digest
         .ok_or(DomainError::ResourceNotFound)?;
-    let visibility = i64_to_space_seq(visible)?;
+    let visibility = i64_to_space_seq(*visible)?;
     let (recorded, _) = historical_ancestry
         .build_resource_facts_at_cut_tx(
             tx,

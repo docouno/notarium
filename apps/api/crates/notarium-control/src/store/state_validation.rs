@@ -365,6 +365,27 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             next_slot_utc_ms.map(schedule_timestamp).transpose()?;
             validate_stored_calendar(cron_expr, timezone, *next_slot_utc_ms, deleted_at.is_none())?;
         }
+        TargetRecord::McpDedup {
+            actor,
+            request_key,
+            request_hash,
+            operation,
+            safe_result,
+            effect,
+            ..
+        } => {
+            notarium_core::ids::CommandKey::parse(request_key)?;
+            if actor.is_empty()
+                || actor.len() > 512
+                || operation.is_empty()
+                || operation.len() > 128
+                || request_hash.len() != 32
+                || safe_result.len() > 65_536
+                || !matches!(effect.as_str(), "none" | "read" | "write" | "external")
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+        }
         TargetRecord::AgentScheduleRuns {
             slot_utc_ms,
             claim_request_hash,

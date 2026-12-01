@@ -1233,6 +1233,65 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         .is_err(),
         "SQLite v1 must reject obsolete staged_chat owner_kind"
     );
+    let assert_sqlite_check_err = |res: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
+                                   msg: &str| {
+        let err = res.expect_err(msg).to_string();
+        assert!(
+            err.contains("CHECK constraint failed"),
+            "{msg}: expected CHECK constraint failure, got {err}"
+        );
+    };
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES (?,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject obsolete body_format = 2 on chat_entries",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_proposals(
+                space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                effect_kind, envelope_json, envelope_blake3, created_space_seq
+             ) VALUES (?,'thread',1,1,'c1','create_note','{}',zeroblob(32),1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject model_entry_seq >= entry_seq in chat_proposals",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES (?,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject compaction entry without compacts_through",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES (?,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject compacts_through on non-compaction entry",
+    );
     let _ = sq.close().await;
 
     // PostgreSQL v1 checks.
@@ -1358,5 +1417,386 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         "PG v1 must reject compacts_through on non-compaction entry"
     );
     let _ = raw.close().await;
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+async fn l1_seed_space(
+    store: &CanonicalStore,
+    seed: u8,
+) -> (
+    HistoryScope,
+    LeaseEpoch,
+    notarium_core::ids::PrincipalId,
+    notarium_core::ports::SpaceContext,
+) {
+    let owner = sample_principal_id(seed);
+    let space_id = sample_space_id(seed);
+    let inc = sample_incarnation(seed);
+    let root = sample_folder_id(seed);
+    let active_epoch = LeaseEpoch::new(1).unwrap();
+    let scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: inc,
+    };
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: inc,
+            root_folder_id: root,
+            slug: format!("l1-space-{seed}"),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            owner.clone(),
+            notarium_core::ids::GrantId::from_bytes([seed; 16]),
+            std::collections::BTreeMap::from([(
+                space_id,
+                notarium_core::auth::SpaceGrant {
+                    role: notarium_core::auth::SpaceRole::Owner,
+                    read_classes: notarium_core::classes::DocClass::all(),
+                    write_classes: notarium_core::classes::DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        ),
+    );
+    let ctx = notarium_core::ports::SpaceContext::new(
+        auth,
+        scope.clone(),
+        notarium_core::ports::CallBudget {
+            request: notarium_core::ids::RequestId::from_bytes([seed; 16]),
+            cancellation: notarium_core::ports::Cancellation::default(),
+            remaining: std::time::Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    (scope, active_epoch, owner, ctx)
+}
+
+#[tokio::test]
+async fn folder_move_and_restore_enforce_max_depth_including_trashed_descendants() {
+    use notarium_core::{
+        ids::FolderId,
+        ports::{MoveFolder, Mutation, NoteWritePort, Preconditions},
+    };
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for pg in [false, true] {
+        let root = TempDataRoot::new("l1-trashed-depth");
+        let cfg = if pg {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(16), &schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(16), root.data_root())
+        };
+        let (store, rt) = CanonicalRuntime::open(cfg).await.unwrap();
+        let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 16).await;
+
+        // Build target chain of depth 250 (root = 0, nodes 1..=250; MAX_FOLDER_DEPTH = 256).
+        let mut target_parent = None;
+        for i in 1u16..=250 {
+            let fid = FolderId::from_bytes([
+                0xA0,
+                (i >> 8) as u8,
+                (i & 0xff) as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+            ]);
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: target_parent,
+                    slug: format!("t-{i}"),
+                    display_name: format!("T{i}"),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            target_parent = Some(fid);
+        }
+        let deep_target = target_parent.unwrap();
+
+        // Build source subtree of depth 7 (s1 -> s2 -> ... -> s7), then trash s2..s7 via s2.
+        let mut src_ids = Vec::new();
+        let mut src_revs = Vec::new();
+        let mut src_parent = None;
+        for i in 1u8..=7 {
+            let fid = FolderId::from_bytes([0xB0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            let (_, rev, _) = store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: src_parent,
+                    slug: format!("s-{i}"),
+                    display_name: format!("S{i}"),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            src_ids.push(fid.clone());
+            src_revs.push(rev);
+            src_parent = Some(fid);
+        }
+        // Trash s2 (making s2..s7 trashed descendants under active s1).
+        let (trashed_rev, _) = store
+            .set_folder_lifecycle(
+                &scope,
+                active_epoch,
+                &src_ids[1],
+                &src_revs[1],
+                Lifecycle::Trashed,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Moving active s1 under depth-250 target would place trashed s7 at depth 257 (>256).
+        // Must be rejected with InvalidState!
+        let mv = store
+            .move_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xB1; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xB1; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: MoveFolder {
+                        folder: src_ids[0].clone(),
+                        new_parent: Some(deep_target),
+                    },
+                },
+            )
+            .await;
+        assert_validation_err(&mv, ValidationReason::InvalidState);
+
+        // Restoring s2 at its valid original position (depth 7 <= 256) succeeds.
+        store
+            .set_folder_lifecycle(
+                &scope,
+                active_epoch,
+                &src_ids[1],
+                &trashed_rev,
+                Lifecycle::Active,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap();
+        let meta = store
+            .resolve_folder_path(ctx, Some(src_ids[1].clone()), String::new())
+            .await
+            .unwrap();
+        assert!(
+            meta.is_some(),
+            "pg={pg}: restored folder s2 must resolve again"
+        );
+
+        rt.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling() {
+    use notarium_core::{
+        auth::{InAppProviderCeiling, InAppProviderScope, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{FolderId, ModelProfileId, NoteId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            ChangeKind, ChangeRead, ChangeReadResult, CreateNote, DeleteDisposition, DeleteNote,
+            Mutation, NoteWritePort, PageLimit, Preconditions, SpaceContext,
+        },
+        receipt::ChangeCursor,
+    };
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for pg in [false, true] {
+        let root = TempDataRoot::new("l1-purge-project-ceiling");
+        let cfg = if pg {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(17), &schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(17), root.data_root())
+        };
+        let (store, rt) = CanonicalRuntime::open(cfg).await.unwrap();
+        let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 17).await;
+        let sid = scope.space_id.clone();
+
+        let proj_a = FolderId::from_bytes([0xC1; 16]);
+        let proj_b = FolderId::from_bytes([0xC2; 16]);
+        for (fid, slug) in [(&proj_a, "proj-a"), (&proj_b, "proj-b")] {
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: None,
+                    slug: slug.into(),
+                    display_name: slug.into(),
+                    is_project: true,
+                    project_slug: Some(slug.into()),
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        }
+        let note_b = NoteId::from_bytes([0xC3; 16]);
+        let created_b = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xC3; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xC3; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note_b.clone(),
+                        parent: Some(proj_b.clone()),
+                        slug: "secret-b".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Secret B\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let purged = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xC4; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xC4; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note_b.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Build an InAppProviderScope pinned to proj_a (space_wide = None).
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let verified = VerifiedHuman::attest(
+            owner.clone(),
+            notarium_core::ids::GrantId::from_bytes([0xC5; 16]),
+            std::collections::BTreeMap::from([(sid.clone(), grant)]),
+            true,
+        );
+        let mut allowed = DocClass::all();
+        allowed.remove(&DocClass::EncryptedNote);
+        let ceiling_auth = notarium_core::auth::EngineAuthContext::for_human(verified)
+            .for_in_app_provider(InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xC6; 16]),
+                model: ModelProfileId::from_bytes([0xC7; 16]),
+                primary_space: sid.clone(),
+                primary_project: Some(FolderRef {
+                    space_id: sid.clone(),
+                    folder_id: proj_a.clone(),
+                }),
+                primary_classes: allowed.clone(),
+                spaces: std::collections::BTreeMap::from([(
+                    sid.clone(),
+                    InAppProviderCeiling {
+                        space_wide: None,
+                        projects: std::collections::BTreeMap::from([(proj_a.clone(), allowed)]),
+                    },
+                )]),
+            })
+            .unwrap();
+        let ceiling_ctx = SpaceContext::new(
+            ceiling_auth,
+            scope.clone(),
+            notarium_core::ports::CallBudget {
+                request: notarium_core::ids::RequestId::from_bytes([0xC8; 16]),
+                cancellation: notarium_core::ports::Cancellation::default(),
+                remaining: std::time::Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+        let log_read = ChangeRead::Log {
+            after: ChangeCursor {
+                scope: scope.clone(),
+                after: created_b.receipt.seq(),
+            },
+            through: purged.receipt.seq(),
+            limit: PageLimit::new(50).unwrap(),
+        };
+        let ChangeReadResult::Log(owner_page) =
+            store.read_changes(ctx, log_read.clone()).await.unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(
+            owner_page
+                .changes
+                .iter()
+                .any(|c| c.kind == ChangeKind::Purge),
+            "pg={pg}: space-wide owner must observe Purge change in (create_seq, purge_seq]: {:?}",
+            owner_page.changes
+        );
+
+        let ChangeReadResult::Log(page) = store.read_changes(ceiling_ctx, log_read).await.unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(
+            !page.changes.iter().any(|c| c.kind == ChangeKind::Purge),
+            "pg={pg}: project-only InAppProviderCeiling must NOT observe space-wide Purge changes: {:?}",
+            page.changes
+        );
+
+        rt.shutdown().await.unwrap();
+    }
     fixtures.drop_pg_schema(&schema).await;
 }

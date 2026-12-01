@@ -392,3 +392,60 @@ async fn native_sqlite_shutdown_releases_waiters_without_a_checkout() {
     assert_eq!(wal.telemetry().active_readers, 0);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_thread_fast_read_interrupt_cancels_slow_query() {
+    let (store, runtime, _, path) = fixture().await;
+    let cancel = Cancellation::default();
+    let budget = CallBudget {
+        request: RequestId::from_bytes([0x88; 16]),
+        cancellation: cancel.clone(),
+        remaining: Duration::from_secs(10),
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let inner = Arc::clone(&store.inner);
+    let reader = tokio::spawn(async move {
+        let SqlDriverState::Sqlite { fast_read_pool, .. } = &inner.sql else {
+            unreachable!()
+        };
+        let wal = inner.wal_coord.get().unwrap();
+        fast_read_pool
+            .with_read_conn(wal, Some(&budget), move |conn| {
+                let _ = started_tx.send(());
+                // Heavy recursive SQL query that runs until sqlite3_interrupt triggers.
+                let mut stmt = conn
+                    .prepare("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 50000000) SELECT count(*) FROM r")
+                    .map_err(|e| internal_not_committed("prep", e.to_string()))?;
+                let _: i64 = stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|e| map_interrupt_or_internal(e, "slow_query"))?;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("query started on blocking pool")
+        .unwrap();
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("multi-thread SqliteFastReadPool must interrupt query promptly")
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(PortError::Cancelled(_))),
+        "cancelled fast read must return PortError::Cancelled, got {outcome:?}"
+    );
+    let wal = store.inner.wal_coord.get().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while wal.telemetry().active_readers != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        wal.telemetry().active_readers,
+        0,
+        "interrupted blocking reader must release its WAL reader gate promptly"
+    );
+    runtime.shutdown().await.unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}

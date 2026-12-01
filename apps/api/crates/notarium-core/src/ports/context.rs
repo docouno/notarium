@@ -175,7 +175,7 @@ impl AuthEvidence {
     pub fn human_management(&self) -> bool {
         self.human_management
     }
-    /// Trusted interactive transport explicitly admits ability package authoring
+    /// Trusted interactive transport explicitly admits ability note authoring
     /// independently from ordinary account/Space management mutations.
     pub fn with_ability_write(mut self) -> Self {
         self.ability_write = true;
@@ -347,7 +347,6 @@ impl SpaceContext {
 /// Canonical storage boundary for synchronous O(1) validity checks.
 #[derive(Clone)]
 pub struct AuthorityGuard {
-    caller_cancellation: Cancellation,
     cancellation: Cancellation,
     deadline: Option<std::time::Instant>,
     lease: Arc<dyn RevocationLease>,
@@ -355,13 +354,11 @@ pub struct AuthorityGuard {
 
 impl AuthorityGuard {
     pub fn new(
-        caller_cancellation: Cancellation,
         cancellation: Cancellation,
         deadline: Option<std::time::Instant>,
         lease: Arc<dyn RevocationLease>,
     ) -> Self {
         Self {
-            caller_cancellation,
             cancellation,
             deadline,
             lease,
@@ -375,7 +372,7 @@ impl AuthorityGuard {
     /// Check authority synchronously without blocking on cross-service locks.
     pub fn check(&self) -> Result<(), PortError> {
         self.lease.check()?;
-        if self.caller_cancellation.is_cancelled() {
+        if self.cancellation.is_cancelled() {
             return Err(PortError::Cancelled(
                 OperationalFailure::new(
                     ContentDigest::from_bytes([0xA1; 32]),
@@ -393,17 +390,6 @@ impl AuthorityGuard {
             return Err(PortError::DeadlineExceeded(
                 OperationalFailure::new(
                     ContentDigest::from_bytes([0xA2; 32]),
-                    CommitEffect::NotCommitted,
-                    RetryAdvice::Never,
-                    false,
-                )
-                .expect("non-retryable operational failure"),
-            ));
-        }
-        if self.cancellation.is_cancelled() {
-            return Err(PortError::Cancelled(
-                OperationalFailure::new(
-                    ContentDigest::from_bytes([0xA1; 32]),
                     CommitEffect::NotCommitted,
                     RetryAdvice::Never,
                     false,

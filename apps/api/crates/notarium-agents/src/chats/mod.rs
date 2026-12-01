@@ -124,13 +124,12 @@ pub enum RunOwnershipTransition {
     Recover { previous: AgentRunId },
 }
 
-/// Implementations register with the live Space writer and its shared revocation
-/// authority. Each serving instance's hub participates in the same revocation
-/// fences for runs, pending senders, and viewers. A handoff may temporarily
-/// register both turns under the current writer. Recovery requires a fenced
-/// predecessor. Loss of writer ownership cancels the supplied token and closes
-/// the old writer's viewer streams, including retained completed runs.
-pub trait ClusterRunAuthority: SessionRevocationPort {
+/// Implementations coordinate live Space writer ownership across instances.
+/// A handoff may temporarily register both turns under the current writer.
+/// Recovery requires a fenced predecessor. Loss of writer ownership cancels
+/// the supplied token and closes the old writer's viewer streams, including
+/// retained completed runs.
+pub trait ClusterRunAuthority: Send + Sync {
     /// Admit a durable chat write on the instance that owns the thread's run,
     /// or on the Space writer when the thread is idle. Cancel the command if
     /// this route loses ownership. An existing receipt can be read separately.

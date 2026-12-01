@@ -342,10 +342,15 @@ async fn run_feed(
         }
         _ => None,
     };
+    let required_erasure = engine
+        .canonical
+        .live_visibility_fence()
+        .required_erasure_seq(scope);
     let usable = slot.cut.load_full().filter(|cut| {
         required_through.is_none()
             && cut.cut.scope == *scope
             && !cut.base.repair_pending()
+            && cut.cut.projected_seq >= required_erasure
             && stored.as_ref().is_some_and(|row| {
                 row.scope == cut.cut.scope
                     && row.projected_seq == cut.cut.projected_seq

@@ -990,7 +990,7 @@ async fn load_entries_batch_tx(
     Ok(out)
 }
 
-async fn jump_to_ancestors_at_depth_batch_tx(
+pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     requests: &[(ChatThreadId, ThreadEntrySeq, u32)],

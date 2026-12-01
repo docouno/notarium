@@ -27,6 +27,8 @@ mod proposal_cases;
 mod proposal_note_cases;
 #[path = "agents_runtime/real_reads.rs"]
 mod real_reads;
+#[path = "agents_runtime/review_regressions.rs"]
+mod review_regressions;
 #[path = "agents_runtime/rollback_receipts.rs"]
 mod rollback_receipts;
 #[path = "agents_runtime/runtime_abilities.rs"]
