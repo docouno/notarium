@@ -12,8 +12,7 @@ use notarium_core::{
     ports::{
         BranchEgressScope, ChatBranch, ChatContentRead, ChatEntryKind, ChatPort, ChatRead,
         CompletionFinish, CompletionMessage, CompletionRequest, CompletionRole, HydratedChatEntry,
-        MAX_PROVIDER_SECONDARY_PROJECTS, PageLimit, ProviderInstruction, ProviderSelection,
-        SpaceContext,
+        PageLimit, ProviderInstruction, ProviderSelection, SpaceContext,
     },
 };
 use tokio::time::Instant;
@@ -185,13 +184,11 @@ impl History {
                 has_tail,
             )?
         {
-            collect_secondary_projects(&mut summary, &branch.thread.space)?;
             return Ok((branch, summary, Some(through)));
         }
         if has_tail || full > input_ceiling || full_bytes > WIRE_CEILING_BYTES {
             return Err(invalid(ValidationReason::TokenBudgetExceeded));
         }
-        collect_secondary_projects(&mut request, &branch.thread.space)?;
         Ok((branch, request, None))
     }
 
@@ -269,56 +266,16 @@ impl History {
     }
 }
 
-fn collect_secondary_projects(
-    request: &mut CompletionRequest,
-    primary_space: &notarium_core::ids::SpaceId,
-) -> Result<(), PortError> {
-    let mut seen_scope_ptrs = std::collections::HashSet::<usize>::new();
-    for part in request.messages.iter().flat_map(|message| &message.parts) {
-        if let ProviderMessage::Chat(content) = part
-            && let Some(scope_arc) = content.provenance().egress_scope_arc()
-            && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope_arc) as usize)
-        {
-            for project in scope_arc.secondary_projects(primary_space) {
-                if request.selection.project.as_ref() == Some(&project)
-                    || request.secondary_projects.contains(&project)
-                {
-                    continue;
-                }
-                if request.secondary_projects.len() == MAX_PROVIDER_SECONDARY_PROJECTS {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
-                }
-                request.secondary_projects.push(project);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Extract the incremental egress disclosures introduced by non-chat prompt
 /// parts (e.g. system abilities and pinned notes) for durable persistence on
 /// `Model` and `Compaction` turns.
-pub(crate) fn prompt_egress_delta(
-    request: &CompletionRequest,
-    primary_space: &notarium_core::ids::SpaceId,
-) -> Option<BranchEgressScope> {
+pub(crate) fn prompt_egress_delta(request: &CompletionRequest) -> Option<BranchEgressScope> {
     let mut delta = BranchEgressScope::default();
     for part in request.messages.iter().flat_map(|message| &message.parts) {
         if matches!(part, ProviderMessage::Chat(_)) {
             continue;
         }
-        let project_only = if part.origin().space_id() == Some(primary_space) {
-            request.selection.project_only.clone()
-        } else {
-            request
-                .secondary_projects
-                .iter()
-                .find(|project| {
-                    part.origin().space_id() == Some(&project.space_id) && part.in_project(project)
-                })
-                .cloned()
-        };
-        delta.record_provider_message(part, project_only);
+        delta.record_provider_message(part);
     }
     (!delta.is_empty()).then_some(delta)
 }
@@ -852,6 +809,7 @@ mod tests {
                 title: "Wire ceiling".into(),
                 head: ThreadEntrySeq::new(5).unwrap(),
                 revision: RevisionId::from_bytes([6; 16]),
+                updated_seq: notarium_core::ids::SpaceSeq::ZERO,
                 active_run: None,
                 tainted: false,
             },
@@ -892,7 +850,6 @@ mod tests {
         let request = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([7; 16]),
             selection,
-            secondary_projects: Vec::new(),
             messages: vec![system_prompt("System".into(), Vec::new()).unwrap()],
             tools: Vec::new(),
             budget: CompletionBudget {
@@ -973,6 +930,7 @@ mod tests {
                 title: "Tight tail".into(),
                 head: ThreadEntrySeq::new(2).unwrap(),
                 revision: RevisionId::from_bytes([16; 16]),
+                updated_seq: notarium_core::ids::SpaceSeq::ZERO,
                 active_run: None,
                 tainted: false,
             },
@@ -982,7 +940,6 @@ mod tests {
         let mut req_for_fixed = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([17; 16]),
             selection: selection.clone(),
-            secondary_projects: Vec::new(),
             messages: vec![system_prompt("System ".repeat(1_000), Vec::new()).unwrap()],
             tools: Vec::new(),
             budget: CompletionBudget {
@@ -1020,7 +977,6 @@ mod tests {
         let request = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([18; 16]),
             selection,
-            secondary_projects: Vec::new(),
             messages: vec![system_prompt("System ".repeat(1_000), Vec::new()).unwrap()],
             tools: Vec::new(),
             budget: CompletionBudget {
@@ -1082,6 +1038,7 @@ mod tests {
                 title: "Long branch with tail".into(),
                 head: ThreadEntrySeq::new(2).unwrap(),
                 revision: RevisionId::from_bytes([19; 16]),
+                updated_seq: notarium_core::ids::SpaceSeq::ZERO,
                 active_run: None,
                 tainted: false,
             },
@@ -1109,7 +1066,6 @@ mod tests {
         let mut req_for_fixed = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([19; 16]),
             selection: selection.clone(),
-            secondary_projects: Vec::new(),
             messages: vec![system_prompt("System ".repeat(1_200), Vec::new()).unwrap()],
             tools: Vec::new(),
             budget: CompletionBudget {
@@ -1147,7 +1103,6 @@ mod tests {
         let request = CompletionRequest {
             intent: notarium_core::ids::CommandKey::from_bytes([20; 16]),
             selection,
-            secondary_projects: Vec::new(),
             messages: vec![system_prompt("System ".repeat(1_200), Vec::new()).unwrap()],
             tools: Vec::new(),
             budget: CompletionBudget {

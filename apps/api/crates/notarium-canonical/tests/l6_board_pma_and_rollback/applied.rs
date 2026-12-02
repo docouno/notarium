@@ -810,6 +810,7 @@ async fn check_rename_placement_and_deadline(
                 note: note.clone(),
                 slug: slug.into(),
                 title: None,
+                plan: None,
             },
         )
     };
@@ -940,6 +941,7 @@ async fn check_observation_conflict(
                                     note: base.note.clone(),
                                     slug: format!("observed-change-{i}"),
                                     title: None,
+                                    plan: None,
                                 },
                             ),
                         )

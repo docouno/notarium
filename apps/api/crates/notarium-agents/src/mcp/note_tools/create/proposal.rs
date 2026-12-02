@@ -101,7 +101,7 @@ pub(in crate::mcp::note_tools) async fn describe(
 pub(in crate::mcp::note_tools) fn preflight_input(
     tool: ToolName,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
     let max_body = notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256;
     match tool {
         ToolName::CreateNote => {
@@ -115,13 +115,11 @@ pub(in crate::mcp::note_tools) fn preflight_input(
             let input: BatchInput = decode(args.clone())?;
             let mut total_body = 0usize;
             let mut any_ready = false;
-            let mut has_links = false;
             for raw in input.notes {
                 if let Ok(draft) = decode::<super::NoteDraft>(raw) {
                     total_body = total_body.saturating_add(draft.body.len());
-                    if let Ok(item_links) = super::validate_draft_syntax(&draft, false) {
+                    if super::validate_draft_syntax(&draft, false).is_ok() {
                         any_ready = true;
-                        has_links |= item_links;
                     }
                 }
             }
@@ -131,7 +129,7 @@ pub(in crate::mcp::note_tools) fn preflight_input(
             if !any_ready {
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
-            Ok(has_links)
+            Ok(())
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
@@ -309,22 +307,12 @@ async fn apply_one(
     draft: ProposedDraft,
     step: &ConfirmedStep<'_>,
     index: u16,
-    committed_any: &mut bool,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
-    let (write_ctx, identity) = step(&project.scope, "create_note", index)
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    let scope = write_ctx
-        .restrict_to_project(&project.reference)
-        .map_err(|error| batch_operational_error(LABEL, error.into(), *committed_any))?;
-    let bound = draft
-        .destination
-        .bind(scope.clone(), None)
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    let leased = owner
-        .fence_confirmed_effect(bound)
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
+    let (write_ctx, identity) = step(&project.scope, "create_note", index)?;
+    let scope = write_ctx.restrict_to_project(&project.reference)?;
+    let bound = draft.destination.bind(scope.clone(), None)?;
+    let leased = owner.fence_confirmed_effect(bound).await?;
     let committed = owner
         .registry
         .engine
@@ -343,9 +331,8 @@ async fn apply_one(
                 },
             },
         )
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    *committed_any = true;
+        .await?;
+    owner.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
         value: committed.value.note_revision(),
@@ -378,24 +365,14 @@ pub(in crate::mcp::note_tools) async fn apply(
         else {
             return Err(invalid(ValidationReason::InvalidState));
         };
-        let mut committed_any = false;
-        return apply_one(owner, &plan.project, *draft, step, 0, &mut committed_any).await;
+        return apply_one(owner, &plan.project, *draft, step, 0).await;
     }
     const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
     let mut results = Vec::with_capacity(plan.steps.len());
-    let mut committed_any = false;
     for (index, row) in plan.steps.into_iter().enumerate() {
         let result = match row {
             CreateStep::Ready(draft) => {
-                apply_one(
-                    owner,
-                    &plan.project,
-                    *draft,
-                    step,
-                    index as u16,
-                    &mut committed_any,
-                )
-                .await
+                apply_one(owner, &plan.project, *draft, step, index as u16).await
             }
             CreateStep::Invalid { code } => {
                 results.push(json!({"index":index, "ok":false, "error":code}));
@@ -404,12 +381,11 @@ pub(in crate::mcp::note_tools) async fn apply(
         };
         match result {
             Ok(mut value) => {
-                committed_any = true;
                 value["index"] = json!(index);
                 value["ok"] = json!(true);
                 results.push(value);
             }
-            Err(error) => match batch_operational_error(LABEL, error, committed_any) {
+            Err(error) => match batch_operational_error(LABEL, error, owner.has_committed()) {
                 PortError::Domain(domain)
                     if !matches!(
                         domain,

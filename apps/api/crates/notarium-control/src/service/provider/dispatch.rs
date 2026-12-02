@@ -502,13 +502,11 @@ impl ProviderService {
             )
             .await?;
         let parts = job.parts();
-        let mut secondary_projects = Vec::new();
         let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
             let egress = job.egress(&parts)?;
-            secondary_projects.clone_from(&egress.secondary_projects);
             let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
             let lease = runtime
@@ -531,7 +529,6 @@ impl ProviderService {
             let verified_spaces = lease.verified_spaces().to_vec();
             if lease.project() != job.project()
                 || lease.project_folders() != &project_folders
-                || lease.secondary_projects() != secondary_projects
                 || lease.current().len() > MAX_PROVIDER_ORIGINS
                 || verified_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
                 || extra_spaces
@@ -549,7 +546,6 @@ impl ProviderService {
             ctx: &job.ctx,
             primary: primary.as_ref(),
             project: job.project(),
-            secondary_projects: &secondary_projects,
             parts: &parts,
             embedding_inputs: job.embedding_inputs(),
             selection: match &job.request {
@@ -816,13 +812,13 @@ impl EmbeddingProviderPort for ProviderService {
             if caller_classes.is_empty() {
                 return Ok(BTreeSet::new());
             }
-            let mut selected = self
+            let selected = self
                 .select_provider(
                     ctx.clone(),
                     SelectProvider {
                         kind: PreferenceModelKind::Embedding,
-                        resource: Some(provider.clone()),
-                        model: Some(model.clone()),
+                        resource: Some(provider),
+                        model: Some(model),
                         project: project.clone(),
                     },
                 )
@@ -869,40 +865,7 @@ impl EmbeddingProviderPort for ProviderService {
                     &selected.policy.allowed_classes,
                     selected.project_only.as_ref(),
                 ) {
-                    if project.is_some() && selected.project_only.is_some() {
-                        match self
-                            .select_provider(
-                                ctx.clone(),
-                                SelectProvider {
-                                    kind: PreferenceModelKind::Embedding,
-                                    resource: Some(provider),
-                                    model: Some(model),
-                                    project: None,
-                                },
-                            )
-                            .await
-                        {
-                            Ok(wide)
-                                if wide.project_only.is_none()
-                                    && required
-                                        .allows_embedder(&wide.policy.allowed_classes, None) =>
-                            {
-                                selected = wide;
-                            }
-                            Ok(_)
-                            | Err(PortError::Domain(
-                                DomainError::ResourceNotFound
-                                | DomainError::Provider {
-                                    error: ProviderErrorCode::Unavailable,
-                                },
-                            )) => {
-                                return Ok(BTreeSet::new());
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        return Ok(BTreeSet::new());
-                    }
+                    return Ok(BTreeSet::new());
                 }
             }
             Ok(selected

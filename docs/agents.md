@@ -88,11 +88,18 @@ Space root (Personal or Shared), or the singleton instance-wide Space
 (`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
 Each structural `.abilities/` folder enforces a 512-ability active cap
 atomically on write, `edit_ability` separates canonical content edits from
-per-user `muted` toggles, and `start_session` validates role activation budgets
-before persisting `active_role`.
+per-user `muted` toggles and applies combined rename-plus-edit updates in one
+atomic canonical `RenameNote` command, and `start_session` validates role
+activation budgets and persists `active_role` atomically inside `StartEpisode`.
 Effective precedence is project, Space, Instance, then System; runtime
-activation pins exact canonical note revisions. Directory browsing uses
-canonical folder paths and cover notes. Search, recall and detailed note views
+activation pins exact canonical note revisions. Under in-app provider execution,
+project-confined providers stay strictly inside their consented project (plus
+`Instance` and `System` abilities when `Skill` is consented) without reading
+Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
+lookups stay local to the primary Space, `Instance`, and `System`, and explicit
+foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
+`Skill` consent and commit taint and egress witness upfront before probing the
+foreign catalog. Directory browsing uses canonical folder paths and cover notes. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
 a per-source token cap that defaults to half the requested budget.
 External results use the current class and read fences and revalidate live
@@ -283,7 +290,7 @@ loopback providers. The project-scoped MCP tests run the projection and
 search engines against SQLite and PostgreSQL 16, then check listing, inline
 views, search and recall after canonical writes. Fault-injection fixtures exercise retries
 and lost acknowledgements. Canonical and control tests cover database receipts,
-schema upgrades and recovery. HTTP transport and production cluster authority have separate
+storage schemas and recovery. HTTP transport and production cluster authority have separate
 integration requirements.
 
 ### First Keeper rollback

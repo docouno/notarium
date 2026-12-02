@@ -75,14 +75,9 @@ impl Calendar {
             .ok_or_else(invalid_timestamp)
     }
 
-    pub(super) fn validate_slot(
-        &self,
-        slot: i64,
-        allow_legacy_fold: bool,
-        active: bool,
-    ) -> DomainResult<()> {
+    pub(super) fn validate_slot(&self, slot: i64, active: bool) -> DomainResult<()> {
         let normalized = self.civil_slot_ms(slot)?;
-        if !allow_legacy_fold && normalized != slot {
+        if normalized != slot {
             return Err(invalid_timestamp());
         }
         let at = Timestamp::from_unix_parts(slot.div_euclid(1000), 0)?;
@@ -124,7 +119,7 @@ pub(crate) fn validate_stored_calendar(
 ) -> DomainResult<()> {
     let calendar = Calendar::parse(cron, zone)?;
     if let Some(slot) = slot {
-        calendar.validate_slot(slot, true, active)?;
+        calendar.validate_slot(slot, active)?;
     }
     Ok(())
 }
@@ -155,7 +150,7 @@ mod tests {
             calendar.civil_slot_ms(fold),
             Ok(first.unix_seconds() * 1000)
         );
-        assert!(calendar.validate_slot(fold, false, true).is_err());
+        assert!(calendar.validate_slot(fold, true).is_err());
         let before = tick("2026-03-01T07:30:00Z");
         assert_eq!(
             compute_next_slot("0 30 2 * * Sun *", "America/New_York", before, before),
@@ -190,14 +185,13 @@ mod tests {
                 "sub-minute cron `{sub_minute}` must be rejected at parse time"
             );
         }
-        // Valid 60s-interval cron parses and validates both consecutive intervals
-        // even under allow_legacy_fold=true.
+        // Valid 60s-interval cron parses and validates both consecutive intervals.
         let cal = Calendar::parse("0 * * * * * *", "UTC").unwrap();
         let slot = Timestamp::parse("2026-11-01T06:00:00Z")
             .unwrap()
             .unix_seconds()
             * 1000;
-        assert!(cal.validate_slot(slot, true, true).is_ok());
+        assert!(cal.validate_slot(slot, true).is_ok());
 
         // Degenerate spring-forward DST gap scan stays bounded (hits MAX_CALENDAR_SCAN_CANDIDATES
         // across 60 candidates/year x 75 years = 4500 > 4096 inside the 2nd-Sunday gap and stops).

@@ -64,7 +64,6 @@ fn validate(
     def: &ScheduleDefinition,
     next_slot: Option<Timestamp>,
     ceiling: RunLimits,
-    allow_legacy_fold: bool,
 ) -> Result<(), PortError> {
     if def.title.is_empty()
         || def.title.len() > 512
@@ -85,7 +84,7 @@ fn validate(
     }
     let calendar = Calendar::parse(&def.cron, &def.timezone)?;
     if let Some(slot) = next_slot {
-        calendar.validate_slot(ms(slot)?, allow_legacy_fold, true)?;
+        calendar.validate_slot(ms(slot)?, true)?;
     }
     Ok(())
 }

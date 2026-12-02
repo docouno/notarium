@@ -161,7 +161,6 @@ impl ProjectionEngine {
             self.published_cut(ctx.scope())?
         };
         let index = self.open_index_async(&cut).await?;
-        let cut_abilities = super::read::cut_space_abilities(&cut, ctx).await?;
         let (head, authorized, lens, lens_tags_need_exact) = {
             let permit = cut.live.try_read()?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
@@ -180,12 +179,7 @@ impl ProjectionEngine {
                 return Err(DomainError::AccessDenied.into());
             }
             query.filter.validate_declared(&cut.fields)?;
-            let universe = structural_universe(
-                &index,
-                permit.space(),
-                ctx.auth(),
-                cut_abilities.effective_folder(&permit, ctx.auth()),
-            )?;
+            let universe = structural_universe(&index, permit.space(), ctx.auth())?;
             let (authorized, permit) = current_bitmap(
                 &index,
                 &cut,
@@ -316,7 +310,6 @@ impl ProjectionEngine {
     ) -> Result<NoteLinkPage, PortError> {
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
-        let cut_abilities = super::read::cut_space_abilities(&cut, ctx).await?;
         // Authorize Space entry BEFORE looking up dense_id so cross-space
         // probing triggers BranchTaint even when the note ID is absent.
         let (head, dense, recorded_visible) = {
@@ -326,12 +319,7 @@ impl ProjectionEngine {
             }
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
-            let recorded_visible = structural_universe(
-                &index,
-                permit.space(),
-                ctx.auth(),
-                cut_abilities.effective_folder(&permit, ctx.auth()),
-            )?;
+            let recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
             if !recorded_visible.contains(dense) {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -453,15 +441,6 @@ fn has_full_plain_graph_access(ctx: &SpaceContext) -> bool {
         DocClass::Skill,
         DocClass::Profile,
     ];
-    if let Some(scope) = ctx.auth().in_app_provider() {
-        let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id) else {
-            return false;
-        };
-        let wide = ceiling.classes_for_project(None);
-        if !PLAIN_CLASSES.iter().all(|class| wide.contains(class)) {
-            return false;
-        }
-    }
     grant.project_root.is_none()
         && PLAIN_CLASSES
             .iter()

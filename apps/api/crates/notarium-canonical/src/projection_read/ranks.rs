@@ -214,6 +214,40 @@ fn decode_rank_key(view: &str, key: &str, target: &str) -> Result<ProjectionRank
     ))
 }
 
+pub const PROJECTION_RANKS_BATCH_PG_SQL: &str =
+    "SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
+ FROM unnest($3::text[]) AS k(folded_key)
+ CROSS JOIN LATERAL (
+     SELECT entity_key, rev_id, visibility_seq, metadata_msgpack
+     FROM revisions
+     WHERE space_id = $1
+       AND history_incarnation = $2
+       AND entity_type = 'rank'
+       AND replace(entity_key, ':', chr(31)) COLLATE \"C\" = k.folded_key COLLATE \"C\"
+       AND visibility_seq > 0 AND visibility_seq <= $4
+     ORDER BY visibility_seq DESC, space_seq DESC
+     LIMIT 1
+ ) r";
+
+pub const PROJECTION_RANKS_BATCH_SQLITE_SQL: &str = "WITH picked(rev_id) AS MATERIALIZED (
+     SELECT (
+         SELECT rev_id
+         FROM revisions INDEXED BY idx_revisions_projection_rank_key
+         WHERE space_id = ?1
+           AND history_incarnation = ?2
+           AND entity_type = 'rank'
+           AND replace(entity_key, ':', char(31)) = j.value
+           AND visibility_seq > 0 AND visibility_seq <= ?4
+         ORDER BY visibility_seq DESC, space_seq DESC
+         LIMIT 1
+     )
+     FROM json_each(?3) j
+ )
+ SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
+ FROM picked p
+ JOIN revisions r ON r.space_id = ?1 AND r.rev_id = p.rev_id
+ WHERE p.rev_id IS NOT NULL";
+
 async fn ranks_at_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -231,68 +265,55 @@ async fn ranks_at_batch(
     }
     let check_vec: Vec<NoteId> = check_notes.into_iter().collect();
     let fenced = purge_fenced_note_ids_tx(tx, &scope.space_id, &check_vec).await?;
-    let live_keys: Vec<(ProjectionRankKey, String)> = keys
+    let live_keys: Vec<(ProjectionRankKey, String, String)> = keys
         .into_iter()
         .filter(|(view, _, target)| !fenced.contains(view) && !fenced.contains(target))
         .map(|key| {
             let entity = format!("{}:{}:{}", key.0, key.1, key.2);
-            (key, entity)
+            let folded = format!("{}{KEY_SEPARATOR}{}{KEY_SEPARATOR}{}", key.0, key.1, key.2);
+            (key, entity, folded)
         })
         .collect();
     if live_keys.is_empty() {
         return Ok(Vec::new());
     }
 
-    // 2. Batch latest rank revision per entity_key up to cutoff.
+    // 2. Batch latest rank revision per entity_key up to cutoff via O(K log N)
+    //    per-key top-1 index seeks on `idx_revisions_projection_rank_key`.
     let mut latest_revs: HashMap<String, ProjectionRank> = HashMap::new();
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let end = cutoff.get() as i64;
     let rev_rows: Vec<(String, String, i64, Vec<u8>)> = match tx {
         BackendConn::Postgres(conn) => {
-            let entity_keys: Vec<&str> = live_keys.iter().map(|(_, e)| e.as_str()).collect();
-            sqlx::query_as(
-                "SELECT DISTINCT ON (entity_key) entity_key, rev_id, visibility_seq, metadata_msgpack
-                 FROM revisions
-                 WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'rank'
-                   AND entity_key = ANY($3) AND visibility_seq > 0 AND visibility_seq <= $4
-                 ORDER BY entity_key, visibility_seq DESC, space_seq DESC",
-            )
-            .bind(space)
-            .bind(incarnation)
-            .bind(&entity_keys)
-            .bind(end)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| pg_read_error("pg_projection_ranks_batch", err))?
+            let folded_keys: Vec<&str> = live_keys.iter().map(|(_, _, f)| f.as_str()).collect();
+            sqlx::query_as(PROJECTION_RANKS_BATCH_PG_SQL)
+                .bind(space)
+                .bind(incarnation)
+                .bind(&folded_keys)
+                .bind(end)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| pg_read_error("pg_projection_ranks_batch", err))?
         }
         BackendConn::Sqlite(conn) => {
             let mut acc = Vec::new();
             for chunk in live_keys.chunks(200) {
-                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT entity_key, rev_id, visibility_seq, metadata_msgpack FROM (
-                        SELECT entity_key, rev_id, visibility_seq, metadata_msgpack,
-                               ROW_NUMBER() OVER (PARTITION BY entity_key ORDER BY visibility_seq DESC, space_seq DESC) AS rn
-                        FROM revisions
-                        WHERE space_id = ",
-                );
-                qb.push_bind(space)
-                    .push(" AND history_incarnation = ")
-                    .push_bind(incarnation)
-                    .push(" AND entity_type = 'rank' AND entity_key IN (");
-                let mut sep = qb.separated(", ");
-                for (_, entity) in chunk {
-                    sep.push_bind(entity.as_str());
-                }
-                sep.push_unseparated(") AND visibility_seq > 0 AND visibility_seq <= ");
-                qb.push_bind(end).push(") WHERE rn = 1");
-                let part: Vec<(String, String, i64, Vec<u8>)> = qb
-                    .build_query_as()
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_projection_ranks_batch", err.to_string())
-                    })?;
+                let folded_chunk: Vec<&str> = chunk.iter().map(|(_, _, f)| f.as_str()).collect();
+                let encoded = serde_json::to_string(&folded_chunk).map_err(|err| {
+                    internal_not_committed("encode_projection_ranks_batch", err.to_string())
+                })?;
+                let part: Vec<(String, String, i64, Vec<u8>)> =
+                    sqlx::query_as(PROJECTION_RANKS_BATCH_SQLITE_SQL)
+                        .bind(space)
+                        .bind(incarnation)
+                        .bind(&encoded)
+                        .bind(end)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_projection_ranks_batch", err.to_string())
+                        })?;
                 acc.extend(part);
             }
             acc
@@ -305,7 +326,7 @@ async fn ranks_at_batch(
 
     // 3. Reassemble in exact original key order.
     let mut rows = Vec::with_capacity(live_keys.len());
-    for (key, entity) in live_keys {
+    for (key, entity, _) in live_keys {
         if let Some(row) = latest_revs.remove(&entity) {
             if row.key() != key {
                 return Err(corrupt("rank revision identity does not match its key"));

@@ -1438,7 +1438,6 @@ async fn remote_embedding_query_blocks_unconsented_model_sources(
             let req = CompletionRequest {
                 intent: CommandKey::from_bytes([intent_tag; 16]),
                 selection,
-                secondary_projects: vec![],
                 messages: vec![CompletionMessage {
                     role: CompletionRole::User,
                     instruction: Some(
@@ -2015,7 +2014,6 @@ async fn remote_embedding_query_blocks_unconsented_model_sources(
                 CompletionRequest {
                     intent: CommandKey::from_bytes([run_tag; 16]),
                     selection: sel,
-                    secondary_projects: vec![],
                     messages: vec![CompletionMessage {
                         role: CompletionRole::User,
                         instruction: Some(
@@ -2985,7 +2983,7 @@ async fn run_single_pool_keeper(fixture: &RuntimeFixture) {
             "name": "pool-one-keeper-role",
             "description": "Role for single-conn pool test",
             "instructions": "Record one project observation.",
-            "scope": { "kind": "space", "space": shared.slug },
+            "scope": { "kind": "project", "project": project_handle },
         }),
     )
     .await
@@ -3784,7 +3782,7 @@ async fn rollback_run_stops_active_keeper_and_rejects_unsettled_runs(
             "name": "rb-keeper-role",
             "description": "Rollback race role",
             "instructions": "Write memory in two steps.",
-            "scope": { "kind": "space", "space": shared.slug },
+            "scope": { "kind": "project", "project": project_handle },
         }),
     )
     .await
@@ -5719,6 +5717,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                         name: Some("active-gone-ep".into()),
                     },
                     project_hint: Some(active_gone_proj.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -5824,6 +5823,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                         name: Some("proj-unique-sprint".into()),
                     },
                     project_hint: Some(role_proj.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -6024,7 +6024,7 @@ async fn keeper_one_shot_tick_handles_multi_boundary_clock_skew(fixture: &Runtim
             "name": "skew-keeper-role",
             "description": "Skew role",
             "instructions": "Finish cleanly.",
-            "scope": { "kind": "space", "space": shared.slug },
+            "scope": { "kind": "project", "project": format!("{}/skew-proj", shared.slug) },
         }),
     )
     .await
@@ -7226,9 +7226,8 @@ async fn project_only_consent_space_ability_and_unconsented_episode_hint(
     }
 
     // (b) Under project-only consent on `proj_p1`, Space-level (`OwnedSpace`)
-    //     abilities in the SAME Space MUST remain readable via `get_ability`
-    //     and `use_role`, while sibling-project (`OwnedProject(proj_p2)`)
-    //     abilities MUST be rejected!
+    //     abilities AND sibling-project (`OwnedProject(proj_p2)`) abilities MUST BOTH
+    //     be rejected (project-confined providers stay strictly inside `proj_p1` + Instance + System).
     let p1_run_auth = owner
         .auth()
         .for_agent_run(
@@ -7256,14 +7255,14 @@ async fn project_only_consent_space_ability_and_unconsented_episode_hint(
             "get_ability",
             json!({ "ref": space_role_ref }),
         )
-        .await
-        .expect("OwnedSpace ability in same Space must be readable under project-only consent");
+        .await;
     assert!(
-        got_space_role.structured_content["instructions"]
-            .as_str()
-            .is_some_and(|s| s.contains("Follow space conventions.")),
-        "unexpected get_ability payload: {}",
-        got_space_role.structured_content
+        matches!(
+            got_space_role,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "OwnedSpace ability must stay hidden under project-only consent, got {:?}",
+        got_space_role.err()
     );
     let used_space_role = local
         .registry
@@ -7282,14 +7281,14 @@ async fn project_only_consent_space_ability_and_unconsented_episode_hint(
             "use_role",
             json!({ "role": space_role_ref }),
         )
-        .await
-        .expect(
-            "use_role on OwnedSpace role in same Space must succeed under project-only consent",
-        );
+        .await;
     assert!(
-        used_space_role.structured_content["instructions"]
-            .as_str()
-            .is_some_and(|s| s.contains("Follow space conventions."))
+        matches!(
+            used_space_role,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "use_role on OwnedSpace role must stay hidden under project-only consent, got {:?}",
+        used_space_role.err()
     );
     let p2_denied = local
         .registry
@@ -7905,7 +7904,7 @@ async fn cross_space_recent_and_ability_filter_taint_probes(
         "list_abilities(source: system) with no foreign reads must not flip BranchTaint"
     );
     let (ab_auth, ab_acc) = make_run(6);
-    let ab_res = local
+    let ab_local_res = local
         .registry
         .call_tool(
             make_ctx(&ab_acc, 21),
@@ -7914,17 +7913,31 @@ async fn cross_space_recent_and_ability_filter_taint_probes(
         )
         .await
         .unwrap();
+    assert_eq!(ab_local_res.structured_content["items"], json!([]));
+    assert!(
+        !ab_auth.taint().is_tainted(),
+        "unscoped InAppProvider list_abilities q miss must stay local without foreign BranchTaint"
+    );
+    let ab_res = local
+        .registry
+        .call_tool(
+            make_ctx(&ab_acc, 22),
+            "list_abilities",
+            json!({ "view": "runtime", "space": space_write_id, "limit": 50, "q": "nonexistent-needle-xyz" }),
+        )
+        .await
+        .unwrap();
     assert_eq!(ab_res.structured_content["items"], json!([]));
     assert!(
         ab_auth.taint().is_tainted(),
-        "cross-Space list_abilities q miss over consented foreign ability body MUST commit BranchTaint"
+        "explicit foreign list_abilities q miss over consented foreign Space MUST commit BranchTaint"
     );
     let ab_pos = local
         .registry
         .call_tool(
             make_ctx(&ab_acc, 23),
             "list_abilities",
-            json!({ "view": "runtime", "limit": 50, "q": "write-space-role" }),
+            json!({ "view": "runtime", "space": space_write_id, "limit": 50, "q": "write-space-role" }),
         )
         .await
         .unwrap();
@@ -7932,7 +7945,7 @@ async fn cross_space_recent_and_ability_filter_taint_probes(
     let write_role_ref = ab_pos_items
         .iter()
         .find(|item| item["name"] == "write-space-role")
-        .expect("list_abilities positive control must return cross-Space write-space-role")["ref"]
+        .expect("explicit foreign list_abilities positive control must return cross-Space write-space-role")["ref"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -9078,12 +9091,29 @@ async fn space_group_role_isolation_and_ability_list_oracle_probes(
             .unwrap()
             .contains("PERSONAL-SHADOW-WINNER-MARKER")
     );
-    // Consented S1 role wins despite unconsented S2 defining the same name.
-    let s1_win = local
+    // Under in-app provider rules, bare-name `group-reviewer` stays local (does not scan secondary s1),
+    // while explicit `space: s1.slug` resolves consented S1 role despite unconsented S2 defining the same name.
+    let bare_s1 = local
         .registry
         .call_tool(mk_ctx2(2), "use_role", json!({ "role": "group-reviewer" }))
+        .await;
+    assert!(
+        matches!(
+            bare_s1,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "bare-name lookup under InAppProvider must stay local without scanning secondary S1, got {:?}",
+        bare_s1.err()
+    );
+    let s1_win = local
+        .registry
+        .call_tool(
+            mk_ctx2(4),
+            "use_role",
+            json!({ "role": "group-reviewer", "space": s1.slug }),
+        )
         .await
-        .expect("unconsented S2 role must not DoS consented S1 role with InvalidState")
+        .expect("explicit space: s1.slug must resolve consented S1 role despite unconsented S2")
         .structured_content;
     assert!(
         s1_win["instructions"]
@@ -9350,13 +9380,13 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local = loopback_provider(fixture, &owner, &listener, 0x9B, true).await;
-    // Consent ONLY Project P1 (NOT P2) in `shared`, plus Personal space.
+    // Consent Space-wide in secondary `shared`, plus Personal space.
     approve_disclosure(
         fixture,
         &owner,
         &local,
         0x34,
-        ProviderAttachmentTarget::Project(p1.clone()),
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
         [DocClass::UserDoc].into(),
     )
     .await;
@@ -9665,6 +9695,13 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
         prop_auth.taint().is_tainted(),
         "post-preflight FindReplace content probe MUST flip BranchTaint even on failure"
     );
+    let shared_lock_ctx =
+        SpaceContext::new(owner.auth().clone(), shared.history.clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_lock_ctx.clone(), p2.folder_id.clone(), true)
+        .await
+        .unwrap();
     let move_probe = local
         .registry
         .call_personal_tool(
@@ -9674,12 +9711,17 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
             json!({ "ref": n1, "toFolder": "unconsented-p2/p2-sub" }),
         )
         .await;
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_lock_ctx, p2.folder_id.clone(), false)
+        .await
+        .unwrap();
     assert!(
         matches!(
             &move_probe,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
         ),
-        "move_note outside consented project must fail ResourceNotFound, got {:?}",
+        "move_note into write-locked foreign folder must fail SpaceReadOnly, got {:?}",
         move_probe.as_ref().err()
     );
     // And a matching FindReplace on the same thread/note succeeds as approvalRequired.
@@ -10804,35 +10846,50 @@ async fn runtime_skill_omission_project_only_shadowing_and_dedup_hygiene(
                 0xC1, 91, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag,
             ]),
         };
-        // (3) UserDoc-only project s_b/b-udoc must NEVER leak unrelated Shared Space A's
-        //     abilities or let Space A shadow Personal abilities in runtime or authoring views.
+        // (3) Explicitly targeting project-only / UserDoc-only
+        //     foreign project `s_b/b-udoc` in `list_abilities` fails closed (`ResourceNotFound`),
+        //     while unscoped local `list_abilities(view: runtime)` returns Instance abilities
+        //     without leaking unrelated Shared Space A's abilities.
         let b_handle = format!("{}/b-udoc", s_b.slug);
         for (tag, view) in [(2u8, "runtime"), (3u8, "authoring")] {
-            let listed_b = local
+            let denied_b = local
                 .registry
                 .call_tool(
                     mk_ctx(tag, None),
                     "list_abilities",
                     json!({ "view": view, "kind": "role", "project": b_handle, "limit": 50 }),
                 )
-                .await
-                .unwrap()
-                .structured_content;
-            let items = listed_b["items"].as_array().unwrap();
+                .await;
             assert!(
-                !items.iter().any(|item| item["name"] == "space-a-exclusive"),
-                "unrelated Shared Space A ability must not leak for UserDoc-only project {b_handle} in view={view}: {listed_b}"
+                matches!(
+                    denied_b,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ),
+                "project-only / UserDoc-only foreign project {b_handle} must fail closed in view={view}, got {:?}",
+                denied_b.err()
             );
-            if view == "runtime" {
-                assert!(
-                    items.iter().any(|item| {
-                        item["name"] == "personal-not-shadowed"
-                            && item["scope"]["kind"] == "instance"
-                    }),
-                    "Instance ability must not be shadowed by unrelated Shared Space A for UserDoc-only project: {listed_b}"
-                );
-            }
         }
+        let local_listed = local
+            .registry
+            .call_tool(
+                mk_ctx(4, None),
+                "list_abilities",
+                json!({ "view": "runtime", "kind": "role", "limit": 50 }),
+            )
+            .await
+            .unwrap()
+            .structured_content;
+        let items = local_listed["items"].as_array().unwrap();
+        assert!(
+            !items.iter().any(|item| item["name"] == "space-a-exclusive"),
+            "unrelated Shared Space A ability must not leak into local unscoped list_abilities: {local_listed}"
+        );
+        assert!(
+            items.iter().any(|item| {
+                item["name"] == "personal-not-shadowed" && item["scope"]["kind"] == "instance"
+            }),
+            "Instance ability must remain visible without being shadowed by foreign Shared Space A: {local_listed}"
+        );
         let _ = po_p2;
     }
     let leaked_dedup = fixture
@@ -12814,6 +12871,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                             name: Some("personal-bind-guard".into()),
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -14649,6 +14707,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         name: Some("ep-p2".into()),
                     },
                     project_hint: Some(s1_p2.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -14669,6 +14728,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         name: Some("ep-s2".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -14701,6 +14761,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     input: StartEpisode {
                         selector: EpisodeSelector::Id(ep_s1_p2.clone()),
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -14717,6 +14778,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     input: StartEpisode {
                         selector: EpisodeSelector::Name("ep-s2".into()),
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -14734,6 +14796,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     input: StartEpisode {
                         selector: EpisodeSelector::Name("ep-s2".into()),
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -14754,6 +14817,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                             name: None,
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -15261,8 +15325,33 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
         .structured_content;
     assert!(miss_res["items"].as_array().unwrap().is_empty());
     assert!(
+        !miss_auth.taint().is_tainted(),
+        "unscoped InAppProvider list_abilities q miss must stay local without foreign BranchTaint"
+    );
+    let explicit_miss_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(miss_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE8, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                ]),
+            },
+            "list_abilities",
+            json!({ "view": "authoring", "kind": "role", "space": s2.slug, "q": "no-such-needle-999", "limit": 50 }),
+        )
+        .await
+        .unwrap()
+        .structured_content;
+    assert!(explicit_miss_res["items"].as_array().unwrap().is_empty());
+    assert!(
         miss_auth.taint().is_tainted(),
-        "list_abilities q miss after reading foreign Space ability body MUST commit BranchTaint"
+        "explicit foreign list_abilities q miss MUST commit BranchTaint"
     );
 
     // (3) edit_ability replays cleanly on exact retry, and muted built-in System Skill
@@ -15702,6 +15791,7 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                         ]),
                     },
                     project_hint: Some(s2_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -16902,6 +16992,7 @@ async fn authority_and_cursor_edge_seams(
                         name: Some("dup-vis-hid".into()),
                     },
                     project_hint: Some(s1_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -16920,6 +17011,7 @@ async fn authority_and_cursor_edge_seams(
                             name: Some("dup-vis-hid".into()),
                         },
                         project_hint: Some(s2_p1.clone()),
+                        active_role: None,
                     },
                 },
             )
@@ -16936,6 +17028,7 @@ async fn authority_and_cursor_edge_seams(
                 input: StartEpisode {
                     selector: EpisodeSelector::Name("dup-vis-hid".into()),
                     project_hint: Some(s1_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -17808,6 +17901,7 @@ async fn oracle_and_link_many_seams(
                         name: Some("foreign-hint-taint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -18493,6 +18587,7 @@ async fn foreign_oracle_and_management_seams(
                         name: Some("foreign-hint-ep".into()),
                     },
                     project_hint: Some(s2_p1.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -18856,7 +18951,7 @@ async fn folder_move_large_view_and_session_rotation_seams(
     s2_p3_id: &FolderId,
     actor: &PrincipalId,
 ) {
-    let s1_p1_handle = format!("{}/h-s1-p1", s1.slug);
+    let _s1_p1_handle = format!("{}/h-s1-p1", s1.slug);
 
     // (8) list_child_folders at_seq staleness on child moved OUT of base, plus
     //     ensure_folder_path post-move replay & existing-folder write auth check.
@@ -19099,7 +19194,7 @@ async fn folder_move_large_view_and_session_rotation_seams(
         [0xEC, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
         "create_note",
         json!({
-            "project": s1_p1_handle,
+            "project": format!("{}/h-s2-p1", s2.slug),
             "title": "Confirmed Move Target",
             "body": "Move me across sessions.\n",
         }),
@@ -19138,7 +19233,7 @@ async fn folder_move_large_view_and_session_rotation_seams(
     let move_call_key = CommandKey::from_bytes([0xEC, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
     let move_args = json!({
         "ref": movable_note_id,
-        "toFolder": "h-s1-p1/rot-dest/nested",
+        "toFolder": "h-s2-p1/rot-dest/nested",
     });
     let model_entry = fixture
         .canonical
@@ -20150,11 +20245,14 @@ async fn hardened_multi_project_secondary_space_seams(
         .iter()
         .filter_map(|p| p["projectId"].as_str())
         .collect();
-    assert!(proj_ids.contains(&s1_p1.folder_id.as_str()));
-    assert!(proj_ids.contains(&s1_p2.folder_id.as_str()));
-    assert!(!proj_ids.contains(&s1_p3_id.as_str()));
-    assert!(projects_res.egress.projects.contains(s1_p1));
-    assert!(projects_res.egress.projects.contains(s1_p2));
+    // Under flat SpaceGrant semantics, secondary Shared Spaces with project-only
+    // attachments (no Space-wide attachment) are not exposed from a different primary Space.
+    assert!(
+        !proj_ids.contains(&s1_p1.folder_id.as_str())
+            && !proj_ids.contains(&s1_p2.folder_id.as_str())
+            && !proj_ids.contains(&s1_p3_id.as_str()),
+        "project-only secondary Shared Space must stay hidden in get_my_projects: {proj_ids:?}"
+    );
 
     let primary_ctx = SpaceContext::new(run_auth.clone(), pscope.clone(), budget()).unwrap();
     let primary_sel = lp
@@ -20222,7 +20320,7 @@ async fn hardened_multi_project_secondary_space_seams(
     let doc_p3 = read_doc(&n_p3).await;
     let msg_p1 = notarium_core::classes::ProviderMessage::Document(
         notarium_core::classes::ClassEgressFence::provider(
-            doc_p1,
+            doc_p1.clone(),
             s1_run_ctx.auth(),
             &sel_p1.policy,
         )
@@ -20230,19 +20328,144 @@ async fn hardened_multi_project_secondary_space_seams(
     );
     let msg_p2 = notarium_core::classes::ProviderMessage::Document(
         notarium_core::classes::ClassEgressFence::provider(
-            doc_p2,
+            doc_p2.clone(),
             s1_run_ctx.auth(),
             &sel_p2.policy,
         )
         .unwrap(),
     );
-    let sec_both = vec![s1_p1.clone(), s1_p2.clone()];
+    let msg_p1_mem = notarium_core::classes::ProviderMessage::Document(
+        notarium_core::classes::ClassEgressFence::provider(
+            doc_p1_mem,
+            s1_run_ctx.auth(),
+            &sel_p2.policy,
+        )
+        .unwrap(),
+    );
+    let msg_p3 = notarium_core::classes::ProviderMessage::Document(
+        notarium_core::classes::ClassEgressFence::provider(
+            doc_p3,
+            s1_run_ctx.auth(),
+            &sel_p1.policy,
+        )
+        .unwrap(),
+    );
+    let space_meta = fixture
+        .canonical
+        .disclosure(
+            AccountContext::new(run_auth.clone(), budget()),
+            CatalogDisclosure::Space(s1.history.clone()),
+        )
+        .await
+        .unwrap();
+    let msg_space = notarium_core::classes::ProviderMessage::Metadata(
+        notarium_core::classes::ClassEgressFence::provider_metadata(
+            space_meta,
+            s1_run_ctx.auth(),
+            &sel_p1.policy,
+        )
+        .unwrap(),
+    );
 
-    // Positive: combined dispatch across BOTH consented projects in secondary Space s1 succeeds.
+    // Negative 1: project-only secondary Shared Space notes & Space metadata must all fail closed.
+    for (tag, part, label) in [
+        (1u8, msg_p1.clone(), "project-only secondary s1_p1"),
+        (2, msg_p3, "unconsented secondary s1_p3"),
+        (
+            3,
+            msg_space,
+            "secondary Space metadata without Space-wide consent",
+        ),
+    ] {
+        let denied = match lp
+            .provider
+            .complete(
+                primary_ctx.clone(),
+                CompletionRequest {
+                    intent: CommandKey::from_bytes([
+                        0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag,
+                    ]),
+                    selection: primary_sel.clone(),
+                    messages: vec![CompletionMessage {
+                        role: CompletionRole::User,
+                        instruction: None,
+                        parts: vec![part],
+                        tool_calls: vec![],
+                        result_for: None,
+                    }],
+                    tools: vec![],
+                    budget: CompletionBudget {
+                        max_input_tokens: 4096,
+                        max_output_tokens: 128,
+                        max_tool_calls: 0,
+                    },
+                },
+            )
+            .await
+        {
+            Ok(mut stream) => stream
+                .next()
+                .await
+                .expect_err(&format!("{label} must fail closed")),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                denied,
+                PortError::Domain(
+                    DomainError::AccessDenied
+                        | DomainError::Provider { .. }
+                        | DomainError::ValidationFailed { .. }
+                )
+            ),
+            "{label} must fail closed, got {denied:?}"
+        );
+    }
+
+    // Revoke project-only attachments in s1 and switch to Space-wide UserDoc-only consent.
+    let s1_atts = lp
+        .provider
+        .list_attachments(
+            owner.clone(),
+            lp.resource.id.clone(),
+            ControlPageRequest::new(50, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items;
+    for (idx, att) in s1_atts
+        .into_iter()
+        .filter(|att| matches!(&att.target, ProviderAttachmentTarget::Project(f) if f.space_id == s1.history.space_id))
+        .enumerate()
+    {
+        lp.provider
+            .revoke_attachment(
+                owner.clone(),
+                AccountMutation {
+                    identity: identity(fixture, &owner, 0x81 + idx as u8).await,
+                    input: RevokeProviderAttachment {
+                        id: att.id,
+                        expected: att.revision,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    approve_disclosure(
+        fixture,
+        &owner,
+        &lp,
+        0x84,
+        ProviderAttachmentTarget::Space(s1.history.space_id.clone()),
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+
+    // Positive: Space-wide secondary consent admits UserDoc notes from both s1_p1 and s1_p2.
     let ok_req = CompletionRequest {
-        intent: CommandKey::from_bytes([0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        intent: CommandKey::from_bytes([0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]),
         selection: primary_sel.clone(),
-        secondary_projects: sec_both.clone(),
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: None,
@@ -20260,10 +20483,10 @@ async fn hardened_multi_project_secondary_space_seams(
     let wire_task = tokio::spawn(async move {
         let (mut wire, _prompt) = timeout(Duration::from_secs(15), read_request(&listener))
             .await
-            .expect("multi-project secondary Space dispatch must reach provider");
+            .expect("Space-wide secondary Space dispatch must reach provider");
         send_ollama(
             &mut wire,
-            json!({"role": "assistant", "content": "Multi-project ok."}),
+            json!({"role": "assistant", "content": "Space-wide secondary ok."}),
             "stop",
         )
         .await;
@@ -20273,7 +20496,7 @@ async fn hardened_multi_project_secondary_space_seams(
         .provider
         .complete(primary_ctx.clone(), ok_req)
         .await
-        .expect("multi-project secondary Space completion must be admitted");
+        .expect("Space-wide secondary Space completion must be admitted");
     let mut got_done = false;
     while let Some(ev) = stream.next().await.unwrap() {
         got_done |= matches!(ev, CompletionEvent::Finished(CompletionFinish::Stop));
@@ -20281,24 +20504,16 @@ async fn hardened_multi_project_secondary_space_seams(
     assert!(got_done);
     let listener = wire_task.await.unwrap();
 
-    // Negative 1: AgentMemory note in s1_p1 (which only consented UserDoc) cannot borrow
-    // s1_p2's AgentMemory consent.
-    let msg_p1_mem = notarium_core::classes::ProviderMessage::Document(
-        notarium_core::classes::ClassEgressFence::provider(
-            doc_p1_mem,
-            s1_run_ctx.auth(),
-            &sel_p2.policy,
-        )
-        .unwrap(),
-    );
+    // Negative 2: unconsented AgentMemory class in Space-wide UserDoc-only s1 still fails closed.
     let mem_err = match lp
         .provider
         .complete(
-            primary_ctx.clone(),
+            primary_ctx,
             CompletionRequest {
-                intent: CommandKey::from_bytes([0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
-                selection: primary_sel.clone(),
-                secondary_projects: sec_both.clone(),
+                intent: CommandKey::from_bytes([
+                    0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11,
+                ]),
+                selection: primary_sel,
                 messages: vec![CompletionMessage {
                     role: CompletionRole::User,
                     instruction: None,
@@ -20319,7 +20534,7 @@ async fn hardened_multi_project_secondary_space_seams(
         Ok(mut stream) => stream
             .next()
             .await
-            .expect_err("AgentMemory note in s1_p1 must not borrow s1_p2's AgentMemory consent"),
+            .expect_err("unconsented AgentMemory in secondary s1 must fail closed"),
         Err(err) => err,
     };
     assert!(
@@ -20327,105 +20542,7 @@ async fn hardened_multi_project_secondary_space_seams(
             mem_err,
             PortError::Domain(DomainError::ValidationFailed { .. } | DomainError::AccessDenied)
         ),
-        "AgentMemory note in s1_p1 must not borrow s1_p2's AgentMemory consent: {mem_err:?}"
-    );
-
-    // Negative 2: note in unconsented third project s1_p3 must fail closed with AccessDenied.
-    let msg_p3 = notarium_core::classes::ProviderMessage::Document(
-        notarium_core::classes::ClassEgressFence::provider(
-            doc_p3,
-            s1_run_ctx.auth(),
-            &sel_p1.policy,
-        )
-        .unwrap(),
-    );
-    let p3_err = match lp
-        .provider
-        .complete(
-            primary_ctx.clone(),
-            CompletionRequest {
-                intent: CommandKey::from_bytes([0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
-                selection: primary_sel.clone(),
-                secondary_projects: sec_both.clone(),
-                messages: vec![CompletionMessage {
-                    role: CompletionRole::User,
-                    instruction: None,
-                    parts: vec![msg_p3],
-                    tool_calls: vec![],
-                    result_for: None,
-                }],
-                tools: vec![],
-                budget: CompletionBudget {
-                    max_input_tokens: 4096,
-                    max_output_tokens: 128,
-                    max_tool_calls: 0,
-                },
-            },
-        )
-        .await
-    {
-        Ok(mut stream) => stream
-            .next()
-            .await
-            .expect_err("note in unconsented s1_p3 must fail with AccessDenied"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(p3_err, PortError::Domain(DomainError::AccessDenied)),
-        "note in unconsented s1_p3 must fail with AccessDenied, got {p3_err:?}"
-    );
-
-    // Negative 3: Space-level metadata disclosure in s1 (no Space-wide consent) must fail closed.
-    let space_meta = fixture
-        .canonical
-        .disclosure(
-            AccountContext::new(run_auth.clone(), budget()),
-            CatalogDisclosure::Space(s1.history.clone()),
-        )
-        .await
-        .unwrap();
-    let msg_space = notarium_core::classes::ProviderMessage::Metadata(
-        notarium_core::classes::ClassEgressFence::provider_metadata(
-            space_meta,
-            s1_run_ctx.auth(),
-            &sel_p1.policy,
-        )
-        .unwrap(),
-    );
-    let space_err = match lp
-        .provider
-        .complete(
-            primary_ctx,
-            CompletionRequest {
-                intent: CommandKey::from_bytes([0xEE, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]),
-                selection: primary_sel,
-                secondary_projects: sec_both,
-                messages: vec![CompletionMessage {
-                    role: CompletionRole::User,
-                    instruction: None,
-                    parts: vec![msg_space],
-                    tool_calls: vec![],
-                    result_for: None,
-                }],
-                tools: vec![],
-                budget: CompletionBudget {
-                    max_input_tokens: 4096,
-                    max_output_tokens: 128,
-                    max_tool_calls: 0,
-                },
-            },
-        )
-        .await
-    {
-        Ok(mut stream) => stream
-            .next()
-            .await
-            .expect_err("Space-level metadata must not pass under project-only secondary consents"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(space_err, PortError::Domain(DomainError::AccessDenied)),
-        "Space-level metadata must not pass under project-only secondary consents, got {space_err:?}"
+        "unconsented AgentMemory in secondary s1 must fail closed: {mem_err:?}"
     );
     assert!(
         timeout(Duration::from_millis(80), listener.accept())
@@ -20935,6 +21052,58 @@ async fn hardened_retry_legacy_and_recent_eviction_seams(
         )
         .await
         .unwrap();
+    // Switch `local` on the project-only secondary Space (`s1`) to Space-wide so it serves
+    // as an admitted second foreign Space F2 alongside F1 (`s2`) under flat SpaceGrant semantics.
+    let mut s1_space_id = None;
+    for (idx, att) in local
+        .provider
+        .list_attachments(
+            owner.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(50, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|att| {
+            matches!(
+                &att.target,
+                ProviderAttachmentTarget::Project(f)
+                    if f.space_id != pscope.space_id && f.space_id != s2.history.space_id
+            )
+        })
+        .enumerate()
+    {
+        if let ProviderAttachmentTarget::Project(f) = &att.target {
+            s1_space_id = Some(f.space_id.clone());
+        }
+        local
+            .provider
+            .revoke_attachment(
+                owner.clone(),
+                AccountMutation {
+                    identity: identity(fixture, &owner, 0x90 + idx as u8).await,
+                    input: RevokeProviderAttachment {
+                        id: att.id,
+                        expected: att.revision,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    if let Some(s1_id) = s1_space_id {
+        approve_disclosure(
+            fixture,
+            &owner,
+            local,
+            0x94,
+            ProviderAttachmentTarget::Space(s1_id),
+            [DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill].into(),
+        )
+        .await;
+    }
     let recent_auth = owner
         .auth()
         .for_agent_run(
@@ -22292,6 +22461,7 @@ async fn verify_part_i_mcp_hardening(
                         name: None,
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -23350,6 +23520,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                         name: Some("keeper-hidden-personal-ep".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -23529,6 +23700,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                         name: None,
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -23555,6 +23727,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                         name: None,
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -24254,14 +24427,35 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
             },
             err_opts2,
         )
-        .await;
-    if followup.is_ok() {
-        let head_after_turn2 = idle_leaf(fixture, &pers_sc, &err_tid).await;
-        assert!(
-            head_after_turn2 > head_after_turn1,
-            "follow-up turn after UserDoc revocation must terminate cleanly"
-        );
-    }
+        .await
+        .expect("follow-up user input must enqueue so background run enforces branch egress");
+    let _ = followup;
+    let head_after_turn2 = idle_leaf(fixture, &pers_sc, &err_tid).await;
+    assert!(
+        head_after_turn2 > head_after_turn1,
+        "follow-up turn after UserDoc revocation must terminate cleanly and advance thread head"
+    );
+    let turn2_branch = fixture
+        .canonical
+        .read_chat(
+            pers_sc.clone(),
+            ChatRead {
+                thread: err_tid.clone(),
+                leaf: head_after_turn2,
+                before: None,
+                max_entries: PageLimit::new(4).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !turn2_branch
+            .entries
+            .iter()
+            .any(|e| e.seq > head_after_turn1 && e.kind == ChatEntryKind::Model),
+        "revoked UserDoc provenance must prevent any new Model entry on turn 2: {:?}",
+        turn2_branch.entries
+    );
     assert!(
         timeout(Duration::from_millis(400), read_request(&listener))
             .await
@@ -25290,7 +25484,6 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 origins: vec![space_projects_origin.clone()],
                 primary: scope.clone(),
                 project: None,
-                secondary_projects: vec![],
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
             },
@@ -25335,7 +25528,6 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 origins: vec![space_projects_origin],
                 primary: scope.clone(),
                 project: None,
-                secondary_projects: vec![],
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
             },
@@ -25875,7 +26067,49 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
         "stale versionToken must fail with RevisionConflict, got {:?}",
         stale_edit.err()
     );
-    let _ = (use_role_key, use_role_args);
+    // Replay `use_role` with the original request key AFTER the v1 -> v2 edit:
+    // replay must stay pinned to v1 instructions instead of silently substituting v2.
+    let replayed_v1 = call_mcp(
+        &fixture.registry,
+        &owner,
+        use_role_key,
+        "use_role",
+        use_role_args,
+    )
+    .await
+    .expect("replaying committed use_role after later ability edit must return pinned v1")
+    .structured_content;
+    assert_eq!(replayed_v1["instructions"], "v1 instructions");
+
+    // Toggling `muted` via `edit_ability` separates per-user mute state from canonical edits,
+    // and rejects mixing `muted` with `versionToken`/content fields.
+    let muted = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0xEE, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "edit_ability",
+        json!({"ref": ab_ref, "muted": true}),
+    )
+    .await
+    .expect("toggling muted must succeed")
+    .structured_content;
+    assert_eq!(muted["muted"], json!(true));
+    let mixed_err = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0xEE, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "edit_ability",
+        json!({"ref": ab_ref, "versionToken": fresh_ver, "muted": false, "instructions": "v4 mixed"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            mixed_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { .. }))
+        ),
+        "mixing muted toggle with canonical content fields must fail validation, got {:?}",
+        mixed_err.err()
+    );
 
     fixture.close().await;
 }

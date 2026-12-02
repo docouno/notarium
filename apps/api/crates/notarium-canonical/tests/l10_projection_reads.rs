@@ -230,6 +230,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                     note: clear.clone(),
                     slug: "renamed".into(),
                     title: Some("Renamed".into()),
+                    plan: None,
                 },
             },
         )

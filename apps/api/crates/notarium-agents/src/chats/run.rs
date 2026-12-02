@@ -18,7 +18,7 @@ impl AgentRunSupervisor {
                 RunTaskStart::DrainOnly(error) => Err(error),
             };
             let own_reconciled = if result.is_err() && !self.inner.shutdown.is_cancelled() {
-                matches!(self.refresh_current_head(&run, true).await, Ok(true))
+                self.refresh_head(&run, None, true).await.is_ok()
             } else {
                 true
             };
@@ -104,7 +104,7 @@ impl AgentRunSupervisor {
                                 drop(admission);
                             } else {
                                 if !self.inner.shutdown.is_cancelled() {
-                                    let _ = self.refresh_current_head(&run, !own_reconciled).await;
+                                    let _ = self.refresh_head(&run, None, !own_reconciled).await;
                                 }
                                 self.finish_and_remove_run(&run, result.err().or(Some(error)));
                                 drop(admission);
@@ -113,7 +113,7 @@ impl AgentRunSupervisor {
                         }
                         _ => {
                             if !self.inner.shutdown.is_cancelled() {
-                                let _ = self.refresh_current_head(&run, !own_reconciled).await;
+                                let _ = self.refresh_head(&run, None, !own_reconciled).await;
                             }
                             self.finish_and_remove_run(&run, result.err().or(Some(error)));
                             drop(admission);
@@ -122,7 +122,7 @@ impl AgentRunSupervisor {
                     },
                     Ok(()) => {
                         if !self.inner.shutdown.is_cancelled() {
-                            let _ = self.refresh_current_head(&run, !own_reconciled).await;
+                            let _ = self.refresh_head(&run, None, !own_reconciled).await;
                         }
                         self.finish_and_remove_run(&run, result.err());
                         drop(admission);
@@ -218,12 +218,11 @@ impl AgentRunSupervisor {
             let branch = &history.branch;
             if branch.thread.head != leaf || branch.thread.active_run.as_ref() != Some(&run.id) {
                 let refresh_ctx = run.context(budget.remaining())?;
-                self.refresh_peer_head(run, refresh_ctx, branch.thread.head)
+                self.refresh_head(run, Some((refresh_ctx, branch.thread.head)), false)
                     .await?;
                 // The canonical append protects the same precondition again at commit.
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            run.stream.observe_revision(&branch.thread.revision);
             let abilities_ctx = run.context(budget.remaining())?;
             let abilities_ctx = SpaceContext::new(
                 abilities_ctx
@@ -246,7 +245,6 @@ impl AgentRunSupervisor {
                     &[run.id.as_str().as_bytes(), &step.to_be_bytes()],
                 ),
                 selection: selection.clone(),
-                secondary_projects: abilities.secondary_projects,
                 messages: vec![prompt::system_prompt(instruction, abilities.parts)?],
                 tools: if model.supports_tools {
                     registry.provider_tools(&run.auth)
@@ -263,7 +261,7 @@ impl AgentRunSupervisor {
                 notarium_control::service::provider::completion_input_estimate(&request)?;
             let (branch, request, compacts_through) =
                 history.plan(request, budget.input_ceiling())?;
-            let egress_delta = prompt::prompt_egress_delta(&request, &run.scope.space_id);
+            let egress_delta = prompt::prompt_egress_delta(&request);
             if let Some(through) = compacts_through {
                 let target_tokens = request.budget.max_output_tokens;
                 let compact_ctx = run.context(budget.remaining())?;
@@ -281,7 +279,7 @@ impl AgentRunSupervisor {
                 )
                 .await?;
                 prompt::validate_summary(settled.finish, &settled.text, target_tokens)?;
-                let entry = self
+                let committed = self
                     .append(
                         run,
                         &budget,
@@ -304,9 +302,13 @@ impl AgentRunSupervisor {
                         },
                     )
                     .await?;
-                leaf = entry.seq;
-                run.stream
-                    .committed(&entry, None, entry.thread_revision.as_ref())?;
+                leaf = committed.value.seq;
+                run.stream.committed(
+                    &committed.value,
+                    None,
+                    committed.value.thread_revision.as_ref(),
+                    committed.receipt.seq(),
+                )?;
                 continue;
             }
 
@@ -335,7 +337,7 @@ impl AgentRunSupervisor {
                 &settled.text,
                 &settled.calls,
             );
-            let model_entry = self
+            let committed_model = self
                 .append(
                     run,
                     &budget,
@@ -358,13 +360,18 @@ impl AgentRunSupervisor {
                     },
                 )
                 .await?;
-            leaf = model_entry.seq;
-            let mut expected_revision = model_entry
+            leaf = committed_model.value.seq;
+            let mut expected_revision = committed_model
+                .value
                 .thread_revision
                 .clone()
                 .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-            run.stream
-                .committed(&model_entry, Some(step), Some(&expected_revision))?;
+            run.stream.committed(
+                &committed_model.value,
+                Some(step),
+                Some(&expected_revision),
+                committed_model.receipt.seq(),
+            )?;
             if settled.calls.is_empty() {
                 return crate::completion::terminal_outcome(settled.finish);
             }
@@ -385,7 +392,6 @@ impl AgentRunSupervisor {
                 {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }
-                run.stream.observe_revision(&current.thread.revision);
                 let result = self
                     .invoke_tool(
                         run,
@@ -400,7 +406,7 @@ impl AgentRunSupervisor {
                     .await?;
                 let envelope = result.proposal.as_ref().map(|draft| draft.envelope.clone());
                 let proposed_effect = result.proposal.as_ref().map(|draft| draft.effect);
-                let entry = self
+                let committed_tool = self
                     .append(
                         run,
                         &budget,
@@ -425,13 +431,18 @@ impl AgentRunSupervisor {
                         },
                     )
                     .await?;
-                leaf = entry.seq;
-                expected_revision = entry
+                leaf = committed_tool.value.seq;
+                expected_revision = committed_tool
+                    .value
                     .thread_revision
                     .clone()
                     .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-                run.stream
-                    .committed(&entry, None, Some(&expected_revision))?;
+                run.stream.committed(
+                    &committed_tool.value,
+                    None,
+                    Some(&expected_revision),
+                    committed_tool.receipt.seq(),
+                )?;
             }
         }
     }
@@ -483,6 +494,7 @@ impl AgentRunSupervisor {
                                     name: None,
                                 },
                                 project_hint: run.project.clone(),
+                                active_role: None,
                             },
                         },
                     )
@@ -508,7 +520,7 @@ impl AgentRunSupervisor {
         step: u32,
         expected_revision: RevisionId,
         input: AppendChat,
-    ) -> Result<ChatEntry, PortError> {
+    ) -> Result<Committed<ChatEntry>, PortError> {
         let control = self.inner.registry.control();
         let engine = self.inner.registry.engine();
         let mut mutation = run.command(label, step, input);
@@ -532,7 +544,7 @@ impl AgentRunSupervisor {
             }
             result => result?,
         };
-        Ok(result.value)
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]

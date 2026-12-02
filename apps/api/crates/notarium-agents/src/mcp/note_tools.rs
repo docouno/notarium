@@ -161,10 +161,8 @@ async fn route_inner(
     note: &NoteId,
     expected: Option<&RevisionId>,
 ) -> Result<(NoteRoute, bool), PortError> {
-    let mut replayed = true;
-    let route: NoteRoute = call
-        .journal("note_route", || async {
-            replayed = false;
+    let (route, replayed): (NoteRoute, bool) = call
+        .journal_plan("note_route", || async {
             observe_note(call, note, expected).await
         })
         .await?;
@@ -381,9 +379,8 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         .engine
         .delete_note(call.corpus_writer(scope.clone()).await?, command)
         .await?;
-    receipt_result(call, scope, &route.note, committed, "trashed")
-        .await
-        .map_err(|error| batch_operational_error("notarium.mcp.delete-note.v1", error, true))
+    call.mark_committed();
+    receipt_result(call, scope, &route.note, committed, "trashed").await
 }
 
 /// Validate a path without making folders. The empty path names the base.
@@ -661,10 +658,8 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         .and_then(|grant| grant.project_root.clone());
     let mut prefix_replayed = false;
     let suffix = if let Some(root_id) = &base {
-        let mut replayed = true;
-        let plan: MovePrefixPlan = call
-            .journal_with_key("move_prefix", &identity.key, identity.hash, || async {
-                replayed = false;
+        let (plan, replayed): (MovePrefixPlan, bool) = call
+            .journal_plan_with_key("move_prefix", &identity.key, identity.hash, || async {
                 let root = folder_base(call, &scope, root_id).await?;
                 if corpus::strip_folder_prefix(&folder, &root.path).is_none() {
                     return Err(if matches!(call.target, EgressTarget::ExternalMcp) {
@@ -714,6 +709,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             },
         )
         .await?;
+    call.mark_committed();
     let committed = Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
@@ -804,13 +800,13 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
                     note: route.note.clone(),
                     slug,
                     title: Some(title),
+                    plan: None,
                 },
             },
         )
         .await?;
-    receipt_result(call, scope, &route.note, committed, "renamed")
-        .await
-        .map_err(|error| batch_operational_error("notarium.mcp.rename-note.v1", error, true))
+    call.mark_committed();
+    receipt_result(call, scope, &route.note, committed, "renamed").await
 }
 
 async fn receipt_result(

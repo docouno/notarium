@@ -858,7 +858,6 @@ mod pack_tests {
             ancestor_folders: vec![],
             folder_write_locked: false,
             note: Some(note_id.clone()),
-            in_space_abilities: false,
         };
         let content = "alpha beta gamma delta".to_owned();
         let digest = ContentDigest::from_bytes(*blake3::hash(content.as_bytes()).as_bytes());

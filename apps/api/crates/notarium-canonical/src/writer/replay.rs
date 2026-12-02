@@ -387,7 +387,7 @@ impl CommandIdentitySpec {
                 _ => continue,
             };
             let (facts, ancestry) =
-                build_resource_facts_tx(tx, &srec.space, parent, class, None, false, None).await?;
+                build_resource_facts_tx(tx, &srec.space, parent, class, None, false).await?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -424,7 +424,6 @@ async fn authorize_resource(
                 folder_mutation_class(auth, &srec.space.id)?,
                 None,
                 false,
-                None,
             )
             .await?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -441,7 +440,6 @@ async fn authorize_resource(
                 folder_mutation_class(auth, &srec.space.id)?,
                 None,
                 false,
-                None,
             )
             .await?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -462,7 +460,7 @@ async fn authorize_resource(
             let head =
                 crate::domain::common::load_note_head_row_tx(tx, &srec.space.id, source).await?;
             let (facts, ancestry) =
-                build_resource_facts_tx(tx, &srec.space, folder, head.doc_class, None, false, None)
+                build_resource_facts_tx(tx, &srec.space, folder, head.doc_class, None, false)
                     .await?;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
@@ -498,7 +496,6 @@ async fn authorize_resource(
             class,
             None,
             false,
-            None,
         )
         .await?;
         if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -507,8 +504,6 @@ async fn authorize_resource(
         auth.authorize_direct_write(&facts, &facts)?;
     }
     if let Some(head) = head {
-        let read_auth =
-            matches!(target, ReplayResource::Read(_) | ReplayResource::View(_)).then_some(auth);
         let (facts, ancestry) = build_resource_facts_tx(
             tx,
             &srec.space,
@@ -516,7 +511,6 @@ async fn authorize_resource(
             head.doc_class,
             Some(head.note_id.clone()),
             false,
-            read_auth,
         )
         .await?;
         if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -532,7 +526,6 @@ async fn authorize_resource(
                 *orig_class,
                 Some(head.note_id.clone()),
                 false,
-                None,
             )
             .await?;
             auth.authorize_direct_write(&orig_facts, &orig_facts)?;

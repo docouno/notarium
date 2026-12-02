@@ -167,6 +167,36 @@ pub(super) async fn bump(
     execute!(tx,"UPDATE provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3","UPDATE v1_control.provider_resources SET revision=$1,runtime_epoch=$2 WHERE id=$3";revision,next(resource.runtime_epoch)?,&resource.id)?;
     Ok(revision)
 }
+/// Enforce mutual exclusion between Space-wide (`'space'`) and project-scoped
+/// (`'project'`) non-revoked attachments for the same `(resource_id, target_space)`.
+/// Personal consents (`'personal'`) coexist with either mode.
+async fn ensure_no_conflicting_shared_scope(
+    tx: &mut Transaction,
+    resource_id: &str,
+    target_space: &str,
+    target_kind: &str,
+) -> Result<(), PortError> {
+    let opposite = match target_kind {
+        "space" => "project",
+        "project" => "space",
+        _ => return Ok(()),
+    };
+    let conflicting = rows!(
+        tx,
+        (i64,),
+        fetch_one,
+        "SELECT count(*) FROM provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind=$3 AND state<>'revoked'",
+        "SELECT count(*) FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind=$3 AND state<>'revoked'";
+        resource_id,
+        target_space,
+        opposite
+    )?
+    .0;
+    if conflicting > 0 {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    Ok(())
+}
 impl ProviderService {
     pub(super) async fn target_catalog(
         &self,
@@ -398,6 +428,7 @@ impl ProviderService {
             } else {if input.expected.is_some(){return Err(DomainError::ResourceNotFound.into());} 0};
             let row=ProviderAttachmentsRow{id:input.id.to_string(),resource_id:resource.id.clone(),target_kind:kind.into(),target_owner,target_space:space.to_string(),target_project,resource_epoch:resource.consent_epoch,credential_epoch,state:state.into(),disclosure:json(input.consent.disclosure())?,expires_at:input.expires_at_ms,revision:rev};
             TargetRecord::from(row.clone()).validate()?;
+            ensure_no_conflicting_shared_scope(tx, &row.resource_id, &row.target_space, &row.target_kind).await?;
             if old.is_some() {
                 execute!(tx,"UPDATE provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7","UPDATE v1_control.provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7";row.resource_epoch,row.credential_epoch,&row.state,&row.disclosure,row.expires_at,row.revision,&row.id)?;
             } else {
@@ -547,6 +578,13 @@ impl ProviderService {
                     {
                         return Err(DomainError::AccessDenied.into());
                     }
+                    ensure_no_conflicting_shared_scope(
+                        tx,
+                        &row.resource_id,
+                        &row.target_space,
+                        &row.target_kind,
+                    )
+                    .await?;
                     row.state = "approved".into();
                     row.revision = next(row.revision)?;
                     execute!(tx,"UPDATE provider_attachments SET state='approved',revision=$1 WHERE id=$2","UPDATE v1_control.provider_attachments SET state='approved',revision=$1 WHERE id=$2";row.revision,&row.id)?;

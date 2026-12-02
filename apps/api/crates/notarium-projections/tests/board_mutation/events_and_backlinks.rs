@@ -499,6 +499,124 @@ pub(super) async fn exercise_restored_target(
         .await
         .unwrap();
     assert_eq!(other.links, original.links);
+
+    // `chat_backlinks_page` must ignore archived foreign Spaces in caller-supplied
+    // `CausalBasis::Await` watermarks (neither disclosing head seq via causal-ahead
+    // errors nor tainting the caller), whereas an active foreign Space is checked.
+    let archived_source_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes(random_bytes()),
+            incarnation: HistoryIncarnation::from_bytes(random_bytes()),
+            root_folder_id: FolderId::from_bytes(random_bytes()),
+            slug: format!("backlink-arch-{}", hex::encode(random_bytes())),
+            kind: SpaceKind::Shared,
+            owner: source_owner.auth().principal().clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let archived_source = archived_source_rec.scope;
+    sync(store, runtime, &archived_source).await;
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: source_owner.auth().principal().clone(),
+            actor: source_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        archived_source.clone(),
+        SpaceLifecycle::Archived,
+    )
+    .await
+    .unwrap();
+    let viewer_with_arch_grants = BTreeMap::from([
+        (
+            unrelated.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+        (
+            archived_source.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let viewer_with_arch = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            source_owner.auth().principal().clone(),
+            GrantId::from_bytes(random_bytes()),
+            viewer_with_arch_grants,
+            false,
+        )
+        .with_human_management(true),
+    );
+    let ahead_causal = CausalBasis::Await(AwaitWatermarks::at(
+        archived_source.clone(),
+        SpaceSeq::new(999_999).unwrap(),
+    ));
+    let archived_page = engine
+        .chat_backlinks_page(
+            SpaceContext::new(viewer_with_arch.clone(), unrelated.clone(), budget()).unwrap(),
+            &unrelated_note,
+            ahead_causal.clone(),
+            None,
+            limit,
+        )
+        .await
+        .expect("chat_backlinks_page must skip archived foreign Spaces in CausalBasis");
+    assert!(archived_page.links.is_empty());
+    assert!(
+        !viewer_with_arch.taint().is_tainted(),
+        "skipping an archived foreign Space in chat_backlinks_page must not taint caller"
+    );
+
+    // Unarchiving the foreign Space re-enables causal head verification on the same watermark.
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: source_owner.auth().principal().clone(),
+            actor: source_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        archived_source,
+        SpaceLifecycle::Active,
+    )
+    .await
+    .unwrap();
+    let active_ahead = engine
+        .chat_backlinks_page(
+            SpaceContext::new(viewer_with_arch, unrelated.clone(), budget()).unwrap(),
+            &unrelated_note,
+            ahead_causal,
+            None,
+            limit,
+        )
+        .await;
+    assert!(
+        active_ahead.is_err(),
+        "once active, ahead watermark on foreign Space must be checked and rejected, got {active_ahead:?}"
+    );
+
     assert!(
         derived
             .chat_ref_page(

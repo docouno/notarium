@@ -8,7 +8,7 @@ use notarium_core::{
     DomainError, DomainResult,
     auth::BranchTaint,
     error::ValidationReason,
-    ids::{AgentRunId, ChatThreadId, CommandKey, RevisionId, ThreadEntrySeq},
+    ids::{AgentRunId, ChatThreadId, CommandKey, RevisionId, SpaceSeq, ThreadEntrySeq},
     ports::{ChatEntry, ChatEntryKind, ProviderToolCall},
 };
 use serde::{Deserialize, Serialize};
@@ -138,9 +138,7 @@ struct WatchSignal {
 struct StreamState {
     committed_leaf: ThreadEntrySeq,
     revision: RevisionId,
-    revision_redaction_gen: u64,
-    superseded_revisions: std::collections::BTreeSet<RevisionId>,
-    leaf_redacted: bool,
+    head_seq: SpaceSeq,
     base_redaction_gen: u64,
     observed_redaction_gen: u64,
     redacted: bool,
@@ -154,48 +152,27 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn advance_leaf(
+    fn advance_head(
         &mut self,
-        leaf: ThreadEntrySeq,
-        kind: &ChatEntryKind,
+        seq: SpaceSeq,
+        leaf: Option<ThreadEntrySeq>,
         revision: Option<&RevisionId>,
-        redaction_gen: u64,
-    ) {
-        self.committed_leaf = leaf;
-        self.superseded_revisions.clear();
-        self.leaf_redacted = *kind == ChatEntryKind::Redacted;
-        self.revision_redaction_gen = redaction_gen;
+    ) -> bool {
+        if seq <= self.head_seq {
+            return false;
+        }
+        self.head_seq = seq;
+        if let Some(leaf) = leaf
+            && leaf > self.committed_leaf
+        {
+            self.committed_leaf = leaf;
+        }
         if let Some(rev) = revision {
             self.revision = rev.clone();
         }
-    }
-
-    fn try_update_same_leaf_revision(
-        &mut self,
-        kind: &ChatEntryKind,
-        revision: Option<&RevisionId>,
-        redaction_gen: u64,
-    ) -> bool {
-        let Some(rev) = revision else {
-            return false;
-        };
-        if redaction_gen < self.revision_redaction_gen {
-            return false;
-        }
-        if rev == &self.revision || self.superseded_revisions.contains(rev) {
-            return false;
-        }
-        if self.leaf_redacted && *kind != ChatEntryKind::Redacted {
-            return false;
-        }
-        self.superseded_revisions.insert(self.revision.clone());
-        self.revision = rev.clone();
-        self.revision_redaction_gen = self.revision_redaction_gen.max(redaction_gen);
-        if *kind == ChatEntryKind::Redacted {
-            self.leaf_redacted = true;
-        }
         true
     }
+
     fn incomplete_step(&self) -> Option<u32> {
         self.ephemeral
             .as_ref()
@@ -263,6 +240,7 @@ impl RunStream {
         thread: ChatThreadId,
         initial_leaf: ThreadEntrySeq,
         initial_revision: RevisionId,
+        initial_seq: SpaceSeq,
         taint: BranchTaint,
         redaction: Arc<watch::Sender<ThreadRedactionState>>,
     ) -> Self {
@@ -270,9 +248,7 @@ impl RunStream {
         let state = StreamState {
             committed_leaf: initial_leaf,
             revision: initial_revision,
-            revision_redaction_gen: base_redaction_gen,
-            superseded_revisions: std::collections::BTreeSet::new(),
-            leaf_redacted: false,
+            head_seq: initial_seq,
             base_redaction_gen,
             observed_redaction_gen: base_redaction_gen,
             redacted: false,
@@ -297,25 +273,6 @@ impl RunStream {
 
     pub(crate) fn redaction_keepalive(&self) -> Arc<watch::Sender<ThreadRedactionState>> {
         Arc::clone(&self.redaction)
-    }
-
-    pub(crate) fn redaction_generation_if_idle(&self) -> Option<u64> {
-        let current = *self.redaction.borrow();
-        (current.pending == 0).then_some(current.generation)
-    }
-
-    pub(crate) fn observe_revision(&self, revision: &RevisionId) {
-        let mut state = lock(&self.state);
-        self.sync_redaction(&mut state);
-        if !state.redacted
-            && state.terminal.is_none()
-            && revision != &state.revision
-            && !state.superseded_revisions.contains(revision)
-        {
-            let previous = state.revision.clone();
-            state.superseded_revisions.insert(previous);
-            state.revision = revision.clone();
-        }
     }
 
     fn sync_redaction(&self, state: &mut StreamState) {
@@ -396,15 +353,20 @@ impl RunStream {
     }
 
     /// Called after acknowledgment of a durable append. Clears any matching
-    /// ephemeral step buffer and signals a canonical snapshot without rewinding
-    /// `committed_leaf`.
+    /// ephemeral step buffer and monotonically advances `(head_seq, committed_leaf, revision)`.
     pub fn committed(
         &self,
         entry: &ChatEntry,
         step: Option<u32>,
         revision: Option<&RevisionId>,
+        seq: SpaceSeq,
     ) -> DomainResult<bool> {
         if entry.thread != self.thread || !entry.is_chain_node {
+            return Err(invalid_state());
+        }
+        if step.is_some()
+            && (entry.kind != ChatEntryKind::Model || entry.run.as_ref() != Some(&self.run))
+        {
             return Err(invalid_state());
         }
         let mut state = lock(&self.state);
@@ -417,145 +379,32 @@ impl RunStream {
                 Err(invalid_state())
             };
         }
+        let mut changed = false;
         if state.redacted {
-            let base_gen = state.base_redaction_gen;
-            return Ok(
-                self.apply_redacted_commit(&mut state, entry, step, revision, base_gen, false)
-            );
-        }
-        state.require_open()?;
-        let superseded = entry.seq <= state.committed_leaf;
-        match step {
-            Some(step)
-                if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) =>
+            if entry.kind == ChatEntryKind::Model
+                && entry.run.as_ref() == Some(&self.run)
+                && state.aborted_step.is_some()
+                && step.is_none_or(|s| state.aborted_step == Some(s))
             {
-                let matches_ephemeral = state
-                    .ephemeral
-                    .as_ref()
-                    .is_some_and(|current| current.step == step);
-                if superseded && !matches_ephemeral {
-                    return Ok(false);
-                }
-                if !matches_ephemeral {
-                    return Err(invalid_state());
-                }
-                state.ephemeral = None;
                 state.aborted_step = None;
+                changed = true;
             }
-            Some(_) => return Err(invalid_state()),
-            None if superseded => return Ok(false),
-            None => {}
-        }
-        let prev_leaf = state.committed_leaf;
-        let current_gen = self.redaction.borrow().generation;
-        if entry.seq > prev_leaf {
-            state.advance_leaf(entry.seq, &entry.kind, revision, current_gen);
-        } else if entry.seq == prev_leaf {
-            state.try_update_same_leaf_revision(&entry.kind, revision, current_gen);
-        }
-        state.entry_tainted |= entry.tainted;
-        state.sync_seq = state.sync_seq.saturating_add(1);
-        self.changed.send_replace(state.signal());
-        Ok(true)
-    }
-
-    #[cfg(test)]
-    pub fn reconcile_committed(
-        &self,
-        entry: &ChatEntry,
-        revision: Option<&RevisionId>,
-    ) -> DomainResult<bool> {
-        self.reconcile_committed_inner(entry, revision, None)
-    }
-
-    pub fn reconcile_peer_head(
-        &self,
-        entry: &ChatEntry,
-        revision: Option<&RevisionId>,
-        expected_redaction_gen: u64,
-    ) -> DomainResult<bool> {
-        self.reconcile_committed_inner(entry, revision, Some(expected_redaction_gen))
-    }
-
-    fn reconcile_committed_inner(
-        &self,
-        entry: &ChatEntry,
-        revision: Option<&RevisionId>,
-        expected_redaction_gen: Option<u64>,
-    ) -> DomainResult<bool> {
-        if entry.thread != self.thread || !entry.is_chain_node {
-            return Err(invalid_state());
-        }
-        let mut state = lock(&self.state);
-        let current = *self.redaction.borrow();
-        if let Some(expected) = expected_redaction_gen
-            && (current.pending > 0 || current.generation != expected)
-        {
-            return Ok(false);
-        }
-        let observed_gen = expected_redaction_gen.unwrap_or(current.generation);
-        self.sync_redaction(&mut state);
-        if state.redacted {
-            return Ok(self.apply_redacted_commit(
-                &mut state,
-                entry,
-                None,
-                revision,
-                observed_gen,
-                true,
-            ));
-        }
-        if state.terminal.is_some() || entry.seq < state.committed_leaf {
-            return Ok(false);
-        }
-        if entry.seq == state.committed_leaf {
-            if state.try_update_same_leaf_revision(&entry.kind, revision, observed_gen) {
-                state.sync_seq = state.sync_seq.saturating_add(1);
-                self.changed.send_replace(state.signal());
-                return Ok(true);
+        } else if let Some(step) = step {
+            let matches_ephemeral = state
+                .ephemeral
+                .as_ref()
+                .is_some_and(|current| current.step == step);
+            if seq <= state.head_seq && entry.seq <= state.committed_leaf && !matches_ephemeral {
+                return Ok(false);
             }
-            return Ok(false);
-        }
-        if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {
+            if !matches_ephemeral {
+                return Err(invalid_state());
+            }
             state.ephemeral = None;
             state.aborted_step = None;
-        }
-        state.advance_leaf(entry.seq, &entry.kind, revision, observed_gen);
-        state.entry_tainted |= entry.tainted;
-        state.sync_seq = state.sync_seq.saturating_add(1);
-        self.changed.send_replace(state.signal());
-        Ok(true)
-    }
-
-    fn apply_redacted_commit(
-        &self,
-        state: &mut StreamState,
-        entry: &ChatEntry,
-        step: Option<u32>,
-        revision: Option<&RevisionId>,
-        redaction_gen: u64,
-        allow_same_leaf_revision: bool,
-    ) -> bool {
-        if state.terminal.is_some() {
-            return false;
-        }
-        let mut changed = false;
-        if entry.kind == ChatEntryKind::Model
-            && entry.run.as_ref() == Some(&self.run)
-            && state.aborted_step.is_some()
-            && step.is_none_or(|s| state.aborted_step == Some(s))
-        {
-            state.aborted_step = None;
             changed = true;
         }
-        let prev_leaf = state.committed_leaf;
-        if entry.seq > prev_leaf {
-            state.advance_leaf(entry.seq, &entry.kind, revision, redaction_gen);
-            changed = true;
-        } else if allow_same_leaf_revision
-            && entry.seq == prev_leaf
-            && state.try_update_same_leaf_revision(&entry.kind, revision, redaction_gen)
-        {
+        if state.advance_head(seq, Some(entry.seq), revision) {
             changed = true;
         }
         state.entry_tainted |= entry.tainted;
@@ -563,7 +412,51 @@ impl RunStream {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
         }
-        changed
+        Ok(changed)
+    }
+
+    /// Monotonically reconcile the stream head from a canonical branch read
+    /// using the thread's strictly ordered `SpaceSeq`.
+    pub fn reconcile_committed(
+        &self,
+        entry: &ChatEntry,
+        revision: Option<&RevisionId>,
+        seq: SpaceSeq,
+    ) -> DomainResult<bool> {
+        if entry.thread != self.thread || !entry.is_chain_node {
+            return Err(invalid_state());
+        }
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        if state.terminal.is_some() || seq <= state.head_seq {
+            return Ok(false);
+        }
+        if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {
+            state.ephemeral = None;
+            state.aborted_step = None;
+        }
+        state.advance_head(seq, Some(entry.seq), revision);
+        state.entry_tainted |= entry.tainted;
+        state.sync_seq = state.sync_seq.saturating_add(1);
+        self.changed.send_replace(state.signal());
+        Ok(true)
+    }
+
+    /// Monotonically apply a committed redaction's `(SpaceSeq, RevisionId)`
+    /// before releasing the redaction hold so concurrent subscribers never
+    /// observe a stale pre-redaction revision.
+    pub fn reconcile_redaction(&self, seq: SpaceSeq, revision: &RevisionId) -> bool {
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        if state.terminal.is_some() {
+            return false;
+        }
+        if state.advance_head(seq, None, Some(revision)) {
+            state.sync_seq = state.sync_seq.saturating_add(1);
+            self.changed.send_replace(state.signal());
+            return true;
+        }
+        false
     }
 
     pub fn finish(&self) -> DomainResult<()> {

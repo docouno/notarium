@@ -529,13 +529,22 @@ Re-enabling a provider owner applies the same comparison in the active Spaces
 where their resources have attachments, locking those Spaces in order. All locks remain subject to the existing transaction budgets.
 
 Every source Space needs the sender's personal attachment consent. Shared content
-also requires a currently approved Space or project attachment. Project-only
-approval checks each source's current canonical ancestry; a selected project is not evidence that unrelated content belongs to it. Shared disclosure excludes
-profiles, and encrypted notes never leave through a provider. Consent expiry
-limits the active request deadline. Without explicit resource/model selection,
-preference order is personal, project, then Space, keyed separately by
-`PreferenceModelKind` (`Completion` versus `Embedding`). An invalid configured preference
-fails instead of silently switching providers.
+also requires a currently approved Space or project attachment. For any
+`(resource, space)` pair, non-revoked Space-wide (`space`) and project
+(`project`) attachments are mutually exclusive — switching between Space-wide
+and project-scoped consent requires revoking the active attachment first, while
+personal attachments coexist with either mode. Project-only approval checks each
+source's current canonical ancestry; a selected project is not evidence that
+unrelated content belongs to it, and project-confined providers do not read
+Space-root `.abilities/` outside the consented project. In-app provider
+narrowing represents each accessible Space with one flat `SpaceGrant`: the
+primary Space is either Space-wide or pinned to one project, and secondary
+Shared Spaces are admitted only under Space-wide provider consent. Shared
+disclosure excludes profiles, and encrypted notes never leave through a
+provider. Consent expiry limits the active request deadline. Without explicit
+resource/model selection, preference order is personal, project, then Space,
+keyed separately by `PreferenceModelKind` (`Completion` versus `Embedding`). An
+invalid configured preference fails instead of silently switching providers.
 
 Search embeddings use either a typed query or source-bound parts. Query
 admission checks the caller's taint, requested classes, and project scope.
@@ -635,10 +644,12 @@ closed lifecycle states; unnamed starts (`name = NULL`) open a fresh session per
 command key. `get_episode_by_name` performs an indexed O(1) lookup by
 `(owner_id, name)` and returns `ResourceNotFound` when a named session belongs
 to a Space outside a narrowed caller's visibility (never revealing or duplicating
-hidden sessions). Management updates and MCP starts serialize under the owner
-lock, and reads project saved references through current authority: unavailable
-project or role selections surface diagnostics instead of disclosing metadata or
-silently choosing a replacement.
+hidden sessions). `StartEpisode` binds an explicit `active_role` atomically
+inside the same episode write transaction (read-scoped bearer tokens are denied
+persisted role bindings). Management updates and MCP starts serialize under the
+owner lock, and reads project saved references through current authority:
+unavailable project or role selections surface diagnostics instead of disclosing
+metadata or silently choosing a replacement.
 
 `ContextAdminPort` stores reference bundles, attachments, pins, order and typed
 Note/Folder favorites. Bundles contain at most 200 references and have at most 64
@@ -668,13 +679,22 @@ availability, binding, preference, and placement-trail tables). Effective
 precedence is project, Space, Instance, then System. A muted or wrong-kind
 candidate yields to visible candidates per scope rules. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
-arbitrarily; runtime discovery (`list_abilities` and `start_session`) returns
-all distinct-identity equal-precedence winners across accessible Spaces so
-callers can address them by exact `ref`. `ControlPort` / `ControlPlane` also
-exposes `get_episode_by_name`, `ability_mutes` mutations/reads, and `mcp_dedup`
-idempotency lookup/recording. Authoring `.abilities/*.md` notes requires
+arbitrary tie-breaking; under stateless external MCP, runtime discovery
+(`list_abilities` and `start_session`) returns all distinct-identity
+equal-precedence winners across accessible Spaces so callers can address them
+by exact `ref`. Under in-app provider execution, unscoped `list_abilities` and
+bare-name or bare-ID lookups stay within the primary Space (and primary project
+when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
+`note:<space>:<id>` targets require Space-wide `Skill` consent and commit taint
+and egress witness upfront before probing the foreign catalog. `list_ability_mutes`
+filters muted notes to those visible within a project-pinned caller's project.
+`ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
+`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup/recording
+with explicit `replayed` status. Authoring `.abilities/*.md` notes requires
 `Cap::AbilityWrite` and write access to the target Space (with admin authority
-required for `SpaceKind::Instance`).
+required for `SpaceKind::Instance`). Both PAT and OAuth token issuance require
+the caller to hold `Cap::AbilityWrite` when minting ability-write tokens and to
+hold `Instance` `Skill` read when minting tokens with instance-ability visibility.
 
 Memory targets are fixed account/project/category references. Categories are
 bounded lowercase slugs, not filesystem paths. Control verifies current authority,
@@ -716,25 +736,16 @@ Space/project and all approved ability note revisions. Role or skill drift pause
 schedule. Control computes the next occurrence from the schedule calendar and
 `max(slot, now)` inside the claim transaction, so the unique `(schedule, slot)`
 run and next-slot advancement commit together without scheduler clock-probing
-retries, and a series of missed windows produces one catch-up run. A legacy late-fold slot advances without a run
-when its early occurrence already has a receipt for that schedule and UTC slot
-(including across configuration edits).
+retries, and a series of missed windows produces one catch-up run.
 Finite calendars issue their last due slot and store a null next slot. Only the new
 winner receives a non-deserializable ScheduledRun credential and Keeper context.
 Exact retries return `AlreadyClaimed` inspection receipts, including after restart.
-Changed claim payloads conflict. An edit can preserve the existing overdue slot for
-catch-up. A replacement due must be unissued and at or after the current Control
-clock, including after run history expires. Retention protects receipts for a
-live schedule within the 48 hours up to and including its saved due. This covers
-both UTC occurrences of every repeated civil time, across configuration edits.
-A legacy late-fold with an earlier receipt for that schedule and UTC slot
-advances without issuing a run. If older cleanup has already removed receipts,
-Control compares previous cursor advances with retained runs. Complete history
-or a slot inside the minimum retention period still permits a catch-up run. When
-the early occurrence has no receipt and the remaining history cannot establish
-whether it ran, Control skips that one uncertain slot, reports
-`SkippedUnverifiedFold`, and advances to the next calendar occurrence. Replayed
-receipts confer inspection only.
+Changed claim payloads conflict. Interactive updates check both schedule
+`revision` and `config_revision` under the write lock (`ControlRevisionConflict`).
+An edit can preserve the existing overdue slot for catch-up. A replacement due
+must be unissued and at or after the current Control clock, including after run
+history expires. Retention protects receipts for a live schedule within the 48
+hours up to and including its saved due. Replayed receipts confer inspection only.
 The next distinct due slot can still be claimed through its fresh revision.
 
 Each scheduled effect checks the owner auth version, current membership, Space

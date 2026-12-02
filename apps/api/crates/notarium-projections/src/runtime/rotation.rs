@@ -3,11 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notarium_canonical::{
-    LiveReadPermit,
-    codec::{
-        cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
-    },
+use notarium_canonical::codec::{
+    cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
 };
 use notarium_core::{
     DomainError,
@@ -461,7 +458,7 @@ async fn wait_for_handoff(
             let exact = fingerprint(&catalog)?;
             if fingerprint(&current)? == exact
                 && let Some(cuts) = matching_cuts(&active, candidate, &current)
-                && let Some(permits) = cuts.iter().map(handoff_permit).collect::<Option<Vec<_>>>()
+                && cuts.iter().all(handoff_permit_matches)
             {
                 if stop.is_cancelled() || budget.cancellation.is_cancelled() {
                     return Err(handoff_cancelled());
@@ -482,7 +479,6 @@ async fn wait_for_handoff(
                     stop,
                 )
                 .await?;
-                drop(permits);
                 apply::activate_generation(engine, candidate);
                 drop(publication);
                 // `activation` wakes every open `EventStream` to rebind and emit
@@ -629,9 +625,10 @@ fn matching_cuts(
     ready.then_some(cuts)
 }
 
-fn handoff_permit(cut: &Arc<PublishedCut>) -> Option<LiveReadPermit> {
-    let permit = cut.live.try_read().ok()?;
-    (permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope).then_some(permit)
+fn handoff_permit_matches(cut: &Arc<PublishedCut>) -> bool {
+    cut.live.try_read().ok().is_some_and(|permit| {
+        permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope
+    })
 }
 
 pub(super) fn fingerprint(catalog: &Catalog) -> Result<ContentDigest, PortError> {

@@ -144,8 +144,10 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
         ..ChatRunOptions::default()
     };
     let thread = ChatThreadId::from_bytes([162; 16]);
+    let shared_ctx =
+        SpaceContext::new(human.auth().clone(), shared.history.clone(), budget()).unwrap();
     let identity = |tag| CommandIdentity {
-        scope: personal.scope().clone(),
+        scope: shared.history.clone(),
         actor: owner.clone(),
         key: CommandKey::from_bytes([tag; 16]),
         hash: ContentDigest::from_bytes([tag; 32]),
@@ -153,7 +155,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     fixture
         .canonical
         .create_chat(
-            personal_ctx.clone(),
+            shared_ctx.clone(),
             Mutation {
                 identity: identity(162),
                 preconditions: Preconditions::default(),
@@ -161,7 +163,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
                     thread: thread.clone(),
                     kind: ChatThreadKind::Personal,
                     owner: owner.clone(),
-                    project_folder: None,
+                    project_folder: Some(p.folder_id.clone()),
                     title: "Folder disclosure history".into(),
                 },
             },
@@ -219,14 +221,13 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     )
     .await;
     drop(socket);
-    let head = wait_idle(fixture, &personal_ctx, &thread).await;
+    let head = wait_idle(fixture, &shared_ctx, &thread).await;
     let transcript_auth = fixture
         .control
         .trusted_none(PerimeterAttestation::attest_checked(), budget())
         .await
         .unwrap();
-    let transcript =
-        SpaceContext::new(transcript_auth, personal.scope().clone(), budget()).unwrap();
+    let transcript = SpaceContext::new(transcript_auth, shared.history.clone(), budget()).unwrap();
     let history = fixture
         .canonical
         .read_chat(
@@ -266,7 +267,6 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
             .iter()
             .any(|witness| witness.reference == folder)
     );
-    let shared_ctx = SpaceContext::new(human.auth().clone(), shared.history, budget()).unwrap();
     fixture
         .canonical
         .move_folder(
@@ -288,7 +288,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     assert_eq!(
         fixture
             .canonical
-            .resolve_folder_path(shared_ctx, Some(q), "empty-before-move".into())
+            .resolve_folder_path(shared_ctx.clone(), Some(q), "empty-before-move".into())
             .await
             .unwrap()
             .unwrap()
@@ -309,7 +309,7 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     };
     assert!(denied.run.is_some());
     assert_eq!(
-        wait_idle(fixture, &personal_ctx, &thread).await,
+        wait_idle(fixture, &shared_ctx, &thread).await,
         uncompacted.value.seq
     );
     assert!(
@@ -325,12 +325,12 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
             .auth()
             .for_agent_run(
                 summary_run.clone(),
-                personal.scope().space_id.clone(),
+                shared.history.space_id.clone(),
                 ChatAudience::Personal,
                 human.auth().spaces().clone(),
             )
             .unwrap(),
-        personal.scope().clone(),
+        shared.history.clone(),
         budget(),
     )
     .unwrap();
@@ -423,9 +423,10 @@ pub(super) async fn relocated_empty_folder_blocks_old_and_compacted_history(
     };
     assert!(denied.run.is_some());
     assert_eq!(
-        wait_idle(fixture, &personal_ctx, &thread).await,
+        wait_idle(fixture, &shared_ctx, &thread).await,
         entry.value.seq
     );
+    let _ = personal_ctx;
     assert!(
         timeout(Duration::from_millis(300), listener.accept())
             .await

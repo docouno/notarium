@@ -213,12 +213,7 @@ pub(super) async fn recent(
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), true).await?;
     let targets = resolved.targets;
     let targeted_project = resolved.targeted_project;
-    if !external
-        && cursor_mode
-        && targets
-            .iter()
-            .any(|target| target.project.is_some() || target.multi_project_ceiling)
-    {
+    if !external && cursor_mode && targets.iter().any(|target| target.project.is_some()) {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
     let mut candidates = Vec::new();
@@ -242,7 +237,7 @@ pub(super) async fn recent(
                 allowed_classes: None,
             };
             let mut recorded_folder_origin = false;
-            if !external && !target.multi_project_ceiling {
+            if !external {
                 let selection_project = corpus::provider_selection_project(
                     call,
                     &target.scope.space_id,
@@ -559,9 +554,7 @@ pub(super) async fn recent(
             candidates.sort_by(rank);
         }
         let any_project_confined = !external
-            && (targets
-                .iter()
-                .any(|target| target.project.is_some() || target.multi_project_ceiling)
+            && (targets.iter().any(|target| target.project.is_some())
                 || prepared_targets
                     .iter()
                     .flatten()
@@ -574,7 +567,7 @@ pub(super) async fn recent(
                 || space_progress
                     .keys()
                     .any(|space_id| !call.auth.can_access_space_wide(space_id)));
-        let need_truncation_witness = !external && has_since && any_project_confined;
+        let need_truncation_witness = !external && has_since;
         let mut items = Vec::new();
         let mut seen_changes = BTreeSet::<(SpaceId, NoteId, RevisionId)>::new();
         let mut handles = BTreeMap::<_, Option<String>>::new();
@@ -646,18 +639,10 @@ pub(super) async fn recent(
                         .provenance
                         .as_ref()
                         .and_then(|facts| facts.project.as_ref());
-                    if c == DocClass::Skill && project.is_none() {
-                        scope
-                            .auth()
-                            .spaces()
-                            .get(space_id)
-                            .is_some_and(|grant| grant.read_classes.contains(&c))
-                    } else {
-                        scope
-                            .auth()
-                            .readable_classes_for_project(space_id, project)
-                            .contains(&c)
-                    }
+                    scope
+                        .auth()
+                        .readable_classes_for_project(space_id, project)
+                        .contains(&c)
                 })
             };
             if !ensure_cached_scope(&mut scope_cache, index)? {

@@ -497,6 +497,7 @@ async fn thread_stream_pause_discards_unread_frames_and_pending_submitters_refco
         thread.clone(),
         ThreadEntrySeq::ZERO,
         RevisionId::from_bytes([0x50; 16]),
+        notarium_core::ids::SpaceSeq::ZERO,
         BranchTaint::default(),
         hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
@@ -583,6 +584,7 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
         thread.clone(),
         ThreadEntrySeq::ZERO,
         RevisionId::from_bytes([0x60; 16]),
+        notarium_core::ids::SpaceSeq::ZERO,
         BranchTaint::default(),
         hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
@@ -600,6 +602,7 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
         thread.clone(),
         ThreadEntrySeq::ZERO,
         RevisionId::from_bytes([0x60; 16]),
+        notarium_core::ids::SpaceSeq::ZERO,
         BranchTaint::default(),
         hub.thread_redaction_signal(scope.clone(), thread.clone()),
     ));
@@ -666,6 +669,7 @@ async fn concurrent_redactions_refcount_and_pause_streams_registered_mid_redacti
         thread2.clone(),
         ThreadEntrySeq::ZERO,
         RevisionId::from_bytes([0x6A; 16]),
+        notarium_core::ids::SpaceSeq::ZERO,
         BranchTaint::default(),
         hub.thread_redaction_signal(scope.clone(), thread2.clone()),
     ));

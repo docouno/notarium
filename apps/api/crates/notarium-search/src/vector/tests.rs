@@ -151,7 +151,6 @@ fn mapped_spans_render_the_same_carrier_content_part() {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(reloaded.note.clone()),
-                in_space_abilities: false,
             },
             Lifecycle::Active,
             source.to_owned(),

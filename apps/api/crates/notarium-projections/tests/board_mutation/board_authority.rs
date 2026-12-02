@@ -996,7 +996,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     runtime: &ProjectorRuntime,
 ) {
     use notarium_core::{
-        auth::{InAppProviderCeiling, InAppProviderScope},
+        auth::{InAppProviderScope, ProviderSpaceGrant},
         ids::{ModelProfileId, ProviderResourceId},
     };
 
@@ -1047,9 +1047,8 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .unwrap();
     sync(store, runtime, &scope).await;
 
-    // Mixed provider ceiling: `UserDoc` space-wide, `Profile` restricted to `visible_project`.
-    // The union `grant.read_classes` contains both `{UserDoc, Profile}` and `grant.project_root`
-    // is `None`, yet the hidden unranked `Profile` card in `hidden_project` is unauthorized.
+    // Class-narrowed provider grant: `UserDoc` space-wide only (omits `Profile`).
+    // The hidden unranked `Profile` card in `hidden_project` is unauthorized.
     let agent_auth = owner
         .auth()
         .for_agent_run(
@@ -1061,27 +1060,33 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .unwrap();
     let visible_project_id = visible_project.clone();
     let hidden_project_id = hidden_project.clone();
-    let ceiling = InAppProviderCeiling {
-        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-        projects: BTreeMap::from([(visible_project, BTreeSet::from([DocClass::Profile]))]),
-    };
     let provider_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
         primary_space: scope.space_id.clone(),
         primary_project: None,
-        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
-        spaces: BTreeMap::from([(scope.space_id.clone(), ceiling)]),
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
     };
-    let mixed_auth = agent_auth.for_in_app_provider(provider_scope).unwrap();
-    let mixed_grant = mixed_auth.spaces().get(&scope.space_id).unwrap();
+    let narrow_auth = agent_auth
+        .for_in_app_provider(
+            provider_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let narrow_grant = narrow_auth.spaces().get(&scope.space_id).unwrap();
     assert!(
-        mixed_grant.project_root.is_none()
-            && mixed_grant.read_classes.contains(&DocClass::UserDoc)
-            && mixed_grant.read_classes.contains(&DocClass::Profile),
-        "precondition: mixed provider ceiling must yield project_root=None and union read_classes"
+        narrow_grant.project_root.is_none()
+            && narrow_grant.read_classes.contains(&DocClass::UserDoc)
+            && !narrow_grant.read_classes.contains(&DocClass::Profile),
+        "precondition: class-narrowed provider grant must yield project_root=None and UserDoc only"
     );
-    let mixed_subscriber = SpaceContext::new(mixed_auth, scope.clone(), budget()).unwrap();
+    let mixed_subscriber = SpaceContext::new(narrow_auth, scope.clone(), budget()).unwrap();
 
     let engine = runtime.engine();
     let bus = engine.event_bus();
@@ -1148,31 +1153,15 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     .expect("mixed-ceiling provider subscriber must receive ResyncRequired");
 
     // 2. `has_full_plain_graph_access` must reject `GraphTier::Superclusters` and
-    //    `GraphTier::Lens { cluster: Some(..) }` under a mixed `InAppProviderScope` whose
-    //    union covers all 4 plain classes while `space_wide` omits `Profile`.
-    let graph_ceiling = InAppProviderCeiling {
-        space_wide: Some(BTreeSet::from([
-            DocClass::UserDoc,
-            DocClass::AgentMemory,
-            DocClass::Skill,
-        ])),
-        projects: BTreeMap::from([(
-            visible_project_id.clone(),
-            BTreeSet::from([DocClass::Profile]),
-        )]),
-    };
+    //    `GraphTier::Lens { cluster: Some(..) }` under a class-narrowed `InAppProviderScope`
+    //    that omits `Profile`.
+    let graph_classes = BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]);
     let graph_provider_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
         primary_space: scope.space_id.clone(),
         primary_project: None,
-        primary_classes: BTreeSet::from([
-            DocClass::UserDoc,
-            DocClass::AgentMemory,
-            DocClass::Skill,
-            DocClass::Profile,
-        ]),
-        spaces: BTreeMap::from([(scope.space_id.clone(), graph_ceiling)]),
+        primary_classes: graph_classes.clone(),
     };
     let mixed_graph_auth = owner
         .auth()
@@ -1183,7 +1172,16 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             owner.auth().spaces().clone(),
         )
         .unwrap()
-        .for_in_app_provider(graph_provider_scope)
+        .for_in_app_provider(
+            graph_provider_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: graph_classes,
+                    project_root: None,
+                },
+            )]),
+        )
         .unwrap();
     let mixed_graph_ctx = SpaceContext::new(mixed_graph_auth, scope.clone(), budget()).unwrap();
     let sc_err = engine
@@ -1201,7 +1199,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .await;
     assert!(
         matches!(sc_err, Err(PortError::Domain(DomainError::AccessDenied))),
-        "mixed-ceiling provider must be denied GraphTier::Superclusters, got {sc_err:?}"
+        "class-narrowed provider must be denied GraphTier::Superclusters, got {sc_err:?}"
     );
     let lens_err = engine
         .query_graph(
@@ -1222,35 +1220,23 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .await;
     assert!(
         matches!(lens_err, Err(PortError::Domain(DomainError::AccessDenied))),
-        "mixed-ceiling provider must be denied GraphTier::Lens cluster query, got {lens_err:?}"
+        "class-narrowed provider must be denied GraphTier::Lens cluster query, got {lens_err:?}"
     );
 
-    // 3b. Multi-project-only `InAppProviderScope` (`space_wide: None`, 2 projects)
-    //     has `grant.project_root == None`, yet MUST pass space-level entry for
-    //     `query_graph(Neighborhood)`, `note_links`, `acquire_snapshot`, and `subscribe`,
-    //     while still denying root-anchored `list_notes(folder: None)` and `Superclusters`.
-    let multi_proj_ceiling = InAppProviderCeiling {
-        space_wide: None,
-        projects: BTreeMap::from([
-            (
-                visible_project_id.clone(),
-                BTreeSet::from([DocClass::UserDoc]),
-            ),
-            (
-                hidden_project_id.clone(),
-                BTreeSet::from([DocClass::AgentMemory]),
-            ),
-        ]),
-    };
-    let multi_proj_scope = InAppProviderScope {
+    // 3b. Project-confined `InAppProviderScope` passes space entry for `Neighborhood`,
+    //     `note_links`, `acquire_snapshot`, and `subscribe` on its consented project,
+    //     while denying `Superclusters`.
+    let proj_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
         primary_space: scope.space_id.clone(),
-        primary_project: None,
-        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
-        spaces: BTreeMap::from([(scope.space_id.clone(), multi_proj_ceiling)]),
+        primary_project: Some(notarium_core::model::FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: visible_project_id.clone(),
+        }),
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
     };
-    let multi_proj_auth = owner
+    let proj_auth = owner
         .auth()
         .for_agent_run(
             AgentRunId::from_bytes(random_bytes()),
@@ -1259,21 +1245,30 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             owner.auth().spaces().clone(),
         )
         .unwrap()
-        .for_in_app_provider(multi_proj_scope)
+        .for_in_app_provider(
+            proj_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: Some(visible_project_id.clone()),
+                },
+            )]),
+        )
         .unwrap();
-    assert!(
-        multi_proj_auth
+    assert_eq!(
+        proj_auth
             .spaces()
             .get(&scope.space_id)
             .unwrap()
             .project_root
-            .is_none(),
-        "2-project ceiling must keep grant.project_root == None"
+            .as_ref(),
+        Some(&visible_project_id),
     );
-    let multi_proj_ctx = SpaceContext::new(multi_proj_auth, scope.clone(), budget()).unwrap();
+    let proj_ctx = SpaceContext::new(proj_auth, scope.clone(), budget()).unwrap();
     let neighborhood = engine
         .query_graph(
-            multi_proj_ctx.clone(),
+            proj_ctx.clone(),
             notarium_core::ports::GraphQuery {
                 tier: notarium_core::ports::GraphTier::Neighborhood {
                     note: visible_card.note.clone(),
@@ -1287,7 +1282,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             },
         )
         .await
-        .expect("multi-project-only provider must pass space entry for Neighborhood graph");
+        .expect("project-confined provider must pass entry for Neighborhood graph");
     assert!(
         neighborhood
             .nodes
@@ -1298,62 +1293,31 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     );
     let _links = engine
         .note_links(
-            multi_proj_ctx.clone(),
+            proj_ctx.clone(),
             &visible_card.note,
             notarium_core::ports::NoteLinkDirection::Outgoing,
             None,
             notarium_core::ports::PageLimit::new(10).unwrap(),
         )
         .await
-        .expect("multi-project-only provider must pass space entry for note_links");
+        .expect("project-confined provider must pass entry for note_links");
     let _snap = engine
-        .acquire_snapshot(
-            multi_proj_ctx.clone(),
-            CausalBasis::Await(Default::default()),
-        )
+        .acquire_snapshot(proj_ctx.clone(), CausalBasis::Await(Default::default()))
         .await
-        .expect("multi-project-only provider must pass space entry for acquire_snapshot");
-    let _multi_stream = bus
+        .expect("project-confined provider must pass entry for acquire_snapshot");
+    let _proj_stream = bus
         .subscribe(
-            multi_proj_ctx.clone(),
+            proj_ctx.clone(),
             ChangeCursor {
                 scope: scope.clone(),
                 after: store.read_space(&scope.space_id).await.unwrap().last_seq,
             },
         )
         .await
-        .expect("multi-project-only provider must pass space entry for EventBusPort::subscribe");
-    let root_list_err = engine
-        .list_notes(
-            multi_proj_ctx.clone(),
-            notarium_core::query::ReadRequest::Open {
-                query: notarium_core::ports::NoteQuery {
-                    folder: None,
-                    recursive: true,
-                    classes: BTreeSet::new(),
-                    lifecycle: notarium_core::model::LifecycleMask::Active,
-                    filter: FieldFilterAstV1 {
-                        version: 1,
-                        predicate: Predicate::All(Vec::new()),
-                    },
-                    tag: None,
-                    sort: notarium_core::query::SortSpec::default(),
-                    limit: notarium_core::ports::PageLimit::new(10).unwrap(),
-                },
-                causal: CausalBasis::Await(Default::default()),
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            root_list_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "root-anchored list_notes(folder: None) must stay denied without space_wide consent, got {root_list_err:?}"
-    );
-    let multi_sc_err = engine
+        .expect("project-confined provider must pass entry for EventBusPort::subscribe");
+    let proj_sc_err = engine
         .query_graph(
-            multi_proj_ctx,
+            proj_ctx,
             notarium_core::ports::GraphQuery {
                 tier: notarium_core::ports::GraphTier::Superclusters,
                 filter: FieldFilterAstV1 {
@@ -1366,10 +1330,10 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .await;
     assert!(
         matches!(
-            multi_sc_err,
+            proj_sc_err,
             Err(PortError::Domain(DomainError::AccessDenied))
         ),
-        "multi-project-only provider must remain denied GraphTier::Superclusters, got {multi_sc_err:?}"
+        "project-confined provider must remain denied GraphTier::Superclusters, got {proj_sc_err:?}"
     );
 
     // 4. `space_delivery` must mask `seq` to `delivered` on `Lifecycle` events for
@@ -1601,18 +1565,11 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
         primary_space: ab_scope.space_id.clone(),
-        primary_project: None,
+        primary_project: Some(notarium_core::model::FolderRef {
+            space_id: ab_scope.space_id.clone(),
+            folder_id: skill_proj.clone(),
+        }),
         primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-        spaces: BTreeMap::from([(
-            ab_scope.space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: None,
-                projects: BTreeMap::from([
-                    (skill_proj.clone(), BTreeSet::from([DocClass::Skill])),
-                    (doc_proj.clone(), BTreeSet::from([DocClass::UserDoc])),
-                ]),
-            },
-        )]),
     };
     let ab_agent_auth = ab_owner
         .auth()
@@ -1623,38 +1580,83 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             ab_owner.auth().spaces().clone(),
         )
         .unwrap()
-        .for_in_app_provider(ab_provider_scope)
+        .for_in_app_provider(
+            ab_provider_scope,
+            BTreeMap::from([(
+                ab_scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: Some(skill_proj.clone()),
+                },
+            )]),
+        )
         .unwrap();
     let ab_ctx = SpaceContext::new(ab_agent_auth.clone(), ab_scope.clone(), budget()).unwrap();
-    // While skill_proj is active, space-level `.abilities/space-skill.md` is visible.
+    // Strict project confinement: even while skill_proj is active, space-level
+    // `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
     assert!(
-        engine
+        !engine
             .is_live_visible(&ab_ctx, &space_skill_id)
             .await
             .unwrap(),
-        "space-level .abilities Skill must be visible while Skill-consenting project is active"
+        "space-level .abilities Skill must stay hidden from project-confined provider"
+    );
+    assert!(
+        !store
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "canonical is_live_visible must hide space-level Skill from project-confined provider"
     );
     let snap_before = engine
         .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
         .await
         .unwrap();
     assert!(
-        snap_before.lookup(&space_skill_id).unwrap().is_some(),
-        "snapshot must include space-level Skill while skill_proj is active"
+        snap_before.lookup(&space_skill_id).unwrap().is_none(),
+        "snapshot must exclude space-level Skill for project-confined provider"
+    );
+    let hydrated_canonical = store
+        .hydrate_cards(
+            ab_ctx.clone(),
+            snap_before.cut().clone(),
+            vec![space_skill_id.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(hydrated_canonical.len(), 1);
+    assert!(
+        hydrated_canonical[0].is_none(),
+        "canonical hydrate_cards must exclude space-level Skill for project-confined provider"
+    );
+    let get_err = store
+        .get_note(
+            ab_ctx.clone(),
+            notarium_core::ports::GetNote {
+                note: space_skill_id.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            get_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "canonical get_note must hide space-level Skill from project-confined provider, got {get_err:?}"
     );
     let live_ab_list_before =
         notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx.clone(), None)
             .await
             .unwrap();
     assert!(
-        live_ab_list_before
-            .iter()
-            .any(|item| item.name == "space-skill"),
-        "list_space_abilities must include space-skill while skill_proj is active"
+        live_ab_list_before.is_empty(),
+        "list_space_abilities must hide space-skill from project-confined provider"
     );
 
-    // Subscribe to lifecycle events with a context narrowed to `{Skill}` only (disjoint
-    // from active `doc_proj: {UserDoc}`), then trash `skill_proj` and publish `Closing`.
+    // Subscribe to lifecycle events with a context narrowed to `{Skill}` on `skill_proj`,
+    // then trash `skill_proj` and verify fail-closed event and graph behavior.
     let skill_only_ctx = SpaceContext::new(
         ab_agent_auth
             .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::Skill]))
@@ -1676,7 +1678,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
 
     // Trash `skill_proj` while `doc_proj` stays active.
     let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
-    let (trashed_proj_rev, _) = store
+    let (_trashed_proj_rev, _) = store
         .set_folder_lifecycle(
             &ab_scope,
             space_meta.active_epoch,
@@ -1701,116 +1703,6 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         ),
         "trashed-project Changed event must fail closed with ResourceNotFound, got {drained_changed:?}"
     );
-
-    // Now space-level `.abilities/space-skill.md` MUST be hidden from projections AND canonical
-    // (including `CanonicalStore::is_live_visible` and `CanonicalStore::hydrate_cards`).
-    assert!(
-        !engine
-            .is_live_visible(&ab_ctx, &space_skill_id)
-            .await
-            .unwrap(),
-        "space-level .abilities Skill must be hidden once its only Skill-consenting project is trashed"
-    );
-    assert!(
-        !store
-            .is_live_visible(&ab_ctx, &space_skill_id)
-            .await
-            .unwrap(),
-        "canonical is_live_visible must hide space-level Skill once skill_proj is trashed"
-    );
-    let snap_after = engine
-        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
-        .await
-        .unwrap();
-    assert!(
-        snap_after.lookup(&space_skill_id).unwrap().is_none(),
-        "snapshot must exclude space-level Skill once skill_proj is trashed"
-    );
-    let hydrated_canonical = store
-        .hydrate_cards(
-            ab_ctx.clone(),
-            snap_after.cut().clone(),
-            vec![space_skill_id.clone()],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        hydrated_canonical.len(),
-        1,
-        "canonical hydrate_cards must preserve slot count"
-    );
-    assert!(
-        hydrated_canonical[0].is_none(),
-        "canonical hydrate_cards must exclude space-level Skill once skill_proj is trashed"
-    );
-    let get_err = store
-        .get_note(
-            ab_ctx.clone(),
-            notarium_core::ports::GetNote {
-                note: space_skill_id.clone(),
-                revision: None,
-                causal: CausalBasis::Await(Default::default()),
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            get_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "canonical get_note must hide space-level Skill once skill_proj is trashed, got {get_err:?}"
-    );
-    let live_ab_list_after =
-        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx.clone(), None)
-            .await
-            .unwrap();
-    assert!(
-        live_ab_list_after.is_empty(),
-        "list_space_abilities must hide space-skill once skill_proj is trashed"
-    );
-
-    // Lagging-cut historical disclosure check: restore `skill_proj` WITHOUT projecting
-    // so `cut.projected_seq` still reflects trashed `skill_proj` while live head is restored.
-    // Reading at the lagging cut MUST still exclude `space_skill_id` (no pre-scrub disclosure).
-    let (restored_proj_rev, _) = store
-        .set_folder_lifecycle(
-            &ab_scope,
-            space_meta.active_epoch,
-            &skill_proj,
-            &trashed_proj_rev,
-            notarium_core::model::Lifecycle::Active,
-            ab_owner.auth().principal(),
-            None,
-        )
-        .await
-        .unwrap();
-    let lagging_snap = engine
-        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
-        .await
-        .unwrap();
-    assert!(
-        lagging_snap.cut().projected_seq < lagging_snap.cut().canonical_seq,
-        "expected lagging projection cut before sync"
-    );
-    assert!(
-        lagging_snap.lookup(&space_skill_id).unwrap().is_none(),
-        "lagging cut must NOT disclose Space .abilities Skill when Skill project was trashed at cut"
-    );
-    // Re-trash `skill_proj` and sync before testing graph fast-fail and Closing lifecycle.
-    store
-        .set_folder_lifecycle(
-            &ab_scope,
-            space_meta.active_epoch,
-            &skill_proj,
-            &restored_proj_rev,
-            notarium_core::model::Lifecycle::Trashed,
-            ab_owner.auth().principal(),
-            None,
-        )
-        .await
-        .unwrap();
-    sync(store, runtime, &ab_scope).await;
-    // Drain the re-trash Changed event on `skill_only_stream` (now that skill_proj was toggled).
     while let Ok(Ok(Some(_)) | Err(_)) =
         tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
     {}
@@ -1827,13 +1719,6 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         primary_space: ab_scope.space_id.clone(),
         primary_project: None,
         primary_classes: BTreeSet::from([DocClass::UserDoc]),
-        spaces: BTreeMap::from([(
-            ab_scope.space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-                projects: BTreeMap::new(),
-            },
-        )]),
     };
     let wide_provider_auth = ab_owner
         .auth()
@@ -1844,7 +1729,16 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             ab_owner.auth().spaces().clone(),
         )
         .unwrap()
-        .for_in_app_provider(provider_wide_scope)
+        .for_in_app_provider(
+            provider_wide_scope,
+            BTreeMap::from([(
+                ab_scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
         .unwrap();
     let wide_provider_ctx =
         SpaceContext::new(wide_provider_auth, ab_scope.clone(), budget()).unwrap();

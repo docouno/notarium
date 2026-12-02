@@ -195,7 +195,6 @@ fn note_with_id(
             ancestor_folders: vec![],
             folder_write_locked: false,
             note: None,
-            in_space_abilities: false,
         },
         Lifecycle::Active,
         source.to_owned(),

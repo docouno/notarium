@@ -1189,6 +1189,7 @@ async fn run_rollback_agent_run_suite(store: &CanonicalStore) {
                     note: n_pre.clone(),
                     slug: "roadmap-legacy".to_owned(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -1652,6 +1653,7 @@ async fn run_rollback_agent_run_suite(store: &CanonicalStore) {
                     note: n_pre.clone(),
                     slug: "roadmap-temp-away".to_owned(),
                     title: None,
+                    plan: None,
                 },
             ),
         )

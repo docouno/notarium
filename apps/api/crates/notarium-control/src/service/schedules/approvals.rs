@@ -274,15 +274,21 @@ impl ControlService {
                         );
                         if let Some(inst) = auth.instance_space()
                             && inst != scope.space
-                            && let Ok(inst_space) = self.catalog_space(&human_ctx, inst).await
                         {
-                            let inst_ctx = SpaceContext::new(
-                                auth.clone(),
-                                inst_space.history,
-                                budget.context(ctx.budget.request.clone()),
-                            )?;
-                            slug_pool
-                                .extend(self.catalog.list_space_abilities(inst_ctx, None).await?);
+                            match self.catalog_space(&human_ctx, inst).await {
+                                Ok(inst_space) => {
+                                    let inst_ctx = SpaceContext::new(
+                                        auth.clone(),
+                                        inst_space.history,
+                                        budget.context(ctx.budget.request.clone()),
+                                    )?;
+                                    slug_pool.extend(
+                                        self.catalog.list_space_abilities(inst_ctx, None).await?,
+                                    );
+                                }
+                                Err(error) if hidden(&error) => {}
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
                     let mut skills: Vec<AbilityRef> = Vec::with_capacity(role.skill_links.len());

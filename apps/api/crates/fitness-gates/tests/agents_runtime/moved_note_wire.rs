@@ -161,7 +161,7 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         )
     };
     let mut first_scope = BranchEgressScope::default();
-    first_scope.record_note_document(&first.document, None);
+    first_scope.record_note_document(&first.document);
     let first_ref = first.document.reference().clone();
     let original = classified(first);
     send(
@@ -200,8 +200,6 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         reference: first_ref,
         class: DocClass::UserDoc,
         project: None,
-        project_only: None,
-        in_space_abilities: false,
     });
     let (_, summary) = persist_summary(canonical, &scope, 33, mismatched_scope).await;
     refuse(
@@ -420,7 +418,6 @@ fn request(selected: &ProviderSelection, tag: u8, content: ProviderMessage) -> C
     CompletionRequest {
         intent: CommandKey::from_bytes([tag; 16]),
         selection: selected.clone(),
-        secondary_projects: vec![],
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: None,

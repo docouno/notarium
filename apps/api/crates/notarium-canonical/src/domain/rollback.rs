@@ -518,7 +518,6 @@ async fn discover_room_plan_tx(
                 head.doc_class,
                 Some(head.note_id.clone()),
                 false,
-                Some(auth),
             )
             .await?;
         if anc.folder_lifecycle == Lifecycle::Purged {
@@ -706,7 +705,6 @@ async fn execute_unified_rollback_tx(
                 head.doc_class,
                 Some(head.note_id.clone()),
                 false,
-                Some(&auth),
             )
             .await?;
         if anc.folder_lifecycle == Lifecycle::Purged {
@@ -1559,7 +1557,6 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
                 crate::codec::doc_class_from_db(&class)?,
                 Some(note_id),
                 true,
-                Some(auth),
             )
             .await?;
         if anc.folder_lifecycle == Lifecycle::Purged {
@@ -1591,7 +1588,7 @@ async fn authorize_zero_note_rollback_tx(
         .or_else(|| grant.write_classes.iter().copied().next())
         .ok_or(DomainError::SpaceReadOnly)?;
     let (rfacts, anc) = cache
-        .build_resource_facts_tx(tx, space, root_folder_id, write_class, None, false, None)
+        .build_resource_facts_tx(tx, space, root_folder_id, write_class, None, false)
         .await?;
     if anc.folder_lifecycle == Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
@@ -1616,7 +1613,6 @@ async fn authorize_rollback_destination_tx(
             meta.doc_class,
             Some(meta.note_id.clone()),
             active_only,
-            None,
         )
         .await?;
     if anc.folder_lifecycle == Lifecycle::Purged {
@@ -1781,7 +1777,6 @@ async fn ensure_chat_run_not_active_tx(
                             head.doc_class,
                             Some(head.note_id.clone()),
                             false,
-                            Some(auth),
                         )
                         .await?;
                     if anc.folder_lifecycle == Lifecycle::Purged

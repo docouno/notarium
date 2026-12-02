@@ -85,8 +85,7 @@ impl BoardMutationFactsProvider for ProjectionBoardPlanner {
                 &deadline,
             )
             .await?;
-            let (spec, auth_folder, board_source, source_folder) =
-                evaluate_move(&cut, &ctx, &intent, &deadline)?;
+            let (spec, auth_folder) = evaluate_move(&cut, &ctx, &intent, &deadline)?;
             #[cfg(any(test, feature = "test-support"))]
             engine.after_board_facts_for_test(&ctx).await;
             let _permit = cut.check_live(
@@ -96,7 +95,6 @@ impl BoardMutationFactsProvider for ProjectionBoardPlanner {
                 [(&spec.view, spec.groups.as_slice())],
                 std::iter::once(&intent.note),
                 auth_folder.iter(),
-                std::iter::once((&board_source, source_folder.as_ref())),
                 &deadline,
             )?;
             Ok(BoardMoveFacts::attest(authority, spec))
@@ -117,15 +115,7 @@ fn evaluate_move(
     ctx: &SpaceContext,
     intent: &MoveBoardCard,
     deadline: &PlannerDeadline,
-) -> Result<
-    (
-        BoardMoveFactsSpec,
-        Option<FolderId>,
-        crate::nota::ViewSource,
-        Option<FolderId>,
-    ),
-    PortError,
-> {
+) -> Result<(BoardMoveFactsSpec, Option<FolderId>), PortError> {
     let plan = board_plan(cut, ctx, &intent.view)?;
     let auth_folder =
         view_authorization_folder(&plan.descriptor.source, plan.source_folder.as_ref()).cloned();
@@ -192,8 +182,6 @@ fn evaluate_move(
             after_eligible_in_group,
         },
         auth_folder,
-        plan.descriptor.source,
-        plan.source_folder,
     ))
 }
 

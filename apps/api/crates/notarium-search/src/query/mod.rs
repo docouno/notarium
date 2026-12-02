@@ -961,22 +961,14 @@ impl Eligible {
             })
             .collect();
         let root = grant.project_root.as_ref();
-        // A Keeper's authorized structural snapshot includes its pinned skills,
-        // and a provider-confined non-Keeper caller with Skill consent can read
-        // Space-level `.abilities/` Skills outside its single project root.
+        // A Keeper's authorized structural snapshot includes its pinned skills.
         // A requested folder still narrows those notes just as it narrows ordinary
         // project notes.
         let includes_pins = classes.contains(&DocClass::Skill)
             && !ctx.auth().readonly_abilities_in_project_only()
-            && (ctx
+            && ctx
                 .auth()
-                .has_readonly_abilities_in_space(&cut.scope.space_id)
-                || (!matches!(
-                    ctx.auth().kind(),
-                    notarium_core::auth::PrincipalKind::Keeper(_)
-                ) && ctx
-                    .auth()
-                    .is_provider_derived_project_space(&cut.scope.space_id)));
+                .has_readonly_abilities_in_space(&cut.scope.space_id);
         let note_root = root.filter(|_| !includes_pins);
         let scope_folders = [query.folder.as_ref(), note_root];
         let mut folders: Option<BTreeSet<FolderId>> = None;
@@ -1054,22 +1046,6 @@ impl Eligible {
                             .auth()
                             .can_view_own_personal_chat(space, root, false)
                             .is_ok()
-                            || (root.is_none()
-                                && ctx
-                                    .auth()
-                                    .in_app_provider()
-                                    .and_then(|scope| scope.spaces.get(&space.id))
-                                    .is_some_and(|ceiling| {
-                                        ceiling.projects.keys().any(|project| {
-                                            ctx.auth()
-                                                .can_view_own_personal_chat(
-                                                    space,
-                                                    Some(project),
-                                                    false,
-                                                )
-                                                .is_ok()
-                                        })
-                                    }))
                             || ctx.auth().keeper_log().is_some())
                 })
                 .map(|_| ctx.auth().principal().clone()),

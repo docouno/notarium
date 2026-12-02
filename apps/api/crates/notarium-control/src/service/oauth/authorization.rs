@@ -51,9 +51,13 @@ impl OAuthService {
         ctx: &AccountContext,
         user: &UsersRow,
         spaces: Option<&[SpaceId]>,
-        access: BearerScope,
+        scope: OAuthScope,
         lock: bool,
     ) -> Result<(), PortError> {
+        if scope.ability_write && !ctx.auth().has_cap(notarium_core::auth::Cap::AbilityWrite) {
+            return Err(rejected(OAuthErrorCode::AccessDenied));
+        }
+        let access = scope.access;
         let auth = self
             .control
             .human_context(
@@ -117,6 +121,16 @@ impl OAuthService {
                 check_caller_grant(id, caller_grant)?;
             }
         }
+        if spaces.is_none_or(|selected| !selected.is_empty())
+            && let Some(inst) = auth.instance_space()
+            && !ctx.auth().spaces().get(inst).is_some_and(|grant| {
+                grant
+                    .read_classes
+                    .contains(&notarium_core::classes::DocClass::Skill)
+            })
+        {
+            return Err(rejected(OAuthErrorCode::AccessDenied));
+        }
         Ok(())
     }
     pub(super) async fn prepare(
@@ -167,7 +181,7 @@ impl OAuthService {
                             &ctx,
                             &user,
                             spaces.as_deref(),
-                            scope.access,
+                            scope,
                             false,
                         )
                         .await
@@ -205,7 +219,7 @@ impl OAuthService {
                         &ctx,
                         &user,
                         spaces.as_deref(),
-                        scope.access,
+                        scope,
                         false,
                     )
                     .await?;
@@ -320,7 +334,7 @@ impl OAuthService {
             let (_,user)=self.control.manager_allow_space_narrowed(tx.inner_mut(),ctx.auth(),&intent.user).await?;
             let now=self.control.clock.now_ms()?;
             if user.auth_version!=intent.auth_version || intent.expires<=now {return Err(invalid_grant());}
-            self.check_spaces(tx.inner_mut(),&ctx,&user,intent.spaces.as_deref(),intent.scope.access,true).await?;
+            self.check_spaces(tx.inner_mut(),&ctx,&user,intent.spaces.as_deref(),intent.scope,true).await?;
             let current=clients::locked(tx.inner_mut(),&intent.client_id).await?;
             if !client.matches(&current,now) || clients::digest(&current)!=intent.client_digest {return Err(rejected(OAuthErrorCode::InvalidClient));}
             witness.verify(tx.inner_mut()).await?;

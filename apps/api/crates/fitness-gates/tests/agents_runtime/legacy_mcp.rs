@@ -31,6 +31,7 @@ pub(super) async fn stored_legacy_episodes_and_notes_round_trip_through_mcp(
                             name: None,
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -154,6 +155,7 @@ async fn exercise_episode_target_commands_replay_old_receipts_and_survive_accoun
                 name: None,
             },
             project_hint: None,
+            active_role: None,
         },
     };
     let saved = fixture

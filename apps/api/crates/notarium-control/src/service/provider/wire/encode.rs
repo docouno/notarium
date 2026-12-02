@@ -65,7 +65,7 @@ pub(in crate::service::provider) fn completion_fingerprint(
         .iter()
         .flat_map(|message| message.parts.iter().map(|part| part.origin()))
         .collect();
-    let input = (
+    fingerprint((
         "completion-v1",
         &request.selection.provider,
         &request.selection.model,
@@ -78,16 +78,7 @@ pub(in crate::service::provider) fn completion_fingerprint(
         messages,
         tools,
         origins,
-    );
-    if request.secondary_projects.is_empty() {
-        fingerprint(input)
-    } else {
-        fingerprint((
-            "completion-secondary-projects-v1",
-            input,
-            &request.secondary_projects,
-        ))
-    }
+    ))
 }
 pub(in crate::service::provider) fn embedding_fingerprint(
     request: &EmbeddingRequest,

@@ -1632,7 +1632,7 @@ async fn folder_move_and_restore_enforce_max_depth_including_trashed_descendants
 #[tokio::test]
 async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling() {
     use notarium_core::{
-        auth::{InAppProviderCeiling, InAppProviderScope, SpaceGrant, SpaceRole, VerifiedHuman},
+        auth::{InAppProviderScope, ProviderSpaceGrant, SpaceGrant, SpaceRole, VerifiedHuman},
         classes::DocClass,
         ids::{FolderId, ModelProfileId, NoteId, ProviderResourceId},
         model::FolderRef,
@@ -1736,23 +1736,25 @@ async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling
         let mut allowed = DocClass::all();
         allowed.remove(&DocClass::EncryptedNote);
         let ceiling_auth = notarium_core::auth::EngineAuthContext::for_human(verified)
-            .for_in_app_provider(InAppProviderScope {
-                provider: ProviderResourceId::from_bytes([0xC6; 16]),
-                model: ModelProfileId::from_bytes([0xC7; 16]),
-                primary_space: sid.clone(),
-                primary_project: Some(FolderRef {
-                    space_id: sid.clone(),
-                    folder_id: proj_a.clone(),
-                }),
-                primary_classes: allowed.clone(),
-                spaces: std::collections::BTreeMap::from([(
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([0xC6; 16]),
+                    model: ModelProfileId::from_bytes([0xC7; 16]),
+                    primary_space: sid.clone(),
+                    primary_project: Some(FolderRef {
+                        space_id: sid.clone(),
+                        folder_id: proj_a.clone(),
+                    }),
+                    primary_classes: allowed.clone(),
+                },
+                std::collections::BTreeMap::from([(
                     sid.clone(),
-                    InAppProviderCeiling {
-                        space_wide: None,
-                        projects: std::collections::BTreeMap::from([(proj_a.clone(), allowed)]),
+                    ProviderSpaceGrant {
+                        read_classes: allowed,
+                        project_root: Some(proj_a.clone()),
                     },
                 )]),
-            })
+            )
             .unwrap();
         let ceiling_ctx = SpaceContext::new(
             ceiling_auth,
@@ -1792,7 +1794,7 @@ async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling
         };
         assert!(
             !page.changes.iter().any(|c| c.kind == ChangeKind::Purge),
-            "pg={pg}: project-only InAppProviderCeiling must NOT observe space-wide Purge changes: {:?}",
+            "pg={pg}: project-only provider grant must NOT observe space-wide Purge changes: {:?}",
             page.changes
         );
 

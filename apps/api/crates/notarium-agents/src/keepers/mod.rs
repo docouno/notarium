@@ -74,8 +74,6 @@ pub struct TickSummary {
     pub failed: usize,
     pub unknown: usize,
     pub paused: usize,
-    pub skipped_duplicate: usize,
-    pub skipped_unverified_fold: usize,
     pub raced: usize,
     pub deferred: usize,
     pub errors: usize,
@@ -176,15 +174,16 @@ fn bind_local_run(slots: &LocalSlots, schedule: &ScheduleId, run: &AgentRunId) {
 
 fn acquire_local_reconcile(
     slots: &LocalSlots,
+    schedule: &ScheduleId,
     run: AgentRunId,
 ) -> Option<Box<dyn RevocationLease>> {
     let mut state = slots.lock().unwrap_or_else(|error| error.into_inner());
-    if state
-        .active
-        .values()
-        .any(|active| active.as_ref() == Some(&run))
-        || !state.reconciling.insert(run.clone())
-    {
+    let claimed_here = match state.active.get(schedule) {
+        Some(None) => true,
+        Some(Some(active)) => active == &run,
+        None => false,
+    };
+    if claimed_here || !state.reconciling.insert(run.clone()) {
         return None;
     }
     Some(Box::new(LocalReconcileSlot {
@@ -196,8 +195,6 @@ fn acquire_local_reconcile(
 enum SlotAttempt {
     Deferred,
     Raced,
-    Duplicate,
-    UnverifiedFold,
     Paused,
     Claimed(Result<ScheduleOutcome, PortError>),
 }
@@ -533,8 +530,6 @@ impl KeeperScheduler {
                 Ok(SlotAttempt::Claimed(result))
             }
             Ok(ScheduleClaim::AlreadyClaimed(_)) => Ok(SlotAttempt::Raced),
-            Ok(ScheduleClaim::SkippedDuplicate(_)) => Ok(SlotAttempt::Duplicate),
-            Ok(ScheduleClaim::SkippedUnverifiedFold) => Ok(SlotAttempt::UnverifiedFold),
             Ok(ScheduleClaim::Paused(_)) => Ok(SlotAttempt::Paused),
             Err(error) if claim_raced(&error) => Ok(SlotAttempt::Raced),
             Err(error) => Err(error),
@@ -644,7 +639,9 @@ impl KeeperScheduler {
     ) -> Result<bool, PortError> {
         let request = request_id("reconcile", receipt.slot, receipt.run.as_str().as_bytes());
         let fence = match &self.inner.coordination {
-            Coordination::Local(slots) => acquire_local_reconcile(slots, receipt.run.clone()),
+            Coordination::Local(slots) => {
+                acquire_local_reconcile(slots, &receipt.schedule, receipt.run.clone())
+            }
             Coordination::Clustered(authority) => {
                 authority
                     .fence_orphan(
@@ -739,8 +736,6 @@ fn summarize_attempt(
     match result {
         Ok(Ok(SlotAttempt::Deferred)) => summary.deferred += 1,
         Ok(Ok(SlotAttempt::Raced)) => summary.raced += 1,
-        Ok(Ok(SlotAttempt::Duplicate)) => summary.skipped_duplicate += 1,
-        Ok(Ok(SlotAttempt::UnverifiedFold)) => summary.skipped_unverified_fold += 1,
         Ok(Ok(SlotAttempt::Paused)) => summary.paused += 1,
         Ok(Ok(SlotAttempt::Claimed(outcome))) => {
             summary.claimed += 1;
@@ -852,4 +847,42 @@ fn unavailable() -> PortError {
         )
         .expect("valid owner failure"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_local_reconcile_defers_during_inflight_claim() {
+        let slots = LocalSlots::default();
+        let sched = ScheduleId::from_bytes([1; 16]);
+        let run1 = AgentRunId::from_bytes([10; 16]);
+        let run2 = AgentRunId::from_bytes([20; 16]);
+
+        // In-flight `claim_schedule` inserts `Some(None)` before `bind_local_run`.
+        let claim_lease = acquire_local(&slots, sched.clone()).expect("claim slot");
+        assert!(
+            acquire_local_reconcile(&slots, &sched, run1.clone()).is_none(),
+            "reconcile must defer while local claim_schedule is in flight (Some(None))"
+        );
+
+        // Once bound to `run1`, reconciling `run1` still defers, while reconciling a
+        // different expired `run2` for the same schedule is admitted.
+        bind_local_run(&slots, &sched, &run1);
+        assert!(acquire_local_reconcile(&slots, &sched, run1.clone()).is_none());
+        let rec2 = acquire_local_reconcile(&slots, &sched, run2.clone())
+            .expect("distinct expired run on same schedule must reconcile");
+        assert!(
+            acquire_local_reconcile(&slots, &sched, run2).is_none(),
+            "duplicate reconcile for same run must defer while lease held"
+        );
+        drop(rec2);
+
+        // Dropping the claim lease releases the active slot so `run1` can reconcile.
+        drop(claim_lease);
+        let rec1 = acquire_local_reconcile(&slots, &sched, run1)
+            .expect("run1 must reconcile once active claim lease is released");
+        drop(rec1);
+    }
 }

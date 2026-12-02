@@ -157,6 +157,7 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
                     note: note.clone(),
                     slug: "new-timing".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )

@@ -62,6 +62,9 @@ impl ControlService {
         if request.ability_write && request.scope != BearerScope::Write {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
+        if request.ability_write {
+            ctx.auth().authorize_ability_mutation()?;
+        }
         if request.name.is_empty()
             || request.name.len() > 256
             || request.name.contains('\0')
@@ -154,6 +157,21 @@ impl ControlService {
                         for (id, caller_grant) in ctx.auth().spaces() {
                             check_caller_grant(id, caller_grant)?;
                         }
+                    }
+                    // Redeeming any non-empty bearer attaches the active Instance Space
+                    // with `Skill` read; ensure the caller itself holds that grant.
+                    if request
+                        .selected_spaces
+                        .as_ref()
+                        .is_none_or(|spaces| !spaces.is_empty())
+                        && let Some(inst) = auth.instance_space()
+                        && !ctx.auth().spaces().get(inst).is_some_and(|grant| {
+                            grant
+                                .read_classes
+                                .contains(&notarium_core::classes::DocClass::Skill)
+                        })
+                    {
+                        return Err(access_denied());
                     }
                     let spaces = request.selected_spaces.map(|spaces| {
                         spaces

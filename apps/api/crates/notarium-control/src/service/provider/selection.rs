@@ -16,7 +16,7 @@ use crate::{
 use notarium_core::{
     DomainError,
     auth::{
-        EngineAuthContext, InAppProviderCeiling, InAppProviderScope, Space, SpaceKind,
+        ChatAudience, EngineAuthContext, InAppProviderScope, ProviderSpaceGrant, Space, SpaceKind,
         SpaceLifecycle,
     },
     classes::{DocClass, ProviderAudience, ProviderPolicy},
@@ -169,7 +169,7 @@ async fn resolve_search_candidate(
         let disclosure: ProviderDisclosure = parse(&attachment.disclosure)?;
         disclosure.classes
     } else {
-        let (space_row, project_row) = match shared_attachments(
+        let (row, _) = match shared_attachment(
             tx,
             &resource,
             credential_epoch,
@@ -186,12 +186,8 @@ async fn resolve_search_candidate(
             })) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut classes = BTreeSet::new();
-        for row in space_row.into_iter().chain(project_row) {
-            let disclosure: ProviderDisclosure = parse(&row.disclosure)?;
-            classes.extend(disclosure.classes);
-        }
-        classes
+        let disclosure: ProviderDisclosure = parse(&row.disclosure)?;
+        disclosure.classes
     };
     disclosure_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
     if space.kind == SpaceKind::Shared {
@@ -324,9 +320,6 @@ impl SearchDefaultWitness {
 pub(super) const MAX_PROVIDER_PROJECT_ATTACHMENTS_PER_SPACE: i64 = 256;
 pub(crate) const SEARCH_DEFAULT_PROJECT_SQLITE_SQL: &str = "SELECT p.* FROM provider_preferences p JOIN provider_resources r ON r.id=p.resource_id JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND p.scope_id>=$1 AND p.scope_id<$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2";
 pub(crate) const SEARCH_DEFAULT_PROJECT_POSTGRES_SQL: &str = "SELECT p.* FROM v1_control.provider_preferences p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND p.scope_id>=$1 AND p.scope_id<$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM v1_control.provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2";
-
-pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL: &str = "SELECT target_project FROM provider_attachments INDEXED BY attachment_project WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
-pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL: &str = "SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
 
 pub(super) async fn search_default(
     tx: &mut Transaction,
@@ -485,7 +478,7 @@ pub(super) async fn policy(
             ProviderAudience::Personal { consented: true },
         )
     } else {
-        let (space_row, project_row) = shared_attachments(
+        let (row, row_project_only) = shared_attachment(
             tx,
             resource,
             credential_epoch,
@@ -495,62 +488,18 @@ pub(super) async fn policy(
             lock,
         )
         .await?;
-        let intersect_row =
-            |row: &ProviderAttachmentsRow| -> Result<(BTreeSet<DocClass>, Option<i64>), PortError> {
-                let allowed: ProviderDisclosure = parse(&row.disclosure)?;
-                let classes: BTreeSet<DocClass> = personal_classes
-                    .intersection(&allowed.classes)
-                    .copied()
-                    .collect();
-                Ok((classes, row.expires_at))
-            };
-        let space_part = match &space_row {
-            Some(row) => {
-                let (classes, exp) = intersect_row(row)?;
-                (!classes.is_empty()).then_some((classes, exp))
-            }
-            None => None,
-        };
-        let project_part = match &project_row {
-            Some(row) => {
-                let (classes, exp) = intersect_row(row)?;
-                (!classes.is_empty()).then_some((classes, exp))
-            }
-            None => None,
-        };
-        let combined = match (space_part, project_part) {
-            (Some((mut space_classes, space_exp)), Some((proj_classes, proj_exp))) => {
-                if proj_classes.is_subset(&space_classes) {
-                    expires_at_ms = [expires_at_ms, space_exp].into_iter().flatten().min();
-                    space_classes
-                } else {
-                    let space_contributes = !space_classes.is_subset(&proj_classes);
-                    space_classes.extend(proj_classes);
-                    project_only = project.cloned();
-                    expires_at_ms = [
-                        expires_at_ms,
-                        proj_exp,
-                        space_contributes.then_some(space_exp).flatten(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                    space_classes
-                }
-            }
-            (Some((space_classes, space_exp)), None) => {
-                expires_at_ms = [expires_at_ms, space_exp].into_iter().flatten().min();
-                space_classes
-            }
-            (None, Some((proj_classes, proj_exp))) => {
-                project_only = project.cloned();
-                expires_at_ms = [expires_at_ms, proj_exp].into_iter().flatten().min();
-                proj_classes
-            }
-            (None, None) => return Err(unavailable()),
-        };
+        let allowed: ProviderDisclosure = parse(&row.disclosure)?;
+        let classes: BTreeSet<DocClass> = personal_classes
+            .intersection(&allowed.classes)
+            .copied()
+            .collect();
+        if classes.is_empty() {
+            return Err(unavailable());
+        }
+        project_only = row_project_only;
+        expires_at_ms = [expires_at_ms, row.expires_at].into_iter().flatten().min();
         (
-            combined,
+            classes,
             ProviderAudience::Shared {
                 space: space.id.clone(),
                 attached: true,
@@ -572,7 +521,7 @@ pub(super) async fn policy(
         expires_at_ms,
     })
 }
-async fn shared_attachments(
+async fn shared_attachment(
     tx: &mut Transaction,
     resource: &ProviderResourcesRow,
     credential_epoch: Option<i64>,
@@ -580,13 +529,7 @@ async fn shared_attachments(
     project: Option<&FolderRef>,
     now: i64,
     lock: bool,
-) -> Result<
-    (
-        Option<ProviderAttachmentsRow>,
-        Option<ProviderAttachmentsRow>,
-    ),
-    PortError,
-> {
+) -> Result<(ProviderAttachmentsRow, Option<FolderRef>), PortError> {
     let global = if lock {
         rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2 FOR SHARE";&resource.id,space.as_str())?
     } else {
@@ -600,13 +543,16 @@ async fn shared_attachments(
             rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3";&resource.id,space.as_str(),project.folder_id.as_str())?
         }
         .filter(|row| active(row, resource, credential_epoch, now))
+        .map(|row| (row, Some(project.clone())))
     } else {
         None
     };
-    if global.is_none() && scoped.is_none() {
-        return Err(unavailable());
+    match (global, scoped) {
+        (Some(row), None) => Ok((row, None)),
+        (None, Some((row, proj))) => Ok((row, proj)),
+        // Space-wide and project-scoped attachments are mutually exclusive; fail closed.
+        (Some(_), Some(_)) | (None, None) => Err(unavailable()),
     }
-    Ok((global, scoped))
 }
 impl ProviderService {
     /// Scope-wide change witness for background search repair. Membership and Space
@@ -941,216 +887,6 @@ impl ProviderService {
         }
         Ok(space)
     }
-    pub async fn list_provider_project_targets(
-        &self,
-        ctx: SpaceContext,
-        resource: ProviderResourceId,
-        page: ControlPageRequest,
-    ) -> Result<ControlPage<FolderRef>, PortError> {
-        self.control.reject_search_indexing(ctx.auth())?;
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let (mut tx, auth) = self
-            .control
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
-            .await?;
-        let result = budget
-            .run(
-                async {
-                    if auth.is_instance_space(&ctx.scope().space_id) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let grant = auth
-                        .spaces()
-                        .get(&ctx.scope().space_id)
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    if grant.read_classes.is_empty() {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let after = page.continuation().unwrap_or("");
-                    if after.len() > 2048 || after.contains('\0') {
-                        return Err(invalid(ValidationReason::CursorStale));
-                    }
-                    let now = self.control.clock.now_ms()?;
-                    let Ok(resource_row) = resource_read(tx.inner_mut(), resource.as_str()).await else {
-                        return Ok(ControlPage {
-                            items: Vec::new(),
-                            continuation: None,
-                        });
-                    };
-                    let owner_active = rows!(
-                        tx.inner_mut(),
-                        (i64,),
-                        fetch_one,
-                        "SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL",
-                        "SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
-                        &resource_row.owner_id
-                    )?
-                    .0;
-                    if owner_active != 1 {
-                        return Ok(ControlPage {
-                            items: Vec::new(),
-                            continuation: None,
-                        });
-                    }
-                    let Ok(credential) =
-                        credential_for_selection(tx.inner_mut(), &resource_row).await
-                    else {
-                        return Ok(ControlPage {
-                            items: Vec::new(),
-                            continuation: None,
-                        });
-                    };
-                    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
-                    let confined_projects = auth.confined_projects_in_space(&ctx.scope().space_id);
-                    if let Some(confined) = confined_projects.as_deref() {
-                        if confined.is_empty() {
-                            return Ok(ControlPage {
-                                items: Vec::new(),
-                                continuation: None,
-                            });
-                        }
-                        if confined.len() == 1 {
-                            let root = &confined[0];
-                            if root.as_str() <= after {
-                                return Ok(ControlPage {
-                                    items: Vec::new(),
-                                    continuation: None,
-                                });
-                            }
-                            let row = rows!(
-                                tx.inner_mut(),
-                                ProviderAttachmentsRow,
-                                fetch_optional,
-                                "SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3",
-                                "SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3";
-                                resource.as_str(),
-                                ctx.scope().space_id.as_str(),
-                                root.as_str()
-                            )?;
-                            let items = if row
-                                .as_ref()
-                                .is_some_and(|r| active(r, &resource_row, credential_epoch, now))
-                            {
-                                vec![FolderRef {
-                                    space_id: ctx.scope().space_id.clone(),
-                                    folder_id: root.clone(),
-                                }]
-                            } else {
-                                Vec::new()
-                            };
-                            return Ok(ControlPage {
-                                items,
-                                continuation: None,
-                            });
-                        }
-                    }
-                    let limit = i64::from(page.limit());
-                    let fetched = if let Some(confined) = confined_projects.as_deref() {
-                        let allowed_ids: Vec<&str> = confined
-                            .iter()
-                            .map(FolderId::as_str)
-                            .filter(|id| *id > after)
-                            .collect();
-                        if allowed_ids.is_empty() {
-                            Vec::new()
-                        } else {
-                            match tx.inner_mut() {
-                                Transaction::Sqlite(conn) => {
-                                    let encoded = serde_json::to_string(&allowed_ids)
-                                        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                    sqlx::query_scalar::<_, String>(
-                                        "SELECT a.target_project \
-                                         FROM json_each(?7) j \
-                                         CROSS JOIN provider_attachments a \
-                                         WHERE a.resource_id=?1 \
-                                           AND a.target_space=?2 \
-                                           AND a.target_kind='project' \
-                                           AND a.target_project=j.value \
-                                           AND a.state='approved' \
-                                           AND a.resource_epoch=?4 \
-                                           AND ((?5 IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=?5) \
-                                           AND (a.expires_at IS NULL OR a.expires_at>?3) \
-                                         ORDER BY a.target_project LIMIT ?6",
-                                    )
-                                    .bind(resource.as_str())
-                                    .bind(ctx.scope().space_id.as_str())
-                                    .bind(now)
-                                    .bind(resource_row.consent_epoch)
-                                    .bind(credential_epoch)
-                                    .bind(limit + 1)
-                                    .bind(&encoded)
-                                    .fetch_all(&mut **conn)
-                                    .await
-                                    .map_err(crate::error::database_not_committed)?
-                                }
-                                Transaction::Postgres(conn) => {
-                                    sqlx::query_scalar::<_, String>(
-                                        "SELECT target_project \
-                                         FROM v1_control.provider_attachments \
-                                         WHERE resource_id=$1 \
-                                           AND target_space=$2 \
-                                           AND target_kind='project' \
-                                           AND target_project=ANY($7::text[]) \
-                                           AND state='approved' \
-                                           AND resource_epoch=$4 \
-                                           AND (($5::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$5) \
-                                           AND (expires_at IS NULL OR expires_at>$3) \
-                                         ORDER BY target_project LIMIT $6",
-                                    )
-                                    .bind(resource.as_str())
-                                    .bind(ctx.scope().space_id.as_str())
-                                    .bind(now)
-                                    .bind(resource_row.consent_epoch)
-                                    .bind(credential_epoch)
-                                    .bind(limit + 1)
-                                    .bind(&allowed_ids)
-                                    .fetch_all(&mut **conn)
-                                    .await
-                                    .map_err(crate::error::database_not_committed)?
-                                }
-                            }
-                            .into_iter()
-                            .map(|proj| (proj,))
-                            .collect()
-                        }
-                    } else {
-                        rows!(
-                            tx.inner_mut(),
-                            (String,),
-                            fetch_all,
-                            LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
-                            LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL;
-                            resource.as_str(),
-                            ctx.scope().space_id.as_str(),
-                            after,
-                            now,
-                            resource_row.consent_epoch,
-                            credential_epoch,
-                            limit + 1
-                        )?
-                    };
-                    let has_more = fetched.len() > usize::from(page.limit());
-                    let mut items = Vec::with_capacity(fetched.len().min(usize::from(page.limit())));
-                    let mut last: Option<String> = None;
-                    for (proj,) in fetched.into_iter().take(usize::from(page.limit())) {
-                        let folder_id = FolderId::parse(&proj)?;
-                        last = Some(proj);
-                        items.push(FolderRef {
-                            space_id: ctx.scope().space_id.clone(),
-                            folder_id,
-                        });
-                    }
-                    Ok::<_, PortError>(ControlPage {
-                        items,
-                        continuation: if has_more { last } else { None },
-                    })
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await;
-        budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
-        result
-    }
     pub async fn select_provider(
         &self,
         ctx: SpaceContext,
@@ -1321,6 +1057,11 @@ impl ProviderService {
                     if loaded.model.kind != ProviderModelKind::Completion {
                         return Err(unavailable());
                     }
+                    let effective_primary_project = request
+                        .primary_project
+                        .as_ref()
+                        .map(|project| &project.folder_id)
+                        .or(primary_grant.project_root.as_ref());
                     let candidate_spaces: Vec<String> = auth
                         .spaces()
                         .keys()
@@ -1333,8 +1074,10 @@ impl ProviderService {
                     } else {
                         let max_rows = i64::try_from(candidate_spaces.len())
                             .unwrap_or(i64::MAX)
-                            .saturating_mul(MAX_PROVIDER_PROJECT_ATTACHMENTS_PER_SPACE + 2)
+                            .saturating_mul(2)
+                            .saturating_add(2)
                             .clamp(1, 65_536);
+                        let primary_project_str = effective_primary_project.map(FolderId::as_str);
                         match tx.inner_mut() {
                             Transaction::Sqlite(conn) => {
                                 let encoded = serde_json::to_string(&candidate_spaces)
@@ -1347,9 +1090,11 @@ impl ProviderService {
                                        AND resource_epoch=$3 \
                                        AND (($4 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
                                        AND (expires_at IS NULL OR expires_at>$5) \
-                                       AND ((target_kind='personal' AND target_owner=$6) OR target_kind IN ('space','project')) \
+                                       AND ((target_kind='personal' AND target_owner=$6) \
+                                            OR target_kind='space' \
+                                            OR (target_kind='project' AND target_space=$7 AND $8 IS NOT NULL AND target_project=$8)) \
                                      ORDER BY target_space, target_kind, target_project \
-                                     LIMIT $7",
+                                     LIMIT $9",
                                 )
                                 .bind(&resource.id)
                                 .bind(&encoded)
@@ -1357,6 +1102,8 @@ impl ProviderService {
                                 .bind(credential_epoch)
                                 .bind(now)
                                 .bind(auth.principal().as_str())
+                                .bind(request.primary_space.as_str())
+                                .bind(primary_project_str)
                                 .bind(max_rows)
                                 .fetch_all(&mut **conn)
                                 .await
@@ -1371,9 +1118,11 @@ impl ProviderService {
                                        AND resource_epoch=$3 \
                                        AND (($4::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
                                        AND (expires_at IS NULL OR expires_at>$5) \
-                                       AND ((target_kind='personal' AND target_owner=$6) OR target_kind IN ('space','project')) \
+                                       AND ((target_kind='personal' AND target_owner=$6) \
+                                            OR target_kind='space' \
+                                            OR (target_kind='project' AND target_space=$7 AND $8::TEXT IS NOT NULL AND target_project=$8)) \
                                      ORDER BY target_space, target_kind, target_project \
-                                     LIMIT $7",
+                                     LIMIT $9",
                                 )
                                 .bind(&resource.id)
                                 .bind(&candidate_spaces)
@@ -1381,6 +1130,8 @@ impl ProviderService {
                                 .bind(credential_epoch)
                                 .bind(now)
                                 .bind(auth.principal().as_str())
+                                .bind(request.primary_space.as_str())
+                                .bind(primary_project_str)
                                 .bind(max_rows)
                                 .fetch_all(&mut **conn)
                                 .await
@@ -1391,10 +1142,7 @@ impl ProviderService {
                     let mut personal_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> =
                         BTreeMap::new();
                     let mut space_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> = BTreeMap::new();
-                    let mut projects_by_space: BTreeMap<
-                        SpaceId,
-                        BTreeMap<FolderId, BTreeSet<DocClass>>,
-                    > = BTreeMap::new();
+                    let mut primary_project_classes: Option<BTreeSet<DocClass>> = None;
                     for row in attachment_rows {
                         let space_id = SpaceId::parse(&row.target_space)?;
                         let mut classes = parse::<ProviderDisclosure>(&row.disclosure)?.classes;
@@ -1409,36 +1157,38 @@ impl ProviderService {
                             "space" => {
                                 space_by_space.insert(space_id, classes);
                             }
-                            "project" => {
-                                if let Some(proj) = row.target_project.as_deref() {
-                                    projects_by_space
-                                        .entry(space_id)
-                                        .or_default()
-                                        .insert(FolderId::parse(proj)?, classes);
-                                }
+                            "project"
+                                if space_id == request.primary_space
+                                    && row.target_project.as_deref()
+                                        == effective_primary_project.map(FolderId::as_str) =>
+                            {
+                                primary_project_classes = Some(classes);
                             }
                             _ => {}
                         }
                     }
-                    let effective_primary_project = request
-                        .primary_project
-                        .as_ref()
-                        .map(|project| &project.folder_id)
-                        .or(primary_grant.project_root.as_ref());
-                    let mut ceilings = BTreeMap::new();
-                    for (space_id, grant) in auth.spaces() {
+                    let shared_audience = auth.chat_audience() == Some(ChatAudience::Shared);
+                    let mut consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant> =
+                        BTreeMap::new();
+                    for space_id in auth.spaces().keys() {
                         if auth.is_instance_space(space_id) {
                             continue;
                         }
                         let Some(mut personal_classes) = personal_by_space.remove(space_id) else {
                             continue;
                         };
+                        if shared_audience {
+                            personal_classes.remove(&DocClass::Profile);
+                        }
+                        if personal_classes.is_empty() {
+                            continue;
+                        }
                         if owner.personal_space_id.as_deref() == Some(space_id.as_str()) {
-                            ceilings.insert(
+                            consented_spaces.insert(
                                 space_id.clone(),
-                                InAppProviderCeiling {
-                                    space_wide: Some(personal_classes),
-                                    projects: BTreeMap::new(),
+                                ProviderSpaceGrant {
+                                    read_classes: personal_classes,
+                                    project_root: None,
                                 },
                             );
                         } else {
@@ -1446,71 +1196,53 @@ impl ProviderService {
                             if personal_classes.is_empty() {
                                 continue;
                             }
-                            let space_wide = space_by_space.remove(space_id).and_then(|shared| {
-                                let mut inter: BTreeSet<DocClass> =
-                                    personal_classes.intersection(&shared).copied().collect();
-                                inter.remove(&DocClass::EncryptedNote);
-                                inter.remove(&DocClass::Profile);
-                                (!inter.is_empty()).then_some(inter)
-                            });
-                            let mut projects = BTreeMap::new();
-                            if let Some(proj_map) = projects_by_space.remove(space_id) {
-                                for (proj_id, shared) in proj_map {
-                                    if grant
-                                        .project_root
-                                        .as_ref()
-                                        .is_some_and(|root| root != &proj_id)
-                                    {
-                                        continue;
-                                    }
-                                    let mut inter: BTreeSet<DocClass> =
-                                        personal_classes.intersection(&shared).copied().collect();
-                                    inter.remove(&DocClass::EncryptedNote);
-                                    inter.remove(&DocClass::Profile);
-                                    if !inter.is_empty() {
-                                        projects.insert(proj_id, inter);
-                                    }
-                                }
-                            }
-                            if *space_id == request.primary_space {
-                                // Keep primary_space ceilings aligned with `validate_dispatch`,
-                                // which admits only `(primary_space, primary_project)` (never
-                                // sibling projects in `primary_space`).
-                                if let Some(primary_proj) = effective_primary_project {
-                                    projects.retain(|proj_id, _| proj_id == primary_proj);
-                                } else {
-                                    projects.clear();
-                                }
-                            }
-                            let ceiling = InAppProviderCeiling {
-                                space_wide,
-                                projects,
+                            let space_classes = space_by_space.remove(space_id);
+                            let project_classes = if *space_id == request.primary_space {
+                                primary_project_classes.take()
+                            } else {
+                                None
                             };
-                            if !ceiling.is_empty() {
-                                ceilings.insert(space_id.clone(), ceiling);
+                            let (shared_classes, project_root) =
+                                match (space_classes, project_classes) {
+                                    (Some(shared), None) => (shared, None),
+                                    (None, Some(shared)) => (
+                                        shared,
+                                        effective_primary_project.cloned(),
+                                    ),
+                                    // Space-wide and project-scoped attachments are mutually exclusive;
+                                    // secondary Shared Spaces require Space-wide consent.
+                                    (Some(_), Some(_)) | (None, None) => continue,
+                                };
+                            let mut inter: BTreeSet<DocClass> = personal_classes
+                                .intersection(&shared_classes)
+                                .copied()
+                                .collect();
+                            inter.remove(&DocClass::EncryptedNote);
+                            inter.remove(&DocClass::Profile);
+                            if !inter.is_empty() {
+                                consented_spaces.insert(
+                                    space_id.clone(),
+                                    ProviderSpaceGrant {
+                                        read_classes: inter,
+                                        project_root,
+                                    },
+                                );
                             }
                         }
                     }
-                    let primary_ceiling = ceilings
-                        .get(&request.primary_space)
-                        .ok_or_else(|| {
+                    let primary_consent =
+                        consented_spaces.get(&request.primary_space).ok_or_else(|| {
                             DomainError::validation(ValidationReason::ProviderConsentRequired)
-                        })?
-                        .intersect_classes(&primary_grant.read_classes);
-                    let primary_classes = if let Some(project) = effective_primary_project {
-                        primary_ceiling.classes_for_project(Some(project))
-                    } else if let Some(wide) = &primary_ceiling.space_wide {
-                        wide.clone()
-                    } else if primary_ceiling.projects.len() == 1 {
-                        primary_ceiling
-                            .projects
-                            .values()
-                            .next()
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        BTreeSet::new()
-                    };
+                        })?;
+                    let primary_classes: BTreeSet<DocClass> = primary_consent
+                        .read_classes
+                        .intersection(&primary_grant.read_classes)
+                        .copied()
+                        .filter(|class| {
+                            *class != DocClass::EncryptedNote
+                                && (!shared_audience || *class != DocClass::Profile)
+                        })
+                        .collect();
                     if primary_classes.is_empty() {
                         return Err(
                             DomainError::validation(ValidationReason::ProviderConsentRequired)
@@ -1523,9 +1255,9 @@ impl ProviderService {
                         primary_space: request.primary_space,
                         primary_project: request.primary_project,
                         primary_classes,
-                        spaces: ceilings,
                     };
-                    auth.for_in_app_provider(scope).map_err(PortError::from)
+                    auth.for_in_app_provider(scope, consented_spaces)
+                        .map_err(PortError::from)
                 },
                 CommitEffect::NotCommitted,
             )
@@ -1633,7 +1365,7 @@ impl ProviderService {
             let loaded=model_info(&model(tx,&resource.id,input.model.as_str()).await?)?;
             if let Some(catalog)=&catalog {
                 let project=match &input.scope{ProviderPreferenceScope::Project(project)=>Some(project),_=>None};
-                shared_attachments(tx,&resource,credential_epoch,&catalog.space.id,project,now,true).await?;
+                shared_attachment(tx,&resource,credential_epoch,&catalog.space.id,project,now,true).await?;
             }
             if !matches_preference_kind(&loaded.model.kind, input.kind) {
                 return Err(invalid(ValidationReason::InvalidQuery));

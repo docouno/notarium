@@ -18,6 +18,10 @@ fn thread() -> ChatThreadId {
     ChatThreadId::from_bytes([1; 16])
 }
 
+fn sseq(value: u64) -> SpaceSeq {
+    SpaceSeq::new(value).unwrap()
+}
+
 fn stream_with_redaction() -> (RunStream, Arc<watch::Sender<ThreadRedactionState>>) {
     let (redaction_tx, _rx) = watch::channel(ThreadRedactionState::default());
     let redaction = Arc::new(redaction_tx);
@@ -26,6 +30,7 @@ fn stream_with_redaction() -> (RunStream, Arc<watch::Sender<ThreadRedactionState
         thread(),
         seq(1),
         rev(1),
+        sseq(10),
         BranchTaint::default(),
         Arc::clone(&redaction),
     );
@@ -179,8 +184,16 @@ async fn lagging_and_reconnecting_viewers_recover_the_complete_model_commit_once
     assert_eq!(recovered, format!("early{text}"));
 
     let model = entry(&buffer, 1, 2, ChatEntryKind::Model);
-    assert!(buffer.committed(&model, Some(0), Some(&rev(2))).unwrap());
-    assert!(!buffer.committed(&model, Some(0), Some(&rev(2))).unwrap());
+    assert!(
+        buffer
+            .committed(&model, Some(0), Some(&rev(2)), sseq(11))
+            .unwrap()
+    );
+    assert!(
+        !buffer
+            .committed(&model, Some(0), Some(&rev(2)), sseq(11))
+            .unwrap()
+    );
     assert!(lock(&buffer.state).ephemeral.is_none());
 
     for viewer in [&mut first, &mut second, &mut reconnect] {
@@ -243,7 +256,12 @@ async fn validated_tool_call_and_ephemeral_step_budget_stay_bounded() {
     );
 
     buffer
-        .committed(&entry(&buffer, 1, 2, ChatEntryKind::Model), Some(0), None)
+        .committed(
+            &entry(&buffer, 1, 2, ChatEntryKind::Model),
+            Some(0),
+            None,
+            sseq(11),
+        )
         .unwrap();
     buffer
         .committed(
@@ -257,6 +275,7 @@ async fn validated_tool_call_and_ephemeral_step_budget_stay_bounded() {
             ),
             None,
             None,
+            sseq(12),
         )
         .unwrap();
     let after = snapshot(&mut replay).await;
@@ -270,13 +289,18 @@ async fn missing_peer_commit_updates_even_live_tail_before_terminal() {
     let mut viewer = buffer.subscribe(Some(&cursor(&buffer, 1, 1)));
     let mut wrong_thread = entry(&buffer, 1, 4, ChatEntryKind::Human);
     wrong_thread.thread = ChatThreadId::from_bytes([9; 16]);
-    assert!(buffer.committed(&wrong_thread, None, None).is_err());
+    assert!(
+        buffer
+            .committed(&wrong_thread, None, None, sseq(11))
+            .is_err()
+    );
     assert!(
         buffer
             .committed(
                 &entry(&buffer, 3, 4, ChatEntryKind::Human),
                 None,
-                Some(&rev(4))
+                Some(&rev(4)),
+                sseq(12),
             )
             .unwrap()
     );
@@ -312,13 +336,13 @@ async fn late_model_ack_clears_its_step_without_rewinding_peer_watermark() {
     );
 
     let peer = entry(&buffer, 2, 3, ChatEntryKind::Human);
-    assert!(buffer.committed(&peer, None, None).unwrap());
+    assert!(buffer.committed(&peer, None, None, sseq(12)).unwrap());
     let before_model_ack = snapshot(&mut viewer).await;
     assert_eq!(before_model_ack.committed_leaf, seq(3));
     assert_eq!(before_model_ack.incomplete_step, Some(0));
 
     let model = entry(&buffer, 1, 2, ChatEntryKind::Model);
-    assert!(buffer.committed(&model, Some(0), None).unwrap());
+    assert!(buffer.committed(&model, Some(0), None, sseq(11)).unwrap());
     let after_model_ack = snapshot(&mut viewer).await;
     assert_eq!(after_model_ack.committed_leaf, seq(3));
     assert_eq!(after_model_ack.incomplete_step, None);
@@ -336,6 +360,7 @@ async fn redaction_invalidates_all_retained_viewers_and_cached_checkpoints() {
             &entry(&buffer, 1, 2, ChatEntryKind::Model),
             Some(0),
             Some(&rev(2)),
+            sseq(11),
         )
         .unwrap();
     let mut old = buffer.subscribe(Some(&origin));
@@ -460,13 +485,17 @@ async fn failure_before_redaction_and_late_model_ack_track_incomplete_step() {
     ));
     trigger_redaction(&redaction2, true);
     let human_ahead = entry(&buffer2, 2, 3, ChatEntryKind::Human);
-    buffer2.committed(&human_ahead, None, None).unwrap();
+    buffer2
+        .committed(&human_ahead, None, None, sseq(12))
+        .unwrap();
     let cp_before_ack = snapshot(&mut sub2).await;
     assert!(cp_before_ack.redacted);
     assert_eq!(cp_before_ack.committed_leaf, seq(3));
     assert_eq!(cp_before_ack.incomplete_step, Some(0));
     let late_model = entry(&buffer2, 1, 2, ChatEntryKind::Model);
-    buffer2.committed(&late_model, Some(0), None).unwrap();
+    buffer2
+        .committed(&late_model, Some(0), None, sseq(11))
+        .unwrap();
     let cp_after_ack = snapshot(&mut sub2).await;
     assert_eq!(cp_after_ack.committed_leaf, seq(3));
     assert_eq!(cp_after_ack.incomplete_step, None);
@@ -580,6 +609,7 @@ async fn reconcile_committed_updates_revision_at_same_committed_leaf() {
         thread(),
         ThreadEntrySeq::new(1).unwrap(),
         rev1.clone(),
+        sseq(10),
         BranchTaint::default(),
         Arc::new(redaction_tx),
     );
@@ -590,15 +620,15 @@ async fn reconcile_committed_updates_revision_at_same_committed_leaf() {
     let same_leaf_entry = entry(&stream, 0, 1, ChatEntryKind::Model);
     assert!(
         !stream
-            .reconcile_committed(&same_leaf_entry, Some(&rev1))
+            .reconcile_committed(&same_leaf_entry, Some(&rev1), sseq(10))
             .unwrap(),
-        "unchanged revision at same committed_leaf must be a no-op"
+        "unchanged SpaceSeq at same committed_leaf must be a no-op"
     );
     assert!(
         stream
-            .reconcile_committed(&same_leaf_entry, Some(&rev2))
+            .reconcile_committed(&same_leaf_entry, Some(&rev2), sseq(11))
             .unwrap(),
-        "updated revision at same committed_leaf must advance stream state"
+        "newer SpaceSeq at same committed_leaf must advance stream state"
     );
     let updated = snapshot(&mut sub).await;
     assert_eq!(updated.committed_leaf, ThreadEntrySeq::new(1).unwrap());
@@ -618,6 +648,7 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
         thread(),
         ThreadEntrySeq::new(2).unwrap(),
         rev1.clone(),
+        sseq(20),
         BranchTaint::default(),
         Arc::new(redaction_tx.clone()),
     );
@@ -626,31 +657,29 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     assert_eq!(initial.committed_leaf, ThreadEntrySeq::new(2).unwrap());
     assert_eq!(initial.revision, rev1);
 
-    // Mark the thread redacted so commits flow through `apply_redacted_commit`.
     trigger_redaction(&redaction_tx, true);
     let redacted_snap = snapshot(&mut sub).await;
     assert!(redacted_snap.redacted);
 
-    // 1. Older `entry.seq < committed_leaf` MUST NOT overwrite `state.revision`.
+    // 1. Older SpaceSeq MUST NOT overwrite `state.revision`.
     let older_entry = entry(&stream, 0, 1, ChatEntryKind::Model);
     assert!(
         !stream
-            .reconcile_committed(&older_entry, Some(&rev_old))
+            .reconcile_committed(&older_entry, Some(&rev_old), sseq(19))
             .unwrap(),
-        "redacted stream must ignore revision updates for entry.seq < committed_leaf"
+        "redacted stream must ignore revision updates with older SpaceSeq"
     );
     let after_older = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(after_older.revision, rev1);
 
-    // 2. Same `committed_leaf` with fresher live revision MUST advance via `reconcile_committed`,
-    //    whereas historical `committed(step=None)` receipts MUST NOT overwrite same-leaf revision
-    //    or blacklist the reconciled post-redaction revision.
+    // 2. Same `committed_leaf` with strictly higher SpaceSeq advances cleanly,
+    //    whereas historical receipts with stale SpaceSeq are rejected monotonically.
     let same_leaf_entry = entry(&stream, 0, 2, ChatEntryKind::Model);
     assert!(
         stream
-            .reconcile_committed(&same_leaf_entry, Some(&rev2))
+            .reconcile_committed(&same_leaf_entry, Some(&rev2), sseq(25))
             .unwrap(),
-        "redacted stream must advance revision on same committed_leaf"
+        "redacted stream must advance revision on newer SpaceSeq"
     );
     let same_leaf_snap = snapshot(&mut sub).await;
     assert_eq!(
@@ -662,29 +691,34 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     let redacted_receipt = entry(&stream, 0, 2, ChatEntryKind::Redacted);
     assert!(
         !stream
-            .committed(&same_leaf_entry, None, Some(&stale_receipt_rev))
+            .committed(&same_leaf_entry, None, Some(&stale_receipt_rev), sseq(21))
             .unwrap(),
-        "redacted stream committed(step=None) must not overwrite same-leaf revision"
+        "redacted stream committed with stale SpaceSeq must not overwrite revision"
     );
     assert!(
         !stream
-            .committed(&redacted_receipt, None, Some(&stale_receipt_rev))
+            .committed(&redacted_receipt, None, Some(&stale_receipt_rev), sseq(25))
             .unwrap(),
-        "replayed sanitized Redacted receipt must not rewind reconciled post-redaction revision"
+        "equal SpaceSeq receipt must not overwrite reconciled revision"
     );
     assert_eq!(snapshot(&mut stream.subscribe(None)).await.revision, rev2);
-    // Live post-redaction revision stays valid and can still advance on a subsequent redaction.
+    // Subsequent redaction with strictly higher SpaceSeq advances cleanly via reconcile_redaction.
     let rev3 = RevisionId::from_bytes([0x9B; 16]);
     trigger_redaction(&redaction_tx, true);
-    let redaction_gen = redaction_tx.borrow().generation;
     assert!(
-        stream
-            .reconcile_peer_head(&redacted_receipt, Some(&rev3), redaction_gen)
-            .unwrap(),
-        "subsequent live post-redaction reconcile_peer_head must still advance cleanly"
+        stream.reconcile_redaction(sseq(30), &rev3),
+        "subsequent redaction with strictly higher SpaceSeq must advance cleanly"
     );
     let same_leaf_snap2 = snapshot(&mut sub).await;
     assert_eq!(same_leaf_snap2.revision, rev3);
+
+    // Invalid step-attached commit on non-Model entry fails closed even when redacted.
+    assert!(
+        stream
+            .committed(&redacted_receipt, Some(0), Some(&rev_post_term), sseq(31))
+            .is_err(),
+        "step-attached commit for non-Model entry must fail closed even on redacted stream"
+    );
 
     // 3. After terminal, background commits (`step == None`) MUST be ignored, while
     //    step-attached commits (`step == Some(_)`) MUST fail closed with `InvalidState`
@@ -695,18 +729,18 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     let newer_entry = entry(&stream, 1, 3, ChatEntryKind::Model);
     assert!(
         !stream
-            .reconcile_committed(&newer_entry, Some(&rev_post_term))
+            .reconcile_committed(&newer_entry, Some(&rev_post_term), sseq(40))
             .unwrap(),
         "redacted stream must ignore post-terminal reconcile_committed"
     );
     assert!(
         !stream
-            .committed(&newer_entry, None, Some(&rev_post_term))
+            .committed(&newer_entry, None, Some(&rev_post_term), sseq(40))
             .unwrap(),
         "redacted stream must ignore post-terminal committed(step=None)"
     );
     let step_err = stream
-        .committed(&newer_entry, Some(0), Some(&rev_post_term))
+        .committed(&newer_entry, Some(0), Some(&rev_post_term), sseq(40))
         .expect_err("redacted stream must reject post-terminal committed(step=Some(_))");
     assert!(
         matches!(
@@ -723,41 +757,27 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
 }
 
 #[tokio::test]
-async fn reconcile_peer_head_and_reconcile_committed_never_rewind_revision() {
+async fn reconcile_redaction_and_reconcile_committed_never_rewind_revision() {
     let (stream, redaction) = stream_with_redaction();
     let rev1 = RevisionId::from_bytes([0xA1; 16]);
     let rev2 = RevisionId::from_bytes([0xA2; 16]);
     let human_entry = entry(&stream, 0, 1, ChatEntryKind::Human);
     assert!(
         stream
-            .reconcile_committed(&human_entry, Some(&rev1))
+            .reconcile_committed(&human_entry, Some(&rev1), sseq(15))
             .unwrap()
     );
-    let gen_before = stream.redaction_generation_if_idle().unwrap();
 
-    // Redaction advances generation and reconciles leaf 1 to `Redacted` @ `rev2`.
+    // Redaction advances generation and pushes `(sseq(20), rev2)` directly.
     trigger_redaction(&redaction, true);
-    let redacted_entry = entry(&stream, 0, 1, ChatEntryKind::Redacted);
-    assert!(
-        stream
-            .reconcile_committed(&redacted_entry, Some(&rev2))
-            .unwrap()
-    );
+    assert!(stream.reconcile_redaction(sseq(20), &rev2));
 
-    // Delayed concurrent `subscribe()` -> `refresh_peer_head` captured `rev1` before
-    // redaction; BOTH `reconcile_peer_head(..., gen_before)` and direct
-    // `reconcile_committed(&human_entry, Some(&rev1))` MUST be ignored without rewinding.
+    // Delayed concurrent `refresh_head` carrying `(sseq(15), rev1)` is rejected monotonically.
     assert!(
         !stream
-            .reconcile_peer_head(&human_entry, Some(&rev1), gen_before)
+            .reconcile_committed(&human_entry, Some(&rev1), sseq(15))
             .unwrap(),
-        "stale reconcile_peer_head must be rejected when redaction generation advanced"
-    );
-    assert!(
-        !stream
-            .reconcile_committed(&human_entry, Some(&rev1))
-            .unwrap(),
-        "stale reconcile_committed must never rewind revision back to superseded rev1"
+        "stale SpaceSeq refresh must never rewind revision back to rev1"
     );
     let snap = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(snap.committed_leaf, seq(1));
@@ -774,34 +794,25 @@ async fn consecutive_same_leaf_redactions_reject_stale_intermediate_revision() {
     let human_entry = entry(&stream, 0, 1, ChatEntryKind::Human);
     assert!(
         stream
-            .reconcile_committed(&human_entry, Some(&rev2))
+            .reconcile_committed(&human_entry, Some(&rev2), sseq(15))
             .unwrap()
     );
 
-    // First redaction bumps generation to 1 (`rev3`), observed by a slow reader.
+    // First redaction at sseq(20) (`rev3`), second redaction at sseq(25) (`rev4`).
     trigger_redaction(&redaction, true);
-    let gen1 = stream.redaction_generation_if_idle().unwrap();
-    let redacted_entry = entry(&stream, 0, 1, ChatEntryKind::Redacted);
-
-    // Second redaction bumps generation to 2 (`rev4`) and reconciles stream to `rev4`
-    // before the slow reader from generation 1 delivers `rev3`.
     trigger_redaction(&redaction, true);
-    let gen2 = stream.redaction_generation_if_idle().unwrap();
-    assert!(gen2 > gen1);
     assert!(
-        stream
-            .reconcile_peer_head(&redacted_entry, Some(&rev4), gen2)
-            .unwrap(),
-        "latest redaction gen2 must advance stream revision to rev4"
+        stream.reconcile_redaction(sseq(25), &rev4),
+        "latest redaction sseq(25) must advance stream revision to rev4"
     );
 
-    // Delayed refresh carrying `rev3` from `gen1` MUST be rejected without rewinding
-    // `rev4 -> rev3` or blacklisting `rev4`.
+    // Delayed refresh carrying `rev3` from sseq(20) MUST be rejected monotonically.
+    let redacted_entry = entry(&stream, 0, 1, ChatEntryKind::Redacted);
     assert!(
         !stream
-            .reconcile_peer_head(&redacted_entry, Some(&rev3), gen1)
+            .reconcile_committed(&redacted_entry, Some(&rev3), sseq(20))
             .unwrap(),
-        "stale gen1 refresh must be ignored once gen2 reconciled rev4"
+        "stale sseq(20) refresh must be ignored once sseq(25) reconciled rev4"
     );
     let snap = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(snap.committed_leaf, seq(1));

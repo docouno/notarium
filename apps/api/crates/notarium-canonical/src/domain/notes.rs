@@ -616,7 +616,6 @@ async fn authorize_create_placement(
                     class,
                     None,
                     true,
-                    None,
                 )?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 Ok(space)
@@ -635,7 +634,6 @@ async fn authorize_create_placement(
                     class,
                     None,
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -851,7 +849,6 @@ fn build_create_note_core_intent(
                     input.class,
                     None,
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -864,7 +861,6 @@ fn build_create_note_core_intent(
                         class,
                         None,
                         true,
-                        None,
                     )
                     .await?;
                     auth.authorize_direct_write(&folder_facts, &folder_facts)?;
@@ -1212,8 +1208,7 @@ async fn authorize_create_at_placement(
                 )
                 .await?;
                 let (facts, _) =
-                    build_resource_facts_tx(tx, &space.space, &nearest, class, None, true, None)
-                        .await?;
+                    build_resource_facts_tx(tx, &space.space, &nearest, class, None, true).await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 Ok(space)
             })
@@ -1439,7 +1434,6 @@ pub(crate) async fn edit_note_impl(
                                 head.doc_class,
                                 Some(head.note_id.clone()),
                                 true,
-                                None,
                             )
                             .await?;
                             auth_p1.authorize_direct_write(&facts, &facts)?;
@@ -1830,7 +1824,6 @@ pub(crate) fn build_carrier_replacement_intent(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -2263,7 +2256,6 @@ fn build_trash_or_restore_intent(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     require_active_folders,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -3464,6 +3456,9 @@ pub(crate) async fn rename_note_impl(
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "rename_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    if request.input.title.is_some() && request.input.plan.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+    }
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let fp = format!(
@@ -3472,9 +3467,15 @@ pub(crate) async fn rename_note_impl(
         request.input.slug,
         request.input.title.as_deref().unwrap_or("<none>")
     );
+    let plan_hash = request.input.plan.as_ref().map(|plan| {
+        let mut h = blake3::Hasher::new();
+        hash_carrier_plan(&mut h, plan);
+        *h.finalize().as_bytes()
+    });
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "rename_note", fp.as_bytes())
         .with_preconditions(&request.preconditions)
         .with_rename_title(request.input.title.as_deref())
+        .with_rename_plan_hash(plan_hash.as_ref())
         .with_confirmed_chat_step(&ctx, "rename_note")
         .for_note(ctx.auth(), &request.input.note);
 
@@ -3644,6 +3645,103 @@ pub(crate) async fn rename_note_impl(
                 .await?;
             return Ok(stored.into_committed());
         }
+    }
+
+    if let Some(plan) = request.input.plan {
+        if matches!(move_pin, MovePin::PinnedAt { .. }) {
+            return Err(unavailable_retryable(
+                "rename_note_blocked_by_filename_pin",
+                "cannot rewrite note carrier while live room holds filename pin",
+                std::time::Duration::from_millis(50),
+            ));
+        }
+        if was_fenced
+            || store
+                .inner
+                .room_fences
+                .fenced_recovery_revision(
+                    &space_rec.scope.space_id,
+                    &request.input.note,
+                    &base_head.head_rev_id,
+                )
+                .is_some()
+        {
+            ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+            let refreshed = deadline
+                .wait(&ctx.budget, || {
+                    read_active_note_for_mutation(
+                        store,
+                        &ctx,
+                        &request.input.note,
+                        &request.preconditions,
+                        NoteMutationAccess::Current,
+                    )
+                })
+                .await??;
+            space_rec = refreshed.0;
+            base_head = refreshed.1;
+        }
+        let base_digest = base_head.content_digest.ok_or_else(|| {
+            internal_not_committed("active_note_missing_digest", "active note lacks digest")
+        })?;
+        if base_digest != plan.base_content_hash {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+        }
+        let raw_bytes = deadline
+            .wait(&ctx.budget, || {
+                store.read_verified_blob(&space_rec.scope, base_digest)
+            })
+            .await??;
+        let base_carrier = String::from_utf8(raw_bytes)
+            .map_err(|_| internal_not_committed("corrupt_note_utf8", "carrier not valid UTF-8"))?;
+        let updated_carrier = notarium_syntax::patch::apply(&base_carrier, &plan)?;
+        let preparsed_hdr = if base_head.doc_class != DocClass::EncryptedNote {
+            enforce_protected_frontmatter_unchanged_with_header(
+                &base_carrier,
+                &updated_carrier,
+                base_head.doc_class,
+            )?
+        } else {
+            None
+        };
+        let info = analyze_and_prepare_carrier_opt_preparsed_async(
+            &updated_carrier,
+            base_head.doc_class,
+            &request.input.note,
+            &request.input.slug,
+            store.blob_codec(),
+            preparsed_hdr,
+        )
+        .await?;
+        let ticket = deadline
+            .wait(&ctx.budget, || {
+                store.stage_blob_for_batch(
+                    &space_rec.scope,
+                    space_rec.active_epoch,
+                    &info.prepared_blob,
+                )
+            })
+            .await??;
+        let intent = build_carrier_replacement_intent(
+            store,
+            &space_rec.scope,
+            space_rec.active_epoch,
+            Some(idemp),
+            "rename_note",
+            ctx.auth().clone(),
+            request.identity,
+            request.preconditions,
+            request.input.note,
+            base_head.head_rev_id,
+            CarrierReplacement::Rename(request.input.slug, new_slug_fold),
+            info,
+            ticket,
+            None,
+        );
+        let stored: StoredCommittedNoteRevV1 = store
+            .submit_write_command_until(&ctx.budget, deadline.at, intent, None)
+            .await?;
+        return Ok(stored.into_committed());
     }
 
     // Pure slug rename without carrier body rewrite!
@@ -3996,7 +4094,6 @@ async fn prepare_batch_intents(
                         head.doc_class,
                         Some(head.note_id.clone()),
                         true,
-                        None,
                     )
                     .await
                     {
@@ -4410,7 +4507,6 @@ fn build_batch_edit_intent(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -4808,7 +4904,6 @@ async fn authorize_link_target_tx(
                 target_head.doc_class,
                 Some(target_head.note_id.clone()),
                 true,
-                Some(auth),
             )
             .await?;
             auth.authorize_read(&tfacts)?;
@@ -4832,7 +4927,6 @@ async fn authorize_link_target_tx(
                 ancestor_folders: fanc.ancestors,
                 folder_write_locked: fanc.write_locked,
                 note: None,
-                in_space_abilities: false,
             };
             auth.authorize_read(&tfacts)?;
         }
@@ -5296,7 +5390,6 @@ fn build_link_item_intent(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -6153,7 +6246,6 @@ fn build_observation_intent(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     true,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
@@ -6511,16 +6603,9 @@ async fn authorize_schema_placement_tx(
     PortError,
 > {
     crate::writer::replay::authorize_schema_space(auth, &space.space)?;
-    let (after, anc) = build_resource_facts_tx(
-        tx,
-        &space.space,
-        destination,
-        DocClass::UserDoc,
-        None,
-        true,
-        None,
-    )
-    .await?;
+    let (after, anc) =
+        build_resource_facts_tx(tx, &space.space, destination, DocClass::UserDoc, None, true)
+            .await?;
     let head = load_note_head_row_opt_tx(tx, &space.space.id, note).await?;
     let is_cover = if let Some(head) = &head {
         let (before, source) = build_resource_facts_tx(
@@ -6530,7 +6615,6 @@ async fn authorize_schema_placement_tx(
             head.doc_class,
             Some(head.note_id.clone()),
             true,
-            None,
         )
         .await?;
         auth.authorize_direct_write(&before, &after)?;
@@ -7208,7 +7292,6 @@ pub(super) async fn get_note_impl(
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
-                    Some(&auth),
                 )
                 .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
@@ -7274,7 +7357,6 @@ pub(super) async fn get_note_impl(
                             nm.doc_class,
                             Some(req_note.clone()),
                             false,
-                            Some(&auth),
                         )
                         .await?;
                     auth.authorize_read(&facts)?;
@@ -7469,7 +7551,6 @@ pub(super) async fn get_note_metadata_impl(
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
-                    Some(&auth),
                 )
                 .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
@@ -7535,7 +7616,6 @@ pub(super) async fn get_note_metadata_impl(
                             nm.doc_class,
                             Some(req_note.clone()),
                             false,
-                            Some(&auth),
                         )
                         .await?;
                     auth.authorize_read(&facts)?;
@@ -7740,7 +7820,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                             live_head.doc_class,
                             Some(live_head.note_id.clone()),
                             false,
-                            Some(&auth),
                         )
                         .await
                     {
@@ -7807,7 +7886,6 @@ pub(super) async fn get_note_metadata_batch_impl(
                                 nm.doc_class,
                                 Some(req.note.clone()),
                                 false,
-                                &auth,
                             )
                             .await
                         {
@@ -7928,7 +8006,7 @@ pub(crate) async fn recheck_note_read(
                 }
                 let mut cache = FolderAncestryCache::default();
                 let (facts, lifecycle) = cache
-                    .live_note_facts(tx, &space.space, &note, active_only, Some(&auth))
+                    .live_note_facts(tx, &space.space, &note, active_only)
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;
                 auth.authorize_read(&facts)?;
@@ -8044,7 +8122,6 @@ pub(crate) async fn hydrate_cards_impl(
                             live_head.doc_class,
                             Some(live_head.note_id.clone()),
                             true,
-                            Some(&auth),
                         )
                         .await
                     {
@@ -8085,7 +8162,6 @@ pub(crate) async fn hydrate_cards_impl(
                             nm.doc_class,
                             Some(nid.clone()),
                             true,
-                            Some(&auth),
                         )
                         .await
                     {
@@ -8237,7 +8313,6 @@ pub(crate) async fn hydrate_cards_impl(
                                     head.doc_class,
                                     Some(head.note_id.clone()),
                                     true,
-                                    Some(&auth),
                                 )
                                 .await
                             {
@@ -8315,7 +8390,6 @@ pub(super) async fn authorize_note_placement_tx(
         head.doc_class,
         Some(head.note_id.clone()),
         true,
-        None,
     )
     .await?;
     if destination == &head.parent_folder_id {
@@ -8329,7 +8403,6 @@ pub(super) async fn authorize_note_placement_tx(
         head.doc_class,
         Some(head.note_id.clone()),
         true,
-        None,
     )
     .await?;
     auth.authorize_direct_write(&current, &after)?;

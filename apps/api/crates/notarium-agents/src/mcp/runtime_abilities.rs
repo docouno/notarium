@@ -7,12 +7,12 @@ use notarium_core::{
     auth::{PrincipalKind, SpaceLifecycle},
     classes::{AbilityKind, ClassEgressFence, DocClass, ProviderAudience, ProviderMessage},
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, FolderId, SpaceId},
+    ids::{EpisodeId, SpaceId},
     model::{FolderRef, Lifecycle},
     ports::{
         AbilityIdentity, AbilityRef, AbilityScope, AccountContext, CallBudget, EpisodeDiagnostic,
-        GetNote, MAX_ATTACHED_SKILLS, MAX_PROVIDER_SECONDARY_PROJECTS, PreferenceModelKind,
-        ProviderSelection, SelectProvider, SpaceContext, catalog::AbilitySummary,
+        GetNote, MAX_ATTACHED_SKILLS, PreferenceModelKind, ProviderSelection, SelectProvider,
+        SpaceContext, catalog::AbilitySummary,
     },
     receipt::CausalBasis,
 };
@@ -25,7 +25,6 @@ use super::{ToolRegistry, corpus, invalid};
 #[derive(Default)]
 pub struct RuntimeAbilities {
     pub parts: Vec<ProviderMessage>,
-    pub secondary_projects: Vec<FolderRef>,
 }
 
 /// Resolves the episode's active role and its visible, unmuted attached skills.
@@ -345,17 +344,11 @@ impl<'a> Reader<'a> {
         omit_hidden_skills: bool,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
-        let mut secondary = BTreeMap::<(SpaceId, Option<FolderId>), ProviderSelection>::new();
+        let mut secondary = BTreeMap::<SpaceId, ProviderSelection>::new();
         for (index, summary) in std::iter::once(role).chain(skills).enumerate() {
             let omit_hidden = omit_hidden_skills && index > 0;
             let loaded = self
-                .load_one(
-                    &summary,
-                    hint,
-                    &mut secondary,
-                    &mut result.secondary_projects,
-                    omit_hidden,
-                )
+                .load_one(&summary, hint, &mut secondary, omit_hidden)
                 .await;
             match loaded {
                 Ok(Some(part)) => result.parts.push(part),
@@ -371,8 +364,7 @@ impl<'a> Reader<'a> {
         &self,
         summary: &AbilitySummary,
         hint: Option<&FolderRef>,
-        secondary: &mut BTreeMap<(SpaceId, Option<FolderId>), ProviderSelection>,
-        secondary_projects: &mut Vec<FolderRef>,
+        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
         omit_hidden: bool,
     ) -> Result<Option<ProviderMessage>, PortError> {
         let note_ref = match &summary.reference.identity {
@@ -386,7 +378,7 @@ impl<'a> Reader<'a> {
         let is_instance = self.primary.auth().is_instance_space(&note_ref.space_id);
         let is_primary = note_ref.space_id == self.primary.scope().space_id;
         let mut source = self.source(&note_ref.space_id).await?;
-        let project = match &summary.reference.scope {
+        let _project = match &summary.reference.scope {
             AbilityScope::Project(project) if project.space_id == note_ref.space_id => {
                 Some(project)
             }
@@ -410,43 +402,35 @@ impl<'a> Reader<'a> {
         }
         let (pending_key, selection) = if is_primary || is_instance {
             (None, self.selection.clone())
+        } else if let Some(existing) = secondary.get(&note_ref.space_id) {
+            (None, existing.clone())
         } else {
-            let key = (
-                note_ref.space_id.clone(),
-                project.map(|project| project.folder_id.clone()),
-            );
-            if let Some(existing) = secondary.get(&key) {
-                (None, existing.clone())
+            let probe_source = if omit_hidden {
+                source.with_preflight_taint()
             } else {
-                let probe_source = if omit_hidden {
-                    source.with_preflight_taint()
-                } else {
-                    source.clone()
-                };
-                let chosen = self
-                    .registry
-                    .control
-                    .select_provider(
-                        probe_source,
-                        SelectProvider {
-                            kind: PreferenceModelKind::Completion,
-                            resource: Some(self.selection.provider.clone()),
-                            model: Some(self.selection.model.clone()),
-                            project: project.cloned(),
-                        },
-                    )
-                    .await?;
-                check_selection(&source, self.selection, &chosen, project)?;
-                if chosen.project.is_some()
-                    && secondary_projects.len() >= MAX_PROVIDER_SECONDARY_PROJECTS
-                {
-                    if omit_hidden {
-                        return Ok(None);
-                    }
-                    return Err(invalid(ValidationReason::InvalidLimit));
+                source.clone()
+            };
+            let chosen = self
+                .registry
+                .control
+                .select_provider(
+                    probe_source,
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(self.selection.provider.clone()),
+                        model: Some(self.selection.model.clone()),
+                        project: None,
+                    },
+                )
+                .await?;
+            check_selection(&source, self.selection, &chosen, None)?;
+            if chosen.project_only.is_some() {
+                if omit_hidden {
+                    return Ok(None);
                 }
-                (Some(key), chosen)
+                return Err(DomainError::ResourceNotFound.into());
             }
+            (Some(note_ref.space_id.clone()), chosen)
         };
         if let Some(limit_project) = &selection.project_only
             && !summary.reference.scope.in_project(limit_project)
@@ -490,9 +474,6 @@ impl<'a> Reader<'a> {
         let admitted =
             ClassEgressFence::provider(snapshot.document, source.auth(), &selection.policy)?;
         if let Some(key) = pending_key {
-            if let Some(project) = &selection.project {
-                secondary_projects.push(project.clone());
-            }
             secondary.insert(key, selection);
         }
         Ok(Some(ProviderMessage::Document(admitted)))

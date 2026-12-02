@@ -143,6 +143,7 @@ pub(super) async fn check(
                     note: left_note.clone(),
                     slug: "index".into(),
                     title: Some("Renamed cover".into()),
+                    plan: None,
                 },
             ),
         )

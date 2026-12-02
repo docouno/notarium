@@ -210,7 +210,6 @@ fn facts(space: u8, class: DocClass) -> ResourceFacts {
         ancestor_folders: vec![FolderId::from_bytes([3; 16])],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     }
 }
 fn doc(facts: ResourceFacts) -> ClassifiedDocument {
@@ -426,31 +425,29 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
         },
         allowed_classes: DocClass::all(),
     };
-    let make_skill =
-        |sp: Space, project: Option<FolderId>, ancestors: Vec<FolderId>, in_abilities: bool| {
-            let note_ref = NoteRef {
-                space_id: sp.id.clone(),
-                note_id: NoteId::from_bytes([6; 16]),
-            };
-            let f = ResourceFacts {
-                space: sp,
-                class: DocClass::Skill,
-                project,
-                ancestor_folders: ancestors,
-                folder_write_locked: false,
-                note: Some(note_ref.note_id.clone()),
-                in_space_abilities: in_abilities,
-            };
-            ClassifiedDocument::from_canonical(
-                note_ref,
-                RevisionId::from_bytes([7; 16]),
-                f,
-                Lifecycle::Active,
-                "Example guidance".into(),
-                ContentDigest::from_bytes([8; 32]),
-            )
-            .unwrap()
+    let make_skill = |sp: Space, project: Option<FolderId>, ancestors: Vec<FolderId>| {
+        let note_ref = NoteRef {
+            space_id: sp.id.clone(),
+            note_id: NoteId::from_bytes([6; 16]),
         };
+        let f = ResourceFacts {
+            space: sp,
+            class: DocClass::Skill,
+            project,
+            ancestor_folders: ancestors,
+            folder_write_locked: false,
+            note: Some(note_ref.note_id.clone()),
+        };
+        ClassifiedDocument::from_canonical(
+            note_ref,
+            RevisionId::from_bytes([7; 16]),
+            f,
+            Lifecycle::Active,
+            "Example guidance".into(),
+            ContentDigest::from_bytes([8; 32]),
+        )
+        .unwrap()
+    };
     let shared_space = Space {
         id: space,
         lifecycle: SpaceLifecycle::Active,
@@ -467,19 +464,16 @@ fn project_consent_covers_its_own_ability_space_ability_and_instance_ability() {
                 shared_space.clone(),
                 Some(primary.folder_id.clone()),
                 vec![primary.folder_id.clone()],
-                false,
             ),
             true,
         ),
-        (make_skill(shared_space.clone(), None, vec![], true), true),
-        (make_skill(shared_space.clone(), None, vec![], false), false),
-        (make_skill(instance_space, None, vec![], true), true),
+        (make_skill(shared_space.clone(), None, vec![]), false),
+        (make_skill(instance_space, None, vec![]), true),
         (
             make_skill(
                 shared_space,
                 Some(sibling.folder_id.clone()),
                 vec![sibling.folder_id],
-                false,
             ),
             false,
         ),
@@ -1221,7 +1215,6 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         ancestor_folders: vec![FolderId::from_bytes([2; 16])],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     };
     let doc = ClassifiedDocument::from_canonical(
         NoteRef {
@@ -1260,7 +1253,6 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
             ancestor_folders: vec![FolderId::from_bytes([2; 16])],
             folder_write_locked: false,
             note: Some(NoteId::from_bytes([5; 16])),
-            in_space_abilities: false,
         },
         Lifecycle::Active,
         "skill text".into(),
@@ -1608,13 +1600,14 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
 }
 
 #[test]
-fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project_spaces() {
+fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_option_x() {
+    use notarium_core::auth::ProviderSpaceGrant;
+
     let s1 = SpaceId::from_bytes([1; 16]);
     let s2 = SpaceId::from_bytes([2; 16]);
     let inst = SpaceId::from_bytes([0xEE; 16]);
     let proj_a = FolderId::from_bytes([0xA1; 16]);
     let proj_b = FolderId::from_bytes([0xB1; 16]);
-    let proj_c = FolderId::from_bytes([0xC1; 16]);
 
     let mut all = grants(SpaceRole::Owner);
     all.insert(
@@ -1659,7 +1652,6 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x22; 16])),
-        in_space_abilities: false,
     };
     shared_run.authorize_read(&inst_skill).unwrap();
     shared_run
@@ -1674,128 +1666,195 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         Err(DomainError::ResourceNotFound)
     );
 
-    // InAppProviderScope preserves exact multi-project (project, class) policies in secondary Space.
-    let provider_scope = InAppProviderScope {
+    // Secondary Shared Spaces must NEVER carry project_root (only Space-wide grants).
+    let bad_secondary_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes([9; 16]),
         model: ModelProfileId::from_bytes([8; 16]),
         primary_space: s1.clone(),
         primary_project: None,
         primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
-        spaces: BTreeMap::from([
-            (
-                s1.clone(),
-                InAppProviderCeiling {
-                    space_wide: Some([DocClass::UserDoc, DocClass::Skill].into()),
-                    projects: BTreeMap::new(),
-                },
-            ),
-            (
-                s2.clone(),
-                InAppProviderCeiling {
-                    space_wide: None,
-                    projects: BTreeMap::from([
-                        (proj_a.clone(), [DocClass::UserDoc].into()),
-                        (proj_b.clone(), [DocClass::AgentMemory].into()),
-                    ]),
-                },
-            ),
-        ]),
     };
-    let narrowed = owner.for_in_app_provider(provider_scope).unwrap();
+    let bad_secondary_grants = BTreeMap::from([
+        (
+            s1.clone(),
+            ProviderSpaceGrant {
+                read_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+                project_root: None,
+            },
+        ),
+        (
+            s2.clone(),
+            ProviderSpaceGrant {
+                read_classes: [DocClass::UserDoc].into(),
+                project_root: Some(proj_a.clone()),
+            },
+        ),
+    ]);
+    assert_eq!(
+        owner
+            .for_in_app_provider(bad_secondary_scope.clone(), bad_secondary_grants)
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::ScopeMismatch),
+        "secondary Spaces must reject project-scoped provider grants"
+    );
+
+    // Space-wide secondary Space grant succeeds and narrows read classes cleanly.
+    let space_wide_grants = BTreeMap::from([
+        (
+            s1.clone(),
+            ProviderSpaceGrant {
+                read_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+                project_root: None,
+            },
+        ),
+        (
+            s2.clone(),
+            ProviderSpaceGrant {
+                read_classes: [DocClass::UserDoc].into(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let narrowed = owner
+        .for_in_app_provider(bad_secondary_scope, space_wide_grants)
+        .unwrap();
     assert!(narrowed.can_view_resource(&inst_skill).is_ok());
 
-    let mut s2_a_doc = facts(2, DocClass::UserDoc);
-    s2_a_doc.project = Some(proj_a.clone());
-    s2_a_doc.ancestor_folders = vec![proj_a.clone()];
-    assert!(narrowed.can_view_resource(&s2_a_doc).is_ok());
-
-    let mut s2_a_mem = facts(2, DocClass::AgentMemory);
-    s2_a_mem.project = Some(proj_a.clone());
-    s2_a_mem.ancestor_folders = vec![proj_a];
+    let s2_doc = facts(2, DocClass::UserDoc);
+    assert!(narrowed.can_view_resource(&s2_doc).is_ok());
+    let s2_mem = facts(2, DocClass::AgentMemory);
     assert_eq!(
-        narrowed.can_view_resource(&s2_a_mem),
+        narrowed.can_view_resource(&s2_mem),
         Err(DomainError::ResourceNotFound)
     );
 
-    let mut s2_b_mem = facts(2, DocClass::AgentMemory);
-    s2_b_mem.project = Some(proj_b.clone());
-    s2_b_mem.ancestor_folders = vec![proj_b];
-    assert!(narrowed.can_view_resource(&s2_b_mem).is_ok());
-
-    let mut s2_c_doc = facts(2, DocClass::UserDoc);
-    s2_c_doc.project = Some(proj_c.clone());
-    s2_c_doc.ancestor_folders = vec![proj_c];
-    assert_eq!(
-        narrowed.can_view_resource(&s2_c_doc),
-        Err(DomainError::ResourceNotFound)
-    );
-
-    // Pre-existing restrict_to_project and Keeper readonly_abilities_in_project_only
-    // must NEVER be widened to Space-root Skills by for_in_app_provider; and a Skill
-    // note outside `.abilities` (in_space_abilities = false) must never bypass project scope.
+    // A project-confined provider CANNOT read Space-root Skills outside its project.
     let proj_a_ref = FolderRef {
         space_id: s1.clone(),
-        folder_id: FolderId::from_bytes([0xA1; 16]),
+        folder_id: proj_a.clone(),
     };
     let mut space_ab_skill = facts(1, DocClass::Skill);
     space_ab_skill.note = Some(NoteId::from_bytes([0x65; 16]));
-    space_ab_skill.in_space_abilities = true;
-    let moved_out_skill = facts(1, DocClass::Skill); // in_space_abilities = false
+    let mut proj_a_skill = facts(1, DocClass::Skill);
+    proj_a_skill.project = Some(proj_a.clone());
+    proj_a_skill.ancestor_folders = vec![proj_a.clone()];
+    proj_a_skill.note = Some(NoteId::from_bytes([0x67; 16]));
+
     let single_proj_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes([9; 16]),
         model: ModelProfileId::from_bytes([8; 16]),
         primary_space: s1.clone(),
         primary_project: Some(proj_a_ref.clone()),
         primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
-        spaces: BTreeMap::from([(
-            s1.clone(),
-            InAppProviderCeiling {
-                space_wide: None,
-                projects: BTreeMap::from([(
-                    proj_a_ref.folder_id.clone(),
-                    [DocClass::UserDoc, DocClass::Skill].into(),
-                )]),
-            },
-        )]),
     };
-    // Unpinned owner narrowed by provider consent CAN read Space `.abilities/` skill,
-    // CANNOT read a Skill moved out of `.abilities/`.
+    let single_proj_grants = BTreeMap::from([(
+        s1.clone(),
+        ProviderSpaceGrant {
+            read_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+            project_root: Some(proj_a.clone()),
+        },
+    )]);
     let owner_via_provider = owner
-        .for_in_app_provider(single_proj_scope.clone())
+        .for_in_app_provider(single_proj_scope.clone(), single_proj_grants.clone())
+        .unwrap();
+    assert_eq!(
+        owner_via_provider.can_view_resource(&space_ab_skill),
+        Err(DomainError::ResourceNotFound),
+        "project-confined provider must not access Space-root skills outside the project"
+    );
+    assert!(owner_via_provider.can_view_resource(&proj_a_skill).is_ok());
+    assert!(owner_via_provider.can_view_resource(&inst_skill).is_ok());
+    assert!(owner_via_provider.can_view_system_ability("research"));
+
+    // Unpinned owner's project-scoped Keeper CAN read its pinned Space-root Skill under a
+    // Space-wide provider, while a project-only provider or a pinned-owner Keeper CANNOT.
+    let space_ab_ref = NoteRef {
+        space_id: s1.clone(),
+        note_id: space_ab_skill.note.clone().unwrap(),
+    };
+    let unpinned_keeper = owner
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x64; 16]),
+            s1.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([space_ab_ref.clone()]),
+            BTreeSet::from(["research".to_owned()]),
+        )
+        .unwrap();
+    assert!(!unpinned_keeper.readonly_abilities_in_project_only());
+    assert!(unpinned_keeper.can_view_resource(&space_ab_skill).is_ok());
+    assert!(unpinned_keeper.can_view_system_ability("research"));
+    assert!(unpinned_keeper.can_view_any_system_ability());
+    let space_wide_provider_for_keeper = unpinned_keeper
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([9; 16]),
+                model: ModelProfileId::from_bytes([8; 16]),
+                primary_space: s1.clone(),
+                primary_project: None,
+                primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+            },
+            BTreeMap::from([(
+                s1.clone(),
+                ProviderSpaceGrant {
+                    read_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+                    project_root: None,
+                },
+            )]),
+        )
         .unwrap();
     assert!(
-        owner_via_provider
+        space_wide_provider_for_keeper
             .can_view_resource(&space_ab_skill)
-            .is_ok()
+            .is_ok(),
+        "project-scoped Keeper retains pinned Space ability under Space-wide provider"
     );
+    // Project-only provider does NOT unlock Space-root skill even if Keeper pinned it.
+    let proj_provider_for_keeper = unpinned_keeper
+        .for_in_app_provider(single_proj_scope.clone(), single_proj_grants.clone())
+        .unwrap();
     assert_eq!(
-        owner_via_provider.can_view_resource(&moved_out_skill),
+        proj_provider_for_keeper.can_view_resource(&space_ab_skill),
         Err(DomainError::ResourceNotFound)
     );
-    // Pre-existing restrict_to_project(P) must stay confined even after for_in_app_provider!
+    // Keeper with Skill read class revoked must lose system-ability visibility.
+    let no_skill_keeper = unpinned_keeper
+        .restrict_read_classes(&s1, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    assert!(!no_skill_keeper.can_view_system_ability("research"));
+    assert!(!no_skill_keeper.can_view_any_system_ability());
+    // Re-deriving a Keeper from a Skill-less caller drops readonly abilities & system abilities.
+    let no_skill_owner = owner
+        .restrict_read_classes(&s1, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    let derived_no_skill_keeper = no_skill_owner
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x68; 16]),
+            s1.clone(),
+            Some(proj_a.clone()),
+            BTreeSet::from([space_ab_ref.clone()]),
+            BTreeSet::from(["research".to_owned()]),
+        )
+        .unwrap();
+    assert!(derived_no_skill_keeper.readonly_abilities().is_empty());
+    assert!(
+        derived_no_skill_keeper
+            .readonly_system_abilities()
+            .is_empty()
+    );
+    assert!(!derived_no_skill_keeper.can_view_system_ability("research"));
+
+    // Pre-existing restrict_to_project(P) stays confined across for_keeper & for_in_app_provider.
     let pinned_owner = owner.restrict_to_project(&proj_a_ref).unwrap();
     assert_eq!(
         pinned_owner.can_view_resource(&space_ab_skill),
         Err(DomainError::ResourceNotFound)
     );
-    let pinned_via_provider = pinned_owner
-        .for_in_app_provider(single_proj_scope.clone())
-        .unwrap();
-    assert_eq!(
-        pinned_via_provider.can_view_resource(&space_ab_skill),
-        Err(DomainError::ResourceNotFound)
-    );
-    // Keeper derived from project-pinned caller (readonly_abilities_in_project_only = true)
-    // must likewise remain confined after for_in_app_provider.
-    let space_ab_ref = NoteRef {
-        space_id: s1.clone(),
-        note_id: space_ab_skill.note.clone().unwrap(),
-    };
     let pinned_keeper = pinned_owner
         .for_keeper(
             AgentRunId::from_bytes([0x66; 16]),
-            s1,
-            Some(proj_a_ref.folder_id),
+            s1.clone(),
+            Some(proj_a),
             BTreeSet::from([space_ab_ref]),
         )
         .unwrap();
@@ -1805,19 +1864,28 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_narrows_multi_project
         Err(DomainError::ResourceNotFound)
     );
     let keeper_via_provider = pinned_keeper
-        .for_in_app_provider(single_proj_scope)
+        .for_in_app_provider(single_proj_scope, single_proj_grants)
         .unwrap();
     assert_eq!(
         keeper_via_provider.can_view_resource(&space_ab_skill),
         Err(DomainError::ResourceNotFound)
     );
+
+    // Shadowing helper: Space-wide human sees Space-root Skill for shadowing,
+    // while project-scoped caller or project-only provider does not.
+    assert!(owner.can_view_skill_for_shadowing(&space_ab_skill, true));
+    assert!(!owner_via_provider.can_view_skill_for_shadowing(&space_ab_skill, true));
+    assert!(!pinned_owner.can_view_skill_for_shadowing(&space_ab_skill, true));
+    let mut proj_b_skill = facts(1, DocClass::Skill);
+    proj_b_skill.project = Some(proj_b.clone());
+    proj_b_skill.ancestor_folders = vec![proj_b];
+    assert!(!owner_via_provider.can_view_skill_for_shadowing(&proj_b_skill, false));
 }
 
 #[test]
 fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() {
     use notarium_core::ports::{BranchEgressScope, NoteBucketEgressWitness, NoteEgressWitness};
 
-    let primary = SpaceId::from_bytes([1; 16]);
     let secondary = SpaceId::from_bytes([2; 16]);
     let proj = FolderId::from_bytes([3; 16]);
     let mut scope = BranchEgressScope::default();
@@ -1831,8 +1899,6 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
             },
             class: DocClass::UserDoc,
             project: Some(proj.clone()),
-            project_only: Some(proj.clone()),
-            in_space_abilities: false,
         });
     }
     assert_eq!(
@@ -1865,10 +1931,6 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         SpaceSeq::new(42).unwrap()
     );
     assert!(scope.spaces().contains(&secondary));
-    assert!(scope.secondary_projects(&primary).contains(&FolderRef {
-        space_id: secondary.clone(),
-        folder_id: proj.clone(),
-    }));
     // Subsequent note in the same bucket is identified for live verification before skipping JSON write.
     let mut delta = BranchEgressScope::default();
     delta.insert_note_witness(NoteEgressWitness {
@@ -1878,8 +1940,6 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         },
         class: DocClass::UserDoc,
         project: Some(proj.clone()),
-        project_only: Some(proj.clone()),
-        in_space_abilities: false,
     });
     assert!(scope.contains_all(&delta));
     assert_eq!(scope.witnesses_covered_by_buckets(&delta).0.len(), 1);
@@ -1889,8 +1949,6 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
         project: Some(proj.clone()),
-        project_only: Some(proj.clone()),
-        in_space_abilities: false,
         verified_at_seq: SpaceSeq::new(99).unwrap(),
     });
     scope.merge_from(&newer);
@@ -1904,9 +1962,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
     older.insert_note_bucket(NoteBucketEgressWitness {
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
-        project: Some(proj.clone()),
-        project_only: Some(proj),
-        in_space_abilities: false,
+        project: Some(proj),
         verified_at_seq: SpaceSeq::new(17).unwrap(),
     });
     scope.merge_from(&older);
@@ -1921,8 +1977,6 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary,
         class: DocClass::EncryptedNote,
         project: None,
-        project_only: None,
-        in_space_abilities: false,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     assert_eq!(
@@ -2052,7 +2106,6 @@ fn keeper_read_classes_exclude_encrypted_notes() {
         ancestor_folders: vec![FolderId::from_bytes([0x66; 16])],
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x66; 16])),
-        in_space_abilities: false,
     };
     assert_eq!(
         keeper.authorize_read(&encrypted),
@@ -2065,14 +2118,13 @@ fn keeper_read_classes_exclude_encrypted_notes() {
 }
 
 #[test]
-fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
-    use notarium_core::auth::{InAppProviderCeiling, InAppProviderScope};
+fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
+    use notarium_core::auth::{InAppProviderScope, ProviderSpaceGrant};
 
     let space_id = SpaceId::from_bytes([0x71; 16]);
     let root = FolderId::from_bytes([0x72; 16]);
     let proj_a = FolderId::from_bytes([0x73; 16]);
     let proj_b = FolderId::from_bytes([0x74; 16]);
-    let proj_c = FolderId::from_bytes([0x75; 16]);
     let space = Space {
         id: space_id.clone(),
         kind: SpaceKind::Shared,
@@ -2095,37 +2147,32 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         false,
     ));
 
-    // 1. Mixed space_wide:{AgentMemory} + proj_a:{UserDoc} must prune disjoint space_wide
-    //    and pin to proj_a, denying root, unconsented proj_c, and space-wide chats.
-    let mixed_scope = InAppProviderScope {
+    // 1. Project-scoped primary Space strips EncryptedNote and confines reads strictly to proj_a.
+    let proj_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes([1; 16]),
         model: ModelProfileId::from_bytes([2; 16]),
         primary_space: space_id.clone(),
-        primary_project: None,
+        primary_project: Some(FolderRef {
+            space_id: space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
         primary_classes: BTreeSet::from([
             DocClass::UserDoc,
             DocClass::AgentMemory,
             DocClass::EncryptedNote,
         ]),
-        spaces: BTreeMap::from([(
-            space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: Some(BTreeSet::from([
-                    DocClass::AgentMemory,
-                    DocClass::EncryptedNote,
-                ])),
-                projects: BTreeMap::from([
-                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
-                    (proj_b.clone(), BTreeSet::from([DocClass::AgentMemory])),
-                ]),
-            },
-        )]),
     };
-    let narrowed = caller.for_in_app_provider(mixed_scope).unwrap();
+    let proj_grants = BTreeMap::from([(
+        space_id.clone(),
+        ProviderSpaceGrant {
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::EncryptedNote]),
+            project_root: Some(proj_a.clone()),
+        },
+    )]);
+    let narrowed = caller.for_in_app_provider(proj_scope, proj_grants).unwrap();
     assert_eq!(
         narrowed.spaces().get(&space_id).unwrap().project_root,
         Some(proj_a.clone()),
-        "pruning disjoint space_wide and proj_b must pin grant to single overlapping proj_a"
     );
     assert!(
         !narrowed
@@ -2149,114 +2196,35 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         Err(DomainError::ResourceNotFound)
     );
     assert_eq!(
-        narrowed.can_view_folder(&space, &proj_c, &[proj_c.clone(), root.clone()]),
-        Err(DomainError::ResourceNotFound)
-    );
-    assert_eq!(
         narrowed.can_view_chat(&space, None, false),
         Err(DomainError::ResourceNotFound)
     );
     assert!(narrowed.can_view_chat(&space, Some(&proj_a), false).is_ok());
 
-    // 2. Ceiling with only EncryptedNote on first call must fail ProviderConsentRequired.
+    // 2. Grant with only EncryptedNote on first call must fail ProviderConsentRequired.
     let encrypted_only = InAppProviderScope {
         provider: ProviderResourceId::from_bytes([1; 16]),
         model: ModelProfileId::from_bytes([2; 16]),
         primary_space: space_id.clone(),
         primary_project: None,
         primary_classes: BTreeSet::from([DocClass::EncryptedNote]),
-        spaces: BTreeMap::from([(
-            space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: Some(BTreeSet::from([DocClass::EncryptedNote])),
-                projects: BTreeMap::new(),
-            },
-        )]),
     };
+    let encrypted_grants = BTreeMap::from([(
+        space_id.clone(),
+        ProviderSpaceGrant {
+            read_classes: BTreeSet::from([DocClass::EncryptedNote]),
+            project_root: None,
+        },
+    )]);
     assert_eq!(
-        caller.for_in_app_provider(encrypted_only).unwrap_err(),
+        caller
+            .for_in_app_provider(encrypted_only, encrypted_grants)
+            .unwrap_err(),
         DomainError::validation(ValidationReason::ProviderConsentRequired)
     );
 
-    // 3. Post-narrowing restrict_read_classes on a multi-project provider context must
-    //    immediately deny folders and chats whose ceiling classes no longer overlap grant.
-    let broad_caller = EngineAuthContext::for_human(VerifiedHuman::attest(
-        PrincipalId::from_bytes([0x78; 16]),
-        GrantId::from_bytes([0x79; 16]),
-        BTreeMap::from([(
-            space_id.clone(),
-            SpaceGrant {
-                role: SpaceRole::Editor,
-                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
-                write_classes: BTreeSet::from([DocClass::UserDoc]),
-                project_root: None,
-            },
-        )]),
-        false,
-    ));
-    let multi_scope = InAppProviderScope {
-        provider: ProviderResourceId::from_bytes([1; 16]),
-        model: ModelProfileId::from_bytes([2; 16]),
-        primary_space: space_id.clone(),
-        primary_project: None,
-        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
-        spaces: BTreeMap::from([(
-            space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: Some(BTreeSet::from([DocClass::AgentMemory])),
-                projects: BTreeMap::from([(proj_a.clone(), BTreeSet::from([DocClass::UserDoc]))]),
-            },
-        )]),
-    };
-    let multi_ctx = broad_caller.for_in_app_provider(multi_scope).unwrap();
-    let restricted = multi_ctx
-        .restrict_read_classes(&space_id, &BTreeSet::from([DocClass::UserDoc]))
-        .unwrap();
-    assert_eq!(
-        restricted.can_view_folder(&space, &root, std::slice::from_ref(&root)),
-        Err(DomainError::ResourceNotFound)
-    );
-    assert_eq!(
-        restricted.can_view_folder(&space, &proj_c, &[proj_c.clone(), root.clone()]),
-        Err(DomainError::ResourceNotFound)
-    );
-    assert_eq!(
-        restricted.can_view_chat(&space, None, false),
-        Err(DomainError::ResourceNotFound)
-    );
-    assert!(
-        restricted
-            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root.clone()])
-            .is_ok()
-    );
-    assert!(
-        restricted
-            .can_view_chat(&space, Some(&proj_a), false)
-            .is_ok()
-    );
-    assert!(!restricted.can_access_space_wide(&space_id));
-    assert!(restricted.can_access_project(&space_id, &proj_a));
-    assert!(!restricted.can_access_project(&space_id, &proj_c));
-    assert_eq!(
-        restricted.confined_projects_in_space(&space_id),
-        Some(vec![proj_a.clone()])
-    );
-    assert!(
-        restricted
-            .in_app_provider()
-            .unwrap()
-            .spaces
-            .get(&space_id)
-            .unwrap()
-            .space_wide
-            .is_none(),
-        "restrict_read_classes must prune disjoint space_wide from ceiling"
-    );
-
-    // 4. `for_in_app_provider` must derive `primary_classes` AFTER intersecting
-    //    `primary_space` ceiling with `grant.read_classes`, dropping `instance_space`
-    //    when `Skill` is not permitted in `primary_space`; and `primary_project` must
-    //    confine sibling projects when `space_wide` is absent.
+    // 3. `for_in_app_provider` derives `primary_classes` AFTER intersecting primary_space
+    //    provider grant with caller grant, dropping `instance_space` when Skill is absent.
     let inst_id = SpaceId::from_bytes([0x7A; 16]);
     let inst_space = Space {
         id: inst_id.clone(),
@@ -2303,18 +2271,17 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
             folder_id: proj_a.clone(),
         }),
         primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-        spaces: BTreeMap::from([(
-            space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: Some(BTreeSet::from([DocClass::Skill])),
-                projects: BTreeMap::from([
-                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
-                    (proj_b.clone(), BTreeSet::from([DocClass::UserDoc])),
-                ]),
-            },
-        )]),
     };
-    let no_skill_ctx = with_instance.for_in_app_provider(no_skill_scope).unwrap();
+    let no_skill_grants = BTreeMap::from([(
+        space_id.clone(),
+        ProviderSpaceGrant {
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            project_root: Some(proj_a.clone()),
+        },
+    )]);
+    let no_skill_ctx = with_instance
+        .for_in_app_provider(no_skill_scope, no_skill_grants)
+        .unwrap();
     assert!(
         !no_skill_ctx
             .in_app_provider()
@@ -2330,7 +2297,6 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
     assert_eq!(
         no_skill_ctx.spaces().get(&space_id).unwrap().project_root,
         Some(proj_a.clone()),
-        "primary_project must pin grant.project_root when space_wide is pruned"
     );
     assert_eq!(
         no_skill_ctx.can_view_folder(&space, &proj_b, &[proj_b.clone(), root.clone()]),
@@ -2338,9 +2304,8 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         "sibling project proj_b must be denied when primary_project is pinned to proj_a"
     );
 
-    // 5. `restrict_to_project` must prune sibling project ceilings and drop `instance_space`
-    //    when the narrowed project does not consent Skill; `intersect_current` must reject
-    //    when `primary_space` membership is revoked (never retaining `instance_space`).
+    // 4. `restrict_read_classes` dropping Skill drops `instance_space`; `intersect_current`
+    //    rejects when `primary_space` membership is revoked (even when space-narrowed).
     let skill_with_instance = EngineAuthContext::for_human(
         VerifiedHuman::attest(
             PrincipalId::from_bytes([0x7B; 16]),
@@ -2372,47 +2337,35 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         )))
         .with_instance_space(Some(inst_id.clone())),
     );
-    let two_proj_skill_scope = InAppProviderScope {
-        provider: ProviderResourceId::from_bytes([1; 16]),
-        model: ModelProfileId::from_bytes([2; 16]),
-        primary_space: space_id.clone(),
-        primary_project: None,
-        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-        spaces: BTreeMap::from([(
-            space_id.clone(),
-            InAppProviderCeiling {
-                space_wide: None,
-                projects: BTreeMap::from([
-                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
-                    (proj_b.clone(), BTreeSet::from([DocClass::Skill])),
-                ]),
-            },
-        )]),
-    };
     let active_iap = skill_with_instance
-        .for_in_app_provider(two_proj_skill_scope)
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: None,
+                },
+            )]),
+        )
         .unwrap();
     assert!(active_iap.spaces().contains_key(&inst_id));
-    let pinned_a = active_iap
-        .restrict_to_project(&FolderRef {
-            space_id: space_id.clone(),
-            folder_id: proj_a.clone(),
-        })
+    let no_skill_narrowed = active_iap
+        .restrict_read_classes(&space_id, &BTreeSet::from([DocClass::UserDoc]))
         .unwrap();
     assert!(
-        !pinned_a
-            .in_app_provider()
-            .unwrap()
-            .spaces
-            .get(&space_id)
-            .unwrap()
-            .projects
-            .contains_key(&proj_b),
-        "restrict_to_project must prune sibling project proj_b from ceiling"
+        !no_skill_narrowed.spaces().contains_key(&inst_id),
+        "restrict_read_classes dropping Skill must drop instance_space"
     );
-    assert!(
-        !pinned_a.spaces().contains_key(&inst_id),
-        "restrict_to_project to non-Skill proj_a must drop instance_space"
+    assert_eq!(
+        no_skill_narrowed.can_view_folder(&inst_space, &root, std::slice::from_ref(&root)),
+        Err(DomainError::ResourceNotFound)
     );
     let revoked_primary = EngineAuthContext::for_human(
         VerifiedHuman::attest(
@@ -2432,7 +2385,7 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
             [0x7D; 16],
         )))
-        .with_instance_space(Some(inst_id.clone())),
+        .with_instance_space(Some(inst_id)),
     );
     assert_eq!(
         active_iap.intersect_current(&revoked_primary).unwrap_err(),
@@ -2477,29 +2430,31 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
     .for_pat(multi_spaces.clone())
     .unwrap();
     let iap_multi = base_pat
-        .for_in_app_provider(InAppProviderScope {
-            provider: ProviderResourceId::from_bytes([1; 16]),
-            model: ModelProfileId::from_bytes([2; 16]),
-            primary_space: space_id.clone(),
-            primary_project: None,
-            primary_classes: BTreeSet::from([DocClass::UserDoc]),
-            spaces: BTreeMap::from([
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([
                 (
                     space_id.clone(),
-                    InAppProviderCeiling {
-                        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-                        projects: BTreeMap::new(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
                     },
                 ),
                 (
                     sec_space.clone(),
-                    InAppProviderCeiling {
-                        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-                        projects: BTreeMap::new(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
                     },
                 ),
             ]),
-        })
+        )
         .unwrap();
     let sec_only_sub = iap_multi.restrict_to_spaces(&BTreeSet::from([sec_space.clone()]));
     multi_spaces.remove(&space_id);
@@ -2524,28 +2479,19 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         DomainError::validation(ValidationReason::ProviderConsentRequired),
         "space-narrowed current auth revoking primary_space must fail ProviderConsentRequired"
     );
-    assert_eq!(
-        pinned_a.can_view_folder(&inst_space, &root, std::slice::from_ref(&root)),
-        Err(DomainError::ResourceNotFound)
-    );
 }
 
 #[test]
-fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_narrowing() {
+fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
+    use notarium_core::auth::ProviderSpaceGrant;
+
     let primary_id = SpaceId::from_bytes([0x81; 16]);
     let secondary_id = SpaceId::from_bytes([0x82; 16]);
     let inst_id = SpaceId::from_bytes([0x83; 16]);
     let root = FolderId::from_bytes([0x84; 16]);
     let proj_a = FolderId::from_bytes([0x85; 16]);
-    let proj_b = FolderId::from_bytes([0x86; 16]);
-    let proj_c = FolderId::from_bytes([0x87; 16]);
     let primary_space = Space {
         id: primary_id.clone(),
-        kind: SpaceKind::Shared,
-        lifecycle: SpaceLifecycle::Active,
-    };
-    let secondary_space = Space {
-        id: secondary_id.clone(),
         kind: SpaceKind::Shared,
         lifecycle: SpaceLifecycle::Active,
     };
@@ -2604,37 +2550,34 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
     assert!(human.authorize_ability_mutation().is_ok());
 
     // 1. `for_in_app_provider` strips `human_management` and `ability_write`, and
-    //    `for_proposal_human` preserves multi-project / mixed `InAppProviderCeiling`.
-    let scope = InAppProviderScope {
-        provider: ProviderResourceId::from_bytes([1; 16]),
-        model: ModelProfileId::from_bytes([2; 16]),
-        primary_space: primary_id.clone(),
-        primary_project: None,
-        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
-        spaces: BTreeMap::from([
-            (
-                primary_id.clone(),
-                InAppProviderCeiling {
-                    space_wide: Some(BTreeSet::from([DocClass::Profile])),
-                    projects: BTreeMap::from([(
-                        proj_a.clone(),
-                        BTreeSet::from([DocClass::UserDoc]),
-                    )]),
-                },
-            ),
-            (
-                secondary_id.clone(),
-                InAppProviderCeiling {
-                    space_wide: None,
-                    projects: BTreeMap::from([
-                        (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
-                        (proj_b.clone(), BTreeSet::from([DocClass::Skill])),
-                    ]),
-                },
-            ),
-        ]),
-    };
-    let iap = human.for_in_app_provider(scope).unwrap();
+    //    `for_proposal_human` rejects an `InAppProvider` prior context.
+    let iap = human
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+            },
+            BTreeMap::from([
+                (
+                    primary_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    secondary_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
     assert!(!iap.human_management());
     assert_eq!(
         iap.authorize_human_management(),
@@ -2649,28 +2592,20 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
     assert!(!iap.can_view_system_ability("research"));
     assert!(human.can_view_any_system_ability());
     assert!(human.can_view_system_ability("research"));
-    // `readable_classes_for_project` respects per-project and Space-wide ceilings strictly.
+    // `readable_classes_for_project` respects flat SpaceGrant classes cleanly.
     assert_eq!(
         iap.readable_classes_for_project(&secondary_id, None),
-        BTreeSet::new()
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill])
     );
     assert_eq!(
         iap.readable_classes_for_project(&secondary_id, Some(&proj_a)),
-        BTreeSet::from([DocClass::UserDoc])
-    );
-    assert_eq!(
-        iap.readable_classes_for_project(&secondary_id, Some(&proj_b)),
-        BTreeSet::from([DocClass::Skill])
-    );
-    assert_eq!(
-        iap.readable_classes_for_project(&secondary_id, Some(&proj_c)),
-        BTreeSet::new()
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill])
     );
     // `for_proposal_human` MUST reject an `InAppProvider` prior context (AccessDenied).
     let live_human = VerifiedHuman::attest(
         PrincipalId::from_bytes([0x88; 16]),
         GrantId::from_bytes([0x89; 16]),
-        full_grants.clone(),
+        full_grants,
         true,
     )
     .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
@@ -2687,18 +2622,6 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
         .unwrap_err(),
         DomainError::AccessDenied
     );
-    assert_eq!(
-        iap.can_view_folder(&secondary_space, &proj_c, &[proj_c.clone(), root.clone()]),
-        Err(DomainError::ResourceNotFound)
-    );
-    assert!(
-        iap.can_view_folder(&secondary_space, &proj_a, &[proj_a.clone(), root.clone()])
-            .is_ok()
-    );
-    assert_eq!(
-        iap.can_view_folder(&secondary_space, &root, std::slice::from_ref(&root)),
-        Err(DomainError::ResourceNotFound)
-    );
 
     // 2. `for_agent_run` respects explicit `Instance` narrowing under `ChatAudience::Shared`
     //    and reconciles `in_app_provider` after audience/Instance adjustments.
@@ -2711,7 +2634,6 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
             project_root: None,
         },
     )]);
-    // Explicitly omit `inst_id` from `requested`: Shared agent run must NOT re-insert it.
     let shared_run = human
         .for_agent_run(
             AgentRunId::from_bytes([0x8B; 16]),
@@ -2724,7 +2646,6 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
         !shared_run.spaces().contains_key(&inst_id),
         "for_agent_run(Shared) must honor explicit omission of Instance Space"
     );
-    // Explicitly narrowing `inst_id` to empty read_classes must also stay dropped.
     shared_req.insert(
         inst_id.clone(),
         SpaceGrant {
@@ -2747,9 +2668,11 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
         "for_agent_run(Shared) must not widen an empty Instance Space grant"
     );
 
-    // 3. `intersect_current` strips `DocClass::Profile` on `ChatAudience::Shared` BEFORE
-    //    `reconcile_in_app_provider`, so a Profile-only primary Space ceiling fails closed.
-    let profile_only_shared = EngineAuthContext::for_human(
+    // 3. Non-vacuous `ChatAudience::Shared` Profile-stripping: a Personal-audience
+    //    `InAppProvider` whose ONLY primary_class is `DocClass::Profile` must fail
+    //    `ProviderConsentRequired` when narrowed into or intersected with a Shared run,
+    //    even though live authority still grants `Profile` + `UserDoc`.
+    let profile_owner = EngineAuthContext::for_human(
         VerifiedHuman::attest(
             PrincipalId::from_bytes([0x8D; 16]),
             GrantId::from_bytes([0x8E; 16]),
@@ -2768,56 +2691,79 @@ fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_
             [0x8F; 16],
         ))),
     );
-    let shared_agent = profile_only_shared
+    let profile_only_iap = profile_owner
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::Profile]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::Profile]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    assert_eq!(
+        profile_only_iap
+            .for_agent_run(
+                AgentRunId::from_bytes([0x90; 16]),
+                primary_id.clone(),
+                ChatAudience::Shared,
+                profile_owner.spaces().clone(),
+            )
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired),
+        "Shared chat derivation must strip Profile and reject Profile-only InAppProvider"
+    );
+    let shared_current = profile_owner
         .for_agent_run(
             AgentRunId::from_bytes([0x90; 16]),
             primary_id.clone(),
             ChatAudience::Shared,
-            profile_only_shared.spaces().clone(),
+            profile_owner.spaces().clone(),
         )
         .unwrap();
-    let shared_iap = shared_agent
-        .for_in_app_provider(InAppProviderScope {
-            provider: ProviderResourceId::from_bytes([1; 16]),
-            model: ModelProfileId::from_bytes([2; 16]),
-            primary_space: primary_id.clone(),
-            primary_project: None,
-            primary_classes: BTreeSet::from([DocClass::UserDoc]),
-            spaces: BTreeMap::from([(
-                primary_id.clone(),
-                InAppProviderCeiling {
-                    space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-                    projects: BTreeMap::new(),
-                },
-            )]),
-        })
-        .unwrap();
-    // Live authority now only grants `Profile` in primary_space (which Shared strips).
-    let live_profile_only = EngineAuthContext::for_human(
-        VerifiedHuman::attest(
-            PrincipalId::from_bytes([0x8D; 16]),
-            GrantId::from_bytes([0x8E; 16]),
+    assert_eq!(
+        profile_only_iap
+            .intersect_current(&shared_current)
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired),
+        "intersect_current with Shared audience must strip Profile before reconciling InAppProvider"
+    );
+    // And when `UserDoc` + `Profile` are both consented, Shared retains `UserDoc` and drops `Profile`.
+    let mixed_iap = profile_owner
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+            },
             BTreeMap::from([(
                 primary_id.clone(),
-                SpaceGrant {
-                    role: SpaceRole::Editor,
-                    read_classes: BTreeSet::from([DocClass::Profile]),
-                    write_classes: BTreeSet::new(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
                     project_root: None,
                 },
             )]),
-            false,
         )
-        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
-            [0x8F; 16],
-        ))),
-    );
+        .unwrap();
+    let narrowed_shared = mixed_iap.intersect_current(&shared_current).unwrap();
     assert_eq!(
-        shared_iap
-            .intersect_current(&live_profile_only)
-            .unwrap_err(),
-        DomainError::validation(ValidationReason::ProviderConsentRequired),
-        "Shared chat intersect_current must strip Profile before reconciling InAppProvider ceiling"
+        narrowed_shared.in_app_provider().unwrap().primary_classes,
+        BTreeSet::from([DocClass::UserDoc])
+    );
+    assert!(
+        !narrowed_shared.spaces()[&primary_id]
+            .read_classes
+            .contains(&DocClass::Profile)
     );
 
     // 4. `is_explicitly_project_pinned()` is monotonic when narrowing drops the pinned Space.

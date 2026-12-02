@@ -648,7 +648,6 @@ pub trait ProviderEgressLease: Send {
     /// `mark_dispatched()` / `close()`), even when the call contains only
     /// trusted orchestration instructions.
     fn project(&self) -> Option<&FolderRef>;
-    fn secondary_projects(&self) -> &[FolderRef];
     /// The transport accepted the encoded request body. Release any retained
     /// local SQLite disclosure pin cleanly before waiting for upstream response
     /// headers; keep revocation registration active until socket close.
@@ -670,12 +669,10 @@ pub struct ProviderEgressRequest {
     pub origins: Vec<ProviderOrigin>,
     pub primary: crate::model::HistoryScope,
     pub project: Option<FolderRef>,
-    pub secondary_projects: Vec<FolderRef>,
     pub extra_spaces: BTreeSet<SpaceId>,
     pub project_folders: BTreeSet<FolderId>,
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;
-pub const MAX_PROVIDER_SECONDARY_PROJECTS: usize = 64;
 pub const MAX_PROVIDER_SOURCE_SPACES: usize = 64;
 
 pub trait ProviderEgressCatalogPort: Send + Sync {

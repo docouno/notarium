@@ -694,7 +694,6 @@ async fn folder_page(
             ancestor_folders: facts.ancestor_folders,
             folder_write_locked: facts.write_locked,
             note: None,
-            in_space_abilities: false,
         };
         if scope
             .auth()

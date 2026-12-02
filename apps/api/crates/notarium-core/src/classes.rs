@@ -111,16 +111,8 @@ impl DocumentFacts {
 
     fn in_project(&self, project: &crate::model::FolderRef) -> bool {
         self.iter().all(|facts| {
-            if facts.class == DocClass::Skill {
-                if facts.space.kind == SpaceKind::Instance {
-                    return true;
-                }
-                if facts.space.id == project.space_id
-                    && facts.project.is_none()
-                    && facts.in_space_abilities
-                {
-                    return true;
-                }
+            if facts.class == DocClass::Skill && facts.space.kind == SpaceKind::Instance {
+                return true;
             }
             facts.space.id == project.space_id
                 && facts.ancestor_folders.contains(&project.folder_id)
@@ -284,9 +276,6 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
-    pub fn in_space_abilities(&self) -> bool {
-        self.facts.iter().all(|facts| facts.in_space_abilities)
-    }
     pub fn listing(&self, auth: &EngineAuthContext) -> DomainResult<ListedDocument> {
         if self.facts.is_purged(self.lifecycle) {
             return Err(DomainError::ResourceNotFound);
@@ -404,9 +393,6 @@ impl ClassifiedDocument {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
-    }
-    pub fn in_space_abilities(&self) -> bool {
-        self.facts.iter().all(|facts| facts.in_space_abilities)
     }
     pub fn explicit_read<'a>(&'a self, auth: &EngineAuthContext) -> DomainResult<&'a str> {
         if self.facts.is_purged(self.lifecycle) {
@@ -972,71 +958,34 @@ impl ProviderMessage {
 }
 
 impl BranchEgressScope {
-    pub fn record_note_metadata(
-        &mut self,
-        meta: &ClassifiedMetadata,
-        project_only: Option<FolderRef>,
-    ) {
+    pub fn record_note_metadata(&mut self, meta: &ClassifiedMetadata) {
         let current = meta.facts.current();
-        let scoped_project = project_only.filter(|p| {
-            current.space.kind != SpaceKind::Instance && p.space_id == current.space.id
-        });
         self.insert_note_witness(NoteEgressWitness {
             reference: meta.reference().clone(),
             class: current.class,
             project: current.project.clone(),
-            project_only: scoped_project.as_ref().map(|p| p.folder_id.clone()),
-            in_space_abilities: current.in_space_abilities,
         });
-        if let Some(project) = scoped_project {
-            self.projects.insert(project);
-        }
     }
 
-    pub fn record_note_document(
-        &mut self,
-        doc: &ClassifiedDocument,
-        project_only: Option<FolderRef>,
-    ) {
+    pub fn record_note_document(&mut self, doc: &ClassifiedDocument) {
         let current = doc.facts.current();
-        let scoped_project = project_only.filter(|p| {
-            current.space.kind != SpaceKind::Instance && p.space_id == current.space.id
-        });
         self.insert_note_witness(NoteEgressWitness {
             reference: doc.reference().clone(),
             class: current.class,
             project: current.project.clone(),
-            project_only: scoped_project.as_ref().map(|p| p.folder_id.clone()),
-            in_space_abilities: current.in_space_abilities,
         });
-        if let Some(project) = scoped_project {
-            self.projects.insert(project);
-        }
     }
 
-    pub fn record_current(
-        &mut self,
-        current: &ProviderCurrentContent,
-        project_only: Option<FolderRef>,
-    ) {
+    pub fn record_current(&mut self, current: &ProviderCurrentContent) {
         match current {
-            ProviderCurrentContent::Note(meta) => self.record_note_metadata(meta, project_only),
+            ProviderCurrentContent::Note(meta) => self.record_note_metadata(meta),
             ProviderCurrentContent::Folder {
-                reference,
-                space,
-                project,
-                ..
+                reference, project, ..
             } => {
-                let scoped_project = project_only
-                    .filter(|p| space.kind != SpaceKind::Instance && p.space_id == space.id);
                 self.insert_folder_witness(FolderEgressWitness {
                     reference: reference.clone(),
                     project: project.clone(),
-                    project_only: scoped_project.as_ref().map(|p| p.folder_id.clone()),
                 });
-                if let Some(proj) = scoped_project {
-                    self.projects.insert(proj);
-                }
             }
             ProviderCurrentContent::Space { history, .. } => {
                 self.space_metadata.insert(history.space_id.clone());
@@ -1051,20 +1000,16 @@ impl BranchEgressScope {
         }
     }
 
-    pub fn record_provider_message(
-        &mut self,
-        message: &ProviderMessage,
-        project_only: Option<FolderRef>,
-    ) {
+    pub fn record_provider_message(&mut self, message: &ProviderMessage) {
         match message {
             ProviderMessage::Document(doc) => {
-                self.record_note_document(doc.provenance(), project_only);
+                self.record_note_document(doc.provenance());
             }
             ProviderMessage::Part(part) => {
-                self.record_note_metadata(part.provenance(), project_only);
+                self.record_note_metadata(part.provenance());
             }
             ProviderMessage::Metadata(meta) => {
-                self.record_current(meta.content.current(), project_only);
+                self.record_current(meta.content.current());
             }
             ProviderMessage::SystemAbility(_) => {
                 self.system_ability = true;
@@ -1761,7 +1706,6 @@ fn content_part_releases_full_document_arc_immediately() {
                 ancestor_folders: vec![FolderId::from_bytes([4; 16])],
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             },
             Lifecycle::Active,
             text,
@@ -1809,7 +1753,6 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         ancestor_folders: vec![FolderId::from_bytes([4; 16])],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     };
     let doc = ClassifiedDocument::from_canonical(
         reference.clone(),
@@ -1883,82 +1826,4 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         Err(DomainError::ValidationFailed { diagnostic })
             if diagnostic.reason == ValidationReason::SourceMismatch
     ));
-}
-
-#[test]
-fn instance_skill_and_folder_drop_foreign_project_only_witness() {
-    let instance_space_id = SpaceId::from_bytes([0xE1; 16]);
-    let foreign_space = SpaceId::from_bytes([0xE2; 16]);
-    let primary_space = SpaceId::from_bytes([0xE3; 16]);
-    let foreign_project = FolderRef {
-        space_id: foreign_space,
-        folder_id: FolderId::from_bytes([0xF1; 16]),
-    };
-    let instance_space = Space {
-        id: instance_space_id.clone(),
-        kind: SpaceKind::Instance,
-        lifecycle: crate::auth::SpaceLifecycle::Active,
-    };
-    let instance_facts = ResourceFacts {
-        space: instance_space.clone(),
-        class: DocClass::Skill,
-        project: None,
-        ancestor_folders: vec![FolderId::from_bytes([0xA0; 16])],
-        folder_write_locked: false,
-        note: None,
-        in_space_abilities: true,
-    };
-    let note_ref = NoteRef {
-        space_id: instance_space_id.clone(),
-        note_id: crate::ids::NoteId::from_bytes([0xA1; 16]),
-    };
-    let doc = ClassifiedDocument::from_canonical(
-        note_ref,
-        RevisionId::from_bytes([0xA2; 16]),
-        instance_facts,
-        Lifecycle::Active,
-        "# Shared skill\n".to_owned(),
-        ContentDigest::from_bytes([0xA3; 32]),
-    )
-    .unwrap();
-    let meta = doc.metadata();
-
-    let mut scope = BranchEgressScope::default();
-    scope.record_note_document(&doc, Some(foreign_project.clone()));
-    scope.record_note_metadata(&meta, Some(foreign_project.clone()));
-    scope.record_current(
-        &ProviderCurrentContent::Folder {
-            history: HistoryScope {
-                space_id: instance_space_id.clone(),
-                incarnation: crate::ids::HistoryIncarnation::from_bytes([0xA6; 16]),
-            },
-            reference: FolderRef {
-                space_id: instance_space_id,
-                folder_id: FolderId::from_bytes([0xA4; 16]),
-            },
-            revision: RevisionId::from_bytes([0xA5; 16]),
-            digest: ContentDigest::from_bytes([0xA7; 32]),
-            space: instance_space,
-            lifecycle: Lifecycle::Active,
-            project: None,
-            ancestor_folders: vec![],
-        },
-        Some(foreign_project),
-    );
-
-    assert!(scope.projects.is_empty());
-    assert_eq!(scope.notes.len(), 1);
-    assert!(
-        scope.notes.iter().all(|w| w.project_only.is_none()),
-        "Instance skill witness must not retain foreign project_only"
-    );
-    assert_eq!(scope.folders.len(), 1);
-    assert!(
-        scope.folders.iter().all(|w| w.project_only.is_none()),
-        "Instance folder witness must not retain foreign project_only"
-    );
-    assert!(
-        scope.secondary_projects(&primary_space).is_empty(),
-        "Instance witnesses must not synthesize nonexistent secondary projects"
-    );
 }

@@ -983,7 +983,6 @@ async fn stalled_provider_ttfb_does_not_block_same_space_writes(
     let request = CompletionRequest {
         intent: CommandKey::from_bytes([88; 16]),
         selection,
-        secondary_projects: vec![],
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: Some(ProviderInstruction::from_orchestrator("Ping".into()).unwrap()),
@@ -1253,58 +1252,61 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
             .unwrap(),
         budget(),
     );
-    let _ = keeper_ctx;
-    for result in [
-        fixture
-            .control
-            .update_episode(
-                shared_ctx.clone(),
-                AccountMutation {
-                    identity: identity(fixture, owner, 104).await,
-                    input: EpisodeMutation::BindRole(BindEpisodeRole {
-                        episode: episode_id.clone(),
-                        active_role: role_ref.clone(),
-                        project_hint: None,
-                    }),
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .update_episode(
-                shared_ctx.clone(),
-                AccountMutation {
-                    identity: identity(fixture, owner, 105).await,
-                    input: EpisodeMutation::Full(EpisodeUpdate {
-                        episode: episode_id.clone(),
-                        name: ep.name.clone(),
-                        active_role: Some(role_ref),
-                        project_hint: None,
-                    }),
-                },
-            )
-            .await
-            .map(|_| ()),
-        fixture
-            .control
-            .start_or_resume_episode(
-                shared_ctx,
-                AccountMutation {
-                    identity: identity(fixture, owner, 106).await,
-                    input: StartEpisode {
-                        selector: EpisodeSelector::Id(episode_id.clone()),
-                        project_hint: None,
+    for (idx, ctx) in [shared_ctx, keeper_ctx].into_iter().enumerate() {
+        let base_tag = 104 + (idx as u8) * 10;
+        for result in [
+            fixture
+                .control
+                .update_episode(
+                    ctx.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, owner, base_tag).await,
+                        input: EpisodeMutation::BindRole(BindEpisodeRole {
+                            episode: episode_id.clone(),
+                            active_role: role_ref.clone(),
+                            project_hint: None,
+                        }),
                     },
-                },
-            )
-            .await
-            .map(|_| ()),
-    ] {
-        assert!(
-            matches!(result, Err(PortError::Domain(DomainError::AccessDenied))),
-            "shared AgentRun/Keeper episode mutation must be denied: {result:?}"
-        );
+                )
+                .await
+                .map(|_| ()),
+            fixture
+                .control
+                .update_episode(
+                    ctx.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, owner, base_tag + 1).await,
+                        input: EpisodeMutation::Full(EpisodeUpdate {
+                            episode: episode_id.clone(),
+                            name: ep.name.clone(),
+                            active_role: Some(role_ref.clone()),
+                            project_hint: None,
+                        }),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            fixture
+                .control
+                .start_or_resume_episode(
+                    ctx,
+                    AccountMutation {
+                        identity: identity(fixture, owner, base_tag + 2).await,
+                        input: StartEpisode {
+                            selector: EpisodeSelector::Id(episode_id.clone()),
+                            project_hint: None,
+                            active_role: None,
+                        },
+                    },
+                )
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(PortError::Domain(DomainError::AccessDenied))),
+                "shared AgentRun/Keeper episode mutation must be denied (caller_idx={idx}): {result:?}"
+            );
+        }
     }
 
     // Provider tool schema for edit_note.view.source.set must accept nested JSON values.
@@ -1373,6 +1375,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -1415,6 +1418,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -1432,6 +1436,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                         name: Some("replay-guard-compat".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -1791,6 +1796,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: StartEpisode {
                     selector: EpisodeSelector::Id(ep_id.clone()),
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -2069,7 +2075,6 @@ async fn exact_causal_graph_and_control_replay_seams(
             ProviderEgressRequest {
                 primary: scope.clone(),
                 project: None,
-                secondary_projects: vec![],
                 extra_spaces: std::collections::BTreeSet::new(),
                 project_folders: std::collections::BTreeSet::new(),
                 origins: vec![
@@ -2665,6 +2670,7 @@ async fn episode_project_and_folder_journal_regressions(
                         name: Some("gone-project-guard".into()),
                     },
                     project_hint: Some(proj_gone_ref.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -2962,6 +2968,7 @@ async fn episode_project_and_folder_journal_regressions(
                         name: Some("live-project-bind-guard".into()),
                     },
                     project_hint: Some(live_proj_ref.clone()),
+                    active_role: None,
                 },
             },
         )

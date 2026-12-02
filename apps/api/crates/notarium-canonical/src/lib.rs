@@ -58,6 +58,12 @@ pub use domain::{RoomCommandSettlement, RoomFenceTable, SpaceSchemaRevision, Upd
 #[cfg(feature = "test-support")]
 pub use domain::{
     common::{NOTE_REVISIONS_BATCH_SQLITE_SQL, NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL},
+    purge::{
+        PURGE_DEL_OVERLAYS_TARGET_PG_SQL, PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL,
+        PURGE_DEL_OVERLAYS_VIEW_PG_SQL, PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL,
+        PURGE_DEL_RANK_REVS_TARGET_PG_SQL, PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL,
+        PURGE_DEL_RANK_REVS_VIEW_PG_SQL, PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL,
+    },
     rollback::{ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL, sqlite_rank_removal_delete_sql},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -76,6 +82,8 @@ pub use projection_fence::{
     LiveSpaceHandle, ProjectionErasures, ProjectionOwnerIdentity, ProjectionOwnerWitness,
     ProjectionRedactedEntry, StoppedProjectionOwner,
 };
+#[cfg(feature = "test-support")]
+pub use projection_read::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};
 pub use runtime::{
     CanonicalRuntime, CanonicalStore, CreateFolderSpec, CreateSpaceSpec, SpaceRecord,
     StoredRevisionRecord,

@@ -28,7 +28,6 @@ use notarium_core::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 const DAY: i64 = 86_400_000;
 const MIN_COMPACT_DAYS: u16 = 1;
-pub(super) const MIN_COMPACT_MS: i64 = MIN_COMPACT_DAYS as i64 * DAY;
 fn json(value: &impl Serialize) -> Result<String, PortError> {
     serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidState))
 }

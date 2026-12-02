@@ -129,9 +129,17 @@ history. Unconfirmed owner admission returns a typed `not_ready` reason.
 Ability roles and skills are ordinary `DocClass::Skill` markdown notes stored
 under `.abilities/` in a Space, project, or the singleton Instance Space, plus
 embedded system abilities. Note-backed abilities flow through the same canonical
-note read, lifecycle, authorization and provider-egress fences as other
-documents, while embedded system abilities pass through
-`ClassEgressFence::system_ability`.
+note read, lifecycle, authorization, project-confinement and provider-egress
+fences as other documents, while embedded system abilities pass through
+`ClassEgressFence::system_ability`. A project-confined in-app provider sees only
+its consented project (plus `Instance` and `System` abilities when `Skill` is
+consented) and never reads Space-root `.abilities/` outside Space-wide consent;
+a project-scoped Keeper running under a Space-wide provider retains read-only
+access to its approved Space role while staying confined to its project for all
+other notes. Every accessible Space in `EngineAuthContext` is represented by a
+single flat `SpaceGrant` (Space-wide or pinned to one project root on the
+primary Space; secondary Shared Spaces are admitted only under Space-wide
+provider consent).
 
 `ContentPart` binds an extracted chunk to the original shared canonical document,
 source digest, body ranges and source heading context. It verifies that the exact

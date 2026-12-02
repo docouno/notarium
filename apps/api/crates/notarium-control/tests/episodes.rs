@@ -112,6 +112,7 @@ async fn exercise(pg: bool) {
                 name: Some("working".into()),
             },
             project_hint: Some(project.clone()),
+            active_role: None,
         },
     };
     let (one, replay) = tokio::join!(
@@ -149,6 +150,7 @@ async fn exercise(pg: bool) {
                 input: StartEpisode {
                     selector: EpisodeSelector::Id(original.id.clone()),
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -168,6 +170,7 @@ async fn exercise(pg: bool) {
                 input: StartEpisode {
                     selector: EpisodeSelector::Name("working".into()),
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -188,6 +191,7 @@ async fn exercise(pg: bool) {
                         name: Some("working".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -402,6 +406,7 @@ async fn exercise(pg: bool) {
                             name: Some("shared-only-name".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
+                        active_role: None,
                     },
                 },
             )
@@ -427,6 +432,7 @@ async fn exercise(pg: bool) {
                     input: StartEpisode {
                         selector: EpisodeSelector::Name("shared-only-name".into()),
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -444,6 +450,7 @@ async fn exercise(pg: bool) {
                             name: Some("shared-only-name".into()),
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -487,6 +494,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                             name: Some("sibling-shared".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
+                        active_role: None,
                     },
                 },
             )
@@ -611,6 +619,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                             name: Some("revoked-space-ep".into()),
                         },
                         project_hint: Some(amb_proj.clone()),
+                        active_role: None,
                     },
                 },
             )
@@ -664,6 +673,250 @@ async fn exercise_shared_isolation_and_revoked_space(
         .expect("unnarrowed owner must clear project_hint after Space removal")
         .value;
     assert!(cleared_after_leave.project_hint.is_none());
+
+    // Monotone `AgentRun` episode visibility:
+    // (a) A project-pinned `AgentRun(Shared)` bound to an unpinned episode (project_hint: None)
+    //     or sibling-project episode MUST NOT read it (ResourceNotFound).
+    // (b) A Space-wide `AgentRun(Personal)` running in a Shared Space (without Personal Space
+    //     in `spaces`) CAN still read its own unnamed `chat_episode`.
+    let unnamed_ep = result(
+        service
+            .start_or_resume_episode(
+                amb_ctx.clone(),
+                AccountMutation {
+                    identity: identity(service, amb_ctx, 56).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::New {
+                            requested: EpisodeId::parse("ses_UnpinRun0001").unwrap(),
+                            name: None,
+                        },
+                        project_hint: None,
+                        active_role: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value,
+    );
+    let mut pinned_grants = std::collections::BTreeMap::new();
+    let mut pinned_g = amb_ctx.auth().spaces()[&amb_space_history.space_id].clone();
+    pinned_g.project_root = Some(amb_proj.folder_id.clone());
+    pinned_grants.insert(amb_space_history.space_id.clone(), pinned_g);
+    let pinned_shared_unpinned_ep = amb_ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x93; 16]),
+            amb_space_history.space_id.clone(),
+            ChatAudience::Shared,
+            pinned_grants,
+        )
+        .unwrap()
+        .with_chat_episode(unnamed_ep.id.clone());
+    not_found(
+        service
+            .get_episode(
+                AccountContext::new(pinned_shared_unpinned_ep, budget()),
+                unnamed_ep.id.clone(),
+            )
+            .await,
+    );
+
+    let mut space_wide_shared_only = std::collections::BTreeMap::new();
+    let mut sw_g = amb_ctx.auth().spaces()[&amb_space_history.space_id].clone();
+    sw_g.project_root = None;
+    space_wide_shared_only.insert(amb_space_history.space_id.clone(), sw_g);
+    let personal_run_in_shared = amb_ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x94; 16]),
+            amb_space_history.space_id.clone(),
+            ChatAudience::Personal,
+            space_wide_shared_only,
+        )
+        .unwrap()
+        .with_chat_episode(unnamed_ep.id.clone());
+    assert_eq!(
+        service
+            .get_episode(
+                AccountContext::new(personal_run_in_shared, budget()),
+                unnamed_ep.id.clone(),
+            )
+            .await
+            .expect("Space-wide Personal AgentRun in Shared Space must read its own unnamed chat_episode")
+            .id,
+        unnamed_ep.id
+    );
+
+    // Atomic `StartEpisode { active_role: Some(..) }`:
+    // 1. Missing or muted role fails BEFORE inserting an episode row (no partial row).
+    // 2. Active role persists atomically in one transaction.
+    // 3. Replaying the same request after muting the role succeeds with `active_role: None`.
+    // 4. `BearerScope::Read` PAT cannot persist `active_role` via `StartEpisode`.
+    let missing_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "no-such-atomic-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0xA1; 16]),
+    };
+    let missing_ep_id = EpisodeId::parse("ses_AtomMiss0001").unwrap();
+    let missing_res = service
+        .start_or_resume_episode(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 57).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: missing_ep_id.clone(),
+                        name: Some("atomic-missing-role".into()),
+                    },
+                    project_hint: None,
+                    active_role: Some(missing_role),
+                },
+            },
+        )
+        .await;
+    assert!(
+        missing_res.is_err(),
+        "StartEpisode with missing active_role must fail, got {missing_res:?}"
+    );
+    not_found(service.get_episode(amb_ctx.clone(), missing_ep_id).await);
+
+    let live_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "fixture-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([7; 16]),
+    };
+    let atomic_req = AccountMutation {
+        identity: identity(service, amb_ctx, 58).await,
+        input: StartEpisode {
+            selector: EpisodeSelector::New {
+                requested: EpisodeId::parse("ses_AtomLive0001").unwrap(),
+                name: Some("atomic-live-role".into()),
+            },
+            project_hint: None,
+            active_role: Some(live_role.clone()),
+        },
+    };
+    let atomic_created = result(
+        service
+            .start_or_resume_episode(amb_ctx.clone(), atomic_req.clone())
+            .await
+            .unwrap()
+            .value,
+    );
+    assert_eq!(atomic_created.active_role, Some(live_role.clone()));
+    // Mute the role and verify: (a) replaying `atomic_req` succeeds with `active_role: None`,
+    // (b) a fresh StartEpisode with the muted role fails without inserting a partial row.
+    service
+        .set_ability_mute(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 59).await,
+                input: SetAbilityMute {
+                    ability: live_role.identity.clone(),
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let atomic_replayed = result(
+        service
+            .start_or_resume_episode(amb_ctx.clone(), atomic_req)
+            .await
+            .expect("replaying committed StartEpisode(active_role) after mute must succeed")
+            .value,
+    );
+    assert_eq!(atomic_replayed.id, atomic_created.id);
+    assert!(atomic_replayed.active_role.is_none());
+    let muted_ep_id = EpisodeId::parse("ses_AtomMute0001").unwrap();
+    assert!(
+        service
+            .start_or_resume_episode(
+                amb_ctx.clone(),
+                AccountMutation {
+                    identity: identity(service, amb_ctx, 60).await,
+                    input: StartEpisode {
+                        selector: EpisodeSelector::New {
+                            requested: muted_ep_id.clone(),
+                            name: Some("atomic-muted-role".into()),
+                        },
+                        project_hint: None,
+                        active_role: Some(live_role.clone()),
+                    },
+                },
+            )
+            .await
+            .is_err()
+    );
+    not_found(service.get_episode(amb_ctx.clone(), muted_ep_id).await);
+    // Unmute, mint a `BearerScope::Read` PAT, and verify it cannot persist `active_role`.
+    service
+        .set_ability_mute(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 61).await,
+                input: SetAbilityMute {
+                    ability: live_role.identity.clone(),
+                    muted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let acct_rev = service
+        .account(amb_ctx.clone(), amb_ctx.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    let ro_pat = service
+        .create_pat(
+            amb_ctx.clone(),
+            CreatePat {
+                name: "ep-read-only-pat".into(),
+                scope: BearerScope::Read,
+                ability_write: false,
+                selected_spaces: None,
+                expires_at_ms: None,
+                expected: acct_rev,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let ro_ctx = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Pat, ro_pat.token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let ro_ep_id = EpisodeId::parse("ses_AtomRead0001").unwrap();
+    let ro_err = service
+        .start_or_resume_episode(
+            ro_ctx,
+            AccountMutation {
+                identity: identity(service, amb_ctx, 62).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: ro_ep_id.clone(),
+                        name: Some("atomic-ro-pat".into()),
+                    },
+                    project_hint: None,
+                    active_role: Some(live_role),
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(ro_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "BearerScope::Read PAT must not persist active_role in StartEpisode, got {ro_err:?}"
+    );
+    not_found(service.get_episode(amb_ctx.clone(), ro_ep_id).await);
 }
 #[tokio::test]
 async fn sqlite_episode_state_and_authority() {

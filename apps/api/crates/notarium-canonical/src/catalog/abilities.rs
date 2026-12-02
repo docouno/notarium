@@ -143,49 +143,6 @@ async fn classify_ability_scope_tx(
     })))
 }
 
-/// Check whether a candidate Skill note in `.abilities/` is structurally visible
-/// for Keeper slug-shadowing detection without applying the `PrincipalKind::Keeper`
-/// unpinned-skill mask. Never returns candidate notes; used only to detect whether
-/// a higher-precedence or ambiguous unpinned skill shadows a pinned slug link.
-fn can_view_for_slug_shadowing(
-    auth: &EngineAuthContext,
-    facts: &notarium_core::auth::ResourceFacts,
-) -> bool {
-    if facts.space.lifecycle != SpaceLifecycle::Active || facts.class != DocClass::Skill {
-        return false;
-    }
-    let Some(grant) = auth.spaces().get(&facts.space.id) else {
-        return false;
-    };
-    if !grant.read_classes.contains(&DocClass::Skill) {
-        return false;
-    }
-    if grant
-        .project_root
-        .as_ref()
-        .is_some_and(|root| !facts.ancestor_folders.contains(root))
-        && (auth.readonly_abilities_in_project_only()
-            || !(facts.project.is_none() && facts.in_space_abilities))
-    {
-        return false;
-    }
-    if let Some(scope) = auth.in_app_provider() {
-        if facts.space.kind == SpaceKind::Instance {
-            if !scope.primary_classes.contains(&DocClass::Skill) {
-                return false;
-            }
-        } else {
-            let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
-                return false;
-            };
-            if !ceiling.allows_resource(facts) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn summary_from_note_tx(
     tx: &mut BackendConn<'_>,
@@ -215,7 +172,6 @@ async fn summary_from_note_tx(
             doc_class,
             Some(note_id.clone()),
             true,
-            Some(auth),
         )
         .await
     {
@@ -223,15 +179,6 @@ async fn summary_from_note_tx(
         Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let visible = if ignore_keeper_pin_mask {
-        can_view_for_slug_shadowing(auth, &facts)
-    } else {
-        auth.can_view_resource(&facts).is_ok()
-    };
-    if !visible {
-        return Ok(None);
-    }
-
     let scope = match known_scope {
         Some(scope) => Some(scope),
         None => classify_ability_scope_tx(tx, space, parent_folder_id, ancestry_cache).await?,
@@ -240,6 +187,14 @@ async fn summary_from_note_tx(
         // A DocClass::Skill note residing outside `.abilities/` is not a valid ability.
         return Ok(None);
     };
+    let visible = if ignore_keeper_pin_mask {
+        auth.can_view_skill_for_shadowing(&facts, matches!(scope, AbilityScope::Space(_)))
+    } else {
+        auth.can_view_resource(&facts).is_ok()
+    };
+    if !visible {
+        return Ok(None);
+    }
 
     let digest = content_digest.ok_or_else(|| {
         internal_not_committed(

@@ -51,7 +51,6 @@ impl ControlService {
                             &input.definition,
                             Some(input.next_slot),
                             self.config.schedule_limits,
-                            false,
                         )?;
                         self.precheck_schedule_definition(
                             &ctx,
@@ -60,7 +59,7 @@ impl ControlService {
                             &input.approved_skills,
                         )
                         .await
-                        .map(Some)
+                        .map(|pin| (None, Some(pin)))
                     }
                     .await
                 }
@@ -72,19 +71,15 @@ impl ControlService {
                         {
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                        let observed_revs = Some((row.revision, row.config_revision));
                         let previous = schedule_info(&row)?;
                         if pause_only(input, &previous) {
-                            return Ok(None);
+                            return Ok((observed_revs, None));
                         }
-                        let calendar_unchanged = input.definition.cron == previous.definition.cron
-                            && input.definition.timezone == previous.definition.timezone;
-                        let unchanged_due =
-                            calendar_unchanged && input.next_slot == previous.next_slot;
                         validate(
                             &input.definition,
                             input.next_slot,
                             self.config.schedule_limits,
-                            unchanged_due,
                         )?;
                         let skills = input
                             .approved_skills
@@ -92,16 +87,16 @@ impl ControlService {
                             .unwrap_or(&previous.approved_skills);
                         self.precheck_schedule_definition(&ctx, &budget, &input.definition, skills)
                             .await
-                            .map(Some)
+                            .map(|pin| (observed_revs, Some(pin)))
                     }
                     .await
                 }
-                Change::Delete(_) => Ok(None),
+                Change::Delete(_) => Ok((None, None)),
             };
-            let (approved, mut schedule_pin) = match prechecked {
-                Ok(Some(pin)) => (Ok(Some(pin.abilities().to_vec())), Some(pin)),
-                Ok(None) => (Ok(None), None),
-                Err(error) => (Err(error), None),
+            let (observed_revs, approved, mut schedule_pin) = match prechecked {
+                Ok((revs, Some(pin))) => (revs, Ok(Some(pin.abilities().to_vec())), Some(pin)),
+                Ok((revs, None)) => (revs, Ok(None), None),
+                Err(error) => (None, Err(error), None),
             };
             let mut tx = match self.store.write(budget.clone()).await {
                 Ok(tx) => tx,
@@ -206,7 +201,7 @@ impl ControlService {
             let now = self.clock.now_ms()?;
             let (id, committed_schedule, revoke) = match change {
                 Change::Create(input) => {
-                    validate(&input.definition,Some(input.next_slot),self.config.schedule_limits,false)?;
+                    validate(&input.definition,Some(input.next_slot),self.config.schedule_limits)?;
                     let scope = ScheduleScope::from(&input.definition);
                     scope.check_mint(current.auth(), owner.personal_space_id.as_deref())?;
                     let descriptors = approved
@@ -249,6 +244,12 @@ impl ControlService {
                     let row = locked_row.expect("update pre-locked schedule");
                     if row.owner_id!=owner.user_id || row.deleted_at.is_some() {return Err(DomainError::ResourceNotFound.into());}
                     expect(&row,input.expected)?;
+                    if observed_revs != Some((row.revision, row.config_revision)) {
+                        return Err(DomainError::ControlRevisionConflict {
+                            current: ControlRevision::new(row.revision as u64)?,
+                        }
+                        .into());
+                    }
                     if row.space_id!=input.definition.space.as_str() {return Err(invalid(ValidationReason::ScopeMismatch));}
                     let previous = schedule_info(&row)?;
                     let scope = ScheduleScope::from(&input.definition);
@@ -265,8 +266,7 @@ impl ControlService {
                         if input.approved_skills.is_none() && input.definition.approved_role != previous.definition.approved_role {
                             return Err(invalid(ValidationReason::InvalidState));
                         }
-                        let unchanged_due = calendar_unchanged && input.next_slot == previous.next_slot;
-                        validate(&input.definition,input.next_slot,self.config.schedule_limits,unchanged_due)?;
+                        validate(&input.definition,input.next_slot,self.config.schedule_limits)?;
                         if input.next_slot != previous.next_slot && let Some(slot) = input.next_slot {
                             let slot = ms(slot)?;
                             // Run receipts have finite retention. Only the existing due

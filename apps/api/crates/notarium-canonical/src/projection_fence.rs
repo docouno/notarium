@@ -19,7 +19,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, ResourceFacts, Space, SpaceLifecycle},
+    auth::{ResourceFacts, Space, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -287,7 +287,6 @@ struct FolderNode {
     lifecycle: Lifecycle,
     write_locked: bool,
     is_project: bool,
-    is_abilities_dir: bool,
 }
 
 impl LiveState {
@@ -393,7 +392,6 @@ impl LiveState {
             lifecycle: Lifecycle::Purged,
             write_locked: false,
             is_project: false,
-            is_abilities_dir: false,
         });
         Ok(slot)
     }
@@ -410,7 +408,6 @@ impl LiveState {
             lifecycle: row.lifecycle,
             write_locked: row.write_locked,
             is_project: row.is_project,
-            is_abilities_dir: row.is_abilities_dir,
         };
         self.enforce_limit()
     }
@@ -470,14 +467,10 @@ impl LiveState {
         let mut slot = start;
         let mut write_locked = false;
         let mut trashed = false;
-        let mut first_is_abilities_dir = false;
         // A cycle cannot reach the permanent root. The depth bound also caps
         // accumulation if an invalid folder topology reaches storage.
         for _ in 0..=MAX_FOLDER_DEPTH {
             let node = self.folders.get(slot as usize)?;
-            if ancestors.is_empty() {
-                first_is_abilities_dir = node.is_abilities_dir;
-            }
             trashed |= node.lifecycle != Lifecycle::Active;
             write_locked |= node.write_locked;
             if node.is_project && project.is_none() {
@@ -487,11 +480,6 @@ impl LiveState {
             match node.parent {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
-                    let in_space_abilities = class == DocClass::Skill
-                        && !trashed
-                        && project.is_none()
-                        && first_is_abilities_dir
-                        && ancestors.len() == 2;
                     return Some((
                         ResourceFacts {
                             space: self.record.space.clone(),
@@ -500,7 +488,6 @@ impl LiveState {
                             ancestor_folders: ancestors,
                             folder_write_locked: write_locked,
                             note: note.cloned(),
-                            in_space_abilities,
                         },
                         trashed,
                     ));
@@ -1045,54 +1032,6 @@ impl LiveReadPermit {
         &self.state().record.root_folder_id
     }
 
-    pub fn space_abilities_folder_id(&self) -> Option<&FolderId> {
-        let state = self.state();
-        let root_slot = *state.folder_slots.get(&state.record.root_folder_id)?;
-        state.folders.iter().find_map(|node| {
-            (node.lifecycle == Lifecycle::Active
-                && node.is_abilities_dir
-                && !node.is_project
-                && node.parent == Some(root_slot))
-            .then_some(&node.id)
-        })
-    }
-
-    /// Whether Space-level `.abilities/` Skill fallback is currently permitted
-    /// for this caller (for `InAppProviderScope` without Space-wide `Skill`
-    /// consent, requires at least one active `Skill`-consenting project).
-    pub fn allows_provider_space_abilities(&self, auth: &EngineAuthContext) -> bool {
-        match auth.provider_space_abilities_gate(self.space()) {
-            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => true,
-            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => false,
-            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
-                let state = self.state();
-                if state.record.space.lifecycle != SpaceLifecycle::Active {
-                    return false;
-                }
-                let Some(&root_slot) = state.folder_slots.get(&state.record.root_folder_id) else {
-                    return false;
-                };
-                candidates.iter().any(|project| {
-                    state
-                        .folder_slots
-                        .get(project)
-                        .and_then(|&slot| state.folders.get(slot as usize))
-                        .is_some_and(|node| {
-                            node.lifecycle == Lifecycle::Active
-                                && node.is_project
-                                && node.parent == Some(root_slot)
-                        })
-                })
-            }
-        }
-    }
-
-    pub fn effective_space_abilities_folder(&self, auth: &EngineAuthContext) -> Option<&FolderId> {
-        self.allows_provider_space_abilities(auth)
-            .then(|| self.space_abilities_folder_id())
-            .flatten()
-    }
-
     pub fn head(&self) -> SpaceSeq {
         self.state().record.last_seq
     }
@@ -1177,12 +1116,9 @@ impl LiveReadPermit {
         let Some((parent, class, lifecycle)) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((mut facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
+        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        if facts.in_space_abilities && !self.allows_provider_space_abilities(ctx.auth()) {
-            facts.in_space_abilities = false;
-        }
         if active_ancestors_only && trashed {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }

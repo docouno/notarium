@@ -68,12 +68,11 @@ pub(in crate::mcp) fn is_valid_link_item(item: &Value) -> bool {
 pub(in crate::mcp) fn validate_link_proposal_input(
     name: ToolName,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
     match name {
         ToolName::Link => {
             let input: LinkInput = decode(args.clone())?;
-            validate_single_link_input(&input)?;
-            Ok(true)
+            validate_single_link_input(&input)
         }
         ToolName::LinkMany => {
             let input: LinkManyInput = decode(args.clone())?;
@@ -87,7 +86,7 @@ pub(in crate::mcp) fn validate_link_proposal_input(
             if !any_valid {
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
-            Ok(true)
+            Ok(())
         }
         _ => Err(DomainError::ResourceNotFound.into()),
     }
@@ -422,6 +421,7 @@ pub(in crate::mcp) async fn apply_links(
                     .clone(),
             );
             let persisted = call.registry.engine.link(pinned, mutation).await?;
+            call.mark_committed();
             if persisted.value.source != plan.source {
                 return Err(PortError::Unavailable(
                     OperationalFailure::new(

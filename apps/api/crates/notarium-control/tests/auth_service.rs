@@ -858,9 +858,28 @@ async fn bounds(pg: bool) {
             .await,
         original_expiry + 60 * 60 * 1000
     );
+    assert!(matches!(
+        service
+            .create_pat(
+                current.clone(),
+                CreatePat {
+                    ability_write: true,
+                    name: "empty selection rejected".into(),
+                    scope: BearerScope::Write,
+                    selected_spaces: Some(vec![]),
+                    expires_at_ms: Some(fixture.clock.0.load(Ordering::SeqCst) + 1000),
+                    expected: issued.account.revision,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let mut aw_ev = evidence(AuthEvidenceKind::Session, issued.token.expose());
+    aw_ev.evidence = aw_ev.evidence.with_ability_write();
+    let current_aw = AccountContext::new(service.resolve(aw_ev).await.unwrap(), budget());
     let pat = service
         .create_pat(
-            current.clone(),
+            current_aw,
             CreatePat {
                 ability_write: true,
                 name: "empty selection".into(),
@@ -1640,7 +1659,6 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
-                in_space_abilities: false,
             },
         },
     );
@@ -1769,6 +1787,43 @@ async fn interactive_management_and_account_guards(pg: bool) {
             }
         }))
     ));
+
+    // Caller lacking `Instance` `Skill` read cannot launder Instance visibility via create_pat.
+    let inst_id = mgmt_ctx
+        .auth()
+        .instance_space()
+        .expect("instance space")
+        .clone();
+    let no_inst_ctx = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_read_classes(&inst_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    let rev_pat = control
+        .account(mgmt_ctx.clone(), owner.clone())
+        .await
+        .unwrap()
+        .revision;
+    for selected_spaces in [None, Some(vec![personal_id.clone()])] {
+        assert!(matches!(
+            control
+                .create_pat(
+                    no_inst_ctx.clone(),
+                    CreatePat {
+                        ability_write: false,
+                        name: "laundered-instance".into(),
+                        scope: BearerScope::Read,
+                        selected_spaces,
+                        expires_at_ms: None,
+                        expected: rev_pat,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+    }
 
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))

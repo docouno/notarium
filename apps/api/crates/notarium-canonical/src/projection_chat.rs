@@ -88,6 +88,7 @@ impl ProjectionChatHead {
     fn at_revision(
         scope: &HistoryScope,
         revision: RevisionId,
+        updated_seq: SpaceSeq,
         meta: ThreadRevisionMetadata,
     ) -> Self {
         Self {
@@ -103,6 +104,7 @@ impl ProjectionChatHead {
                 active_run: None,
                 head: meta.head_leaf_seq,
                 revision,
+                updated_seq,
                 tainted: meta.tainted,
             },
         }
@@ -726,7 +728,7 @@ const SQLITE_READ_HEADS_BATCH: &str = "WITH picked(rev_id) AS MATERIALIZED (
     )
     FROM json_each(?4) j
 )
-SELECT r.entity_key, r.rev_id, r.metadata_msgpack
+SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
 FROM picked
 CROSS JOIN revisions r
   ON r.space_id = ?1 AND r.rev_id = picked.rev_id
@@ -744,14 +746,14 @@ pub(crate) async fn read_heads_batch(
     let space = scope.space_id.as_str();
     let incarnation = scope.incarnation.as_bytes().as_slice();
     let cut = cutoff.get() as i64;
-    let rows: Vec<(String, String, Vec<u8>)> = match tx {
+    let rows: Vec<(String, String, i64, Vec<u8>)> = match tx {
         BackendConn::Postgres(conn) => {
             let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             sqlx::query_as(
-                "SELECT r.entity_key, r.rev_id, r.metadata_msgpack
+                "SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
                  FROM unnest($3::text[]) AS k(entity_key)
                  CROSS JOIN LATERAL (
-                     SELECT entity_key, rev_id, metadata_msgpack
+                     SELECT entity_key, rev_id, visibility_seq, metadata_msgpack
                      FROM revisions
                      WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'thread'
                        AND entity_key = k.entity_key AND visibility_seq <= $4
@@ -773,21 +775,22 @@ pub(crate) async fn read_heads_batch(
                 let encoded = serde_json::to_string(chunk).map_err(|err| {
                     internal_not_committed("encode_projection_chat_head_keys", err.to_string())
                 })?;
-                let part: Vec<(String, String, Vec<u8>)> = sqlx::query_as(SQLITE_READ_HEADS_BATCH)
-                    .bind(space)
-                    .bind(incarnation)
-                    .bind(cut)
-                    .bind(&encoded)
-                    .fetch_all(&mut **conn)
-                    .await
-                    .map_err(sqlite_read_error)?;
+                let part: Vec<(String, String, i64, Vec<u8>)> =
+                    sqlx::query_as(SQLITE_READ_HEADS_BATCH)
+                        .bind(space)
+                        .bind(incarnation)
+                        .bind(cut)
+                        .bind(&encoded)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(sqlite_read_error)?;
                 acc.extend(part);
             }
             acc
         }
     };
     let mut out = HashMap::with_capacity(rows.len());
-    for (entity_key, rev_id, meta_bytes) in rows {
+    for (entity_key, rev_id, vis_seq, meta_bytes) in rows {
         let RevisionMetadataPayload::Thread(meta) =
             RevisionMetadataEnvelope::decode(&meta_bytes)?.payload
         else {
@@ -795,7 +798,12 @@ pub(crate) async fn read_heads_batch(
         };
         out.insert(
             entity_key,
-            ProjectionChatHead::at_revision(scope, RevisionId::parse(&rev_id)?, meta),
+            ProjectionChatHead::at_revision(
+                scope,
+                RevisionId::parse(&rev_id)?,
+                crate::codec::i64_to_space_seq(vis_seq)?,
+                meta,
+            ),
         );
     }
     Ok(out)
@@ -816,6 +824,7 @@ pub(crate) async fn read_head(
     Ok(Some(ProjectionChatHead::at_revision(
         scope,
         revision.revision_id,
+        revision.visibility_seq,
         meta,
     )))
 }

@@ -812,7 +812,7 @@ pub trait SessionRevocationPort: Send + Sync {
 
     /// Attach a subscriber (such as live collaboration eviction) to receive
     /// revocation notices after cancellation.
-    fn subscribe(&self, _subscriber: Arc<dyn RevocationSubscriber>) {}
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>);
 }
 
 /// Loss of distributed registry authority invalidates a lease and cancels every

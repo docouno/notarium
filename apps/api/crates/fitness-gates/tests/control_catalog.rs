@@ -650,7 +650,6 @@ async fn empty_folder_disclosure(
         origins: vec![origin.clone()],
         primary: space.scope.clone(),
         project: Some(project.clone()),
-        secondary_projects: vec![],
         extra_spaces: Default::default(),
         project_folders: Default::default(),
     };
@@ -861,7 +860,6 @@ async fn builtins_after_owned_page(
         primary: space.clone(),
         origins,
         project: None,
-        secondary_projects: vec![],
         extra_spaces: Default::default(),
         project_folders: Default::default(),
     };

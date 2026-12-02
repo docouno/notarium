@@ -225,7 +225,12 @@ impl AgentRunSupervisor {
                     if let Some(active) = active {
                         active
                             .stream
-                            .committed(&entry.value, None, entry.value.thread_revision.as_ref())
+                            .committed(
+                                &entry.value,
+                                None,
+                                entry.value.thread_revision.as_ref(),
+                                entry.receipt.seq(),
+                            )
                             .map_err(|_| after_append(owner_unavailable()))?;
                     } else if let Some(branch) = branch
                         && branch.thread.active_run.is_none()
@@ -403,11 +408,11 @@ impl AgentRunSupervisor {
             };
             let reader = writer.auth().clone();
             run.owner.check()?;
-            let status = match engine
+            let (status, status_seq) = match engine
                 .consume_chat_input(writer, attempt.command.clone())
                 .await
             {
-                Ok(content) => content.value,
+                Ok(content) => (content.value, content.receipt.seq()),
                 Err(error) if unknown_commit(&error) => return Err(error),
                 Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
                     *unsettled = None;
@@ -459,8 +464,12 @@ impl AgentRunSupervisor {
                     intervening_human,
                 } => {
                     let mentions_agent = attempt.item.mentions_agent;
-                    run.stream
-                        .committed(&entry, None, entry.thread_revision.as_ref())?;
+                    run.stream.committed(
+                        &entry,
+                        None,
+                        entry.thread_revision.as_ref(),
+                        status_seq,
+                    )?;
                     if !intervening_human
                         && (run.kind == ChatThreadKind::Personal || mentions_agent)
                     {

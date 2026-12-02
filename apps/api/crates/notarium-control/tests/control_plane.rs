@@ -118,7 +118,6 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             },
         },
     );
@@ -149,7 +148,6 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             },
         },
     );
@@ -233,7 +231,6 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
-                in_space_abilities: false,
             },
         },
     );
@@ -250,6 +247,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         name: Some("concurrency-ep".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -332,7 +330,6 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     };
     agent_auth
         .authorize_direct_write(&personal_facts, &personal_facts)
@@ -394,6 +391,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                             input: StartEpisode {
                                 selector: EpisodeSelector::Id(episode_id),
                                 project_hint: None,
+                                active_role: None,
                             },
                         },
                     )
@@ -472,6 +470,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             operation: "create_note".into(),
             safe_result: "{\"ok\":true}".into(),
             effect: AgentEffect::Write,
+            replayed: true,
         })
     );
 

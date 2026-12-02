@@ -145,6 +145,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             note: beta.note.clone(),
             slug: "beta-renamed".into(),
             title: Some("Beta after rename".into()),
+            plan: None,
         },
     );
     rename.preconditions.revision = Some(beta.revision.clone());

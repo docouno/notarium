@@ -26,6 +26,7 @@ pub(super) async fn check(
         note: note.clone(),
         slug: "authorized-conflict".into(),
         title: None,
+        plan: None,
     };
     let mov = MoveNote {
         note: note.clone(),

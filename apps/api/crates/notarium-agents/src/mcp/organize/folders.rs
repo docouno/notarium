@@ -573,7 +573,6 @@ async fn authorize_settled_unchanged_replay(
                 ancestor_folders: live.ancestor_folders,
                 folder_write_locked: live.write_locked,
                 note: None,
-                in_space_abilities: false,
             };
             fenced.auth().authorize_direct_write(&facts, &facts)?;
             return Ok(());
@@ -605,7 +604,6 @@ async fn authorize_settled_unchanged_replay(
         ancestor_folders: trashed.ancestors,
         folder_write_locked: trashed.write_locked,
         note: None,
-        in_space_abilities: false,
     };
     fenced.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())
@@ -617,12 +615,8 @@ pub(super) async fn handle(
     args: Value,
 ) -> Result<Value, PortError> {
     let parsed = parse_args(name, args)?;
-    let mut replayed = true;
-    let route = call
-        .journal("folder-route", || async {
-            replayed = false;
-            plan(call, &parsed).await
-        })
+    let (route, replayed) = call
+        .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
     call.record_external_space(route.scope.space_id.clone());
     let scope = call.space(route.scope.clone())?;
@@ -709,6 +703,7 @@ pub(super) async fn handle(
     };
     const LABEL: &str = "notarium.mcp.folder-receipt.v1";
     if let Some(committed) = committed {
+        call.mark_committed();
         route
             .scope
             .check(committed.receipt.scope())
@@ -898,7 +893,8 @@ pub(super) async fn handle(
         }
         .into());
     }
-    call.journal("folder-unchanged-settled", || async { Ok(true) })
+    let _ = call
+        .journal_plan("folder-unchanged-settled", || async { Ok(true) })
         .await?;
     let stable_ancestors =
         ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await?;

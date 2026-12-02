@@ -73,13 +73,18 @@ pub(super) fn episode_project_admitted(
                     auth.can_access_project(&reference.space_id, &reference.folder_id)
                 }
                 None => {
-                    auth.spaces()
-                        .keys()
-                        .all(|id| auth.is_instance_space(id) || auth.can_access_space_wide(id))
+                    !auth.is_explicitly_project_pinned()
+                        && auth
+                            .spaces()
+                            .keys()
+                            .all(|id| auth.is_instance_space(id) || auth.can_access_space_wide(id))
                         && auth
                             .spaces()
                             .keys()
                             .any(|id| !auth.is_instance_space(id) && auth.can_access_space_wide(id))
+                        && auth
+                            .pinned_write_space()
+                            .is_some_and(|ws| auth.can_access_space_wide(ws))
                         && auth.in_app_provider().is_none_or(|iap| {
                             iap.primary_project.is_none()
                                 && auth.can_access_space_wide(&iap.primary_space)
@@ -108,6 +113,16 @@ pub(super) fn episode_project_admitted(
             let project_restricted = explicit_pin || provider_pin;
             if project_restricted {
                 return false;
+            }
+            if matches!(auth.kind(), PrincipalKind::AgentRun(_))
+                && shared_chat_episode.is_some()
+                && auth.chat_episode() == shared_chat_episode
+                && episode_name.is_none()
+                && auth
+                    .pinned_write_space()
+                    .is_some_and(|ws| auth.can_access_space_wide(ws))
+            {
+                return true;
             }
             if !auth.is_space_narrowed() {
                 return true;
@@ -444,6 +459,34 @@ impl ControlService {
         }
     }
 
+    async fn precheck_episode_role(
+        &self,
+        current: &AccountContext,
+        budget: &OperationBudget,
+        role: &AbilityRef,
+    ) -> Result<AbilitySummary, PortError> {
+        match budget
+            .run(
+                self.catalog
+                    .ability_summary(current.clone(), role.identity.clone()),
+                CommitEffect::NotCommitted,
+            )
+            .await
+        {
+            Ok(summary)
+                if summary.reference == *role
+                    && summary.kind == notarium_core::classes::AbilityKind::Role
+                    && summary.lifecycle == notarium_core::model::Lifecycle::Active
+                    && summary.healthy =>
+            {
+                Ok(summary)
+            }
+            Ok(_) => Err(DomainError::ResourceNotFound.into()),
+            Err(error) if hidden(&error) => Err(DomainError::ResourceNotFound.into()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn start_or_resume_episode(
         &self,
         ctx: AccountContext,
@@ -463,6 +506,12 @@ impl ControlService {
         ) {
             return Err(DomainError::AccessDenied.into());
         }
+        if request.input.active_role.is_some()
+            && (ctx.auth().bearer_scope() == Some(BearerScope::Read)
+                || ctx.auth().chat_audience() == Some(ChatAudience::Shared))
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
         if ctx.auth().taint().is_tainted() {
             return Err(DomainError::CrossSpaceTainted.into());
         }
@@ -474,22 +523,36 @@ impl ControlService {
         let command = Command::new(request.identity, "start-episode", &request.input)?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
-        let prechecked_project = if matches!(
+        let needs_project_precheck = matches!(
             request.input.selector,
             EpisodeSelector::New { .. } | EpisodeSelector::Name(_)
-        ) && let Some(project) = &request.input.project_hint
-        {
-            let current_pre = self.current_account(&ctx, &budget).await?;
-            budget
-                .run(
-                    self.catalog_project(&current_pre, project),
-                    CommitEffect::NotCommitted,
-                )
-                .await
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
+        ) && request.input.project_hint.is_some();
+        let (prechecked_project, prechecked_role) =
+            if needs_project_precheck || request.input.active_role.is_some() {
+                let current_pre = self.current_account(&ctx, &budget).await?;
+                let project_check =
+                    if needs_project_precheck && let Some(project) = &request.input.project_hint {
+                        budget
+                            .run(
+                                self.catalog_project(&current_pre, project),
+                                CommitEffect::NotCommitted,
+                            )
+                            .await
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                let role_check = if let Some(role) = &request.input.active_role {
+                    self.precheck_episode_role(&current_pre, &budget, role)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                };
+                (project_check, role_check)
+            } else {
+                (Ok(()), Ok(None))
+            };
         let keeper = self
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
@@ -504,6 +567,12 @@ impl ControlService {
                         auth.kind(),
                         PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
                     ) {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if request.input.active_role.is_some()
+                        && (auth.bearer_scope() == Some(BearerScope::Read)
+                            || auth.chat_audience() == Some(ChatAudience::Shared))
+                    {
                         return Err(DomainError::AccessDenied.into());
                     }
                     if auth.taint().is_tainted() {
@@ -569,13 +638,47 @@ impl ControlService {
                         {
                             return Err(invalid(ValidationReason::ScopeMismatch));
                         }
-                        execute!(
-                            tx.inner_mut(),
-                            "UPDATE agent_sessions SET updated_at=$1 WHERE session_id=$2",
-                            "UPDATE v1_control.agent_sessions SET updated_at=$1 WHERE session_id=$2";
-                            now,
-                            &old.session_id
-                        )?;
+                        if let Some(summary) = prechecked_role? {
+                            if !super::abilities::role_scope_matches_project(
+                                &summary.reference.scope,
+                                old_project.as_ref(),
+                            ) || super::abilities::is_ability_muted_db(
+                                tx.inner_mut(),
+                                current.auth().principal(),
+                                &summary.reference.identity,
+                            )
+                            .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let active_role_id = serde_json::to_string(&summary.reference)
+                                .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+                            TargetRecord::from(AgentSessionsRow {
+                                session_id: old.session_id.clone(),
+                                owner_id: old.owner_id.clone(),
+                                name: old.name.clone(),
+                                project_id: old.project_id.clone(),
+                                active_role_id: Some(active_role_id.clone()),
+                                updated_at: now,
+                            })
+                            .validate()?;
+                            execute!(
+                                tx.inner_mut(),
+                                "UPDATE agent_sessions SET active_role_id=$1,updated_at=$2 WHERE session_id=$3",
+                                "UPDATE v1_control.agent_sessions SET active_role_id=$1,updated_at=$2 WHERE session_id=$3";
+                                &active_role_id,
+                                now,
+                                &old.session_id
+                            )?;
+                        } else {
+                            execute!(
+                                tx.inner_mut(),
+                                "UPDATE agent_sessions SET updated_at=$1 WHERE session_id=$2",
+                                "UPDATE v1_control.agent_sessions SET updated_at=$1 WHERE session_id=$2";
+                                now,
+                                &old.session_id
+                            )?;
+                        }
                         Started::Resumed(EpisodeId::parse(&old.session_id)?)
                     } else {
                         prechecked_project?;
@@ -588,6 +691,26 @@ impl ControlService {
                         ) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                        let active_role_id = if let Some(summary) = prechecked_role? {
+                            if !super::abilities::role_scope_matches_project(
+                                &summary.reference.scope,
+                                request.input.project_hint.as_ref(),
+                            ) || super::abilities::is_ability_muted_db(
+                                tx.inner_mut(),
+                                current.auth().principal(),
+                                &summary.reference.identity,
+                            )
+                            .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            Some(
+                                serde_json::to_string(&summary.reference)
+                                    .map_err(|_| invalid(ValidationReason::InvalidQuery))?,
+                            )
+                        } else {
+                            None
+                        };
                         let collision = rows!(
                             tx.inner_mut(),
                             AgentSessionsRow,
@@ -604,7 +727,7 @@ impl ControlService {
                             owner_id: owner.user_id.clone(),
                             name: chosen_name,
                             project_id: encode_project_ref(request.input.project_hint.as_ref())?,
-                            active_role_id: None,
+                            active_role_id,
                             updated_at: now,
                         };
                         let record = TargetRecord::from(row);
@@ -775,26 +898,9 @@ impl ControlService {
             let role = if project_check.is_ok()
                 && let Some(role) = &active_role
             {
-                match budget
-                    .run(
-                        self.catalog
-                            .ability_summary(current.clone(), role.identity.clone()),
-                        CommitEffect::NotCommitted,
-                    )
+                self.precheck_episode_role(&current, &budget, role)
                     .await
-                {
-                    Ok(summary)
-                        if summary.reference == *role
-                            && summary.kind == notarium_core::classes::AbilityKind::Role
-                            && summary.lifecycle == notarium_core::model::Lifecycle::Active
-                            && summary.healthy =>
-                    {
-                        Ok(Some(summary))
-                    }
-                    Ok(_) => Err(DomainError::ResourceNotFound.into()),
-                    Err(error) if hidden(&error) => Err(DomainError::ResourceNotFound.into()),
-                    Err(error) => Err(error),
-                }
+                    .map(Some)
             } else {
                 Ok(None)
             };

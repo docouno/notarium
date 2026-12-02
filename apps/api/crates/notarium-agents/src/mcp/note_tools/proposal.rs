@@ -776,7 +776,6 @@ pub(super) async fn authorize_folder(
         ancestor_folders: live.ancestor_folders,
         folder_write_locked: live.write_locked,
         note: None,
-        in_space_abilities: false,
     };
     scope.auth().authorize_direct_write(&facts, &facts)?;
     Ok(())
@@ -928,29 +927,28 @@ impl Destination {
 pub(in crate::mcp) fn validate_proposal_input(
     tool: ToolName,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
     match tool {
         ToolName::CreateNote | ToolName::CreateNotes => {
             create::proposal::preflight_input(tool, args)
         }
         ToolName::EditNote => {
             let input: EditInput = decode(args.clone())?;
-            input.validate()?;
-            Ok(true)
+            input.validate()
         }
         ToolName::DeleteNote => {
             let _: NoteInput = decode(args.clone())?;
-            Ok(true)
+            Ok(())
         }
         ToolName::RenameNote => {
             let input: RenameInput = decode(args.clone())?;
             let _ = validated_title(&input.title)?;
-            Ok(true)
+            Ok(())
         }
         ToolName::MoveNote => {
             let input: MoveInput = decode(args.clone())?;
             let _ = clean_path(&input.to_folder)?;
-            Ok(true)
+            Ok(())
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
@@ -958,14 +956,17 @@ pub(in crate::mcp) fn validate_proposal_input(
 
 /// Validate pure note-tool proposal arguments and (for `MoveNote`) destination
 /// folder consent before marking cross-space `BranchTaint` or probing any note
-/// bodies under detached human authority. Returns `true` when planning will
-/// probe corpus note content/targets.
+/// bodies under detached human authority.
 pub(in crate::mcp) async fn preflight_proposal(
     provider: &ToolCallContext<'_>,
     owner: &ToolCallContext<'_>,
     tool: ToolName,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
+    validate_proposal_input(tool, args)?;
+    if tool != ToolName::MoveNote {
+        return Ok(());
+    }
     let collapse = |error: PortError| {
         if corpus::hidden(&error) {
             DomainError::ResourceNotFound.into()
@@ -973,78 +974,49 @@ pub(in crate::mcp) async fn preflight_proposal(
             error
         }
     };
-    match tool {
-        ToolName::CreateNote | ToolName::CreateNotes => {
-            create::proposal::preflight_input(tool, args)
-        }
-        ToolName::EditNote => {
-            let input: EditInput = decode(args.clone())?;
-            input.validate()?;
-            Ok(true)
-        }
-        ToolName::DeleteNote => {
-            let _: NoteInput = decode(args.clone())?;
-            Ok(true)
-        }
-        ToolName::RenameNote => {
-            let input: RenameInput = decode(args.clone())?;
-            let _ = validated_title(&input.title)?;
-            Ok(true)
-        }
-        ToolName::MoveNote => {
-            let input: MoveInput = decode(args.clone())?;
-            let raw_path = clean_path(&input.to_folder)?;
-            let (provider_scope, note) =
-                corpus::locate_note_preflight(provider, &input.target.note)
-                    .await
-                    .map_err(collapse)?;
-            corpus::admit_provider_note_read(provider, &provider_scope, &note)
-                .await
-                .map_err(collapse)?;
-            let owner_scope = owner.space(provider_scope.scope().clone())?;
-            let base = provider_scope
-                .auth()
-                .spaces()
-                .get(&provider_scope.scope().space_id)
-                .and_then(|grant| grant.project_root.clone());
-            let path = if let Some(base) = &base {
-                let root = folder_base(owner, &owner_scope, base).await?;
-                corpus::strip_folder_prefix(&raw_path, &root.path)
-                    .ok_or(DomainError::ResourceNotFound)?
-            } else {
-                raw_path
-            };
-            let destination = resolve_destination(owner, &owner_scope, base, &path).await?;
-            let dest_project = folder_base(owner, &owner_scope, &destination.anchor.folder_id)
-                .await?
-                .project
-                .map(|folder_id| FolderRef {
-                    space_id: provider_scope.scope().space_id.clone(),
-                    folder_id,
-                });
-            corpus::admit_folder_write(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                dest_project.clone(),
-                &destination.ancestors,
-                note.facts.class,
-            )
-            .await
-            .map_err(collapse)?;
-            corpus::record_folder_origin(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                dest_project,
-            )
-            .await
-            .map_err(collapse)?;
-            authorize_folder(owner, &owner_scope, &destination.anchor, note.facts.class).await?;
-            Ok(true)
-        }
-        _ => Err(invalid(ValidationReason::InvalidQuery)),
-    }
+    let input: MoveInput = decode(args.clone())?;
+    let raw_path = clean_path(&input.to_folder)?;
+    let (provider_scope, note) = corpus::locate_note_preflight(provider, &input.target.note)
+        .await
+        .map_err(collapse)?;
+    corpus::admit_provider_note_read(provider, &provider_scope, &note)
+        .await
+        .map_err(collapse)?;
+    let owner_scope = owner.space(provider_scope.scope().clone())?;
+    let base = provider_scope
+        .auth()
+        .spaces()
+        .get(&provider_scope.scope().space_id)
+        .and_then(|grant| grant.project_root.clone());
+    let path = if let Some(base) = &base {
+        let root = folder_base(owner, &owner_scope, base).await?;
+        corpus::strip_folder_prefix(&raw_path, &root.path).ok_or(DomainError::ResourceNotFound)?
+    } else {
+        raw_path
+    };
+    let destination = resolve_destination(owner, &owner_scope, base, &path).await?;
+    let dest_project = folder_base(owner, &owner_scope, &destination.anchor.folder_id)
+        .await?
+        .project
+        .map(|folder_id| FolderRef {
+            space_id: provider_scope.scope().space_id.clone(),
+            folder_id,
+        });
+    corpus::admit_folder_write(
+        provider,
+        &provider_scope,
+        &destination.anchor,
+        dest_project.clone(),
+        &destination.ancestors,
+        note.facts.class,
+    )
+    .await
+    .map_err(collapse)?;
+    corpus::record_folder_origin(provider, &provider_scope, &destination.anchor, dest_project)
+        .await
+        .map_err(collapse)?;
+    authorize_folder(owner, &owner_scope, &destination.anchor, note.facts.class).await?;
+    Ok(())
 }
 
 async fn observe_note_for_proposal(
@@ -1353,15 +1325,8 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
-            receipt_result(owner, scope, &route.note, result, "edited")
-                .await
-                .map_err(|error| {
-                    super::batch_operational_error(
-                        "notarium.mcp.confirmed-edit-note.v1",
-                        error,
-                        true,
-                    )
-                })
+            owner.mark_committed();
+            receipt_result(owner, scope, &route.note, result, "edited").await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -1380,6 +1345,7 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
+            owner.mark_committed();
             receipt_result(owner, scope, &route.note, result, "trashed")
                 .await
                 .map_err(|error| {
@@ -1412,6 +1378,7 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
+            owner.mark_committed();
             let result = notarium_core::ports::Committed {
                 value: result.value.note_revision(),
                 receipt: result.receipt,
@@ -1434,10 +1401,12 @@ pub(in crate::mcp) async fn apply_proposal(
                             note: route.note.clone(),
                             slug,
                             title: Some(title),
+                            plan: None,
                         },
                     },
                 )
                 .await?;
+            owner.mark_committed();
             receipt_result(owner, scope, &route.note, result, "renamed")
                 .await
                 .map_err(|error| {

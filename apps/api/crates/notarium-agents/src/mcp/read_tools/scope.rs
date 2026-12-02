@@ -2,7 +2,7 @@ use super::super::{ToolCallContext, invalid, session};
 use notarium_core::{
     auth::SpaceKind,
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, FolderId, SpaceId, SpaceSeq},
+    ids::{EpisodeId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
     receipt::{AwaitWatermarks, CausalBasis},
 };
@@ -12,11 +12,6 @@ pub(super) struct ReadTarget {
     pub slug: String,
     pub project: Option<FolderRef>,
     pub last_seq: SpaceSeq,
-    /// True when an `InAppProvider` Space has multiple consented projects or
-    /// coexisting Space-wide + wider project consents coalesced into one Space
-    /// scan whose per-note ceilings are enforced by `EngineAuthContext` and
-    /// `corpus::note_policy`.
-    pub multi_project_ceiling: bool,
 }
 
 impl ReadTarget {
@@ -49,14 +44,6 @@ pub(super) fn targets<'a>(
         if all_spaces {
             const MAX_READ_TARGETS: usize = 4096;
             let mut out = Vec::new();
-            let push_target =
-                |out: &mut Vec<ReadTarget>, target: ReadTarget| -> Result<(), PortError> {
-                    if out.len() >= MAX_READ_TARGETS {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
-                    }
-                    out.push(target);
-                    Ok(())
-                };
             for space in session::readable_spaces(call).await?.into_values() {
                 if space.space.kind == SpaceKind::Instance {
                     continue;
@@ -70,77 +57,15 @@ pub(super) fn targets<'a>(
                         space_id: space.space.id.clone(),
                         folder_id: root.clone(),
                     });
-                if let Some(in_app) = call.auth.in_app_provider() {
-                    let Some(ceiling) = in_app.spaces.get(&space.space.id) else {
-                        continue;
-                    };
-                    if let Some(project) = grant_project {
-                        push_target(
-                            &mut out,
-                            ReadTarget {
-                                scope: space.history,
-                                slug: space.slug,
-                                project: Some(project),
-                                last_seq: space.last_seq,
-                                multi_project_ceiling: false,
-                            },
-                        )?;
-                    } else {
-                        let space_wide = ceiling
-                            .space_wide
-                            .as_ref()
-                            .filter(|classes| !classes.is_empty());
-                        let extra_projects: Vec<&FolderId> = ceiling
-                            .projects
-                            .iter()
-                            .filter(|(_, classes)| {
-                                !classes.is_empty()
-                                    && space_wide.is_none_or(|wide| !classes.is_subset(wide))
-                            })
-                            .map(|(folder_id, _)| folder_id)
-                            .collect();
-                        if space_wide.is_none() && extra_projects.is_empty() {
-                            continue;
-                        }
-                        if space_wide.is_none() && extra_projects.len() == 1 {
-                            push_target(
-                                &mut out,
-                                ReadTarget {
-                                    scope: space.history,
-                                    slug: space.slug,
-                                    project: Some(FolderRef {
-                                        space_id: space.space.id.clone(),
-                                        folder_id: extra_projects[0].clone(),
-                                    }),
-                                    last_seq: space.last_seq,
-                                    multi_project_ceiling: false,
-                                },
-                            )?;
-                        } else {
-                            push_target(
-                                &mut out,
-                                ReadTarget {
-                                    scope: space.history,
-                                    slug: space.slug,
-                                    project: None,
-                                    last_seq: space.last_seq,
-                                    multi_project_ceiling: !extra_projects.is_empty(),
-                                },
-                            )?;
-                        }
-                    }
-                    continue;
+                if out.len() >= MAX_READ_TARGETS {
+                    return Err(invalid(ValidationReason::BudgetExceeded));
                 }
-                push_target(
-                    &mut out,
-                    ReadTarget {
-                        scope: space.history,
-                        slug: space.slug,
-                        project: grant_project,
-                        last_seq: space.last_seq,
-                        multi_project_ceiling: false,
-                    },
-                )?;
+                out.push(ReadTarget {
+                    scope: space.history,
+                    slug: space.slug,
+                    project: grant_project,
+                    last_seq: space.last_seq,
+                });
             }
             Ok(ReadTargets {
                 targets: out,
@@ -190,6 +115,5 @@ async fn one(
         slug: space.slug,
         project,
         last_seq: space.last_seq,
-        multi_project_ceiling: false,
     })
 }

@@ -20,7 +20,7 @@ use notarium_core::{
     classes::{AbilityKind, DocClass},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, Lifecycle},
+    model::{FolderRef, Lifecycle, NoteRef},
     ports::{control::*, *},
 };
 use std::collections::BTreeSet;
@@ -142,6 +142,45 @@ impl ControlService {
             }
             AbilityIdentity::System { name } => auth.can_view_system_ability(name),
         });
+        let pinned_notes: Vec<NoteRef> = mutes
+            .iter()
+            .filter_map(|id| match id {
+                AbilityIdentity::Note { note }
+                    if auth
+                        .spaces()
+                        .get(&note.space_id)
+                        .is_some_and(|g| g.project_root.is_some()) =>
+                {
+                    Some(note.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !pinned_notes.is_empty() {
+            let current = AccountContext::new(auth.clone(), budget.context(ctx.budget.request));
+            let mut visible = BTreeSet::new();
+            for chunk in pinned_notes.chunks(200) {
+                visible.extend(
+                    budget
+                        .run(
+                            self.catalog_visible_notes_batch(&current, chunk.to_vec()),
+                            CommitEffect::NotCommitted,
+                        )
+                        .await?,
+                );
+            }
+            mutes.retain(|id| match id {
+                AbilityIdentity::Note { note }
+                    if auth
+                        .spaces()
+                        .get(&note.space_id)
+                        .is_some_and(|g| g.project_root.is_some()) =>
+                {
+                    visible.contains(note)
+                }
+                _ => true,
+            });
+        }
         Ok(mutes)
     }
 

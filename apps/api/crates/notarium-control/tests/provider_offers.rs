@@ -44,15 +44,15 @@ fn page(limit: u16, continuation: Option<String>) -> ControlPageRequest {
 fn scope(ctx: &AccountContext, history: &HistoryScope) -> SpaceContext {
     SpaceContext::new(ctx.auth().clone(), history.clone(), budget()).unwrap()
 }
-async fn offer(
+async fn offer_for_resource(
     control: &ControlService,
     provider: &ProviderService,
     ctx: &AccountContext,
+    resource: &ProviderResourceInfo,
     key: u8,
     target: ProviderAttachmentTarget,
     expires: Option<i64>,
 ) -> ProviderAttachmentInfo {
-    let resource = current_resource(provider, ctx).await;
     let credential = provider
         .list_credentials(ctx.clone(), page(10, None))
         .await
@@ -67,7 +67,7 @@ async fn offer(
                 input: RequestProviderAttachment {
                     id: RequestId::from_bytes([key; 16]),
                     expected: None,
-                    resource: resource.id,
+                    resource: resource.id.clone(),
                     resource_consent_epoch: resource.consent_epoch,
                     credential_consent_epoch: Some(credential.consent_epoch),
                     target,
@@ -79,6 +79,17 @@ async fn offer(
         .await
         .unwrap()
         .value
+}
+async fn offer(
+    control: &ControlService,
+    provider: &ProviderService,
+    ctx: &AccountContext,
+    key: u8,
+    target: ProviderAttachmentTarget,
+    expires: Option<i64>,
+) -> ProviderAttachmentInfo {
+    let resource = current_resource(provider, ctx).await;
+    offer_for_resource(control, provider, ctx, &resource, key, target, expires).await
 }
 async fn approve(
     control: &ControlService,
@@ -442,20 +453,99 @@ async fn offers(pg: bool) {
             .is_err()
     );
     space_offer = approve(&control, &provider, &owner, 160, &space_offer).await;
-    let a = offer(
+    // Mixing a project attachment on the same resource that already holds a non-revoked
+    // Space attachment in the same Space must be rejected with ScopeMismatch.
+    let primary_resource = current_resource(&provider, &owner).await;
+    let primary_cred = provider
+        .list_credentials(owner.clone(), page(10, None))
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    assert!(matches!(
+        provider
+            .request_attachment(
+                owner.clone(),
+                AccountMutation {
+                    identity: identity(&control, &owner, 163).await,
+                    input: RequestProviderAttachment {
+                        id: RequestId::from_bytes([163; 16]),
+                        expected: None,
+                        resource: primary_resource.id.clone(),
+                        resource_consent_epoch: primary_resource.consent_epoch,
+                        credential_consent_epoch: Some(primary_cred.consent_epoch),
+                        target: ProviderAttachmentTarget::Project(project_a.clone()),
+                        consent: consent(),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::ScopeMismatch
+    ));
+    // Project-scoped offers for the same Space live on a distinct resource sharing the credential.
+    let mut project_spec = resource_input();
+    project_spec.id = ProviderResourceId::from_bytes([12; 16]);
+    project_spec.name = "Project resource".into();
+    let project_resource = provider
+        .create_resource(
+            owner.clone(),
+            AccountMutation {
+                identity: identity(&control, &owner, 164).await,
+                input: project_spec,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let _ = provider
+        .put_model(
+            owner.clone(),
+            AccountMutation {
+                identity: identity(&control, &owner, 165).await,
+                input: PutProviderModel {
+                    resource: project_resource.id.clone(),
+                    expected: project_resource.revision,
+                    model: ProviderModelSpec {
+                        id: ModelProfileId::from_bytes([40; 16]),
+                        wire_name: "model-40".into(),
+                        kind: ProviderModelKind::Completion,
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 512,
+                        tools: false,
+                    },
+                    default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let project_resource = provider
+        .list_resources(owner.clone(), page(10, None))
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == project_resource.id)
+        .unwrap();
+    let a = offer_for_resource(
         &control,
         &provider,
         &owner,
+        &project_resource,
         61,
         ProviderAttachmentTarget::Project(project_a.clone()),
         None,
     )
     .await;
     let a = approve(&control, &provider, &owner, 161, &a).await;
-    let b = offer(
+    let b = offer_for_resource(
         &control,
         &provider,
         &owner,
+        &project_resource,
         62,
         ProviderAttachmentTarget::Project(project_b.clone()),
         None,

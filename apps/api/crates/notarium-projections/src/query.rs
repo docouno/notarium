@@ -179,15 +179,8 @@ pub fn structural_universe(
     index: &IndexView,
     space: &Space,
     auth: &EngineAuthContext,
-    space_abilities_folder: Option<&FolderId>,
 ) -> Result<Bitmap, PortError> {
-    let mut visible = note_universe(
-        index,
-        space,
-        auth,
-        LifecycleMask::Active,
-        space_abilities_folder,
-    )?;
+    let mut visible = note_universe(index, space, auth, LifecycleMask::Active)?;
     index
         .andnot_posting_inplace(&mut visible, &PostingKey::Encrypted)
         .map_err(index_failure)?;
@@ -199,7 +192,6 @@ pub fn note_universe(
     space: &Space,
     auth: &EngineAuthContext,
     lifecycle: LifecycleMask,
-    space_abilities_folder: Option<&FolderId>,
 ) -> Result<Bitmap, PortError> {
     if space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
@@ -237,61 +229,11 @@ pub fn note_universe(
                         visible.add(dense);
                     }
                 }
-                if auth.is_provider_derived_project_space(&space.id)
-                    && !matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
-                    && let Some(abilities_dir) = space_abilities_folder
-                {
-                    let mut space_skills = folder_notes(index, abilities_dir, false)?;
-                    space_skills
-                        .and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
-                    visible.or_inplace(&space_skills);
-                }
             }
             visible.and_inplace(&classes);
             visible
         }
     };
-    if let Some(scope) = auth.in_app_provider() {
-        if space.kind == SpaceKind::Instance {
-            if !scope.primary_classes.contains(&DocClass::Skill) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            visible.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
-        } else {
-            let ceiling = scope
-                .spaces
-                .get(&space.id)
-                .ok_or(DomainError::ResourceNotFound)?;
-            let mut allowed = match &ceiling.space_wide {
-                Some(space_wide) => class_union(index, space_wide)?,
-                None => Bitmap::new(),
-            };
-            let mut any_project_skill = false;
-            for (project, project_classes) in &ceiling.projects {
-                if project_classes.contains(&DocClass::Skill) {
-                    any_project_skill = true;
-                }
-                let mut project_notes = folder_notes(index, project, true)?;
-                project_notes.and_inplace(&class_union(index, project_classes)?);
-                allowed.or_inplace(&project_notes);
-            }
-            if any_project_skill
-                && ceiling
-                    .space_wide
-                    .as_ref()
-                    .is_none_or(|space_wide| !space_wide.contains(&DocClass::Skill))
-                && let Some(abilities_dir) = space_abilities_folder
-            {
-                let mut space_skills = folder_notes(index, abilities_dir, false)?;
-                space_skills.and_inplace(&posting(index, &PostingKey::DocClass(DocClass::Skill))?);
-                allowed.or_inplace(&space_skills);
-            }
-            index
-                .andnot_posting_inplace(&mut allowed, &PostingKey::Encrypted)
-                .map_err(index_failure)?;
-            visible.and_inplace(&allowed);
-        }
-    }
     match lifecycle {
         LifecycleMask::Active => {
             index

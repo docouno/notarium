@@ -244,6 +244,7 @@ async fn unhosted_active_room_pins_filename_against_move_and_rename() {
                     note: seed.note.clone(),
                     slug: "should-fail-rename".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -2109,6 +2110,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_active.note.clone(),
                     slug: "collab-note-185".into(),
                     title: Some("Blocked Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2153,6 +2155,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_fenced.note.clone(),
                     slug: "renamed-after-fence".into(),
                     title: Some("Fresh Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2254,6 +2257,7 @@ async fn move_pin_unpinned_rejects_room_opened_after_fence_table_eviction() {
                     note: note.note.clone(),
                     slug: "should-fail".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )

@@ -443,6 +443,7 @@ async fn check_metadata_retries(
             note: note.clone(),
             slug: "literal-title".into(),
             title: None,
+            plan: None,
         },
     );
     no_title.preconditions.revision = Some(moved.value.revision.clone());

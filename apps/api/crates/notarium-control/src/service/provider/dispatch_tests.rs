@@ -38,7 +38,6 @@ struct EgressLease {
     current: Vec<ProviderCurrentContent>,
     verified_spaces: Vec<notarium_core::auth::Space>,
     project: Option<FolderRef>,
-    secondary_projects: Vec<FolderRef>,
     active: Arc<AtomicUsize>,
     admitted: Arc<AtomicUsize>,
     dispatched: bool,
@@ -61,9 +60,6 @@ impl ProviderEgressLease for EgressLease {
     }
     fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
         &self.verified_spaces
-    }
-    fn secondary_projects(&self) -> &[FolderRef] {
-        &self.secondary_projects
     }
     fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
         assert!(!std::mem::replace(&mut self.dispatched, true));
@@ -117,7 +113,6 @@ impl ProviderEgressCatalogPort for Egress {
                 current,
                 verified_spaces,
                 project: request.project,
-                secondary_projects: request.secondary_projects,
                 active: self.active.clone(),
                 admitted: self.admitted.clone(),
                 dispatched: false,
@@ -412,7 +407,6 @@ impl Setup {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             },
             Lifecycle::Active,
             "private source".into(),
@@ -488,7 +482,6 @@ impl Setup {
         CompletionRequest {
             intent: CommandKey::from_bytes([id; 16]),
             selection: self.selection.clone(),
-            secondary_projects: vec![],
             messages: vec![CompletionMessage {
                 role: CompletionRole::User,
                 instruction: None,
@@ -568,14 +561,12 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
     let text = "Current summary";
     let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
     let mut allowed_scope = BranchEgressScope::default();
-    allowed_scope.record_note_metadata(&note_meta, None);
+    allowed_scope.record_note_metadata(&note_meta);
     let mut forbidden_scope = BranchEgressScope::default();
     forbidden_scope.notes.insert(NoteEgressWitness {
         reference: note_meta.reference().clone(),
         class: DocClass::Skill,
         project: None,
-        project_only: None,
-        in_space_abilities: false,
     });
     let make_pair = |scope: BranchEgressScope| {
         let scope = std::sync::Arc::new(scope);
@@ -653,8 +644,6 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             space_id: space_obj.id.clone(),
             class: DocClass::Skill,
             project: None,
-            project_only: None,
-            in_space_abilities: false,
             verified_at_seq: SpaceSeq::new(1).unwrap(),
         });
     let mut allowed_bucket_scope = BranchEgressScope::default();
@@ -664,8 +653,6 @@ async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Set
             space_id: space_obj.id.clone(),
             class: DocClass::UserDoc,
             project: None,
-            project_only: None,
-            in_space_abilities: false,
             verified_at_seq: SpaceSeq::new(1).unwrap(),
         });
     let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
@@ -1070,6 +1057,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
                             name: None,
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -1353,7 +1341,6 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     };
     let inside = ClassifiedDocument::from_canonical(
         setup.document.reference().clone(),
@@ -1588,7 +1575,6 @@ async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
             project_folders: BTreeSet::new(),
             current: Vec::new(),
             project: None,
-            secondary_projects: Vec::new(),
             verified_spaces: Vec::new(),
             active: Arc::new(AtomicUsize::new(1)),
             admitted: Arc::new(AtomicUsize::new(0)),

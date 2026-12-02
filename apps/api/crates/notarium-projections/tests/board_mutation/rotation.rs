@@ -728,6 +728,7 @@ pub(super) async fn exercise(
             note: second.note.clone(),
             slug: "second-renamed".into(),
             title: Some("Second after rotation".into()),
+            plan: None,
         },
     );
     rename.preconditions.revision = Some(second.revision.clone());

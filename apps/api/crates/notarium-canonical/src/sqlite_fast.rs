@@ -556,7 +556,6 @@ pub(crate) async fn get_note_sqlite_local_fast(
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
-                    Some(&auth),
                 )?;
                 let live_effective_lc = crate::domain::common::combine_lifecycle(
                     live_head.lifecycle,
@@ -1218,53 +1217,6 @@ fn load_folder_ancestry_rusqlite(
     ))
 }
 
-fn gate_provider_space_abilities_rusqlite(
-    conn: &rusqlite::Connection,
-    auth: &notarium_core::auth::EngineAuthContext,
-    facts: &mut ResourceFacts,
-) -> Result<(), PortError> {
-    if !facts.in_space_abilities {
-        return Ok(());
-    }
-    let candidates = match auth.provider_space_abilities_gate(&facts.space) {
-        notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => return Ok(()),
-        notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
-            facts.in_space_abilities = false;
-            return Ok(());
-        }
-        notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
-            candidates
-        }
-    };
-    let Some(root_folder_id) = facts.ancestor_folders.last() else {
-        facts.in_space_abilities = false;
-        return Ok(());
-    };
-    let ids: Vec<&str> = candidates.iter().map(FolderId::as_str).collect();
-    let encoded = serde_json::to_string(&ids)
-        .map_err(|err| internal_not_committed("encode_provider_skill_projects", err.to_string()))?;
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT 1 FROM json_each(?2) j
-             CROSS JOIN folder_heads fh
-             WHERE fh.space_id = ?1 AND fh.folder_id = j.value
-               AND fh.parent_folder_id = ?3 AND fh.lifecycle_state = 'active' AND fh.is_project = 1
-             LIMIT 1",
-        )
-        .map_err(|err| internal_not_committed("sqlite_provider_skill_project", err.to_string()))?;
-    let hit: Option<i64> = stmt
-        .query_row(
-            params![facts.space.id.as_str(), &encoded, root_folder_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|err| map_interrupt_or_internal(err, "sqlite_provider_skill_project"))?;
-    if hit.is_none() {
-        facts.in_space_abilities = false;
-    }
-    Ok(())
-}
-
 pub(crate) fn build_resource_facts_rusqlite(
     conn: &rusqlite::Connection,
     space: &Space,
@@ -1272,23 +1224,17 @@ pub(crate) fn build_resource_facts_rusqlite(
     class: DocClass,
     note: Option<NoteId>,
     require_active_folders: bool,
-    auth: Option<&notarium_core::auth::EngineAuthContext>,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_rusqlite(conn, &space.id, parent_folder_id, require_active_folders)?;
-    let in_space_abilities = auth.is_some() && anc.is_space_abilities(class);
-    let mut facts = ResourceFacts {
+    let facts = ResourceFacts {
         space: space.clone(),
         class,
         project: anc.project.clone(),
         ancestor_folders: anc.ancestors.clone(),
         folder_write_locked: anc.write_locked,
         note,
-        in_space_abilities,
     };
-    if let Some(auth) = auth {
-        gate_provider_space_abilities_rusqlite(conn, auth, &mut facts)?;
-    }
     Ok((facts, anc))
 }
 

@@ -724,10 +724,8 @@ async fn render(
 }
 
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
-    let mut replayed = true;
-    let journaled: JournaledLinkPlan = call
-        .journal("link-route", || async {
-            replayed = false;
+    let (journaled, replayed): (JournaledLinkPlan, bool) = call
+        .journal_plan("link-route", || async {
             let source = NoteId::parse(&input.source)?;
             let plan = plan_link(call, None, source, &input.edge, true).await?;
             Ok(plan.to_journaled())
@@ -746,6 +744,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             plan.mutation(identity),
         )
         .await?;
+    call.mark_committed();
     render(call, &scope, &plan, committed).await
 }
 
@@ -758,22 +757,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     const LABEL: &str = "notarium.mcp.link-many-batch.v1";
     let mut results = vec![None; inputs.len()];
     let mut batches = BTreeMap::<SpaceId, Vec<Prepared>>::new();
-    let mut any_replayed = false;
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
-        let mut replayed = false;
         let planned = async {
-            let mut invoked_fresh = false;
-            let journaled: JournaledLinkPlan = call
-                .journal(&label, || async {
-                    invoked_fresh = true;
+            let (journaled, replayed): (JournaledLinkPlan, bool) = call
+                .journal_plan(&label, || async {
                     let source = NoteId::parse(&input.source)?;
                     let plan = plan_link(call, None, source, &input.edge, false).await?;
                     Ok(plan.to_journaled())
                 })
                 .await?;
-            replayed = !invoked_fresh;
             let scope = call.space(journaled.scope.clone())?;
             call.record_external_space(journaled.scope.space_id.clone());
             let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
@@ -781,9 +775,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             Ok::<_, PortError>(plan)
         }
         .await;
-        if replayed {
-            any_replayed = true;
-        }
         match planned {
             Ok(plan) => batches
                 .entry(plan.scope.space_id.clone())
@@ -798,15 +789,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {
-                return Err(super::super::note_tools::batch_operational_error(
-                    LABEL,
-                    error,
-                    any_replayed,
-                ));
+                return Err(error);
             }
         }
     }
-    let mut committed_any = any_replayed;
     for batch in batches.into_values() {
         let prepared_batch = async {
             let scope = call.space(batch[0].plan.scope.clone())?;
@@ -829,8 +815,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let (scope, response) = match prepared_batch {
             Ok(pair) => pair,
             Err(error) => {
-                match super::super::note_tools::batch_operational_error(LABEL, error, committed_any)
-                {
+                match super::super::note_tools::batch_operational_error(
+                    LABEL,
+                    error,
+                    call.has_committed(),
+                ) {
                     PortError::Domain(error)
                         if !matches!(
                             error,
@@ -852,11 +841,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         };
         if response.items.iter().any(Result::is_ok) {
-            committed_any = true;
+            call.mark_committed();
         }
         if response.items.len() != batch.len() {
             let err = invalid(ValidationReason::SourceMismatch);
-            return Err(if committed_any {
+            return Err(if call.has_committed() {
                 super::super::note_tools::post_commit_error(LABEL, err)
             } else {
                 err

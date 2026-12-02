@@ -58,7 +58,6 @@ fn request() -> CompletionRequest {
                 credential_version: 0,
             },
         },
-        secondary_projects: Vec::new(),
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: Some(ProviderInstruction::from_orchestrator("One reply".into()).unwrap()),

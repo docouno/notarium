@@ -203,7 +203,7 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         &human,
         &local,
         197,
-        ProviderAttachmentTarget::Project(project.clone()),
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
         [DocClass::Skill, DocClass::AgentMemory, DocClass::UserDoc].into(),
     )
     .await;
@@ -682,15 +682,6 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         )
         .await
         .unwrap();
-    approve_disclosure(
-        fixture,
-        &human,
-        &local,
-        220,
-        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
-        [DocClass::Skill, DocClass::AgentMemory, DocClass::UserDoc].into(),
-    )
-    .await;
     local
         .provider
         .set_preference(

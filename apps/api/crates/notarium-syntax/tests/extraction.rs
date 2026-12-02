@@ -676,7 +676,6 @@ fn selected_chunks_reach_embedding_and_recall_with_original_provenance() {
                     ancestor_folders: vec![],
                     folder_write_locked: false,
                     note: None,
-                    in_space_abilities: false,
                 },
                 lifecycle,
                 source.into(),

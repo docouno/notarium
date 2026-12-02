@@ -359,9 +359,29 @@ async fn instance_space_and_ability_mutes(pg: bool) {
     ));
 
     let personal_space = boot.account.personal_space.unwrap();
+    // Creating an ability-write PAT without Cap::AbilityWrite fails closed.
+    assert!(matches!(
+        service
+            .create_pat(
+                owner_ctx.clone(),
+                CreatePat {
+                    name: "personal-aw-rejected".into(),
+                    scope: BearerScope::Write,
+                    ability_write: true,
+                    selected_spaces: Some(vec![personal_space.clone()]),
+                    expires_at_ms: None,
+                    expected: pat_no_aw.revision,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let mut owner_aw_ev = evidence(AuthEvidenceKind::Session, owner_token.expose());
+    owner_aw_ev.evidence = owner_aw_ev.evidence.with_ability_write();
+    let owner_aw_ctx = AccountContext::new(service.resolve(owner_aw_ev).await.unwrap(), budget());
     let pat_personal_aw = service
         .create_pat(
-            owner_ctx.clone(),
+            owner_aw_ctx,
             CreatePat {
                 name: "personal-aw".into(),
                 scope: BearerScope::Write,
@@ -469,8 +489,90 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .await
         .unwrap();
     assert!(!c_unmute.value.muted);
-    let mutes_after = service.list_ability_mutes(owner_ctx).await.unwrap();
+    let mutes_after = service.list_ability_mutes(owner_ctx.clone()).await.unwrap();
     assert_eq!(mutes_after, BTreeSet::from([note_id, inst_note_id]));
+
+    // Project-pinned caller calling `list_ability_mutes` sees only muted notes inside
+    // its pinned project (hiding muted notes in sibling projects of the same Space).
+    let p1 = FolderRef {
+        space_id: shared_space.clone(),
+        folder_id: FolderId::from_bytes([0x71; 16]),
+    };
+    let p2 = FolderRef {
+        space_id: shared_space.clone(),
+        folder_id: FolderId::from_bytes([0x72; 16]),
+    };
+    let p1_note = NoteRef {
+        space_id: shared_space.clone(),
+        note_id: NoteId::from_bytes([0x73; 16]),
+    };
+    let p2_note = NoteRef {
+        space_id: shared_space.clone(),
+        note_id: NoteId::from_bytes([0x74; 16]),
+    };
+    {
+        let mut notes = fixture.catalog.note_entries.lock().unwrap();
+        for (nref, proj_id) in [(&p1_note, &p1.folder_id), (&p2_note, &p2.folder_id)] {
+            notes.insert(
+                (shared_space.clone(), nref.note_id.clone()),
+                CatalogNote {
+                    reference: nref.clone(),
+                    lifecycle: notarium_core::model::Lifecycle::Active,
+                    facts: ResourceFacts {
+                        space: shared.value.space.clone(),
+                        class: DocClass::Skill,
+                        project: Some(proj_id.clone()),
+                        ancestor_folders: vec![proj_id.clone()],
+                        folder_write_locked: false,
+                        note: Some(nref.note_id.clone()),
+                    },
+                },
+            );
+        }
+    }
+    let p1_mute_id = AbilityIdentity::Note {
+        note: p1_note.clone(),
+    };
+    let p2_mute_id = AbilityIdentity::Note {
+        note: p2_note.clone(),
+    };
+    let c_p1_mute = service
+        .set_ability_mute(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 33, c_unmute.revision),
+                input: SetAbilityMute {
+                    ability: p1_mute_id.clone(),
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let _c_p2_mute = service
+        .set_ability_mute(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 34, c_p1_mute.revision),
+                input: SetAbilityMute {
+                    ability: p2_mute_id.clone(),
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let p1_pinned =
+        AccountContext::new(owner_ctx.auth().restrict_to_project(&p1).unwrap(), budget());
+    let p1_mutes = service.list_ability_mutes(p1_pinned).await.unwrap();
+    assert!(
+        p1_mutes.contains(&p1_mute_id),
+        "project-pinned caller must see muted ability note inside its own project: {p1_mutes:?}"
+    );
+    assert!(
+        !p1_mutes.contains(&p2_mute_id),
+        "project-pinned caller must NOT see muted ability note from sibling project: {p1_mutes:?}"
+    );
 
     fixture.close().await;
 }
@@ -741,6 +843,8 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         .unwrap();
 
     // Narrow with primary = Personal Space.
+    // Under flat SpaceGrant semantics, project-only Shared Spaces (S1) are never admitted
+    // as secondary Spaces when primary is a different Space.
     let narrowed = provider
         .narrow_auth_for_provider(
             owner_ctx.clone(),
@@ -756,7 +860,10 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     assert!(narrowed.in_app_provider().is_some());
     assert!(narrowed.spaces().contains_key(&personal_space));
     assert!(narrowed.spaces().contains_key(&instance_space));
-    assert!(narrowed.spaces().contains_key(&s1.value.space.id));
+    assert!(
+        !narrowed.spaces().contains_key(&s1.value.space.id),
+        "project-only Shared Space must not be admitted as a secondary Space"
+    );
     assert!(
         !narrowed.spaces().contains_key(&s2.value.space.id),
         "unconsented Shared Space must be dropped"
@@ -766,11 +873,9 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         p_grant.read_classes,
         BTreeSet::from([DocClass::UserDoc, DocClass::Skill])
     );
-    let s1_grant = narrowed.spaces().get(&s1.value.space.id).unwrap();
-    assert_eq!(s1_grant.project_root.as_ref(), Some(&proj_a.folder_id));
-    assert_eq!(s1_grant.read_classes, BTreeSet::from([DocClass::UserDoc]));
 
-    // Narrow with primary = Shared S1 + ProjA (UserDoc only, NO Skill consent) drops Instance Space!
+    // Narrow with primary = Shared S1 + ProjA (UserDoc only, NO Skill consent) admits S1
+    // confined to ProjA and drops Instance Space!
     let narrowed_no_skill = provider
         .narrow_auth_for_provider(
             owner_ctx,
@@ -778,11 +883,14 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                 resource: res_id,
                 model: model_id,
                 primary_space: s1.value.space.id.clone(),
-                primary_project: Some(proj_a),
+                primary_project: Some(proj_a.clone()),
             },
         )
         .await
         .unwrap();
+    let s1_grant = narrowed_no_skill.spaces().get(&s1.value.space.id).unwrap();
+    assert_eq!(s1_grant.project_root.as_ref(), Some(&proj_a.folder_id));
+    assert_eq!(s1_grant.read_classes, BTreeSet::from([DocClass::UserDoc]));
     assert!(
         !narrowed_no_skill.spaces().contains_key(&instance_space),
         "Instance Space must be dropped when primary Space lacks DocClass::Skill consent"

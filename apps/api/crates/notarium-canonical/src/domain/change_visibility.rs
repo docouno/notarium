@@ -136,7 +136,6 @@ impl<'a> ChangeVisibility<'a> {
                             head.doc_class,
                             Some(head.note_id.clone()),
                             false,
-                            Some(self.auth),
                         )
                         .await?;
                     let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
@@ -147,7 +146,7 @@ impl<'a> ChangeVisibility<'a> {
             }
         } else if let Some((facts, _)) = self
             .live
-            .live_note_facts(tx, &self.space.space, note, false, Some(self.auth))
+            .live_note_facts(tx, &self.space.space, note, false)
             .await?
         {
             self.auth.can_view_resource(&facts).is_ok()
@@ -205,7 +204,6 @@ impl<'a> ChangeVisibility<'a> {
                     meta.doc_class,
                     Some(note.clone()),
                     false,
-                    Some(self.auth),
                 )
                 .await?;
             self.auth.authorize_read(&facts)?;
@@ -347,23 +345,6 @@ impl<'a> ChangeVisibility<'a> {
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    if let Some(scope) = self.auth.in_app_provider() {
-                        let class = change.class.ok_or(DomainError::ResourceNotFound)?;
-                        let allowed_space_wide =
-                            if space.kind == notarium_core::auth::SpaceKind::Instance {
-                                class == DocClass::Skill
-                                    && scope.primary_classes.contains(&DocClass::Skill)
-                            } else {
-                                scope
-                                    .spaces
-                                    .get(&space.id)
-                                    .and_then(|c| c.space_wide.as_ref())
-                                    .is_some_and(|wide| wide.contains(&class))
-                            };
-                        if !allowed_space_wide {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                    }
                     self.auth
                         .authorize_folder_read(space, &record.root_folder_id, &[])?;
                 }
@@ -397,16 +378,11 @@ impl<'a> ChangeVisibility<'a> {
                     }
                 }
                 EntityId::Folder(folder)
-                    if self.auth.spaces().get(&space.id).is_some_and(|g| {
-                        g.project_root.is_none()
-                            && self.auth.in_app_provider().is_none_or(|scope| {
-                                space.kind == notarium_core::auth::SpaceKind::Instance
-                                    || scope
-                                        .spaces
-                                        .get(&space.id)
-                                        .is_some_and(|c| c.has_space_wide_overlap(&g.read_classes))
-                            })
-                    }) =>
+                    if self
+                        .auth
+                        .spaces()
+                        .get(&space.id)
+                        .is_some_and(|g| g.project_root.is_none()) =>
                 {
                     self.auth.authorize_folder_read(space, folder, &[])?;
                 }

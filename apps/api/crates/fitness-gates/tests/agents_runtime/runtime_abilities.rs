@@ -131,6 +131,7 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
                         name: None,
                     },
                     project_hint: Some(project.clone()),
+                    active_role: None,
                 },
             },
         )
@@ -203,11 +204,56 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
         )
         .await
         .unwrap();
+
+    // Secondary Shared Spaces require Space-wide provider consent; a project-only
+    // attachment in `shared` is refused fail-closed when primary is `personal`.
+    let project_only_denied = interactive(&local.registry, &primary, &selection, &episode).await;
+    assert!(
+        project_only_denied.is_err(),
+        "project-only secondary Shared Space consent must fail closed"
+    );
+
+    // Switch `shared` from project-only to Space-wide consent (revoke -> request -> approve).
+    let attachments = provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(50, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items;
+    let project_att = attachments
+        .into_iter()
+        .find(|att| att.target == ProviderAttachmentTarget::Project(project.clone()))
+        .expect("project attachment");
+    provider
+        .revoke_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: identity(fixture, &human, 175).await,
+                input: RevokeProviderAttachment {
+                    id: project_att.id,
+                    expected: project_att.revision,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    approve_disclosure(
+        fixture,
+        &human,
+        &local,
+        176,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::Skill].into(),
+    )
+    .await;
+
     let first = interactive(&local.registry, &primary, &selection, &episode)
         .await
         .unwrap();
     assert!(run.taint().is_tainted());
-    assert_eq!(first.secondary_projects, std::slice::from_ref(&project));
     assert!(matches!(
         first.parts.as_slice(),
         [ProviderMessage::Document(role), ProviderMessage::Document(skill)]
@@ -215,14 +261,6 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
                 && skill.provenance().class() == DocClass::Skill
     ));
     let initial_request = request(226, selection.clone(), first);
-    assert_denied(
-        provider,
-        &primary,
-        &initial_request,
-        227,
-        vec![neighbor.clone()],
-    )
-    .await;
     settle(provider, &primary, initial_request).await;
 
     call(
@@ -239,16 +277,11 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
     let second = interactive(&local.registry, &primary, &selection, &episode)
         .await
         .unwrap();
-    assert_eq!(second.secondary_projects, std::slice::from_ref(&project));
     assert!(matches!(
         second.parts.as_slice(),
         [ProviderMessage::Document(_)]
     ));
     let space_request = request(230, selection.clone(), second);
-    // The Space role has no project in its canonical origin. Its chosen
-    // project must be supplied by the runtime loader for project-only consent.
-    assert_denied(provider, &primary, &space_request, 228, vec![]).await;
-    assert_denied(provider, &primary, &space_request, 229, vec![neighbor]).await;
     settle(provider, &primary, space_request).await;
     let received = tokio::time::timeout(std::time::Duration::from_secs(5), wire)
         .await
@@ -510,7 +543,6 @@ fn request(
     CompletionRequest {
         intent: CommandKey::from_bytes([tag; 16]),
         selection,
-        secondary_projects: abilities.secondary_projects,
         messages: vec![CompletionMessage {
             role: CompletionRole::System,
             instruction: Some(
@@ -536,26 +568,6 @@ async fn settle(provider: &ProviderService, scope: &SpaceContext, request: Compl
         finished |= matches!(event, CompletionEvent::Finished(CompletionFinish::Stop));
     }
     assert!(finished);
-}
-
-async fn assert_denied(
-    provider: &ProviderService,
-    scope: &SpaceContext,
-    source: &CompletionRequest,
-    tag: u8,
-    witnesses: Vec<FolderRef>,
-) {
-    let request = CompletionRequest {
-        intent: CommandKey::from_bytes([tag; 16]),
-        secondary_projects: witnesses,
-        ..source.clone()
-    };
-    if let Ok(mut stream) = provider.complete(scope.clone(), request).await {
-        stream
-            .next()
-            .await
-            .expect_err("unadmitted ability project cannot reach the wire");
-    }
 }
 
 async fn serve_completions(listener: TcpListener) -> Vec<Value> {

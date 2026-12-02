@@ -373,7 +373,6 @@ struct EgressLease {
     cancellation: Cancellation,
     current: Vec<ProviderCurrentContent>,
     project: Option<FolderRef>,
-    secondary_projects: Vec<FolderRef>,
     project_folders: BTreeSet<FolderId>,
     verified_spaces: Vec<notarium_core::auth::Space>,
 }
@@ -385,10 +384,6 @@ impl ProviderEgressLease for EgressLease {
 
     fn project(&self) -> Option<&FolderRef> {
         self.project.as_ref()
-    }
-
-    fn secondary_projects(&self) -> &[FolderRef] {
-        &self.secondary_projects
     }
 
     fn project_folders(&self) -> &BTreeSet<FolderId> {
@@ -438,7 +433,6 @@ impl ProviderEgressCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Box<dyn ProviderEgressLease>> {
         Box::pin(async move {
             if request.origins.len() > MAX_PROVIDER_ORIGINS
-                || request.secondary_projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
                 || request.extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
                 || request.project_folders.len() > MAX_PROVIDER_ORIGINS
             {
@@ -469,10 +463,6 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 .project
                 .as_ref()
                 .is_some_and(|project| project.space_id != request.primary.space_id)
-                || request.secondary_projects.iter().any(|project| {
-                    project.space_id == request.primary.space_id
-                        || !spaces.contains(&project.space_id)
-                })
             {
                 return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
             }
@@ -509,7 +499,6 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 cancellation,
                 current,
                 project: request.project,
-                secondary_projects: request.secondary_projects,
                 project_folders: request.project_folders,
                 verified_spaces,
             }) as Box<dyn ProviderEgressLease>)
@@ -536,7 +525,7 @@ async fn snapshot(
         .ok_or(DomainError::ResourceNotFound)?
         .scope
         .check(&request.primary)?;
-    for project in request.project.iter().chain(&request.secondary_projects) {
+    if let Some(project) = &request.project {
         let record = records
             .get(&project.space_id)
             .ok_or(DomainError::ResourceNotFound)?;
@@ -768,15 +757,8 @@ async fn snapshot(
         result.push(current);
     }
 
-    verify_chat_branch_egress_scopes_tx(
-        tx,
-        ctx.auth(),
-        request,
-        &records,
-        &result,
-        &mut live_ancestry,
-    )
-    .await?;
+    verify_chat_branch_egress_scopes_tx(tx, ctx.auth(), &records, &result, &mut live_ancestry)
+        .await?;
     verify_derived_chat_redacted_ancestors_tx(tx, &derived_entries).await?;
 
     let verified_spaces = records.into_values().map(|record| record.space).collect();
@@ -786,7 +768,6 @@ async fn snapshot(
 async fn verify_chat_branch_egress_scopes_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
-    request: &ProviderEgressRequest,
     records: &BTreeMap<SpaceId, SpaceRecord>,
     current: &[ProviderCurrentContent],
     live_ancestry: &mut FolderAncestryCache,
@@ -807,7 +788,6 @@ async fn verify_chat_branch_egress_scopes_tx(
     let mut folder_buckets = BTreeSet::<&FolderBucketEgressWitness>::new();
     let mut space_wide = BTreeSet::<&SpaceId>::new();
     let mut skill_spaces = BTreeSet::<&SpaceId>::new();
-    let mut skill_projects = BTreeSet::<&FolderRef>::new();
     for item in current {
         let Some(scope_arc) = item.egress_scope_arc() else {
             continue;
@@ -822,11 +802,6 @@ async fn verify_chat_branch_egress_scopes_tx(
                 return Err(mismatch());
             }
         }
-        for sec_project in scope.secondary_projects(&request.primary.space_id) {
-            if !request.secondary_projects.contains(&sec_project) {
-                return Err(mismatch());
-            }
-        }
         notes.extend(scope.notes.iter());
         note_buckets.extend(scope.note_buckets.iter());
         folders.extend(scope.folders.iter());
@@ -834,7 +809,6 @@ async fn verify_chat_branch_egress_scopes_tx(
         space_wide.extend(scope.space_metadata.iter());
         space_wide.extend(scope.space_projects.iter());
         skill_spaces.extend(scope.skill_spaces.iter());
-        skill_projects.extend(scope.skill_projects.iter());
     }
 
     for space_id in space_wide {
@@ -849,40 +823,6 @@ async fn verify_chat_branch_egress_scopes_tx(
             .contains(&DocClass::Skill)
         {
             return Err(DomainError::ResourceNotFound.into());
-        }
-    }
-    if !skill_projects.is_empty() {
-        let mut skill_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
-        for proj in &skill_projects {
-            skill_folders_by_space
-                .entry(&proj.space_id)
-                .or_default()
-                .push(proj.folder_id.clone());
-        }
-        for (space_id, mut folder_ids) in skill_folders_by_space {
-            folder_ids.sort();
-            folder_ids.dedup();
-            let rows = crate::domain::common::load_folder_heads_batch_tx(tx, space_id, &folder_ids)
-                .await?;
-            for (_, row) in rows {
-                live_ancestry.insert_preloaded_row(space_id.clone(), row);
-            }
-        }
-        for proj in skill_projects {
-            let record = records.get(&proj.space_id).ok_or_else(mismatch)?;
-            let ancestry = live_ancestry
-                .load_ancestry_tx(tx, &proj.space_id, &proj.folder_id, true)
-                .await?;
-            if ancestry.project.as_ref() != Some(&proj.folder_id) {
-                return Err(mismatch());
-            }
-            auth.authorize_folder_read(&record.space, &proj.folder_id, &ancestry.ancestors)?;
-            if !auth
-                .readable_classes_for_project(&proj.space_id, Some(&proj.folder_id))
-                .contains(&DocClass::Skill)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
         }
     }
 
@@ -920,12 +860,6 @@ async fn verify_chat_branch_egress_scopes_tx(
                     .or_default()
                     .push(proj.clone());
             }
-            if let Some(po) = &bucket.project_only {
-                bucket_folders_by_space
-                    .entry(&bucket.space_id)
-                    .or_default()
-                    .push(po.clone());
-            }
         }
         for bucket in &folder_buckets {
             if let Some(proj) = &bucket.project {
@@ -933,12 +867,6 @@ async fn verify_chat_branch_egress_scopes_tx(
                     .entry(&bucket.space_id)
                     .or_default()
                     .push(proj.clone());
-            }
-            if let Some(po) = &bucket.project_only {
-                bucket_folders_by_space
-                    .entry(&bucket.space_id)
-                    .or_default()
-                    .push(po.clone());
             }
         }
         for (space_id, mut folder_ids) in bucket_folders_by_space {
@@ -968,10 +896,6 @@ async fn verify_chat_branch_egress_scopes_tx(
         if ancestry.project != bucket.project {
             return Err(mismatch());
         }
-        let in_space_abilities = bucket.in_space_abilities
-            && live_ancestry
-                .allows_provider_space_abilities_tx(tx, auth, &record.space, &record.root_folder_id)
-                .await?;
         let facts = notarium_core::auth::ResourceFacts {
             space: record.space.clone(),
             note: None,
@@ -979,23 +903,9 @@ async fn verify_chat_branch_egress_scopes_tx(
             project: ancestry.project,
             ancestor_folders: ancestry.ancestors,
             folder_write_locked: ancestry.write_locked,
-            in_space_abilities,
         };
         auth.can_view_resource(&facts)?;
         auth.authorize_read(&facts)?;
-        if let Some(po) = &bucket.project_only {
-            let space_ability_in_proj = bucket.class == DocClass::Skill
-                && bucket.project.is_none()
-                && facts.in_space_abilities;
-            if space_ability_in_proj {
-                let po_anc = live_ancestry
-                    .load_ancestry_tx(tx, &bucket.space_id, po, true)
-                    .await?;
-                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
-            } else if !facts.ancestor_folders.contains(po) {
-                return Err(mismatch());
-            }
-        }
     }
 
     for bucket in folder_buckets {
@@ -1006,12 +916,6 @@ async fn verify_chat_branch_egress_scopes_tx(
             .await?;
         auth.authorize_folder_read(&record.space, anchor_folder, &ancestry.ancestors)?;
         if ancestry.project != bucket.project {
-            return Err(mismatch());
-        }
-        if let Some(po) = &bucket.project_only
-            && anchor_folder != po
-            && !ancestry.ancestors.contains(po)
-        {
             return Err(mismatch());
         }
     }
@@ -1113,14 +1017,6 @@ async fn verify_exact_witnesses_live_tx(
     let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::NoteHeadRow> =
         BTreeMap::new();
     let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
-    for witness in notes {
-        if let Some(po) = &witness.project_only {
-            witness_folders_by_space
-                .entry(&witness.reference.space_id)
-                .or_default()
-                .push(po.clone());
-        }
-    }
     for (space_id, mut note_ids) in witness_notes_by_space {
         note_ids.sort();
         note_ids.dedup();
@@ -1187,7 +1083,6 @@ async fn verify_exact_witnesses_live_tx(
                     live_row.doc_class,
                     Some(witness.reference.note_id.clone()),
                     true,
-                    Some(auth),
                 )
                 .await?;
             auth.can_view_resource(&facts)?;
@@ -1197,61 +1092,38 @@ async fn verify_exact_witnesses_live_tx(
                 .get(&witness.reference)
                 .expect("inserted live facts")
         };
-        if live_facts.class != witness.class
-            || live_facts.project != witness.project
-            || live_facts.in_space_abilities != witness.in_space_abilities
-        {
+        if live_facts.class != witness.class || live_facts.project != witness.project {
             return Err(mismatch());
-        }
-        if let Some(po) = &witness.project_only {
-            let space_ability_in_proj = live_facts.class == DocClass::Skill
-                && live_facts.project.is_none()
-                && live_facts.in_space_abilities;
-            if space_ability_in_proj {
-                let po_anc = live_ancestry
-                    .load_ancestry_tx(tx, &witness.reference.space_id, po, true)
-                    .await?;
-                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
-            } else if !live_facts.ancestor_folders.contains(po) {
-                return Err(mismatch());
-            }
         }
     }
 
-    let mut folder_cache = BTreeMap::<&FolderRef, (Option<FolderId>, Vec<FolderId>)>::new();
+    let mut folder_cache = BTreeMap::<&FolderRef, Option<FolderId>>::new();
     for witness in folders {
         let record = records
             .get(&witness.reference.space_id)
             .ok_or_else(mismatch)?;
-        let (live_project, live_ancestors) =
-            if let Some(cached) = folder_cache.get(&witness.reference) {
-                cached
-            } else {
-                let ancestry = live_ancestry
-                    .load_ancestry_tx(
-                        tx,
-                        &witness.reference.space_id,
-                        &witness.reference.folder_id,
-                        true,
-                    )
-                    .await?;
-                auth.authorize_folder_read(
-                    &record.space,
+        let live_project = if let Some(cached) = folder_cache.get(&witness.reference) {
+            cached
+        } else {
+            let ancestry = live_ancestry
+                .load_ancestry_tx(
+                    tx,
+                    &witness.reference.space_id,
                     &witness.reference.folder_id,
-                    &ancestry.ancestors,
-                )?;
-                folder_cache.insert(&witness.reference, (ancestry.project, ancestry.ancestors));
-                folder_cache
-                    .get(&witness.reference)
-                    .expect("inserted folder ancestry")
-            };
+                    true,
+                )
+                .await?;
+            auth.authorize_folder_read(
+                &record.space,
+                &witness.reference.folder_id,
+                &ancestry.ancestors,
+            )?;
+            folder_cache.insert(&witness.reference, ancestry.project);
+            folder_cache
+                .get(&witness.reference)
+                .expect("inserted folder ancestry")
+        };
         if live_project != &witness.project {
-            return Err(mismatch());
-        }
-        if let Some(po) = &witness.project_only
-            && &witness.reference.folder_id != po
-            && !live_ancestors.contains(po)
-        {
             return Err(mismatch());
         }
     }
@@ -1487,7 +1359,6 @@ async fn note_current_batched(
             live_row.doc_class,
             Some(reference.note_id.clone()),
             true,
-            Some(auth),
         )
         .await?;
     auth.can_view_resource(&live_facts)?;
@@ -1520,7 +1391,6 @@ async fn note_current_batched(
             snapshot.doc_class,
             Some(reference.note_id.clone()),
             true,
-            auth,
         )
         .await?;
     let mut metadata = ClassifiedMetadata::from_canonical(

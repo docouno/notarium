@@ -462,6 +462,7 @@ async fn with_journaled_view_schema<T>(
         )
         .await?
     {
+        call.mark_committed();
         let fields = match saved.revision {
             Some(rev) => {
                 let loaded = call
@@ -488,7 +489,7 @@ async fn with_journaled_view_schema<T>(
         .space_schema_snapshot(scope.clone(), None)
         .await?;
     let outcome = apply(&snapshot.fields)?;
-    let recorded = call
+    let (recorded, replayed) = call
         .record_journal_with_key(
             journal_label,
             &call.request_key,
@@ -498,6 +499,9 @@ async fn with_journaled_view_schema<T>(
             },
         )
         .await?;
+    if replayed {
+        call.mark_committed();
+    }
     if recorded.revision != snapshot.revision {
         let fields = match recorded.revision {
             Some(rev) => {
@@ -567,9 +571,8 @@ pub(super) async fn edit_note(
             },
         )
         .await?;
-    receipt_result(call, scope, &route.note, committed, "edited")
-        .await
-        .map_err(|error| super::batch_operational_error("notarium.mcp.edit-note.v1", error, true))
+    call.mark_committed();
+    receipt_result(call, scope, &route.note, committed, "edited").await
 }
 
 #[cfg(test)]

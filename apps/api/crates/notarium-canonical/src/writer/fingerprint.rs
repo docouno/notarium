@@ -86,6 +86,13 @@ impl UnboundCommand {
         self
     }
 
+    pub(crate) fn with_rename_plan_hash(mut self, plan_hash: Option<&[u8; 32]>) -> Self {
+        if let Some(hash) = plan_hash {
+            self.0.command_hash = hash_parts(self.0.command_hash, &[b"rename-plan-v1", hash]);
+        }
+        self
+    }
+
     pub(crate) fn with_chat_body(mut self, body: &ChatInputBody, refs: &[NoteRef]) -> Self {
         let ref_digest = chat_reference_digest(refs);
         let ChatInputBody::Text(s) = body;

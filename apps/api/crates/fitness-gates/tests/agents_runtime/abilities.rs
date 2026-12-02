@@ -788,6 +788,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                         name: None,
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -838,7 +839,6 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         !shared_run.taint().is_tainted(),
         "reading Instance role and skill in Shared chat must not taint the branch"
     );
-    assert!(loaded.secondary_projects.is_empty());
     assert!(matches!(
         loaded.parts.as_slice(),
         [ProviderMessage::Document(_), ProviderMessage::Document(_)]

@@ -81,7 +81,6 @@ async fn state_import(pg: bool) {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: Some(note.note_id.clone()),
-                in_space_abilities: false,
             },
         },
     );
@@ -243,6 +242,101 @@ async fn state_import(pg: bool) {
         "unreadable target payloads or keys were committed: {accepted:?}"
     );
     assert_eq!(f.observer.count("SELECT count(*) FROM favorites").await, 0);
+
+    // TargetImport::finish() MUST reject coexisting non-revoked 'space' and 'project'
+    // attachments for the same (resource_id, target_space), while allowing a revoked 'space'
+    // attachment alongside an approved 'project' attachment.
+    let res_id = ProviderResourceId::from_bytes([88; 16]).to_string();
+    let provider_res = || TargetRecord::ProviderResources {
+        id: res_id.clone(),
+        owner_id: owner.clone(),
+        name: "Imported Provider".into(),
+        wire: "openai-compatible".into(),
+        base_url: "https://provider.example/v1".into(),
+        headers: "[]".into(),
+        credential_id: None,
+        consent_epoch: 1,
+        runtime_epoch: 1,
+        default_model: None,
+        timeouts: r#"{"connect_ms":5000,"request_ms":30000}"#.into(),
+        rpm: None,
+        tpm: None,
+        disabled_at: None,
+        revision: 1,
+    };
+    let space_att = |id_byte: u8, state: &str| TargetRecord::ProviderAttachments {
+        id: RequestId::from_bytes([id_byte; 16]).to_string(),
+        resource_id: res_id.clone(),
+        target_kind: "space".into(),
+        target_owner: None,
+        target_space: space.to_string(),
+        target_project: None,
+        resource_epoch: 1,
+        credential_epoch: None,
+        state: state.into(),
+        disclosure: r#"{"classes":["user_doc"]}"#.into(),
+        expires_at: None,
+        revision: 1,
+    };
+    let project_att = |id_byte: u8, state: &str| TargetRecord::ProviderAttachments {
+        id: RequestId::from_bytes([id_byte; 16]).to_string(),
+        resource_id: res_id.clone(),
+        target_kind: "project".into(),
+        target_owner: None,
+        target_space: space.to_string(),
+        target_project: Some(project.folder_id.to_string()),
+        resource_epoch: 1,
+        credential_epoch: None,
+        state: state.into(),
+        disclosure: r#"{"classes":["user_doc"]}"#.into(),
+        expires_at: None,
+        revision: 1,
+    };
+    let mut mixed_import = f.store.begin_target_import(restore()).await.unwrap();
+    mixed_import
+        .append(&[
+            provider_res(),
+            space_att(81, "approved"),
+            project_att(82, "approved"),
+        ])
+        .await
+        .unwrap();
+    let mixed_err = mixed_import.finish().await;
+    assert!(
+        matches!(
+            mixed_err,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            )) if diagnostic.reason == notarium_core::error::ValidationReason::ScopeMismatch
+        ),
+        "mixed non-revoked space+project attachments must fail TargetImport::finish with ScopeMismatch: {mixed_err:?}"
+    );
+    assert_eq!(
+        f.observer
+            .count("SELECT count(*) FROM provider_attachments")
+            .await,
+        0
+    );
+    let mut revoked_plus_proj = f.store.begin_target_import(restore()).await.unwrap();
+    revoked_plus_proj
+        .append(&[
+            provider_res(),
+            space_att(83, "revoked"),
+            project_att(84, "approved"),
+        ])
+        .await
+        .unwrap();
+    revoked_plus_proj
+        .finish()
+        .await
+        .expect("revoked space + approved project attachments must import cleanly");
+    assert_eq!(
+        f.observer
+            .count("SELECT count(*) FROM provider_attachments")
+            .await,
+        2
+    );
+
     f.observer
         .execute("UPDATE v1_storage_epoch SET state='ready' WHERE singleton=1")
         .await;

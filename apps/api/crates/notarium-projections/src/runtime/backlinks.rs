@@ -575,11 +575,15 @@ impl ProjectionEngine {
                 .permit;
             authorize_entry(ctx, target)?;
             super::read::ensure_active(target, ctx, note)?;
-            let unchanged = captured.iter().all(|(id, (_, cap_scope, cap_head, _))| {
-                permits.get(id).is_some_and(|live| {
-                    live.permit.scope() == cap_scope && live.permit.head() == *cap_head
-                })
-            });
+            let unchanged = captured
+                .iter()
+                .all(|(id, (_, cap_scope, cap_head, cap_space))| {
+                    permits.get(id).is_some_and(|live| {
+                        live.permit.scope() == cap_scope
+                            && live.permit.head() == *cap_head
+                            && live.permit.space() == cap_space
+                    })
+                });
             if unchanged {
                 let links = verified_by_index.into_values().collect();
                 return Ok(VerifiedBacklinks {
@@ -608,13 +612,9 @@ fn can_probe_foreign_backlink_space(
     {
         return false;
     }
-    let Some(grant) = auth.spaces().get(space_id) else {
-        return false;
-    };
-    !grant.read_classes.is_empty()
-        && auth
-            .in_app_provider()
-            .is_none_or(|iap| iap.spaces.contains_key(space_id))
+    auth.spaces()
+        .get(space_id)
+        .is_some_and(|grant| !grant.read_classes.is_empty())
 }
 
 fn apply_delivered_taint(ctx: &SpaceContext, verified: &VerifiedBacklinks) {

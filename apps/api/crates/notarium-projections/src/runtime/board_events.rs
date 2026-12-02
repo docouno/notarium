@@ -102,7 +102,6 @@ impl BoardNoteFacts {
                 ancestor_folders: self.ancestors.clone(),
                 folder_write_locked: self.write_locked,
                 note: Some(self.note.clone()),
-                in_space_abilities: false,
             })
             .is_ok()
     }
@@ -137,16 +136,15 @@ impl BoardSourceFacts {
         {
             return None;
         }
-        let (full_folder, current_project, cut_project) = match &self.source_folder {
-            Some((folder, ancestors, cut_project)) => {
+        let full_folder = match &self.source_folder {
+            Some((folder, ancestors, _)) => {
                 let current = permit.folder_facts(folder)?;
-                let visible = auth.can_view_folder(space, folder, ancestors).is_ok()
+                auth.can_view_folder(space, folder, ancestors).is_ok()
                     && auth
                         .can_view_folder(space, folder, &current.ancestor_folders)
-                        .is_ok();
-                (visible, current.project, cut_project.as_ref())
+                        .is_ok()
             }
-            None => (grant.project_root.is_none(), None, None),
+            None => grant.project_root.is_none(),
         };
         if self.requires_folder_grant && !full_folder {
             return None;
@@ -154,33 +152,10 @@ impl BoardSourceFacts {
         let keeper_skill_scoped =
             matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                 && self.source_classes.contains(&DocClass::Skill);
-        // Under an `InAppProviderScope`, `grant.read_classes` is the union of
-        // space-wide and per-project ceilings. Full board aggregates include
-        // unranked cards across the entire source, so `BoardAudience::Full`
-        // requires every `source_class` to be covered across the source scope
-        // at both the cut and current folder locations (otherwise fail closed
-        // to `BoardAudience::Scoped` -> `ResyncRequired`).
-        let provider_covers_source = match auth.in_app_provider() {
-            None => true,
-            Some(scope) => {
-                if space.kind != notarium_core::auth::SpaceKind::Instance
-                    && !scope.spaces.contains_key(&space.id)
-                {
-                    return None;
-                }
-                scope.covers_source_classes(space, cut_project, &self.source_classes)
-                    && scope.covers_source_classes(
-                        space,
-                        current_project.as_ref(),
-                        &self.source_classes,
-                    )
-            }
-        };
         Some(
             if full_folder
                 && self.source_classes.is_subset(&grant.read_classes)
                 && !keeper_skill_scoped
-                && provider_covers_source
             {
                 BoardAudience::Full
             } else {

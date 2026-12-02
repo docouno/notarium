@@ -59,6 +59,7 @@ fn sqlite_note_reads_and_edits_preserve_the_budget_across_cas_and_writer_ack() {
                             note: note.clone(),
                             slug: "after".into(),
                             title: None,
+                            plan: None,
                         },
                     ),
                 )

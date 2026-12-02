@@ -195,8 +195,8 @@ pub(super) async fn handle(
     let has_version_token = args.version_token.is_some();
     // A retry must follow the authorized identity even if a project handle
     // has been reassigned since the original call.
-    let route: MemoryRoute = call
-        .journal("memory_route", || async {
+    let (route, _): (MemoryRoute, bool) = call
+        .journal_plan("memory_route", || async {
             let target = args.resolve_target_for_direct_write(call, name).await?;
             if matches!(call.target, EgressTarget::InAppProvider { .. })
                 && let MemoryTarget::Project { folder } = &target
@@ -287,6 +287,7 @@ pub(super) async fn handle(
         .engine
         .append_memory(call.corpus_writer(scope).await?, mutation)
         .await?;
+    call.mark_committed();
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
     route
         .scope
@@ -380,5 +381,5 @@ async fn admit_receipt_metadata(
         return Err(DomainError::AccessDenied.into());
     }
     let _ = ClassEgressFence::provider_note_metadata(&metadata, scope.auth(), &selection.policy)?;
-    call.record_note_metadata(&metadata, selection.project_only)
+    call.record_note_metadata(&metadata)
 }

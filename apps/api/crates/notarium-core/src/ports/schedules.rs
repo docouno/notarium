@@ -143,12 +143,6 @@ pub enum ScheduleClaim {
         context: Box<SpaceContext>,
     },
     AlreadyClaimed(ScheduleRunReceipt),
-    /// A persisted due referred to an issued slot or its repeated civil time.
-    /// The schedule advanced without issuing a second run.
-    SkippedDuplicate(ScheduleRunReceipt),
-    /// History for a legacy repeated civil time was incomplete. The cursor
-    /// advanced without issuing a run or fabricating a historical receipt.
-    SkippedUnverifiedFold,
     Paused(SchedulePauseReason),
 }
 #[derive(Clone, Debug)]

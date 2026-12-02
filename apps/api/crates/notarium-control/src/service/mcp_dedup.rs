@@ -68,6 +68,7 @@ impl ControlService {
                         operation: row.operation,
                         safe_result: row.safe_result,
                         effect,
+                        replayed: true,
                     }))
                 },
                 CommitEffect::NotCommitted,
@@ -160,6 +161,7 @@ impl ControlService {
                                 operation: existing.operation,
                                 safe_result: existing.safe_result,
                                 effect,
+                                replayed: true,
                             });
                         }
                         execute!(
@@ -219,12 +221,14 @@ impl ControlService {
                             operation: raced.operation,
                             safe_result: raced.safe_result,
                             effect,
+                            replayed: true,
                         });
                     }
                     Ok(McpDedupHit {
                         operation: raw_row.operation,
                         safe_result: raw_row.safe_result,
                         effect: record.effect,
+                        replayed: false,
                     })
                 },
                 CommitEffect::NotCommitted,

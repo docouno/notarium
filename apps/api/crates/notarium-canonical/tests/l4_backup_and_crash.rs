@@ -2421,6 +2421,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                             note: secret_note.clone(),
                             slug: "renamed-before-purge".to_owned(),
                             title: None,
+                            plan: None,
                         },
                     )
                 },

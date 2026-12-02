@@ -752,13 +752,6 @@ impl BoardCut {
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if let Some(scope) = ctx.auth().in_app_provider()
-            && source.scope == SourceScope::Space
-            && source.folder.is_none()
-            && !scope.covers_source_classes(&self.space, None, &source.classes)
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         Ok(())
     }
 
@@ -780,25 +773,6 @@ impl BoardCut {
             };
             let ancestry = self.ancestry(folder)?;
             if !ancestry.active || !ancestry.ids.contains(project_root) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        }
-        if let Some(scope) = ctx.auth().in_app_provider() {
-            let source_project = match source_folder {
-                Some(folder) => {
-                    let ancestry = self.ancestry(folder)?;
-                    if !ancestry.active {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    ancestry
-                        .ids
-                        .iter()
-                        .find(|id| self.folders.get(*id).is_some_and(|f| f.is_project))
-                        .cloned()
-                }
-                None => None,
-            };
-            if !scope.covers_source_classes(&self.space, source_project.as_ref(), &source.classes) {
                 return Err(DomainError::ResourceNotFound.into());
             }
         }
@@ -832,7 +806,6 @@ impl BoardCut {
                 ancestor_folders: ancestry.ids,
                 folder_write_locked: ancestry.locked,
                 note,
-                in_space_abilities: false,
             })
             .map_err(|_| DomainError::ResourceNotFound.into())
     }
@@ -871,7 +844,6 @@ impl BoardCut {
         views: impl IntoIterator<Item = (&'a ViewRef, &'a [notarium_core::ports::EvaluatedBoardGroup])>,
         additional: impl IntoIterator<Item = &'a NoteId>,
         auth_folders: impl IntoIterator<Item = &'a FolderId>,
-        board_sources: impl IntoIterator<Item = (&'a ViewSource, Option<&'a FolderId>)>,
         deadline: &PlannerDeadline,
     ) -> Result<LiveReadPermit, PortError> {
         deadline.check()?;
@@ -909,24 +881,6 @@ impl BoardCut {
         };
         for folder in auth_folders {
             check_folder(folder)?;
-        }
-        if let Some(scope) = ctx.auth().in_app_provider() {
-            for (source, source_folder) in board_sources {
-                deadline.check()?;
-                let (live_space, live_project) = match source_folder {
-                    Some(folder) => {
-                        let facts = permit
-                            .active_folder_facts(folder, true)
-                            .ok_or(DomainError::ResourceNotFound)?;
-                        (facts.space, facts.project)
-                    }
-                    None => (permit.space().clone(), None),
-                };
-                if !scope.covers_source_classes(&live_space, live_project.as_ref(), &source.classes)
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-            }
         }
         for (view, groups) in views {
             check_note(&view.note)?;
@@ -1306,7 +1260,7 @@ mod tests {
                 ),
             ]),
         );
-        let (facts, _, _, _) = evaluate_move(
+        let (facts, _) = evaluate_move(
             &cut,
             &ctx,
             &intent(view, target.clone()),
@@ -1435,7 +1389,7 @@ mod tests {
         // and `grant.project_root = None`. Both a `scope: space` board and a `folder: /p2`
         // board declaring `[user-doc, profile]` must fail statically even with a zero-match filter.
         use notarium_core::{
-            auth::{ChatAudience, InAppProviderCeiling, InAppProviderScope},
+            auth::{ChatAudience, InAppProviderScope, ProviderSpaceGrant},
             ids::{AgentRunId, ModelProfileId, ProviderResourceId},
         };
         let p1 = FolderId::from_bytes([23; 16]);
@@ -1480,7 +1434,7 @@ mod tests {
                 )]),
                 true,
             ));
-            let mixed_auth = owner_auth
+            let narrow_auth = owner_auth
                 .for_agent_run(
                     AgentRunId::from_bytes([25; 16]),
                     cut.scope.space_id.clone(),
@@ -1488,35 +1442,34 @@ mod tests {
                     owner_auth.spaces().clone(),
                 )
                 .unwrap()
-                .for_in_app_provider(InAppProviderScope {
-                    provider: ProviderResourceId::from_bytes([25; 16]),
-                    model: ModelProfileId::from_bytes([25; 16]),
-                    primary_space: cut.scope.space_id.clone(),
-                    primary_project: None,
-                    primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
-                    spaces: BTreeMap::from([(
+                .for_in_app_provider(
+                    InAppProviderScope {
+                        provider: ProviderResourceId::from_bytes([25; 16]),
+                        model: ModelProfileId::from_bytes([25; 16]),
+                        primary_space: cut.scope.space_id.clone(),
+                        primary_project: None,
+                        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                    BTreeMap::from([(
                         cut.scope.space_id.clone(),
-                        InAppProviderCeiling {
-                            space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
-                            projects: BTreeMap::from([(
-                                p1.clone(),
-                                BTreeSet::from([DocClass::Profile]),
-                            )]),
+                        ProviderSpaceGrant {
+                            read_classes: BTreeSet::from([DocClass::UserDoc]),
+                            project_root: None,
                         },
                     )]),
-                })
+                )
                 .unwrap();
-            let mixed_ctx =
-                SpaceContext::new(mixed_auth, cut.scope.clone(), base_ctx.budget).unwrap();
+            let narrow_ctx =
+                SpaceContext::new(narrow_auth, cut.scope.clone(), base_ctx.budget).unwrap();
             let res = evaluate_move(
                 &cut,
-                &mixed_ctx,
+                &narrow_ctx,
                 &intent(view, target),
-                &PlannerDeadline::start(&mixed_ctx),
+                &PlannerDeadline::start(&narrow_ctx),
             );
             assert!(
                 matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
-                "mixed InAppProviderScope must fail static source auth on {label} zero-match board, got {:?}",
+                "class-narrowed InAppProviderScope must fail static source auth on {label} zero-match board, got {:?}",
                 res.err()
             );
         }
@@ -1760,7 +1713,6 @@ mod tests {
                 std::iter::empty(),
                 std::iter::once(&moved_id),
                 std::iter::empty(),
-                std::iter::empty(),
                 &deadline,
             ),
             Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -1794,7 +1746,6 @@ mod tests {
                 std::iter::empty(),
                 std::iter::once(&purged_id),
                 std::iter::empty(),
-                std::iter::empty(),
                 &deadline,
             ),
             Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -1808,7 +1759,6 @@ mod tests {
                 &engine,
                 &owner,
                 Some(past_cutoff),
-                std::iter::empty(),
                 std::iter::empty(),
                 std::iter::empty(),
                 std::iter::empty(),

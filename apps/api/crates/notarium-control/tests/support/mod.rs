@@ -104,6 +104,7 @@ pub struct Catalog {
     pub create_gate: CallbackGate,
     pub abilities_gate: CallbackGate,
     pub ability_tip_gate: CallbackGate,
+    pub pin_schedule_gate: CallbackGate,
     pub abilities_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
     pub space_reads: AtomicUsize,
@@ -266,7 +267,6 @@ impl ControlCatalogPort for Catalog {
                 ancestor_folders: vec![project.folder_id.clone()],
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             })?;
             self.project_entries
                 .lock()
@@ -368,6 +368,15 @@ impl ControlCatalogPort for Catalog {
         _muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(async move {
+            if self.pin_schedule_gate.enabled.swap(false, Ordering::SeqCst) {
+                self.pin_schedule_gate.entered.add_permits(1);
+                self.pin_schedule_gate
+                    .release
+                    .acquire()
+                    .await
+                    .unwrap()
+                    .forget();
+            }
             let (space, grant) = ctx
                 .auth()
                 .spaces()
@@ -540,7 +549,6 @@ impl ControlCatalogPort for Catalog {
                 ancestor_folders: value.ancestor_folders,
                 folder_write_locked: value.write_locked,
                 note: None,
-                in_space_abilities: false,
             };
             ctx.auth().authorize_direct_write(&resource, &resource)?;
             Ok(())
@@ -632,7 +640,6 @@ impl ControlCatalogPort for Catalog {
                 ancestor_folders: ancestors,
                 folder_write_locked: false,
                 note: None,
-                in_space_abilities: false,
             };
             ctx.auth().authorize_direct_write(&facts, &facts)?;
             let digest = blake3::hash(format!("{target:?}:{category}").as_bytes());

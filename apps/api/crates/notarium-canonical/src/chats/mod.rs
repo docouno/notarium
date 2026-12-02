@@ -103,6 +103,8 @@ struct StoredChatThreadV1 {
     project_folder: Option<FolderId>,
     head: ThreadEntrySeq,
     revision: RevisionId,
+    #[serde(default)]
+    updated_seq: SpaceSeq,
     tainted: bool,
     #[serde(default)]
     title: String,
@@ -120,6 +122,7 @@ impl From<&ChatThread> for StoredChatThreadV1 {
             project_folder: t.project_folder.clone(),
             head: t.head,
             revision: t.revision.clone(),
+            updated_seq: t.updated_seq,
             tainted: t.tainted,
             title: t.title.clone(),
             active_run: t.active_run.clone(),
@@ -137,6 +140,7 @@ impl From<StoredChatThreadV1> for ChatThread {
             project_folder: s.project_folder,
             head: s.head,
             revision: s.revision,
+            updated_seq: s.updated_seq,
             tainted: s.tainted,
             title: s.title,
             active_run: s.active_run,
@@ -320,14 +324,13 @@ struct PendingChatInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum StoredConsumedPendingV1 {
-    Appended(StoredChatEntryV1),
     AlreadyConsumed,
     BranchChanged {
         queued: ThreadEntrySeq,
         current: ThreadEntrySeq,
     },
     AppendedWithIntervention {
-        entry: StoredChatEntryV1,
+        entry: Box<StoredChatEntryV1>,
         intervening_human: bool,
     },
 }
@@ -341,15 +344,11 @@ struct StoredCommittedConsumedPendingV1 {
 impl StoredCommittedConsumedPendingV1 {
     fn into_committed(self) -> Committed<ConsumedPending> {
         let val = match self.value {
-            StoredConsumedPendingV1::Appended(entry) => ConsumedPending::Appended {
-                entry: Box::new(entry.into()),
-                intervening_human: true,
-            },
             StoredConsumedPendingV1::AppendedWithIntervention {
                 entry,
                 intervening_human,
             } => ConsumedPending::Appended {
-                entry: Box::new(entry.into()),
+                entry: Box::new((*entry).into()),
                 intervening_human,
             },
             StoredConsumedPendingV1::AlreadyConsumed => ConsumedPending::AlreadyConsumed,
@@ -365,16 +364,15 @@ impl StoredCommittedConsumedPendingV1 {
 
     fn sanitized_for_redaction(&self) -> Self {
         match &self.value {
-            StoredConsumedPendingV1::Appended(e)
-            | StoredConsumedPendingV1::AppendedWithIntervention { entry: e, .. } => {
-                let mut copy = e.clone();
+            StoredConsumedPendingV1::AppendedWithIntervention { entry: e, .. } => {
+                let mut copy = (**e).clone();
                 copy.is_chain_node = true;
                 copy.kind = StoredChatEntryKindV1::Redacted;
                 copy.body = StoredChatBodyV1::Redacted;
                 copy.referenced_notes = Vec::new();
                 Self {
                     value: StoredConsumedPendingV1::AppendedWithIntervention {
-                        entry: copy,
+                        entry: Box::new(copy),
                         intervening_human: true,
                     },
                     receipt: self.receipt.clone(),
@@ -391,8 +389,7 @@ struct StoredRedactedChatV1 {
     entry: ThreadEntrySeq,
     parent: Option<ThreadEntrySeq>,
     invalidated_contexts: Vec<ThreadEntrySeq>,
-    #[serde(default)]
-    zero_ref_digests: Vec<ContentDigest>,
+    thread_revision: RevisionId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -402,20 +399,17 @@ struct StoredCommittedRedactedChatV1 {
 }
 
 impl StoredCommittedRedactedChatV1 {
-    fn into_committed(self) -> (Committed<RedactedChat>, Vec<ContentDigest>) {
-        let zero_refs = self.value.zero_ref_digests;
-        (
-            Committed {
-                value: RedactedChat {
-                    thread: self.value.thread,
-                    entry: self.value.entry,
-                    parent: self.value.parent,
-                    invalidated_contexts: self.value.invalidated_contexts,
-                },
-                receipt: self.receipt,
+    fn into_committed(self) -> Committed<RedactedChat> {
+        Committed {
+            value: RedactedChat {
+                thread: self.value.thread,
+                entry: self.value.entry,
+                parent: self.value.parent,
+                invalidated_contexts: self.value.invalidated_contexts,
+                thread_revision: self.value.thread_revision,
             },
-            zero_refs,
-        )
+            receipt: self.receipt,
+        }
     }
 }
 
@@ -756,6 +750,7 @@ struct ThreadHeadRow {
     title: String,
     head_leaf_seq: ThreadEntrySeq,
     head_rev_id: RevisionId,
+    updated_seq: SpaceSeq,
     next_entry_seq: ThreadEntrySeq,
     active_run_id: Option<AgentRunId>,
     active_run_epoch: Option<LeaseEpoch>,
@@ -774,6 +769,7 @@ fn parse_thread_head_row(
         i64,
         String,
         i64,
+        i64,
         Option<String>,
         i64,
         Option<i64>,
@@ -787,6 +783,7 @@ fn parse_thread_head_row(
         title,
         head_leaf_raw,
         head_rev_raw,
+        updated_seq_raw,
         next_entry_raw,
         run_opt,
         tainted_mask,
@@ -809,6 +806,7 @@ fn parse_thread_head_row(
     )?;
     let head_rev_id = RevisionId::parse(&head_rev_raw)
         .map_err(|_| internal_not_committed("corrupt_thread_rev", "invalid head_rev_id"))?;
+    let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
     let next_entry_seq =
         ThreadEntrySeq::new(u64::try_from(next_entry_raw).map_err(|_| {
             internal_not_committed("corrupt_next_entry", "negative next_entry_seq")
@@ -829,6 +827,7 @@ fn parse_thread_head_row(
         title,
         head_leaf_seq,
         head_rev_id,
+        updated_seq,
         next_entry_seq,
         active_run_id,
         active_run_epoch: raw_epoch
@@ -858,6 +857,7 @@ async fn load_thread_heads_batch_tx(
         i64,
         String,
         i64,
+        i64,
         Option<String>,
         i64,
         Option<i64>,
@@ -868,7 +868,7 @@ async fn load_thread_heads_batch_tx(
             for chunk in thread_ids.chunks(200) {
                 let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
-                            head_rev_id, next_entry_seq, active_run_id, ext_space_tainted_mask,
+                            head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask,
                             active_run_epoch, active_run_generation
                      FROM chat_threads WHERE space_id = ",
                 );
@@ -891,6 +891,7 @@ async fn load_thread_heads_batch_tx(
                         row.get("title"),
                         row.get("head_leaf_seq"),
                         row.get("head_rev_id"),
+                        row.get("updated_seq"),
                         row.get("next_entry_seq"),
                         row.get("active_run_id"),
                         row.get("ext_space_tainted_mask"),
@@ -905,7 +906,7 @@ async fn load_thread_heads_batch_tx(
             let id_strs: Vec<&str> = thread_ids.iter().map(ChatThreadId::as_str).collect();
             let part = sqlx::query(
                 "SELECT thread_id, kind, owner_id, project_folder_id, title, head_leaf_seq,
-                        head_rev_id, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
+                        head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
                         active_run_epoch, active_run_generation
                  FROM chat_threads WHERE space_id = $1 AND thread_id = ANY($2)",
             )
@@ -924,6 +925,7 @@ async fn load_thread_heads_batch_tx(
                         row.get("title"),
                         row.get("head_leaf_seq"),
                         row.get("head_rev_id"),
+                        row.get("updated_seq"),
                         row.get("next_entry_seq"),
                         row.get("active_run_id"),
                         row.get("tainted_mask"),
@@ -942,6 +944,7 @@ async fn load_thread_heads_batch_tx(
         title,
         head_leaf_raw,
         head_rev_raw,
+        updated_seq_raw,
         next_entry_raw,
         run_opt,
         tainted_mask,
@@ -960,6 +963,7 @@ async fn load_thread_heads_batch_tx(
                 title,
                 head_leaf_raw,
                 head_rev_raw,
+                updated_seq_raw,
                 next_entry_raw,
                 run_opt,
                 tainted_mask,
@@ -986,6 +990,7 @@ async fn load_thread_head_opt_tx(
         i64,
         String,
         i64,
+        i64,
         Option<String>,
         i64,
         Option<i64>,
@@ -994,7 +999,7 @@ async fn load_thread_head_opt_tx(
         BackendConn::Sqlite(conn) => {
             let r = sqlx::query(
                 "SELECT kind, owner_id, project_folder_id, title, head_leaf_seq,
-                        head_rev_id, next_entry_seq, active_run_id, ext_space_tainted_mask,
+                        head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask,
                         active_run_epoch, active_run_generation
                  FROM chat_threads WHERE space_id = ? AND thread_id = ?",
             )
@@ -1011,6 +1016,7 @@ async fn load_thread_head_opt_tx(
                     row.get("title"),
                     row.get("head_leaf_seq"),
                     row.get("head_rev_id"),
+                    row.get("updated_seq"),
                     row.get("next_entry_seq"),
                     row.get("active_run_id"),
                     row.get("ext_space_tainted_mask"),
@@ -1022,7 +1028,7 @@ async fn load_thread_head_opt_tx(
         BackendConn::Postgres(conn) => {
             let r = sqlx::query(
                 "SELECT kind, owner_id, project_folder_id, title, head_leaf_seq,
-                        head_rev_id, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
+                        head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask::BIGINT AS tainted_mask,
                         active_run_epoch, active_run_generation
                  FROM chat_threads WHERE space_id = $1 AND thread_id = $2",
             )
@@ -1039,6 +1045,7 @@ async fn load_thread_head_opt_tx(
                     row.get("title"),
                     row.get("head_leaf_seq"),
                     row.get("head_rev_id"),
+                    row.get("updated_seq"),
                     row.get("next_entry_seq"),
                     row.get("active_run_id"),
                     row.get("tainted_mask"),
@@ -1560,6 +1567,7 @@ async fn create_chat_impl(
                     active_run: None,
                     head: ThreadEntrySeq::ZERO,
                     revision: rev_id.clone(),
+                    updated_seq: seq,
                     tainted,
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
@@ -1797,6 +1805,7 @@ async fn fork_chat_impl(
                     active_run: th.active_run_id,
                     head: input.parent,
                     revision: new_rev.clone(),
+                    updated_seq: seq,
                     tainted: new_tainted,
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
@@ -1886,7 +1895,9 @@ async fn append_chat_impl(
         .map(content::encode_egress_scope)
         .transpose()?;
     let ChatInputBody::Text(body_text) = &request.input.body;
-    if body_text.len() > ChatInputBody::MAX_ENTRY_BYTES {
+    if body_text.len() > ChatInputBody::MAX_ENTRY_BYTES
+        || request.input.referenced_notes.len() > AppendChat::MAX_REFERENCED_NOTES
+    {
         return Err(DomainError::validation(ValidationReason::InvalidRange).into());
     }
 
@@ -2453,7 +2464,6 @@ async fn append_chat_tx(
                     nhead.doc_class,
                     Some(nhead.note_id.clone()),
                     false,
-                    Some(&auth),
                 )
                 .await?;
             auth.authorize_read(&facts)?;
@@ -2485,7 +2495,6 @@ async fn append_chat_tx(
                     nhead.doc_class,
                     Some(nhead.note_id.clone()),
                     false,
-                    Some(&auth),
                 )
                 .await?;
             auth.authorize_read(&facts)?;
@@ -3703,7 +3712,7 @@ async fn consume_chat_input_impl(
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_full = StoredCommittedConsumedPendingV1 {
                     value: StoredConsumedPendingV1::AppendedWithIntervention {
-                        entry: (&entry_val).into(),
+                        entry: Box::new((&entry_val).into()),
                         intervening_human,
                     },
                     receipt,
@@ -3817,28 +3826,12 @@ async fn redact_chat_entry_impl(
             })
             .await?
     {
-        let (committed, zero_refs) = replayed.into_committed();
+        let committed = replayed.into_committed();
         store.inner.live_visibility.record_erasure(
             committed.receipt.scope(),
             committed.receipt.seq(),
             false,
         );
-        if !zero_refs.is_empty() {
-            // A receipt from an older writer can refer to bytes released before
-            // it gained transactional GC. Reconciliation on open/lease also covers these.
-            wait_for_redaction_gc(
-                &ctx.budget,
-                started,
-                store.retire_zero_ref_digests(
-                    &space_rec.scope,
-                    space_rec.active_epoch,
-                    &zero_refs,
-                    RetirementReason::Gc,
-                    None,
-                ),
-            )
-            .await;
-        }
         return Ok(committed);
     }
 
@@ -4147,8 +4140,7 @@ async fn redact_chat_entry_impl(
                         entry: input.entry,
                         parent: nearest_non_redacted,
                         invalidated_contexts,
-                        // The durable retirement records now carry the physical work.
-                        zero_ref_digests: Vec::new(),
+                        thread_revision: new_thread_rev.clone(),
                     },
                     receipt,
                 };
@@ -4191,27 +4183,13 @@ async fn redact_chat_entry_impl(
     };
 
     let stored: StoredCommittedRedactedChatV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    let (committed, zero_refs) = stored.into_committed();
+    let committed = stored.into_committed();
     if !committed_in_writer.load(Ordering::Acquire) {
         store.inner.live_visibility.record_erasure(
             committed.receipt.scope(),
             committed.receipt.seq(),
             false,
         );
-    }
-    if !zero_refs.is_empty() {
-        wait_for_redaction_gc(
-            &ctx.budget,
-            started,
-            store.retire_zero_ref_digests(
-                &space_rec.scope,
-                space_rec.active_epoch,
-                &zero_refs,
-                RetirementReason::Gc,
-                None,
-            ),
-        )
-        .await;
     }
     wait_for_redaction_gc(
         &ctx.budget,

@@ -81,7 +81,7 @@ async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
     args: &Value,
-) -> Result<bool, PortError> {
+) -> Result<(), PortError> {
     let collapse = |error: PortError| {
         if corpus::hidden(&error) {
             DomainError::ResourceNotFound.into()
@@ -111,7 +111,7 @@ async fn admit_proposal_targets(
                 .inspect_err(|_| call.commit_external_read())
         }
         ToolName::CreateNote | ToolName::CreateNotes => {
-            let has_links = note_tools::preflight_proposal(call, planning, call.tool, args).await?;
+            note_tools::preflight_proposal(call, planning, call.tool, args).await?;
             let handle = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
@@ -157,15 +157,14 @@ async fn admit_proposal_targets(
                 ancestor_folders: folder.ancestor_folders,
                 folder_write_locked: folder.write_locked,
                 note: None,
-                in_space_abilities: false,
             };
             owner_write_scope
                 .auth()
                 .authorize_direct_write(&facts, &facts)?;
-            Ok(has_links)
+            Ok(())
         }
         ToolName::Link => {
-            let probes = organize::validate_link_proposal_input(call.tool, args)?;
+            organize::validate_link_proposal_input(call.tool, args)?;
             let note_id = reference(args, "from")?;
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
@@ -181,7 +180,7 @@ async fn admit_proposal_targets(
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             organize::authorize_link_source_owner(&owner_scope, &owner_note.facts)?;
-            Ok(probes)
+            Ok(())
         }
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args),
         ToolName::RememberAboutUser => {
@@ -222,7 +221,7 @@ async fn admit_proposal_targets(
                     .await
                     .map_err(collapse)?;
             }
-            Ok(true)
+            Ok(())
         }
         ToolName::RememberAboutProject => {
             let parsed = MemoryArgs::parse(args.clone())?;
@@ -253,10 +252,9 @@ async fn admit_proposal_targets(
                 ancestor_folders: info.ancestor_folders,
                 folder_write_locked: info.write_locked,
                 note: None,
-                in_space_abilities: false,
             };
             owner_scope.auth().authorize_direct_write(&facts, &facts)?;
-            Ok(true)
+            Ok(())
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
@@ -284,20 +282,16 @@ pub(super) async fn prepare(
     // fails write admission (`SpaceReadOnly` / `AbilityWriteForbidden`), commit
     // external-read taint so existence/lock/role probes cannot stay untainted.
     let checkpoint = call.egress_checkpoint();
-    let _probes_foreign_corpus =
-        match Box::pin(admit_proposal_targets(call, &planning, &args)).await {
-            Ok(probes) => probes,
-            Err(error) => {
-                if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-                    && !call.auth.taint().is_tainted()
-                {
-                    call.rollback_egress(checkpoint);
-                } else {
-                    call.commit_external_read();
-                }
-                return Err(error);
-            }
-        };
+    if let Err(error) = Box::pin(admit_proposal_targets(call, &planning, &args)).await {
+        if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+            && !call.auth.taint().is_tainted()
+        {
+            call.rollback_egress(checkpoint);
+        } else {
+            call.commit_external_read();
+        }
+        return Err(error);
+    }
     // Every post-admission proposal planner inspects foreign-Space canonical
     // state under detached human authority (including link-free `create_note` /
     // `create_notes`, which probe ID collisions and folder write locks). Commit
@@ -365,9 +359,9 @@ pub(super) async fn confirm(
             .with_confirmed_chat_step(source.witness().clone(), &identity)?;
         Ok((ctx, identity))
     };
-    let result = match envelope.action {
+    let outcome = match envelope.action {
         ProposedAction::Notes(notes) => {
-            note_tools::apply_proposal(&mut owner, notes, &authority).await?
+            note_tools::apply_proposal(&mut owner, notes, &authority).await
         }
         ProposedAction::Links(links) => {
             organize::apply_links(&owner, tool, &links, source.witness(), |ordinal, scope| {
@@ -379,10 +373,13 @@ pub(super) async fn confirm(
                     request.proposal,
                 ))
             })
-            .await?
+            .await
         }
-        ProposedAction::Memory(memory) => commit_memory(&owner, authority, memory).await?,
+        ProposedAction::Memory(memory) => commit_memory(&owner, authority, memory).await,
     };
+    let result = outcome.map_err(|error| {
+        note_tools::batch_operational_error(tool.name(), error, owner.has_committed())
+    })?;
     Ok(ConfirmedDiffOutcome {
         proposal_id: request.proposal,
         tool: tool.name().to_owned(),
@@ -989,6 +986,7 @@ async fn commit_memory(
     };
     let mutation = input.into_mutation(current.resolved, identity, mode)?;
     let committed = owner.registry.engine.append_memory(scope, mutation).await?;
+    owner.mark_committed();
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
     plan.scope
         .check(committed.receipt.scope())

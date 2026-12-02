@@ -144,7 +144,7 @@ impl AbilityScope {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         match self {
             Self::Project(folder) => folder == project,
-            Self::Space(space) => space == &project.space_id,
+            Self::Space(_) => false,
             Self::Instance | Self::System => true,
         }
     }
@@ -284,6 +284,10 @@ pub struct StartEpisode {
     /// Initial hint for a new session. Resume retains the stored selection;
     /// changing an existing selection requires EpisodeUpdate.
     pub project_hint: Option<FolderRef>,
+    /// Optional role to bind atomically in the same write transaction when
+    /// starting or resuming this session (forbidden for `BearerScope::Read`).
+    #[serde(default)]
+    pub active_role: Option<AbilityRef>,
 }
 #[derive(Clone, Debug)]
 pub enum EpisodeStartResult {
@@ -342,6 +346,7 @@ pub struct McpDedupHit {
     pub operation: String,
     pub safe_result: String,
     pub effect: super::telemetry::AgentEffect,
+    pub replayed: bool,
 }
 
 pub use super::schedules::*;
@@ -367,8 +372,6 @@ pub struct CompletionBudget {
 pub struct CompletionRequest {
     pub intent: CommandKey,
     pub selection: ProviderSelection,
-    /// Project context for sources outside the primary history.
-    pub secondary_projects: Vec<FolderRef>,
     pub messages: Vec<CompletionMessage>,
     pub tools: Vec<ProviderToolDefinition>,
     pub budget: CompletionBudget,
@@ -577,12 +580,6 @@ pub trait ControlPort: Send + Sync {
         ctx: SpaceContext,
         request: SelectProvider,
     ) -> PortFuture<'_, ProviderSelection>;
-    fn list_provider_project_targets(
-        &self,
-        ctx: SpaceContext,
-        resource: ProviderResourceId,
-        page: ControlPageRequest,
-    ) -> PortFuture<'_, ControlPage<FolderRef>>;
     fn update_provider_preference(
         &self,
         ctx: AccountContext,

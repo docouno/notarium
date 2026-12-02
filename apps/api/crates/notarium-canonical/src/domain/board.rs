@@ -729,7 +729,6 @@ pub(crate) async fn move_board_card_impl(
                         head.doc_class,
                         Some(head.note_id.clone()),
                         true,
-                        None,
                     )
                     .await?;
                     ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
@@ -1114,7 +1113,6 @@ impl CanonicalStore {
                         head.doc_class,
                         Some(head.note_id.clone()),
                         true,
-                        None,
                     )
                     .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
@@ -1736,7 +1734,6 @@ pub(crate) async fn verified_board_row_tx(
             head.doc_class,
             Some(head.note_id.clone()),
             true,
-            Some(auth),
         )
         .await?;
     auth.authorize_read(&facts)?;
@@ -1769,7 +1766,6 @@ pub(crate) async fn authorized_view_head(
         head.doc_class,
         Some(head.note_id.clone()),
         true,
-        Some(auth),
     )
     .await?;
     auth.authorize_read(&facts)?;

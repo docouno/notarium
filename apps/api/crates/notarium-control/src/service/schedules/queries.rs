@@ -8,8 +8,6 @@ pub(crate) const LIST_SCHEDULES_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_sch
 pub(crate) const LIST_SCHEDULES_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4";
 pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id>$4 ORDER BY schedule_id LIMIT $5";
 pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5";
-pub(crate) const LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL: &str = "WITH matched(schedule_id) AS MATERIALIZED (SELECT s.schedule_id FROM json_each(?3) j CROSS JOIN agent_schedules s INDEXED BY schedule_owner_project_live WHERE s.owner_id=?1 AND s.space_id=?2 AND s.deleted_at IS NULL AND s.project_folder_id=j.value AND s.schedule_id>?4) SELECT s.* FROM matched m CROSS JOIN agent_schedules s ON s.schedule_id=m.schedule_id ORDER BY s.schedule_id LIMIT ?5";
-pub(crate) const LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL: &str = "SELECT s.* FROM (SELECT DISTINCT m.schedule_id FROM unnest($3::text[]) AS p(folder_id) CROSS JOIN LATERAL (SELECT schedule_id FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=p.folder_id AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5) m) picked JOIN v1_control.agent_schedules s ON s.schedule_id=picked.schedule_id ORDER BY s.schedule_id COLLATE \"C\" LIMIT $5";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,22 +92,22 @@ impl ControlService {
         }
         Ok(value)
     }
-    async fn readable_schedule(
+    async fn readable_schedule_with_space(
         &self,
         ctx: &AccountContext,
         row: &AgentSchedulesRow,
-    ) -> Result<AgentSchedule, PortError> {
+    ) -> Result<(AgentSchedule, CatalogSpace), PortError> {
         let value = Self::readable_schedule_in_space(ctx, row)?;
-        self.catalog_space(ctx, &value.definition.space).await?;
+        let space = self.catalog_space(ctx, &value.definition.space).await?;
         // Stored owner configuration remains editable after its target project
         // disappears. It does not expose canonical titles or package content.
-        Ok(value)
+        Ok((value, space))
     }
-    pub(super) async fn account_schedule(
+    async fn account_schedule_with_space(
         &self,
         ctx: AccountContext,
         id: ScheduleId,
-    ) -> Result<AgentSchedule, PortError> {
+    ) -> Result<(AgentSchedule, CatalogSpace), PortError> {
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
@@ -123,7 +121,7 @@ impl ControlService {
         budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
         budget
             .run(
-                self.readable_schedule(
+                self.readable_schedule_with_space(
                     &AccountContext::new(auth, budget.context(ctx.budget.request.clone())),
                     &row,
                 ),
@@ -137,14 +135,11 @@ impl ControlService {
         id: ScheduleId,
     ) -> Result<AgentSchedule, PortError> {
         let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
-        let result = self.account_schedule(account.clone(), id).await?;
+        let (result, space) = self.account_schedule_with_space(account, id).await?;
         if result.definition.space != ctx.scope().space_id {
             return Err(DomainError::ResourceNotFound.into());
         }
-        self.catalog_space(&account, &result.definition.space)
-            .await?
-            .history
-            .check(ctx.scope())?;
+        space.history.check(ctx.scope())?;
         Ok(result)
     }
     pub async fn list_schedules(
@@ -170,9 +165,13 @@ impl ControlService {
                     let mut items = Vec::with_capacity(target);
                     let mut has_more = false;
                     let mut scanned = 0usize;
-                    let confined_projects = current
-                        .auth()
-                        .confined_projects_in_space(&ctx.scope().space_id);
+                    let Some(space_grant) = current.auth().spaces().get(&ctx.scope().space_id)
+                    else {
+                        return Ok((current, scope, items, has_more));
+                    };
+                    if space_grant.read_classes.is_empty() {
+                        return Ok((current, scope, items, has_more));
+                    }
                     let keeper_schedule_filter = match current.auth().kind() {
                         PrincipalKind::AgentRun(_) | PrincipalKind::SearchIndexing => {
                             return Ok((current, scope, items, has_more));
@@ -189,29 +188,7 @@ impl ControlService {
                         | PrincipalKind::Pat
                         | PrincipalKind::OAuth { .. } => None,
                     };
-                    if matches!(confined_projects.as_deref(), Some([])) {
-                        return Ok((current, scope, items, has_more));
-                    }
-                    let multi_project_ids: Option<Vec<String>> = match &confined_projects {
-                        Some(projects) if projects.len() > 1 => Some(
-                            projects
-                                .iter()
-                                .map(|id| id.as_str().to_owned())
-                                .collect(),
-                        ),
-                        _ => None,
-                    };
-                    let multi_project_json = multi_project_ids
-                        .as_ref()
-                        .map(|ids| {
-                            serde_json::to_string(ids)
-                                .map_err(|_| invalid(ValidationReason::InvalidState))
-                        })
-                        .transpose()?;
-                    let single_project_root = match &confined_projects {
-                        Some(projects) if projects.len() == 1 => Some(&projects[0]),
-                        _ => None,
-                    };
+                    let project_root = space_grant.project_root.as_ref();
                     loop {
                         let fetch_limit = batch_limit.min(
                             i64::try_from((MAX_SCAN + 1).saturating_sub(scanned))
@@ -233,7 +210,7 @@ impl ControlService {
                                     exact_schedule
                                 )?
                             }
-                        } else if let Some(project_root) = single_project_root {
+                        } else if let Some(project_root) = project_root {
                             rows!(
                                 tx.inner_mut(),
                                 AgentSchedulesRow,
@@ -246,33 +223,6 @@ impl ControlService {
                                 &after,
                                 fetch_limit
                             )?
-                        } else if let Some(project_ids) = multi_project_ids.as_deref() {
-                            match tx.inner_mut() {
-                                Transaction::Sqlite(conn) => sqlx::query_as::<_, AgentSchedulesRow>(
-                                    LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL,
-                                )
-                                .bind(current.auth().principal().as_str())
-                                .bind(ctx.scope().space_id.as_str())
-                                .bind(multi_project_json.as_deref().unwrap_or("[]"))
-                                .bind(&after)
-                                .bind(fetch_limit)
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(crate::error::database_not_committed)?,
-                                Transaction::Postgres(conn) => {
-                                    sqlx::query_as::<_, AgentSchedulesRow>(
-                                        LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL,
-                                    )
-                                    .bind(current.auth().principal().as_str())
-                                    .bind(ctx.scope().space_id.as_str())
-                                    .bind(project_ids)
-                                    .bind(&after)
-                                    .bind(fetch_limit)
-                                    .fetch_all(&mut **conn)
-                                    .await
-                                    .map_err(crate::error::database_not_committed)?
-                                }
-                            }
                         } else {
                             rows!(
                                 tx.inner_mut(),

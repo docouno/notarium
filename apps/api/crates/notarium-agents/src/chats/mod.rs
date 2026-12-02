@@ -411,7 +411,7 @@ impl AgentRunSupervisor {
         if let Some(run) =
             active.filter(|run| run.scope == scope && run.admitted.load(Ordering::Acquire))
         {
-            self.refresh_peer_head(&run, ctx, branch.thread.head)
+            self.refresh_head(&run, Some((ctx, branch.thread.head)), false)
                 .await?;
             revocation.check()?;
             Ok(Some(ChatSubscription {
@@ -735,6 +735,12 @@ impl AgentRunSupervisor {
                 if let Some(active) = service.active(&scope, &thread)
                     && active.scope == scope
                 {
+                    if let Ok(committed) = &result {
+                        active.stream.reconcile_redaction(
+                            committed.receipt.seq(),
+                            &committed.value.thread_revision,
+                        );
+                    }
                     active.cancellation.cancel();
                 }
             } else if let Some(hold) = hold.as_mut() {
@@ -869,57 +875,41 @@ impl AgentRunSupervisor {
         Ok(branch)
     }
 
-    async fn refresh_peer_head(
+    async fn refresh_head(
         &self,
         run: &ActiveRun,
-        ctx: SpaceContext,
-        head: ThreadEntrySeq,
-    ) -> Result<(), PortError> {
-        if run.kind != ChatThreadKind::SpaceGroup || head == ThreadEntrySeq::ZERO {
-            return Ok(());
-        }
-        let Some(redaction_gen) = run.stream.redaction_generation_if_idle() else {
-            return Ok(());
-        };
-        let branch = self.thread_at(ctx, &run.thread, head).await?;
-        if branch.thread.head == head
-            && let Some(entry) = branch.entries.iter().find(|entry| {
-                entry.seq == head
-                    && matches!(entry.kind, ChatEntryKind::Human | ChatEntryKind::Redacted)
-            })
-        {
-            run.stream
-                .reconcile_peer_head(entry, Some(&branch.thread.revision), redaction_gen)?;
-        }
-        Ok(())
-    }
-
-    async fn refresh_current_head(
-        &self,
-        run: &ActiveRun,
+        provided: Option<(SpaceContext, ThreadEntrySeq)>,
         include_own: bool,
-    ) -> Result<bool, PortError> {
+    ) -> Result<(), PortError> {
         if run.kind != ChatThreadKind::SpaceGroup && !include_own {
-            return Ok(true);
+            return Ok(());
         }
-        let Some(redaction_gen) = run.stream.redaction_generation_if_idle() else {
-            return Ok(false);
+        let (ctx, head) = match provided {
+            Some((ctx, head)) => {
+                if head == ThreadEntrySeq::ZERO {
+                    return Ok(());
+                }
+                (ctx, head)
+            }
+            None => {
+                run.owner.check()?;
+                let account = self
+                    .live_account(AccountContext::new(
+                        run.owner_auth.clone(),
+                        cleanup_budget(&run.request),
+                    ))
+                    .await?;
+                let ctx =
+                    SpaceContext::new(account.auth().clone(), run.scope.clone(), account.budget)?;
+                let branch = self
+                    .thread_at(ctx.clone(), &run.thread, ThreadEntrySeq::ZERO)
+                    .await?;
+                if branch.thread.head == ThreadEntrySeq::ZERO {
+                    return Ok(());
+                }
+                (ctx, branch.thread.head)
+            }
         };
-        run.owner.check()?;
-        let account = self
-            .live_account(AccountContext::new(
-                run.owner_auth.clone(),
-                cleanup_budget(&run.request),
-            ))
-            .await?;
-        let ctx = SpaceContext::new(account.auth().clone(), run.scope.clone(), account.budget)?;
-        let branch = self
-            .thread_at(ctx.clone(), &run.thread, ThreadEntrySeq::ZERO)
-            .await?;
-        if branch.thread.head == ThreadEntrySeq::ZERO {
-            return Ok(run.stream.redaction_generation_if_idle() == Some(redaction_gen));
-        }
-        let head = branch.thread.head;
         let tail = self.thread_at(ctx, &run.thread, head).await?;
         if tail.thread.head == head
             && let Some(entry) = tail.entries.iter().find(|entry| {
@@ -937,10 +927,13 @@ impl AgentRunSupervisor {
                             )))
             })
         {
-            run.stream
-                .reconcile_peer_head(entry, Some(&tail.thread.revision), redaction_gen)?;
+            run.stream.reconcile_committed(
+                entry,
+                Some(&tail.thread.revision),
+                tail.thread.updated_seq,
+            )?;
         }
-        Ok(run.stream.redaction_generation_if_idle() == Some(redaction_gen))
+        Ok(())
     }
 
     fn thread_gate(&self, scope: &HistoryScope, thread: &ChatThreadId) -> Arc<AsyncMutex<()>> {
@@ -1178,6 +1171,7 @@ impl AgentRunSupervisor {
                 request.thread.clone(),
                 request.expected_leaf,
                 leaf.thread.revision.clone(),
+                leaf.thread.updated_seq,
                 ctx.auth().taint().clone(),
                 self.inner
                     .revocations

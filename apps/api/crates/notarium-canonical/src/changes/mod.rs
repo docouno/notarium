@@ -1673,7 +1673,6 @@ impl CanonicalStore {
                                         &space_rec.space,
                                         &note_meta.note_id,
                                         false,
-                                        auth_in.as_ref(),
                                     )
                                     .await?
                                 else {
@@ -1690,7 +1689,6 @@ impl CanonicalStore {
                                         note_meta.doc_class,
                                         Some(note_meta.note_id.clone()),
                                         false,
-                                        auth_in.as_ref(),
                                     )
                                     .await?;
                                 let recorded_lifecycle = crate::domain::common::combine_lifecycle(
@@ -1846,6 +1844,7 @@ impl CanonicalStore {
                                     active_run: None,
                                     head: head_leaf_seq,
                                     revision: rev_rec.revision_id,
+                                    updated_seq: rev_rec.visibility_seq,
                                     tainted,
                                 });
                             }
@@ -1934,7 +1933,6 @@ impl CanonicalStore {
                             &space.space,
                             &note.document.reference().note_id,
                             false,
-                            space_auth.as_ref(),
                         )
                         .await?
                         .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;

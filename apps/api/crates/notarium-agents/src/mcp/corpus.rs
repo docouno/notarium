@@ -14,7 +14,7 @@ use notarium_core::{
     },
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, ops::Range, sync::Mutex};
+use std::ops::Range;
 
 async fn catalog_note(
     call: &ToolCallContext<'_>,
@@ -106,127 +106,17 @@ pub(super) async fn locate_note_preflight(
     Ok((scope, note))
 }
 
-type PolicyCacheKey = (SpaceId, Option<FolderId>);
-type PolicyCacheMap = BTreeMap<PolicyCacheKey, Option<ProviderSelection>>;
-
-/// Reuse project consent decisions within one tool call across Spaces.
-#[derive(Default)]
-pub(super) struct CandidatePolicies(Mutex<PolicyCacheMap>);
-
-async fn select_source(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    project: Option<FolderRef>,
-    candidates: Option<&CandidatePolicies>,
-) -> Result<Option<ProviderSelection>, PortError> {
-    let Some(cache) = candidates else {
-        return call.provider_selection(scope, project).await;
-    };
-    let key = (
-        scope.scope().space_id.clone(),
-        project.as_ref().map(|project| project.folder_id.clone()),
-    );
-    if let Some(hit) = cache
-        .0
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return hit
-            .map(Some)
-            .ok_or_else(|| DomainError::ResourceNotFound.into());
-    }
-    let result = call.provider_selection(scope, project).await;
-    let entry = match &result {
-        Ok(Some(selection)) => Some(selection.clone()),
-        Err(error) if hidden(error) => None,
-        _ => return result,
-    };
-    let mut policies = cache.0.lock().unwrap_or_else(|err| err.into_inner());
-    if policies.len() >= 200 {
-        policies.clear();
-    }
-    policies.insert(key, entry);
-    result
-}
-
 pub(super) fn provider_selection_project(
     call: &ToolCallContext<'_>,
     space_id: &SpaceId,
-    project: Option<FolderRef>,
+    _project: Option<FolderRef>,
 ) -> Option<FolderRef> {
     match &call.target {
         EgressTarget::InAppProvider {
             primary_project, ..
         } if call.auth.pinned_write_space() == Some(space_id) => primary_project.clone(),
-        _ => project,
+        _ => None,
     }
-}
-
-fn space_abilities_skill_candidates(
-    call: &ToolCallContext<'_>,
-    space_id: &SpaceId,
-) -> Vec<Option<FolderRef>> {
-    if call.auth.pinned_write_space() == Some(space_id) {
-        return vec![provider_selection_project(call, space_id, None)];
-    }
-    let Some(ceiling) = call
-        .auth
-        .in_app_provider()
-        .and_then(|scope| scope.spaces.get(space_id))
-    else {
-        return vec![None];
-    };
-    if ceiling
-        .space_wide
-        .as_ref()
-        .is_some_and(|classes| classes.contains(&DocClass::Skill))
-    {
-        return vec![None];
-    }
-    let candidates: Vec<Option<FolderRef>> = ceiling
-        .projects
-        .iter()
-        .filter(|(_, classes)| classes.contains(&DocClass::Skill))
-        .map(|(folder_id, _)| {
-            Some(FolderRef {
-                space_id: space_id.clone(),
-                folder_id: folder_id.clone(),
-            })
-        })
-        .collect();
-    if candidates.is_empty() {
-        vec![None]
-    } else {
-        candidates
-    }
-}
-
-async fn select_skill_source_policy(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    candidates_cache: Option<&CandidatePolicies>,
-    in_project: impl Fn(&FolderRef) -> bool,
-) -> Result<Option<ProviderSelection>, PortError> {
-    let projects = space_abilities_skill_candidates(call, &scope.scope().space_id);
-    let mut last_hidden: Option<PortError> = None;
-    for candidate in projects {
-        match source_policy(call, scope, candidate, candidates_cache, &in_project).await {
-            Ok(Some(selection)) if selection.policy.allowed_classes.contains(&DocClass::Skill) => {
-                return Ok(Some(selection));
-            }
-            Ok(Some(_)) => {
-                last_hidden = Some(invalid(ValidationReason::ClassEgressForbidden));
-            }
-            Ok(None) => return Ok(None),
-            Err(error) if hidden(&error) => {
-                last_hidden = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(last_hidden.unwrap_or_else(|| DomainError::ResourceNotFound.into()))
 }
 
 pub(super) async fn admit_provider_note_read(
@@ -240,31 +130,15 @@ pub(super) async fn admit_provider_note_read(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(None);
     }
-    let in_project = |project: &FolderRef| {
-        note.facts.ancestor_folders.contains(&project.folder_id)
-            || (note.facts.class == DocClass::Skill
-                && note.facts.project.is_none()
-                && note.facts.in_space_abilities)
-    };
-    let admitted = if note.facts.class == DocClass::Skill
-        && note.facts.project.is_none()
-        && note.facts.in_space_abilities
-    {
-        match select_skill_source_policy(call, scope, Some(&call.policies), in_project).await {
-            Ok(admitted) => admitted,
-            Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
-            Err(error) => return Err(error),
-        }
-    } else {
-        let project = note.facts.project.clone().map(|folder_id| FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id,
-        });
-        match source_policy(call, scope, project, Some(&call.policies), in_project).await {
-            Ok(admitted) => admitted,
-            Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
-            Err(error) => return Err(error),
-        }
+    let in_project = |project: &FolderRef| note.facts.ancestor_folders.contains(&project.folder_id);
+    let project = note.facts.project.clone().map(|folder_id| FolderRef {
+        space_id: scope.scope().space_id.clone(),
+        folder_id,
+    });
+    let admitted = match source_policy(call, scope, project, in_project).await {
+        Ok(admitted) => admitted,
+        Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
+        Err(error) => return Err(error),
     };
     if admitted
         .as_ref()
@@ -309,7 +183,7 @@ pub(super) async fn admit_folder_boundary(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    let admitted = match source_policy(call, scope, project, Some(&call.policies), |boundary| {
+    let admitted = match source_policy(call, scope, project, |boundary| {
         folder.space_id == boundary.space_id
             && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
     })
@@ -354,11 +228,10 @@ async fn source_policy(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     project: Option<FolderRef>,
-    candidates: Option<&CandidatePolicies>,
     in_project: impl Fn(&FolderRef) -> bool,
 ) -> Result<Option<ProviderSelection>, PortError> {
     let selection_project = provider_selection_project(call, &scope.scope().space_id, project);
-    let Some(selection) = select_source(call, scope, selection_project, candidates).await? else {
+    let Some(selection) = call.provider_selection(scope, selection_project).await? else {
         return Ok(None);
     };
     if selection
@@ -371,11 +244,10 @@ async fn source_policy(
     Ok(Some(selection))
 }
 
-async fn note_policy_with_candidates(
+async fn note_policy(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
-    candidates: &CandidatePolicies,
 ) -> Result<Option<ProviderSelection>, PortError> {
     if metadata.reference().space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
@@ -383,25 +255,10 @@ async fn note_policy_with_candidates(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(None);
     }
-    let admitted = if metadata.current_project().is_none()
-        && metadata.class() == DocClass::Skill
-        && metadata.current_class() == DocClass::Skill
-        && metadata.in_space_abilities()
-    {
-        select_skill_source_policy(call, scope, Some(candidates), |project| {
-            metadata.in_project(project)
-        })
-        .await?
-    } else {
-        source_policy(
-            call,
-            scope,
-            metadata.current_project(),
-            Some(candidates),
-            |project| metadata.in_project(project),
-        )
-        .await?
-    };
+    let admitted = source_policy(call, scope, metadata.current_project(), |project| {
+        metadata.in_project(project)
+    })
+    .await?;
     if admitted.as_ref().is_some_and(|rule| {
         !rule
             .policy
@@ -412,14 +269,6 @@ async fn note_policy_with_candidates(
         return Err(invalid(ValidationReason::ClassEgressForbidden));
     }
     Ok(admitted)
-}
-
-async fn note_policy(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    metadata: &ClassifiedMetadata,
-) -> Result<Option<ProviderSelection>, PortError> {
-    note_policy_with_candidates(call, scope, metadata, &call.policies).await
 }
 
 pub(super) async fn admit_note_metadata_write(
@@ -438,13 +287,12 @@ pub(super) async fn admit_search_card(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     card: &ClassifiedMetadata,
-    candidates: &CandidatePolicies,
 ) -> Result<(), PortError> {
     if card.reference().space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     // Hydration already bound current facts. Disclosure rechecks the source at delivery.
-    if let Some(selection) = note_policy_with_candidates(call, scope, card, candidates).await? {
+    if let Some(selection) = note_policy(call, scope, card).await? {
         ClassEgressFence::provider_note_metadata_preflight(card, scope.auth(), &selection.policy)?;
     }
     Ok(())
@@ -454,16 +302,15 @@ async fn admit_metadata(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
-) -> Result<Option<FolderRef>, PortError> {
+) -> Result<(), PortError> {
     if let Some(selection) = note_policy(call, scope, metadata).await? {
         let _ =
             ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
-        Ok(selection.project_only)
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
         call.record_external_note_metadata(metadata.clone());
-        Ok(None)
     }
+    Ok(())
 }
 
 pub(super) async fn note_metadata_visible_preflight(
@@ -488,8 +335,8 @@ pub(super) async fn note_metadata(
     scope: &SpaceContext,
     metadata: &ClassifiedMetadata,
 ) -> Result<(), PortError> {
-    let project = admit_metadata(call, scope, metadata).await?;
-    call.record_note_metadata(metadata, project)
+    admit_metadata(call, scope, metadata).await?;
+    call.record_note_metadata(metadata)
 }
 
 pub(super) async fn record_note_origin_by_id(
@@ -542,13 +389,13 @@ pub(super) async fn record_folder_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) = source_policy(call, scope, project, Some(&call.policies), |project| {
+    if let Some(selection) = source_policy(call, scope, project, |project| {
         proof.current().in_project(project)
     })
     .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
-        call.record_current(proof.current(), selection.project_only)?;
+        call.record_current(proof.current())?;
     }
     Ok(())
 }
@@ -574,19 +421,19 @@ pub(super) async fn record_space_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) = source_policy(call, scope, None, Some(&call.policies), |project| {
+    if let Some(selection) = source_policy(call, scope, None, |project| {
         proof.current().in_project(project)
     })
     .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
-        call.record_current(proof.current(), None)?;
+        call.record_current(proof.current())?;
     }
     Ok(())
 }
 
 pub(super) async fn note_document(
-    call: &mut ToolCallContext<'_>,
+    call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     document: &ClassifiedDocument,
 ) -> Result<String, PortError> {
@@ -594,7 +441,7 @@ pub(super) async fn note_document(
     if let Some(selection) = note_policy(call, scope, &metadata).await? {
         let content =
             ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)?;
-        call.record_note_document(document, selection.project_only)?;
+        call.record_note_document(document)?;
         Ok(content.text().to_owned())
     } else {
         let text = ClassEgressFence::mcp_note(document, scope.auth())?.to_owned();
@@ -620,7 +467,7 @@ pub(super) async fn admit_metadata_with_selection(
     if let Some(selection) = selection {
         let _ =
             ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
-        call.record_note_metadata(metadata, selection.project_only.clone())
+        call.record_note_metadata(metadata)
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
         call.record_external_note_metadata(metadata.clone());
@@ -647,8 +494,8 @@ pub(super) async fn search_part_with_selection(
         let _ = ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)?;
         let content =
             ClassEgressFence::provider_part(part.part().clone(), scope.auth(), &selection.policy)?;
-        call.record_note_metadata(card, selection.project_only.clone())?;
-        call.record_note_metadata(document, selection.project_only.clone())?;
+        call.record_note_metadata(card)?;
+        call.record_note_metadata(document)?;
         Ok(content.text().to_owned())
     } else {
         ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
@@ -777,13 +624,13 @@ async fn admit_folder_disclosure(
         space_id: scope.scope().space_id.clone(),
         folder_id,
     });
-    if let Some(selection) = source_policy(call, scope, project, Some(&call.policies), |project| {
+    if let Some(selection) = source_policy(call, scope, project, |project| {
         proof.current().in_project(project)
     })
     .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
-        call.record_current(proof.current(), selection.project_only)?;
+        call.record_current(proof.current())?;
     }
     let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
     call.record_external_canonical_metadata(proof);

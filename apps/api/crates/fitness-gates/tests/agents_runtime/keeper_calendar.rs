@@ -79,7 +79,6 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
 
     let early = parse("2026-11-01T05:30:00Z");
     let first_tick = parse("2026-11-01T06:10:00Z");
-    let late = parse("2026-11-01T06:30:00Z");
     let next_week = parse("2026-11-08T06:30:00Z");
     let final_slot = parse("2026-12-01T12:00:00Z");
     let orphan_slot = parse("2026-12-01T12:05:00Z");
@@ -166,26 +165,6 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
     assert_eq!(runs[0].slot, early);
     assert_eq!(runs[0].reserved_next_slot, Some(next_week));
     let original_log = runs[0].keeper_log.clone().unwrap();
-
-    // A previously persisted due timestamp could preserve the late UTC spelling
-    // of a civil slot whose canonical early counterpart was already delivered.
-    fixture.storage.observer.execute(
-        "UPDATE agent_schedules SET next_slot_utc_ms=1793514600000 WHERE title='Historical fold runtime'",
-    ).await;
-    assert_eq!(late.unix_seconds() * 1000, 1_793_514_600_000);
-    set_clock(late);
-    let duplicate = scheduler.tick(late).await.unwrap();
-    assert_eq!(
-        (duplicate.claimed, duplicate.skipped_duplicate),
-        (0, 1),
-        "{duplicate:?}"
-    );
-    assert_eq!(schedule_runs(fixture, &weekly.id).await, runs);
-    assert!(
-        timeout(Duration::from_millis(50), listener.accept())
-            .await
-            .is_err()
-    );
 
     let active_epoch = fixture
         .canonical

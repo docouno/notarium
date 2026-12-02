@@ -785,46 +785,9 @@ fn can_view_lifecycle_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Resu
     if grant.read_classes.is_empty() {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(scope) = ctx.auth().in_app_provider() {
-        if permit.space().kind == SpaceKind::Instance {
-            if !scope.primary_classes.contains(&DocClass::Skill)
-                || !grant.read_classes.contains(&DocClass::Skill)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Ok(());
-        }
-        let ceiling = scope
-            .spaces
-            .get(&ctx.scope().space_id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if let Some(root) = &grant.project_root {
-            if !ceiling.has_project_overlap(Some(root), &grant.read_classes) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let facts = permit
-                .folder_facts_any_space_lifecycle(root, true)
-                .ok_or(DomainError::ResourceNotFound)?;
-            if !facts.ancestor_folders.contains(root) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Ok(());
-        }
-        if ceiling.has_space_wide_overlap(&grant.read_classes) {
-            return Ok(());
-        }
-        let any_active_project = ceiling.projects.iter().any(|(project, classes)| {
-            classes
-                .iter()
-                .any(|c| *c != DocClass::EncryptedNote && grant.read_classes.contains(c))
-                && permit
-                    .folder_facts_any_space_lifecycle(project, true)
-                    .is_some_and(|facts| facts.ancestor_folders.contains(project))
-        });
-        if !any_active_project {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        return Ok(());
+    if permit.space().kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill)
+    {
+        return Err(DomainError::ResourceNotFound.into());
     }
     if let Some(root) = &grant.project_root {
         let facts = permit
@@ -1606,9 +1569,24 @@ async fn board_delivery<'engine>(
             .await;
         let permit = live.read(&ctx.budget).await?;
         can_view_entry(ctx, &permit)?;
-        if permit.head() != cut.cut.projected_seq && head_retries < MAX_HEAD_RETRIES {
-            head_retries += 1;
-            continue;
+        let floor = engine.erasure_floor(&notice.scope);
+        if notice.seq <= floor {
+            drop(permit);
+            return transport_refresh(
+                engine,
+                ctx,
+                notice.generation,
+                delivered,
+                Some(floor.max(notice.seq)),
+            )
+            .await;
+        }
+        if permit.head() != cut.cut.projected_seq {
+            if head_retries < MAX_HEAD_RETRIES {
+                head_retries += 1;
+                continue;
+            }
+            return Ok(None);
         }
 
         let definition = match definition {

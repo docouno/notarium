@@ -107,6 +107,7 @@ fn authorize_chat_thread_header(
         project_folder: thread.project_folder,
         head: thread.head_leaf_seq,
         revision: thread.head_rev_id,
+        updated_seq: thread.updated_seq,
         tainted: leaf_tainted,
         title: thread.title,
         active_run: thread.active_run_id,
@@ -371,7 +372,6 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             doc_class,
                             Some(note_id.clone()),
                             true,
-                            Some(auth),
                         )
                         .await,
                 )? && auth.can_view_resource(&facts).is_ok()
@@ -494,7 +494,6 @@ fn filter_branch_referenced_notes_rusqlite(
                             doc_class,
                             Some(note_id.clone()),
                             true,
-                            Some(auth),
                         ),
                     )? {
                         Some((facts, _)) => auth.can_view_resource(&facts).is_ok(),
@@ -751,7 +750,8 @@ async fn read_chat_pg_single_query(
             w.anc_256_seq,
             CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.title ELSE NULL END,
             CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.active_run_id ELSE NULL END,
-            w.compacts_through
+            w.compacts_through,
+            CASE WHEN COALESCE(w.n, 1) = 1 THEN ct.updated_seq ELSE NULL END
          FROM spaces s
          LEFT JOIN chat_threads ct
            ON ct.space_id = s.space_id AND ct.thread_id = $2
@@ -828,6 +828,9 @@ async fn read_chat_pg_single_query(
             hdr.get::<Option<String>, usize>(8).ok_or_else(|| {
                 internal_not_committed("corrupt_thread_rev", "missing head_rev_id")
             })?,
+            hdr.get::<Option<i64>, usize>(27).ok_or_else(|| {
+                internal_not_committed("corrupt_thread_updated_seq", "missing updated_seq")
+            })?,
             1,
             hdr.get::<Option<String>, usize>(25),
             hdr.get::<Option<i32>, usize>(9).map(i64::from).unwrap_or(0),
@@ -892,7 +895,7 @@ fn read_chat_rusqlite(
         let mut stmt = conn
             .prepare_cached(
                 "SELECT kind, owner_id, project_folder_id, title, head_leaf_seq,
-                        head_rev_id, next_entry_seq, active_run_id, ext_space_tainted_mask
+                        head_rev_id, updated_seq, next_entry_seq, active_run_id, ext_space_tainted_mask
                  FROM chat_threads WHERE space_id = ?1 AND thread_id = ?2",
             )
             .map_err(|err| internal_not_committed("sqlite_load_thread", err.to_string()))?;
@@ -908,8 +911,9 @@ fn read_chat_rusqlite(
                         r.get::<_, i64>(4)?,
                         r.get::<_, String>(5)?,
                         r.get::<_, i64>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, i64>(9)?,
                         None,
                         None,
                     ))

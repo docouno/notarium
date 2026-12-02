@@ -45,6 +45,29 @@ use crate::{
     writer::{BatchEventDraft, CommandIdentitySpec, ItemCommitArtifacts, PreparedWriteIntent},
 };
 
+pub const PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL: &str =
+    "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND view_note_id = ?2";
+pub const PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL: &str =
+    "DELETE FROM view_rank_overlays WHERE space_id = ?1 AND target_note_id = ?2";
+pub const PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL: &str = "DELETE FROM revisions
+ WHERE space_id = ?1 AND history_incarnation = ?2 AND entity_type = 'rank'
+   AND replace(entity_key, ':', char(31)) >= ?3
+   AND replace(entity_key, ':', char(31)) < ?4";
+pub const PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL: &str = "DELETE FROM revisions
+ WHERE space_id = ?1 AND history_incarnation = ?2 AND entity_type = 'rank'
+   AND substr(entity_key, instr(entity_key, ':') + instr(substr(entity_key, instr(entity_key, ':') + 1), ':') + 1) = ?3";
+pub const PURGE_DEL_OVERLAYS_VIEW_PG_SQL: &str =
+    "DELETE FROM view_rank_overlays WHERE space_id = $1 AND view_note_id = $2";
+pub const PURGE_DEL_OVERLAYS_TARGET_PG_SQL: &str =
+    "DELETE FROM view_rank_overlays WHERE space_id = $1 AND target_note_id = $2";
+pub const PURGE_DEL_RANK_REVS_VIEW_PG_SQL: &str = "DELETE FROM revisions
+ WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'rank'
+   AND replace(entity_key, ':', chr(31)) COLLATE \"C\" >= $3 COLLATE \"C\"
+   AND replace(entity_key, ':', chr(31)) COLLATE \"C\" < $4 COLLATE \"C\"";
+pub const PURGE_DEL_RANK_REVS_TARGET_PG_SQL: &str = "DELETE FROM revisions
+ WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'rank'
+   AND split_part(entity_key, ':', 3) COLLATE \"C\" = $3 COLLATE \"C\"";
+
 #[derive(Clone, Debug)]
 struct PendingPurgeExecution {
     purge_id: String,
@@ -378,7 +401,6 @@ async fn purge_note_inner(
                     old_head.doc_class,
                     Some(old_head.note_id.clone()),
                     false,
-                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&old_facts, &old_facts)?;
@@ -611,7 +633,6 @@ async fn authorize_mint_placement_tx(
         old_head.doc_class,
         Some(old_head.note_id.clone()),
         true,
-        None,
     )
     .await?;
     let (new_facts, new_anc) = build_resource_facts_tx(
@@ -621,7 +642,6 @@ async fn authorize_mint_placement_tx(
         DocClass::EncryptedNote,
         None,
         true,
-        None,
     )
     .await?;
     auth.authorize_direct_write(&old_facts, &new_facts)?;
@@ -1420,30 +1440,53 @@ async fn execute_sql_erasure_for_old_note_tx(
     }
 
     // 2. Clear overlays, rank revisions, note aliases, observations, collab sessions/logs, and note revisions!
-    let rank_prefix = format!("{old_id_str}:");
-    let rank_suffix = format!(":{old_id_str}");
+    //    Use separate indexed DELETEs on PK (`view_rank_overlays`), `idx_view_rank_overlays_target`,
+    //    `idx_revisions_projection_rank_key` (`\x1f..\x20` range), and `idx_revisions_projection_rank_target`.
+    let rank_view_lo = format!("{old_id_str}\x1f");
+    let rank_view_hi = format!("{old_id_str}\x20");
+    let rank_incarnations = distinct_rank_incarnations_tx(tx, &scope.space_id).await?;
     match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query(
-                "DELETE FROM view_rank_overlays WHERE space_id = ? AND (target_note_id = ? OR view_note_id = ?)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_purge_del_overlays", err.to_string()))?;
+            sqlx::query(PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL)
+                .bind(scope.space_id.as_str())
+                .bind(old_id_str)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_purge_del_overlays_view", err.to_string())
+                })?;
 
-            sqlx::query(
-                "DELETE FROM revisions WHERE space_id = ? AND entity_type = 'rank' AND (substr(entity_key, 1, length(?2)) = ?2
-                    OR substr(entity_key, length(entity_key) - length(?3) + 1) = ?3)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(&rank_prefix)
-            .bind(&rank_suffix)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_purge_del_rank_revs", err.to_string()))?;
+            sqlx::query(PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL)
+                .bind(scope.space_id.as_str())
+                .bind(old_id_str)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_purge_del_overlays_target", err.to_string())
+                })?;
+
+            for inc in &rank_incarnations {
+                sqlx::query(PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL)
+                    .bind(scope.space_id.as_str())
+                    .bind(inc.as_slice())
+                    .bind(&rank_view_lo)
+                    .bind(&rank_view_hi)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_purge_del_rank_revs_view", err.to_string())
+                    })?;
+
+                sqlx::query(PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL)
+                    .bind(scope.space_id.as_str())
+                    .bind(inc.as_slice())
+                    .bind(old_id_str)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_purge_del_rank_revs_target", err.to_string())
+                    })?;
+            }
 
             sqlx::query("DELETE FROM note_aliases WHERE space_id = ? AND target_note_id = ?")
                 .bind(scope.space_id.as_str())
@@ -1489,25 +1532,46 @@ async fn execute_sql_erasure_for_old_note_tx(
             .map_err(|err| internal_not_committed("sqlite_purge_del_revs", err.to_string()))?;
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query(
-                "DELETE FROM view_rank_overlays WHERE space_id = $1 AND (target_note_id = $2 OR view_note_id = $2)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_del_overlays", err.to_string()))?;
+            sqlx::query(PURGE_DEL_OVERLAYS_VIEW_PG_SQL)
+                .bind(scope.space_id.as_str())
+                .bind(old_id_str)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_purge_del_overlays_view", err.to_string())
+                })?;
 
-            sqlx::query(
-                "DELETE FROM revisions WHERE space_id = $1 AND entity_type = 'rank' AND (left(entity_key, length($2)) = $2
-                    OR right(entity_key, length($3)) = $3)",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(&rank_prefix)
-            .bind(&rank_suffix)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_del_rank_revs", err.to_string()))?;
+            sqlx::query(PURGE_DEL_OVERLAYS_TARGET_PG_SQL)
+                .bind(scope.space_id.as_str())
+                .bind(old_id_str)
+                .execute(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("pg_purge_del_overlays_target", err.to_string())
+                })?;
+
+            for inc in &rank_incarnations {
+                sqlx::query(PURGE_DEL_RANK_REVS_VIEW_PG_SQL)
+                    .bind(scope.space_id.as_str())
+                    .bind(inc.as_slice())
+                    .bind(&rank_view_lo)
+                    .bind(&rank_view_hi)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_purge_del_rank_revs_view", err.to_string())
+                    })?;
+
+                sqlx::query(PURGE_DEL_RANK_REVS_TARGET_PG_SQL)
+                    .bind(scope.space_id.as_str())
+                    .bind(inc.as_slice())
+                    .bind(old_id_str)
+                    .execute(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_purge_del_rank_revs_target", err.to_string())
+                    })?;
+            }
 
             sqlx::query("DELETE FROM note_aliases WHERE space_id = $1 AND target_note_id = $2")
                 .bind(scope.space_id.as_str())
@@ -2208,6 +2272,35 @@ async fn scrub_command_receipt_envelope_for_note_tx(
         }
     }
     Ok(())
+}
+
+async fn distinct_rank_incarnations_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+) -> Result<Vec<Vec<u8>>, PortError> {
+    const SQL: &str = "WITH RECURSIVE histories(h) AS (
+            SELECT (SELECT history_incarnation FROM revisions
+                    WHERE space_id=$1 AND entity_type='rank'
+                    ORDER BY history_incarnation LIMIT 1)
+            UNION ALL
+            SELECT (SELECT r.history_incarnation FROM revisions r
+                    WHERE r.space_id=$1 AND r.entity_type='rank' AND r.history_incarnation > histories.h
+                    ORDER BY r.history_incarnation LIMIT 1)
+            FROM histories WHERE h IS NOT NULL
+        )
+        SELECT h FROM histories WHERE h IS NOT NULL";
+    match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
+            .bind(space_id.as_str())
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_rank_incarnations", err.to_string())),
+        BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
+            .bind(space_id.as_str())
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_rank_incarnations", err.to_string())),
+    }
 }
 
 async fn distinct_receipt_incarnations_tx(

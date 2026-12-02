@@ -456,6 +456,7 @@ async fn rejects_superseded_filename_pin(
                 note: note.clone(),
                 slug: slug.into(),
                 title: None,
+                plan: None,
             },
         )
     };

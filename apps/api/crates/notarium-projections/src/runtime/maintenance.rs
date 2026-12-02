@@ -4,10 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use notarium_canonical::{
-    LiveReadPermit,
-    codec::{cancelled_not_committed, deadline_not_committed},
-};
+use notarium_canonical::codec::{cancelled_not_committed, deadline_not_committed};
 use notarium_core::{
     DomainError,
     auth::Space,
@@ -233,7 +230,7 @@ pub(super) async fn recover_generation(
             .canonical
             .list_spaces(&engine.projection_context)
             .await?;
-        if let Some(_permits) = ready(engine, &catalog).await {
+        if ready(engine, &catalog).await {
             let mut next = candidate.clone();
             next.cut_fingerprint = rotation::fingerprint(&catalog)?;
             let _admission = tokio::select! {
@@ -251,7 +248,9 @@ pub(super) async fn recover_generation(
                     .canonical
                     .list_spaces(&engine.projection_context)
                     .await?;
-                if rotation::fingerprint(&current)? == next.cut_fingerprint {
+                if rotation::fingerprint(&current)? == next.cut_fingerprint
+                    && live_cuts_match(engine, &current)
+                {
                     let commit_remaining = budget.remaining.saturating_sub(started.elapsed());
                     rotation::commit_rotation(
                         engine,
@@ -276,26 +275,52 @@ pub(super) async fn recover_generation(
     }
 }
 
-async fn ready(engine: &ProjectionEngine, catalog: &Catalog) -> Option<Vec<LiveReadPermit>> {
+async fn ready(engine: &ProjectionEngine, catalog: &Catalog) -> bool {
     let candidate = engine.generation.load();
-    let mut permits = Vec::with_capacity(catalog.len());
     for (_, scope, _, seq) in catalog {
-        let slot = candidate.slot(&scope.space_id)?;
-        let cut = slot.cut.load_full()?;
+        let Some(slot) = candidate.slot(&scope.space_id) else {
+            return false;
+        };
+        let Some(cut) = slot.cut.load_full() else {
+            return false;
+        };
         if cut.cut.scope != *scope || cut.cut.projected_seq != *seq {
-            return None;
+            return false;
         }
         if engine.open_index_async(&cut).await.is_err() {
             slot.checkpoint.notify_one();
-            return None;
+            return false;
         }
-        let permit = cut.live.try_read().ok()?;
+        let Ok(permit) = cut.live.try_read() else {
+            return false;
+        };
         if permit.scope() != scope || permit.head() != *seq {
-            return None;
+            return false;
         }
-        permits.push(permit);
     }
-    Some(permits)
+    true
+}
+
+fn live_cuts_match(engine: &ProjectionEngine, catalog: &Catalog) -> bool {
+    let candidate = engine.generation.load();
+    for (_, scope, _, seq) in catalog {
+        let Some(slot) = candidate.slot(&scope.space_id) else {
+            return false;
+        };
+        let Some(cut) = slot.cut.load_full() else {
+            return false;
+        };
+        if cut.cut.scope != *scope || cut.cut.projected_seq != *seq {
+            return false;
+        }
+        let Ok(permit) = cut.live.try_read() else {
+            return false;
+        };
+        if permit.scope() != scope || permit.head() != *seq {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn supervise(engine: Arc<ProjectionEngine>, stop: Cancellation) {

@@ -326,7 +326,6 @@ fn encoded_requests_keep_base_paths_roles_tools_and_conservative_limits() {
     let mut request = CompletionRequest {
         intent: CommandKey::from_bytes([1; 16]),
         selection: completion_selection(&model),
-        secondary_projects: vec![],
         messages: vec![CompletionMessage {
             role: CompletionRole::System,
             instruction: Some(
@@ -459,7 +458,6 @@ fn token_estimates_use_shared_conservative_weights_and_preserve_message_framing(
     let completion_req = CompletionRequest {
         intent: CommandKey::from_bytes([2; 16]),
         selection: completion_selection(&model),
-        secondary_projects: vec![],
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: Some(ProviderInstruction::from_orchestrator("привет".into()).unwrap()),
@@ -487,7 +485,6 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
     let mut request = CompletionRequest {
         intent: CommandKey::from_bytes([3; 16]),
         selection: completion_selection(&model),
-        secondary_projects: vec![],
         messages: vec![CompletionMessage {
             role: CompletionRole::User,
             instruction: Some(ProviderInstruction::from_orchestrator("List notes".into()).unwrap()),

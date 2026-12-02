@@ -879,6 +879,7 @@ async fn check_folder_and_note_history(
                     note: note_1.clone(),
                     slug: "arch-final".to_owned(),
                     title: Some("Architecture Final".to_owned()),
+                    plan: None,
                 },
             ),
         )
@@ -1828,7 +1829,6 @@ async fn check_ability_notes_and_instance_space(
                 primary: scope.clone(),
                 project: Some(current_project.clone()),
                 project_folders: BTreeSet::new(),
-                secondary_projects: vec![],
                 extra_spaces: BTreeSet::new(),
             },
             Cancellation::default(),
@@ -1908,6 +1908,7 @@ async fn check_mutation_authority(
             note: replay_note.clone(),
             slug: "receipt-authority-updated".into(),
             title: Some("Updated".into()),
+            plan: None,
         },
     );
     let renamed = store

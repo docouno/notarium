@@ -130,10 +130,57 @@ impl TargetImport {
         result
     }
     pub async fn finish(mut self) -> Result<(), PortError> {
-        let active = self.lease.take_for_operation().await?;
+        let mut active = self.lease.take_for_operation().await?;
         if !self.has_epoch {
             let _ = active.rollback().await;
             return Err(invalid(ValidationReason::InvalidState));
+        }
+        let conflict = self
+            .lease
+            .budget
+            .run(
+                async {
+                    match active.tx.inner() {
+                        Transaction::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
+                            "SELECT EXISTS(\
+                                SELECT 1 FROM provider_attachments a \
+                                JOIN provider_attachments b \
+                                  ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
+                                WHERE a.target_kind='space' AND a.state<>'revoked' \
+                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                            )",
+                        )
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(database),
+                        Transaction::Postgres(conn) => sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(\
+                                SELECT 1 FROM v1_control.provider_attachments a \
+                                JOIN v1_control.provider_attachments b \
+                                  ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
+                                WHERE a.target_kind='space' AND a.state<>'revoked' \
+                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                            )",
+                        )
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map(i64::from)
+                        .map_err(database),
+                    }
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await;
+        match conflict {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = active.rollback().await;
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            Err(error) => {
+                let _ = active.rollback().await;
+                return Err(error);
+            }
         }
         let LeasedTransaction::Write(tx) = active.into_tx() else {
             return Err(invalid(ValidationReason::InvalidState));

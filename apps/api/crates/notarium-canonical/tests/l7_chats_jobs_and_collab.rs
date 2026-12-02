@@ -5175,8 +5175,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         space_id: scope.space_id.clone(),
         class: DocClass::UserDoc,
         project: None,
-        project_only: None,
-        in_space_abilities: false,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     let forged_res = store
@@ -5208,7 +5206,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
     forged_folder_bucket.insert_folder_bucket(FolderBucketEgressWitness {
         space_id: scope.space_id.clone(),
         project: None,
-        project_only: None,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     let forged_folder_res = store
@@ -5268,8 +5265,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             },
             class: DocClass::UserDoc,
             project: None,
-            project_only: None,
-            in_space_abilities: false,
         });
         created_notes.push((note_id, created.revision, carrier));
     }
@@ -5348,7 +5343,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             origins: vec![origin],
             primary: scope.clone(),
             project: None,
-            secondary_projects: Vec::new(),
             extra_spaces: BTreeSet::new(),
             project_folders: BTreeSet::new(),
         };
@@ -5501,8 +5495,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             },
             class: DocClass::UserDoc,
             project: None,
-            project_only: None,
-            in_space_abilities: false,
         });
     }
     let run_trash = sample_run_id(0x74);
@@ -5659,8 +5651,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         },
         class: DocClass::UserDoc,
         project: None,
-        project_only: None,
-        in_space_abilities: false,
     });
     let lm1 = store
         .append_chat(
@@ -5724,8 +5714,6 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             },
             class: DocClass::UserDoc,
             project: None,
-            project_only: None,
-            in_space_abilities: false,
         });
     }
     let launder_attempt = store

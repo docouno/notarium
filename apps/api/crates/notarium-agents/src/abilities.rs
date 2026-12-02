@@ -335,10 +335,6 @@ impl ProviderEgressLease for SystemEgressLease {
         self.inner.project()
     }
 
-    fn secondary_projects(&self) -> &[FolderRef] {
-        self.inner.secondary_projects()
-    }
-
     fn project_folders(&self) -> &BTreeSet<FolderId> {
         self.inner.project_folders()
     }

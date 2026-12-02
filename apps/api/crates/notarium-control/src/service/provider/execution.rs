@@ -237,34 +237,11 @@ impl Job {
     }
     pub fn egress(&self, parts: &[ProviderMessage]) -> Result<ProviderEgressRequest, PortError> {
         let mut origins = BTreeMap::new();
-        let mut projects = BTreeMap::new();
         let mut extra_spaces = BTreeSet::new();
         let primary = self
             .scope
             .clone()
             .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
-        let mut add_project = |project: &FolderRef| {
-            if project.space_id != primary.space_id {
-                projects.insert(
-                    (project.space_id.clone(), project.folder_id.clone()),
-                    project.clone(),
-                );
-            }
-        };
-        if let Request::Completion(request) = &self.request {
-            if request.secondary_projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
-                || request
-                    .secondary_projects
-                    .iter()
-                    .any(|project| project.space_id == primary.space_id)
-            {
-                return Err(invalid(ValidationReason::InvalidLimit));
-            }
-            for project in &request.secondary_projects {
-                add_project(project);
-                extra_spaces.insert(project.space_id.clone());
-            }
-        }
         let mut seen_scope_ptrs = std::collections::HashSet::new();
         for part in parts {
             let origin = part.origin();
@@ -278,22 +255,15 @@ impl Job {
                         extra_spaces.insert(space);
                     }
                 }
-                for project in scope.secondary_projects(&primary.space_id) {
-                    add_project(&project);
-                }
             }
         }
-        if origins.len() > MAX_PROVIDER_ORIGINS
-            || projects.len() > MAX_PROVIDER_SECONDARY_PROJECTS
-            || extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
-        {
+        if origins.len() > MAX_PROVIDER_ORIGINS || extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
         Ok(ProviderEgressRequest {
             origins: origins.into_values().collect(),
             primary,
             project: self.project().cloned(),
-            secondary_projects: projects.into_values().collect(),
             extra_spaces,
             project_folders: self
                 .embedding_inputs()

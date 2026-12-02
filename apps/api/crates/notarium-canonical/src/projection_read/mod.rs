@@ -66,6 +66,8 @@ pub use aliases::{
 pub use delta::ProjectionDelta;
 pub(crate) use exact::structural_overlay_supported;
 pub use exact::{ProjectionOverlayNote, ProjectionOverlaySelection};
+#[cfg(feature = "test-support")]
+pub use ranks::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};
 pub use ranks::{ProjectionRank, ProjectionRankKey};
 
 const PROJECTION_READ_LIMIT: Duration = Duration::from_millis(240);

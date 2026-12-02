@@ -7,10 +7,7 @@ use super::{
             BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL, BOOTSTRAP_SCOPE_PINS_SQLITE_SQL,
             BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL, BOOTSTRAP_SCOPE_SETS_SQLITE_SQL,
         },
-        sets::{
-            LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL,
-            LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL,
-        },
+        sets::{LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL},
     },
     episodes::{SESSION_BY_OWNER_NAME_POSTGRES_SQL, SESSION_BY_OWNER_NAME_SQLITE_SQL},
     provider::{
@@ -19,17 +16,13 @@ use super::{
             LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL, LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
             LIST_OFFERS_SPACE_POSTGRES_SQL, LIST_OFFERS_SPACE_SQLITE_SQL,
         },
-        selection::{
-            LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL, LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
-            SEARCH_DEFAULT_PROJECT_POSTGRES_SQL, SEARCH_DEFAULT_PROJECT_SQLITE_SQL,
-        },
+        selection::{SEARCH_DEFAULT_PROJECT_POSTGRES_SQL, SEARCH_DEFAULT_PROJECT_SQLITE_SQL},
     },
     schedules::queries::{
         DUE_SCHEDULES_POSTGRES_SQL, DUE_SCHEDULES_SQLITE_SQL, EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL,
         EXPIRED_SCHEDULE_RUNS_SQLITE_SQL, LIST_SCHEDULES_LIVE_POSTGRES_SQL,
         LIST_SCHEDULES_LIVE_SQLITE_SQL, LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL,
-        LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL, LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL,
-        LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL,
+        LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL,
     },
     spaces::{WHOAMI_PROVIDER_POSTGRES_SQL, WHOAMI_PROVIDER_SQLITE_SQL},
     telemetry::cleanup::{
@@ -165,20 +158,32 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
         .execute(&mut conn)
         .await
         .unwrap();
+        let res_space_id = ProviderResourceId::from_bytes([0x38 + u; 16]).to_string();
+        sqlx::query(
+            "INSERT INTO provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision)
+             VALUES (?1,?2,?3,'openai','https://api.openai.com/v1','{}',?4,1,1,'{}',1)",
+        )
+        .bind(&res_space_id)
+        .bind(&uid)
+        .bind(format!("res-space-{u}"))
+        .bind(&cred_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
         for a in 0..6u8 {
             let att_id = format!("att_{u:02x}_{a:02x}");
             let state = if a % 2 == 0 { "approved" } else { "pending" };
-            let (target_kind, target_project) = if a == 0 {
-                ("space", None)
+            let (att_res_id, target_kind, target_project) = if a == 0 {
+                (&res_space_id, "space", None)
             } else {
-                ("project", Some(format!("fld_{u:02x}_{a:02x}")))
+                (&res_id, "project", Some(format!("fld_{u:02x}_{a:02x}")))
             };
             sqlx::query(
                 "INSERT INTO provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
                  VALUES (?1,?2,?3,NULL,?4,?5,1,1,?6,'{}',NULL,1)",
             )
             .bind(&att_id)
-            .bind(&res_id)
+            .bind(att_res_id)
             .bind(target_kind)
             .bind(&space_id)
             .bind(target_project)
@@ -694,56 +699,6 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             &rows,
         );
 
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL}"
-        )))
-        .bind(&first_space)
-        .bind("")
-        .bind("[\"{\\\"space_id\\\":\\\"s\\\",\\\"folder_id\\\":\\\"f\\\"}\"]")
-        .bind(32i64)
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        let joined_multi: String = rows
-            .iter()
-            .map(|r| r.get::<String, _>(3))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            joined_multi.contains("SEARCH a USING INDEX context_attachment_target"),
-            "{phase} list_context_sets_projects must use context_attachment_target, got:\n{joined_multi}"
-        );
-        assert!(
-            !joined_multi.contains("SCAN context_sets") && !joined_multi.contains("SCAN s"),
-            "{phase} list_context_sets_projects must not scan context_sets, got:\n{joined_multi}"
-        );
-
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL}"
-        )))
-        .bind(&first_uid)
-        .bind(&first_space)
-        .bind("[\"fld_a\",\"fld_b\"]")
-        .bind("")
-        .bind(32i64)
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        let joined_sched_multi: String = rows
-            .iter()
-            .map(|r| r.get::<String, _>(3))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            joined_sched_multi.contains("USING INDEX schedule_owner_project_live"),
-            "{phase} list_schedules_projects_live must use schedule_owner_project_live, got:\n{joined_sched_multi}"
-        );
-        assert!(
-            !joined_sched_multi.contains("SCAN agent_schedules")
-                && !joined_sched_multi.contains("SCAN s"),
-            "{phase} list_schedules_projects_live must not scan agent_schedules, got:\n{joined_sched_multi}"
-        );
-
         let lower_scope = format!("{first_space}:");
         let upper_scope = format!("{first_space};");
         let suffix_start = i32::try_from(lower_scope.len()).unwrap() + 1;
@@ -770,27 +725,6 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                 "SEARCH p USING INDEX preference_scope (scope_kind=? AND scope_id>? AND scope_id<?)"
             ),
             "{phase} search_default_project must range-seek scope_id on preference_scope, got:\n{joined_pref}"
-        );
-
-        let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL}"
-        )))
-        .bind(&first_res)
-        .bind(&first_space)
-        .bind("")
-        .bind(0i64)
-        .bind(1i64)
-        .bind(Some(1i64))
-        .bind(32i64)
-        .fetch_all(&mut conn)
-        .await
-        .unwrap();
-        check_plan(
-            phase,
-            "list_provider_project_targets",
-            "USING INDEX attachment_project",
-            &rows,
         );
     }
 
@@ -835,7 +769,6 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     let first_uid = PrincipalId::from_bytes([0x10; 16]).to_string();
     let first_space = SpaceId::from_bytes([0x40; 16]).to_string();
     let first_run = AgentRunId::from_bytes([0x80; 16]).to_string();
-    let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
 
     // Seed 16 tenants (~512+ schedules/runs/calls) so PostgreSQL's post-ANALYZE
     // planner has realistic multi-tenant cardinality statistics.
@@ -903,20 +836,32 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         .execute(&mut conn)
         .await
         .unwrap();
+        let res_space_id = ProviderResourceId::from_bytes([0x50 + u; 16]).to_string();
+        sqlx::query(
+            "INSERT INTO v1_control.provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision)
+             VALUES ($1,$2,$3,'openai','https://api.openai.com/v1','{}',$4,1,1,'{}',1)",
+        )
+        .bind(&res_space_id)
+        .bind(&uid)
+        .bind(format!("res-space-{u}"))
+        .bind(&cred_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
         for a in 0..6u8 {
             let att_id = format!("att_{u:02x}_{a:02x}");
             let state = if a % 2 == 0 { "approved" } else { "pending" };
-            let (target_kind, target_project) = if a == 0 {
-                ("space", None)
+            let (att_res_id, target_kind, target_project) = if a == 0 {
+                (&res_space_id, "space", None)
             } else {
-                ("project", Some(format!("fld_{u:02x}_{a:02x}")))
+                (&res_id, "project", Some(format!("fld_{u:02x}_{a:02x}")))
             };
             sqlx::query(
                 "INSERT INTO v1_control.provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision)
                  VALUES ($1,$2,$3,NULL,$4,$5,1,1,$6,'{}',NULL,1)",
             )
             .bind(&att_id)
-            .bind(&res_id)
+            .bind(att_res_id)
             .bind(target_kind)
             .bind(&space_id)
             .bind(target_project)
@@ -1547,63 +1492,7 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
         &rows,
     );
 
-    // 19. list_provider_project_targets
-    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL}"
-    )))
-    .bind(&first_res)
-    .bind(&first_space)
-    .bind("")
-    .bind(0i64)
-    .bind(1i64)
-    .bind(Some(1i64))
-    .bind(32i64)
-    .fetch_all(&mut conn)
-    .await
-    .unwrap();
-    check_pg_plan("list_provider_project_targets", "attachment_project", &rows);
-
-    // 20. list_context_sets_projects (multi-project)
-    let multi_targets = vec![
-        "{\"space_id\":\"s\",\"folder_id\":\"f1\"}".to_owned(),
-        "{\"space_id\":\"s\",\"folder_id\":\"f2\"}".to_owned(),
-    ];
-    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL}"
-    )))
-    .bind(&first_space)
-    .bind("")
-    .bind(&multi_targets)
-    .bind(32i64)
-    .fetch_all(&mut conn)
-    .await
-    .unwrap();
-    check_pg_plan(
-        "list_context_sets_projects",
-        "context_attachment_target",
-        &rows,
-    );
-
-    // 21. list_schedules_projects_live (multi-project)
-    let multi_sched_projects = vec!["fld_a".to_owned(), "fld_b".to_owned()];
-    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL}"
-    )))
-    .bind(&first_uid)
-    .bind(&first_space)
-    .bind(&multi_sched_projects)
-    .bind("")
-    .bind(32i64)
-    .fetch_all(&mut conn)
-    .await
-    .unwrap();
-    check_pg_plan(
-        "list_schedules_projects_live",
-        "schedule_owner_project_live",
-        &rows,
-    );
-
-    // 22. search_default_project (sargable scope_id range seek)
+    // 19. search_default_project (sargable scope_id range seek)
     let lower_scope = format!("{first_space}:");
     let upper_scope = format!("{first_space};");
     let suffix_start = i32::try_from(lower_scope.len()).unwrap() + 1;

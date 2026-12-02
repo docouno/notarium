@@ -36,18 +36,12 @@ pub(super) fn digest(
         })
         .collect();
     let provider = auth.in_app_provider().map(|scope| {
-        let ceilings: Vec<_> = scope
-            .spaces
-            .iter()
-            .map(|(space, ceiling)| (space, &ceiling.space_wide, &ceiling.projects))
-            .collect();
         (
             &scope.provider,
             &scope.model,
             &scope.primary_space,
             &scope.primary_project,
             &scope.primary_classes,
-            ceilings,
         )
     });
     let bytes = serde_json::to_vec(&(1, auth.principal(), auth.grant(), grants, provider, extra))

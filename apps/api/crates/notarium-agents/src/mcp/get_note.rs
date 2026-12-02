@@ -178,7 +178,14 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                 })
                 .collect(),
         );
-        payload["links"] = graph(call, &ctx, &note, head).await?;
+        payload["links"] = graph(
+            call,
+            &ctx,
+            &note,
+            snapshot.document.metadata().current_project().as_ref(),
+            head,
+        )
+        .await?;
         if !views_out.is_empty() {
             payload["views"] = Value::Array(views_out);
             if view_rows_truncated {
@@ -313,7 +320,7 @@ async fn describe_view(
         for row in page.rows.items {
             let proof = row.card.document.provenance();
             if *remaining == 0 {
-                match corpus::note_metadata_visible_preflight(call, ctx, proof).await {
+                match corpus::note_metadata(call, ctx, proof).await {
                     Ok(()) => {
                         rows_truncated = true;
                         break;
@@ -384,13 +391,45 @@ async fn graph(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
     note: &NoteId,
+    note_project: Option<&notarium_core::model::FolderRef>,
     head: SpaceSeq,
 ) -> Result<Value, PortError> {
+    let external = matches!(call.target, EgressTarget::ExternalMcp);
+    let mut query_scope = call.space(ctx.scope().clone())?;
+    if !external {
+        let project_opt = corpus::provider_selection_project(
+            call,
+            &ctx.scope().space_id,
+            call.auth
+                .spaces()
+                .get(&ctx.scope().space_id)
+                .and_then(|grant| grant.project_root.as_ref())
+                .map(|folder_id| notarium_core::model::FolderRef {
+                    space_id: ctx.scope().space_id.clone(),
+                    folder_id: folder_id.clone(),
+                })
+                .or_else(|| note_project.cloned()),
+        );
+        match call.provider_selection(&query_scope, project_opt).await {
+            Ok(Some(selection)) => {
+                query_scope =
+                    query_scope.restrict_read_classes(&selection.policy.allowed_classes)?;
+                if let Some(required) = selection.project_only {
+                    query_scope = query_scope.restrict_to_project(&required)?;
+                }
+            }
+            Ok(None) => {}
+            Err(error) if corpus::hidden(&error) => {
+                return Ok(json!({"status": "ready", "edges": []}));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let result = call
         .registry
         .engine
         .query_graph(
-            call.space(ctx.scope().clone())?,
+            query_scope,
             GraphQuery {
                 tier: GraphTier::Neighborhood {
                     note: note.clone(),
@@ -415,7 +454,6 @@ async fn graph(
     let mut admitted = BTreeSet::from([note.clone()]);
     let mut admitted_neighbors = 0usize;
     let mut admitted_truncated = false;
-    let external = matches!(call.target, EgressTarget::ExternalMcp);
     for node in graph.nodes {
         let (GraphNodeId::Note(id), Some(card)) = (node.id, node.card) else {
             continue;
@@ -428,20 +466,14 @@ async fn graph(
             return Err(invalid(ValidationReason::SourceMismatch));
         }
         if admitted_neighbors >= MAX_LINK_NODES {
-            let extra_admitted = if external {
-                true
-            } else {
-                match corpus::admit_search_card(call, ctx, proof, &call.policies).await {
-                    Ok(()) => true,
-                    Err(error) if corpus::hidden(&error) => false,
-                    Err(error) => return Err(error),
+            match corpus::note_metadata(call, ctx, proof).await {
+                Ok(()) => {
+                    admitted_truncated = true;
+                    break;
                 }
-            };
-            if extra_admitted {
-                admitted_truncated = true;
-                break;
+                Err(error) if corpus::hidden(&error) => continue,
+                Err(error) => return Err(error),
             }
-            continue;
         }
         match corpus::note_metadata(call, ctx, proof).await {
             Ok(()) => {

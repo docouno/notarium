@@ -478,7 +478,7 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 .unwrap();
             for i in 1..=1000i64 {
                 let rev = format!("rev_rk_{i:04}");
-                let key = format!("rk_{}", i % 10);
+                let key = format!("vn_{}:vk_{}:tn_{}", i % 50, i % 10, i % 100);
                 let run_opt = (i % 2 == 0).then_some("run_1");
                 stmt.execute(rusqlite::params![
                     scope.space_id.as_str(),
@@ -718,6 +718,138 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     && !rank_details.contains("SCAN o"),
                 "{phase} 50-entry rank removal delete must not scan view_rank_overlays, got:\n{rank_details}"
             );
+
+            // Verify batched rank lookup (`ranks_at_batch`) seeks `idx_revisions_projection_rank_key`
+            // per key + PK without scanning `revisions` or sorting in a temp B-tree.
+            let mut ranks_batch_plan = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::PROJECTION_RANKS_BATCH_SQLITE_SQL
+                ))
+                .unwrap();
+            let folded_sample = serde_json::to_string(&[
+                "vn_1\x1fvk_1\x1ftn_1",
+                "vn_2\x1fvk_2\x1ftn_2",
+                "vn_3\x1fvk_3\x1ftn_3",
+            ])
+            .unwrap();
+            let ranks_batch_details = ranks_batch_plan
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        scope.incarnation.as_bytes().as_slice(),
+                        folded_sample,
+                        10_000i64,
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                ranks_batch_details.contains("idx_revisions_projection_rank_key")
+                    && ranks_batch_details.contains("sqlite_autoindex_revisions_1"),
+                "{phase} ranks_at_batch must seek idx_revisions_projection_rank_key and revisions PK, got:\n{ranks_batch_details}"
+            );
+            assert!(
+                !ranks_batch_details.contains("SCAN revisions")
+                    && !ranks_batch_details.contains("SCAN r")
+                    && !ranks_batch_details.contains("TEMP B-TREE"),
+                "{phase} ranks_at_batch must not scan revisions or use temp B-tree, got:\n{ranks_batch_details}"
+            );
+
+            // Verify all 4 purge rank/overlay DELETEs use their exact indexes on SQLite.
+            let purge_ov_view_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![scope.space_id.as_str(), "vn_1"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                purge_ov_view_details.contains("SEARCH view_rank_overlays USING INDEX ")
+                    && purge_ov_view_details.contains("(space_id=? AND view_note_id=?)")
+                    && !purge_ov_view_details.contains("SCAN view_rank_overlays"),
+                "{phase} purge view_rank_overlays(view) must seek (space_id, view_note_id) index, got:\n{purge_ov_view_details}"
+            );
+
+            let purge_ov_target_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![scope.space_id.as_str(), "tn_1"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                purge_ov_target_details.contains(
+                    "SEARCH view_rank_overlays USING INDEX idx_view_rank_overlays_target"
+                ) && !purge_ov_target_details.contains("SCAN view_rank_overlays"),
+                "{phase} purge view_rank_overlays(target) must seek idx_view_rank_overlays_target, got:\n{purge_ov_target_details}"
+            );
+
+            let purge_rk_view_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL
+                ))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        scope.incarnation.as_bytes().as_slice(),
+                        "vn_1\x1f",
+                        "vn_1\x20",
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                purge_rk_view_details
+                    .contains("SEARCH revisions USING INDEX idx_revisions_projection_rank_key")
+                    && !purge_rk_view_details.contains("SCAN revisions"),
+                "{phase} purge rank revisions(view) must seek idx_revisions_projection_rank_key, got:\n{purge_rk_view_details}"
+            );
+
+            let purge_rk_target_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL
+                ))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        scope.incarnation.as_bytes().as_slice(),
+                        "tn_1",
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                purge_rk_target_details
+                    .contains("SEARCH revisions USING INDEX idx_revisions_projection_rank_target")
+                    && !purge_rk_target_details.contains("SCAN revisions"),
+                "{phase} purge rank revisions(target) must seek idx_revisions_projection_rank_target, got:\n{purge_rk_target_details}"
+            );
         }
     }
     runtime.shutdown().await.unwrap();
@@ -774,6 +906,152 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
         "{details}"
     );
     assert!(!details.contains("Seq Scan on folder_heads"), "{details}");
+
+    // Seed rank revisions (with 3-part keys) and view_rank_overlays on PG16,
+    // ANALYZE, and verify PG16 EXPLAIN plans for `ranks_at_batch` and all 4 purge DELETEs.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO revisions(space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,parent_rev_id,content_blake3,metadata_msgpack,actor_id,agent_run_id,created_at_sec,created_at_nsec)
+         SELECT $1, $2, format('rev_rk_%04s', i), 'rank',
+                format('vn_%s:vk_%s:tn_%s', i % 50, i % 10, i % 100),
+                10000 + i, 10000 + i, NULL, NULL, '\\x80'::bytea, 'act_1', NULL, 1, 0
+         FROM generate_series(1, 2000) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,head_rev_id,content_blake3,byte_size,lifecycle_state,visibility_mask,settlement_successor_id,created_seq,updated_seq,created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         SELECT $1, prefix || i, $2, prefix || i, prefix || i, prefix || i, prefix || i, 'user-doc', 'rev_' || prefix || i,
+                decode(repeat('ab', 32), 'hex'), 10, 'active', 0, NULL, 100 + i, 100 + i, 1, 0, 1, 0, 'act_1'
+         FROM unnest(ARRAY['vn_', 'tn_']) AS p(prefix)
+         CROSS JOIN generate_series(1, 500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind(source.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO view_rank_overlays(space_id,view_note_id,view_key,target_note_id,group_key_msgpack,group_key_hex,sort_rank_lexo,rank_rev_id,placement_revision,placement_actor_id,placement_run_id,updated_seq)
+         SELECT $1, format('vn_%s', i), format('vk_%s', i), format('tn_%s', i),
+                '\\xc0'::bytea, 'c0', 'a0', format('rv_%s', i), 'rev_p', 'act_1', NULL, 20000 + i
+         FROM generate_series(1, 500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "ANALYZE revisions; ANALYZE view_rank_overlays",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let pg_ranks_batch_sql = format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::PROJECTION_RANKS_BATCH_PG_SQL
+    );
+    let pg_ranks_batch_plan =
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(pg_ranks_batch_sql))
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(vec![
+                "vn_1\x1fvk_1\x1ftn_1",
+                "vn_2\x1fvk_2\x1ftn_2",
+                "vn_3\x1fvk_3\x1ftn_3",
+            ])
+            .bind(100_000i64)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap()
+            .join("\n");
+    assert!(
+        pg_ranks_batch_plan.contains("idx_revisions_projection_rank_key"),
+        "PG16 ranks_at_batch must use idx_revisions_projection_rank_key, got:\n{pg_ranks_batch_plan}"
+    );
+    assert!(
+        !pg_ranks_batch_plan.contains("Seq Scan") && !pg_ranks_batch_plan.contains("Sort"),
+        "PG16 ranks_at_batch must avoid Seq Scan and Sort, got:\n{pg_ranks_batch_plan}"
+    );
+
+    // Run all 4 PG16 purge DELETE EXPLAIN (ANALYZE) checks inside a rolled-back transaction.
+    sqlx::raw_sql(sqlx::AssertSqlSafe("BEGIN"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let pg_purge_ov_view = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::PURGE_DEL_OVERLAYS_VIEW_PG_SQL
+    )))
+    .bind(scope.space_id.as_str())
+    .bind("vn_1")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        !pg_purge_ov_view.contains("Seq Scan") && pg_purge_ov_view.contains("Index"),
+        "PG16 purge view_rank_overlays(view) must use PK index without Seq Scan, got:\n{pg_purge_ov_view}"
+    );
+
+    let pg_purge_ov_target = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::PURGE_DEL_OVERLAYS_TARGET_PG_SQL
+    )))
+    .bind(scope.space_id.as_str())
+    .bind("tn_2")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        !pg_purge_ov_target.contains("Seq Scan")
+            && pg_purge_ov_target.contains("idx_view_rank_overlays_target"),
+        "PG16 purge view_rank_overlays(target) must use idx_view_rank_overlays_target, got:\n{pg_purge_ov_target}"
+    );
+
+    let pg_purge_rk_view = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::PURGE_DEL_RANK_REVS_VIEW_PG_SQL
+    )))
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .bind("vn_1\x1f")
+    .bind("vn_1\x20")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        !pg_purge_rk_view.contains("Seq Scan")
+            && pg_purge_rk_view.contains("idx_revisions_projection_rank_key"),
+        "PG16 purge rank revisions(view) must use idx_revisions_projection_rank_key, got:\n{pg_purge_rk_view}"
+    );
+
+    let pg_purge_rk_target = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::PURGE_DEL_RANK_REVS_TARGET_PG_SQL
+    )))
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .bind("tn_2")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        !pg_purge_rk_target.contains("Seq Scan")
+            && pg_purge_rk_target.contains("idx_revisions_projection_rank_target"),
+        "PG16 purge rank revisions(target) must use idx_revisions_projection_rank_target, got:\n{pg_purge_rk_target}"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }

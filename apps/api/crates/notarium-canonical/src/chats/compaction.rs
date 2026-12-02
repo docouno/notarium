@@ -771,6 +771,7 @@ async fn oldest_prefix(
                         project_folder: th.project_folder.clone(),
                         head: th.head_leaf_seq,
                         revision: th.head_rev_id.clone(),
+                        updated_seq: th.updated_seq,
                         tainted: thread_tainted,
                         title: th.title.clone(),
                         active_run: th.active_run_id.clone(),

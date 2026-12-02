@@ -108,21 +108,13 @@ pub(super) async fn observe_project(
     })
 }
 
-async fn placement(
-    call: &ToolCallContext<'_>,
-    handle: &str,
-    replay_error_label: &'static str,
-) -> Result<CreatePlacement, PortError> {
-    let mut replayed = true;
-    let project: CreateProject = call
-        .journal("create_project", || async {
-            replayed = false;
+async fn placement(call: &ToolCallContext<'_>, handle: &str) -> Result<CreatePlacement, PortError> {
+    let (project, replayed): (CreateProject, bool) = call
+        .journal_plan("create_project", || async {
             observe_project(call, handle).await
         })
         .await?;
-    project_placement(call, project, replayed)
-        .await
-        .map_err(|error| batch_operational_error(replay_error_label, error, replayed))
+    project_placement(call, project, replayed).await
 }
 
 async fn project_placement(
@@ -222,7 +214,6 @@ async fn project_placement(
         ancestor_folders,
         folder_write_locked: write_locked,
         note: None,
-        in_space_abilities: false,
     };
     write_scope.auth().authorize_direct_write(&facts, &facts)?;
     let path = if is_trashed_replay {
@@ -241,7 +232,7 @@ async fn project_placement(
     })
 }
 
-fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<bool, PortError> {
+fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<(), PortError> {
     if folder_page && draft.file_name.is_some() {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
@@ -280,7 +271,7 @@ fn validate_draft_syntax(draft: &NoteDraft, folder_page: bool) -> Result<bool, P
     for link in &draft.links {
         organize::validate_link_args(link)?;
     }
-    Ok(!draft.links.is_empty())
+    Ok(())
 }
 
 impl PreparedDraft {
@@ -547,14 +538,12 @@ async fn prepare_links_journaled(
     if !draft.draft.links.iter().any(|link| link.to.is_some()) {
         return prepare_links(call, None, scope, source_project, draft).await;
     }
-    let mut replayed = true;
-    let targets: Vec<NoteId> = call
-        .journal_with_key(
+    let (targets, replayed): (Vec<NoteId>, bool) = call
+        .journal_plan_with_key(
             "create_link_targets",
             &draft.command.key,
             draft.command.hash,
             || async {
-                replayed = false;
                 let resolved = prepare_links(call, None, scope, source_project, draft).await?;
                 Ok(resolved
                     .into_iter()
@@ -685,17 +674,14 @@ async fn execute(
     placement: &CreatePlacement,
     prepared: &PreparedDraft,
     carrier: String,
-    committed_any: &mut bool,
 ) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
-    const LABEL: &str = "notarium.mcp.create-note.v1";
     let scope = placement.write_scope.clone();
     let project_id = placement.project.reference.folder_id.clone();
     let suffix = super::strip_optional_project_prefix(
         &prepared.raw_path,
         &placement.path,
         placement.project.project_prefix_digest,
-    )
-    .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
+    )?;
     super::admit_destination_anchor_for_replay(
         call,
         &scope,
@@ -704,8 +690,7 @@ async fn execute(
         DocClass::UserDoc,
         placement.replayed,
     )
-    .await
-    .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
+    .await?;
     let destination = if suffix.is_empty() {
         notarium_core::ports::NoteDestination::Existing(Some(project_id))
     } else {
@@ -726,17 +711,9 @@ async fn execute(
             folder_page: prepared.folder_page,
         },
     };
-    let writer = call
-        .corpus_writer(scope)
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    let committed = call
-        .registry
-        .engine
-        .create_note_at(writer, write)
-        .await
-        .map_err(|error| batch_operational_error(LABEL, error, *committed_any))?;
-    *committed_any = true;
+    let writer = call.corpus_writer(scope).await?;
+    let committed = call.registry.engine.create_note_at(writer, write).await?;
+    call.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = Committed {
         value: committed.value.note_revision(),
@@ -777,8 +754,8 @@ pub(super) async fn create_one(
     raw: Value,
 ) -> Result<Value, PortError> {
     let input: CreateInput = decode(raw)?;
-    let _ = validate_draft_syntax(&input.draft, input.folder_page)?;
-    let placement = placement(call, &input.project, "notarium.mcp.create-note.v1").await?;
+    validate_draft_syntax(&input.draft, input.folder_page)?;
+    let placement = placement(call, &input.project).await?;
     let prepared = PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
     let carrier = prepare_carrier(
         call,
@@ -787,16 +764,9 @@ pub(super) async fn create_one(
         Some(&placement.project.reference.folder_id),
         &prepared,
     )
-    .await
-    .map_err(|error| {
-        batch_operational_error("notarium.mcp.create-note.v1", error, placement.replayed)
-    })?;
-    let mut committed_any = placement.replayed;
-    let (committed, parent) =
-        execute(call, &placement, &prepared, carrier, &mut committed_any).await?;
-    result(call, &placement, &prepared, committed, parent)
-        .await
-        .map_err(|error| batch_operational_error("notarium.mcp.create-note.v1", error, true))
+    .await?;
+    let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;
+    result(call, &placement, &prepared, committed, parent).await
 }
 
 struct CreatedDraft {
@@ -813,7 +783,6 @@ async fn create_draft(
     placement: &CreatePlacement,
     index: u16,
     raw: Value,
-    committed_any: &mut bool,
 ) -> Result<CreatedDraft, PortError> {
     let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
@@ -827,8 +796,7 @@ async fn create_draft(
     .await?;
     let (carrier, link_block) =
         carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
-    let (committed, parent) =
-        execute(call, placement, &prepared, carrier.clone(), committed_any).await?;
+    let (committed, parent) = execute(call, placement, &prepared, carrier.clone()).await?;
     let post_commit_integrity = |reason: &str| {
         PortError::Unavailable(
             OperationalFailure::new(
@@ -877,8 +845,8 @@ async fn resolve_batch_links(
     // Neighboring creates may succeed on retry. Fix this item's choices,
     // including an empty selection, before applying its revision-guarded edit.
     let command = &draft.prepared.command;
-    let bindings = call
-        .journal_with_key(
+    let (bindings, _) = call
+        .journal_plan_with_key(
             "create_link_bindings",
             &command.key,
             command.hash,
@@ -1029,22 +997,20 @@ pub(super) async fn create_many(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let placement = placement(call, &input.project, LABEL).await?;
+    let placement = placement(call, &input.project).await?;
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
     let mut created = Vec::with_capacity(input.notes.len());
-    let mut committed_any = placement.replayed;
     // Commit independently before treating any generated ID as a valid target.
     for (index, raw) in input.notes.into_iter().enumerate() {
-        match create_draft(call, &placement, index as u16, raw, &mut committed_any).await {
+        match create_draft(call, &placement, index as u16, raw).await {
             Ok(item) => {
-                committed_any = true;
                 titles
                     .entry(lookup_key(&item.prepared.title))
                     .or_default()
                     .insert(item.prepared.note.clone());
                 created.push(Ok(item));
             }
-            Err(error) => match batch_operational_error(LABEL, error, committed_any) {
+            Err(error) => match batch_operational_error(LABEL, error, call.has_committed()) {
                 PortError::Domain(domain)
                     if !matches!(
                         domain,
@@ -1082,9 +1048,7 @@ pub(super) async fn create_many(
                     operational => return Err(operational),
                 },
             };
-        let mut value = result(call, &placement, &draft.prepared, committed, draft.parent)
-            .await
-            .map_err(|error| batch_operational_error(LABEL, error, true))?;
+        let mut value = result(call, &placement, &draft.prepared, committed, draft.parent).await?;
         if let Some(error) = link_error {
             value["linkError"] = json!(error);
         }

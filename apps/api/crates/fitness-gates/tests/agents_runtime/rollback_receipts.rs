@@ -208,6 +208,7 @@ async fn rename(fixture: &RuntimeFixture, ctx: &SpaceContext, note: &NoteId, tag
                     note: note.clone(),
                     slug: format!("renamed-{tag}"),
                     title: None,
+                    plan: None,
                 },
             },
         )

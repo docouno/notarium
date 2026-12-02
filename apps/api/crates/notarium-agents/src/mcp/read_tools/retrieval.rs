@@ -60,8 +60,7 @@ impl SearchRecipient for Recipient<'_, '_> {
             if !matches_target(card, self.classes, self.project) {
                 return Ok(false);
             }
-            match corpus::admit_search_card(self.call, self.scope, card, &self.call.policies).await
-            {
+            match corpus::admit_search_card(self.call, self.scope, card).await {
                 Ok(()) => Ok(true),
                 Err(error) if corpus::hidden(&error) => Ok(false),
                 Err(error) => Err(error),
@@ -207,81 +206,67 @@ pub(super) async fn retrieve(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if target.multi_project_ceiling {
-                        effective_classes.retain(|class| grant_readable.contains(class));
-                        if effective_classes.is_empty() {
+                    let selection_project = corpus::provider_selection_project(
+                        call,
+                        &target.scope.space_id,
+                        target.project.clone(),
+                    );
+                    let selection = match call.provider_selection(&scope, selection_project).await {
+                        Ok(Some(selection)) => selection,
+                        Ok(None) => continue,
+                        Err(error) if corpus::hidden(&error) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let allowed: BTreeSet<DocClass> = selection
+                        .policy
+                        .allowed_classes
+                        .into_iter()
+                        .filter(|class| grant_readable.contains(class))
+                        .collect();
+                    effective_classes.retain(|class| allowed.contains(class));
+                    if let Some(confined) = &selection.project_only {
+                        if let Some(existing) = &effective_project
+                            && existing != confined
+                        {
                             continue;
                         }
-                        // Coalesced multi-project / mixed-ceiling Space scan:
-                        // `EngineAuthContext::in_app_provider` and `Recipient::admit`
-                        // enforce exact per-project live provider consent on each hit,
-                        // while `source_project = Some(None)` prevents borrowing any
-                        // single project's narrower remote embedding consent.
-                        (Some(grant_readable), Some(None))
-                    } else {
-                        let selection_project = corpus::provider_selection_project(
-                            call,
-                            &target.scope.space_id,
-                            target.project.clone(),
-                        );
-                        let selection =
-                            match call.provider_selection(&scope, selection_project).await {
-                                Ok(Some(selection)) => selection,
-                                Ok(None) => continue,
-                                Err(error) if corpus::hidden(&error) => continue,
-                                Err(error) => return Err(error),
-                            };
-                        let allowed: BTreeSet<DocClass> = selection
-                            .policy
-                            .allowed_classes
-                            .into_iter()
-                            .filter(|class| grant_readable.contains(class))
-                            .collect();
-                        effective_classes.retain(|class| allowed.contains(class));
-                        if let Some(confined) = &selection.project_only {
-                            if let Some(existing) = &effective_project
-                                && existing != confined
-                            {
-                                continue;
-                            }
-                            effective_project = Some(confined.clone());
+                        effective_project = Some(confined.clone());
+                    }
+                    if foreign_space && targeted_project {
+                        // Targeting a consented foreign project observes that Space even
+                        // when class intersection leaves no searchable classes or zero hits.
+                        call.auth.taint().mark_external_read();
+                        observed_foreign = true;
+                        if let Some(proj) = &effective_project {
+                            corpus::record_folder_origin(
+                                call,
+                                &scope,
+                                proj,
+                                selection.project_only.clone(),
+                            )
+                            .await?;
                         }
-                        if foreign_space && targeted_project {
-                            // Targeting a consented foreign project observes that Space even
-                            // when class intersection leaves no searchable classes or zero hits.
-                            call.auth.taint().mark_external_read();
-                            observed_foreign = true;
-                            if let Some(proj) = &effective_project {
-                                corpus::record_folder_origin(
-                                    call,
-                                    &scope,
-                                    proj,
-                                    selection.project_only.clone(),
-                                )
-                                .await?;
-                            }
-                        }
-                        if effective_classes.is_empty() {
-                            continue;
-                        }
-                        // Narrow the space auth to the completion provider's live consented
-                        // classes (`allowed`), NOT `effective_classes` (the requested result
-                        // filter), so `query_disclosure` sees all consented query-source
-                        // classes while `SearchQuery.classes` and `Recipient::admit` still
-                        // restrict all search/recall candidates and graph hops strictly to
-                        // `effective_classes`.
-                        scope = match scope.restrict_read_classes(&allowed) {
+                    }
+                    if effective_classes.is_empty() {
+                        continue;
+                    }
+                    // Narrow the space auth to the completion provider's live consented
+                    // classes (`allowed`), NOT `effective_classes` (the requested result
+                    // filter), so `query_disclosure` sees all consented query-source
+                    // classes while `SearchQuery.classes` and `Recipient::admit` still
+                    // restrict all search/recall candidates and graph hops strictly to
+                    // `effective_classes`.
+                    scope = match scope.restrict_read_classes(&allowed) {
+                        Ok(narrowed) => narrowed,
+                        Err(_) => continue,
+                    };
+                    if let Some(project) = &effective_project {
+                        scope = match scope.restrict_to_project(project) {
                             Ok(narrowed) => narrowed,
                             Err(_) => continue,
                         };
-                        if let Some(project) = &effective_project {
-                            scope = match scope.restrict_to_project(project) {
-                                Ok(narrowed) => narrowed,
-                                Err(_) => continue,
-                            };
-                        }
-                        (Some(allowed), Some(selection.project_only))
                     }
+                    (Some(allowed), Some(selection.project_only))
                 } else {
                     (None, None)
                 };

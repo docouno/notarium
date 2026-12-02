@@ -51,6 +51,11 @@ async fn context(control: &ControlService, session: &str) -> AccountContext {
         budget(),
     )
 }
+async fn authoring_context(control: &ControlService, session: &str) -> AccountContext {
+    let mut ev = evidence(AuthEvidenceKind::Session, session);
+    ev.evidence = ev.evidence.with_ability_write();
+    AccountContext::new(control.resolve(ev).await.unwrap(), budget())
+}
 async fn service(f: &mut Fixture) -> (Arc<ControlService>, Arc<OAuthService>, IssuedSession) {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/keyring/vectors.json")).unwrap();
@@ -220,7 +225,8 @@ async fn oauth_authoring(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "oauth_authoring").await;
     let (control, oauth, session) = service(&mut fixture).await;
-    let actor = context(&control, session.token.expose()).await;
+    let actor_no_aw = context(&control, session.token.expose()).await;
+    let actor = authoring_context(&control, session.token.expose()).await;
     let client = oauth
         .register_client(
             budget(),
@@ -232,13 +238,18 @@ async fn oauth_authoring(pg: bool) {
         .await
         .unwrap();
     let id = &client.client_id;
-    let tokens = issue_authoring(
-        &oauth,
-        actor,
-        id,
-        session.account.personal_space.clone().unwrap(),
-    )
-    .await;
+    let personal_space = session.account.personal_space.clone().unwrap();
+    // Without Cap::AbilityWrite on the authorizing context, requesting mcp:ability-write fails closed.
+    let mut denied_request = authorization(id, true);
+    denied_request.scope = "write offline_access mcp:ability-write".into();
+    denied_request.selected_spaces = Some(vec![personal_space.clone()]);
+    oauth_error(
+        oauth
+            .prepare_authorization(actor_no_aw, denied_request)
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let tokens = issue_authoring(&oauth, actor, id, personal_space).await;
     let rotated = oauth
         .refresh(
             budget(),
@@ -340,7 +351,6 @@ fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
                 ancestor_folders: vec![],
                 folder_write_locked: false,
                 note: Some(note.note_id),
-                in_space_abilities: false,
             },
         },
     );
@@ -361,7 +371,7 @@ async fn oauth_authoring_concurrent_family_revocation(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "oauth_authoring_revocation").await;
     let (control, oauth, session) = service(&mut fixture).await;
-    let actor = context(&control, session.token.expose()).await;
+    let actor = authoring_context(&control, session.token.expose()).await;
     let owner = &session.account.id;
     let space_id = session.account.personal_space.clone().unwrap();
     let space = fixture.catalog.entries.lock().unwrap()[&space_id]
@@ -1464,6 +1474,66 @@ async fn oauth_narrowing_guards(pg: bool) {
             .await,
         Err(PortError::Domain(DomainError::AccessDenied))
     ));
+
+    // Caller without `Cap::AbilityWrite` cannot prepare OR approve `ability_write` OAuth grants,
+    // and caller without `Instance` `Skill` read cannot launder Instance visibility via OAuth.
+    let make_aw_req = || {
+        let mut req = authorization(id, true);
+        req.scope = "write mcp:ability-write".into();
+        req.selected_spaces = Some(vec![personal.clone()]);
+        req
+    };
+    assert!(!ctx.auth().has_cap(Cap::AbilityWrite));
+    oauth_error(
+        oauth
+            .prepare_authorization(ctx.clone(), make_aw_req())
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let mut aw_ev = evidence(AuthEvidenceKind::Session, session.token.expose());
+    aw_ev.evidence = aw_ev.evidence.with_ability_write();
+    let aw_ctx = AccountContext::new(control.resolve(aw_ev).await.unwrap(), budget());
+    let aw_prepared = oauth
+        .prepare_authorization(aw_ctx, make_aw_req())
+        .await
+        .unwrap();
+    oauth_error(
+        oauth
+            .approve_authorization(
+                ctx.clone(),
+                OAuthConsent::attest_checked(aw_prepared.intent, secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
+    let inst_id = ctx.auth().instance_space().expect("instance space").clone();
+    let no_inst_ctx = AccountContext::new(
+        ctx.auth()
+            .restrict_read_classes(&inst_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    for selected_spaces in [None, Some(vec![personal.clone()])] {
+        let mut req = authorization(id, false);
+        req.selected_spaces = selected_spaces;
+        oauth_error(
+            oauth.prepare_authorization(no_inst_ctx.clone(), req).await,
+            OAuthErrorCode::AccessDenied,
+        );
+    }
+    let full_for_inst = oauth
+        .prepare_authorization(ctx.clone(), unrestricted())
+        .await
+        .unwrap();
+    oauth_error(
+        oauth
+            .approve_authorization(
+                no_inst_ctx,
+                OAuthConsent::attest_checked(full_for_inst.intent, secret(BROWSER)),
+            )
+            .await,
+        OAuthErrorCode::AccessDenied,
+    );
 
     drop(oauth);
     drop(control);

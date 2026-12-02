@@ -16,8 +16,8 @@ use notarium_core::{
     ids::{ControlRevision, EpisodeId},
     model::{FolderRef, NoteRef},
     ports::{
-        AbilityRef, AccountMutation, AgentEpisode, CatalogDisclosure, ControlPageRequest,
-        EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, GetNote,
+        AbilityRef, AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure,
+        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, GetNote,
         MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot, NoteSnapshot, PageLimit,
         ProviderErrorCode, SpaceContext, StartEpisode,
     },
@@ -25,7 +25,6 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -337,35 +336,70 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         .spaces()
                         .get(&space.space.id)
                         .and_then(|grant| grant.project_root.clone());
-                    let ceiling = call
-                        .auth
-                        .in_app_provider()
-                        .and_then(|p| p.spaces.get(&space.space.id))
-                        .cloned();
-                    let has_space_wide = ceiling
-                        .as_ref()
-                        .is_some_and(|c| c.space_wide.as_ref().is_some_and(|s| !s.is_empty()));
-                    let space_wide_proof = if project_root.is_some() || !has_space_wide {
-                        None
-                    } else {
-                        match call.provider_selection(&scope, None).await {
-                            Ok(Some(sel)) if sel.project_only.is_none() => {
-                                project_metadata(
-                                    call,
-                                    scope.clone(),
-                                    CatalogDisclosure::SpaceProjects(space.history.clone()),
-                                    None,
-                                    true,
-                                )
-                                .await?
-                            }
-                            Ok(_) => None,
-                            Err(PortError::Domain(DomainError::Provider {
-                                error: ProviderErrorCode::Unavailable,
-                            })) => None,
-                            Err(error) if corpus::hidden(&error) => None,
-                            Err(error) => return Err(error),
+                    if let Some(folder_id) = project_root {
+                        let folder = FolderRef {
+                            space_id: space.space.id.clone(),
+                            folder_id,
+                        };
+                        total_consented = total_consented.saturating_add(1);
+                        if total_consented > MAX_PROJECTS {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
                         }
+                        let existing = call
+                            .registry
+                            .catalog
+                            .existing_projects(
+                                call.account().with_preflight_taint(),
+                                vec![folder.clone()],
+                            )
+                            .await?;
+                        if existing.is_empty() {
+                            continue;
+                        }
+                        if let Some((value, taint)) = project_metadata(
+                            call,
+                            scope,
+                            CatalogDisclosure::Folder(folder.clone()),
+                            Some(folder.clone()),
+                            true,
+                        )
+                        .await?
+                        {
+                            if let Some(taint) = taint {
+                                pending_taints.push(taint);
+                            }
+                            let space_slug = required_text(&value, "spaceSlug")?.to_owned();
+                            let slug = required_text(&value, "projectSlug")?.to_owned();
+                            let name = required_text(&value, "name")?.to_owned();
+                            let handle = format!("{space_slug}/{slug}");
+                            let item = json!({
+                                "projectId": folder.folder_id,
+                                "spaceId": folder.space_id,
+                                "handle": handle,
+                                "slug": slug,
+                                "name": name,
+                            });
+                            items.push((handle, item));
+                        }
+                        continue;
+                    }
+                    let space_wide_proof = match call.provider_selection(&scope, None).await {
+                        Ok(Some(sel)) if sel.project_only.is_none() => {
+                            project_metadata(
+                                call,
+                                scope,
+                                CatalogDisclosure::SpaceProjects(space.history.clone()),
+                                None,
+                                true,
+                            )
+                            .await?
+                        }
+                        Ok(_) => None,
+                        Err(PortError::Domain(DomainError::Provider {
+                            error: ProviderErrorCode::Unavailable,
+                        })) => None,
+                        Err(error) if corpus::hidden(&error) => None,
+                        Err(error) => return Err(error),
                     };
                     if let Some((proof, taint)) = space_wide_proof {
                         if let Some(taint) = taint {
@@ -387,94 +421,6 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             let item = json!({
                                 "projectId": folder_id,
                                 "spaceId": space.space.id,
-                                "handle": handle,
-                                "slug": slug,
-                                "name": name,
-                            });
-                            items.push((handle, item));
-                        }
-                        continue;
-                    }
-                    let consented_folders: Vec<FolderRef> = if let Some(folder_id) = project_root {
-                        vec![FolderRef {
-                            space_id: space.space.id.clone(),
-                            folder_id,
-                        }]
-                    } else if let Some(c) = ceiling {
-                        c.projects
-                            .into_iter()
-                            .filter(|(_, classes)| !classes.is_empty())
-                            .map(|(folder_id, _)| FolderRef {
-                                space_id: space.space.id.clone(),
-                                folder_id,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    total_consented = total_consented.saturating_add(consented_folders.len());
-                    if total_consented > MAX_PROJECTS {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
-                    }
-                    if consented_folders.is_empty() {
-                        continue;
-                    }
-                    let mut existing = Vec::with_capacity(consented_folders.len());
-                    for chunk in consented_folders.chunks(200) {
-                        existing.extend(
-                            call.registry
-                                .catalog
-                                .existing_projects(
-                                    call.account().with_preflight_taint(),
-                                    chunk.to_vec(),
-                                )
-                                .await?,
-                        );
-                    }
-                    if existing.is_empty() {
-                        continue;
-                    }
-                    let mut proofs = BTreeMap::new();
-                    for chunk in existing.chunks(200) {
-                        for proof in call
-                            .registry
-                            .catalog
-                            .folder_disclosures(
-                                call.account().with_preflight_taint(),
-                                chunk.to_vec(),
-                            )
-                            .await?
-                        {
-                            if let ProviderCurrentContent::Folder { reference, .. } =
-                                proof.current()
-                            {
-                                proofs.insert(reference.folder_id.clone(), proof);
-                            }
-                        }
-                    }
-                    for folder in existing {
-                        let Some(proof) = proofs.remove(&folder.folder_id) else {
-                            continue;
-                        };
-                        if let Some((value, taint)) = project_metadata_from_proof(
-                            call,
-                            scope.clone(),
-                            proof,
-                            Some(folder.clone()),
-                            true,
-                        )
-                        .await?
-                        {
-                            if let Some(taint) = taint {
-                                pending_taints.push(taint);
-                            }
-                            let space_slug = required_text(&value, "spaceSlug")?.to_owned();
-                            let slug = required_text(&value, "projectSlug")?.to_owned();
-                            let name = required_text(&value, "name")?.to_owned();
-                            let handle = format!("{space_slug}/{slug}");
-                            let item = json!({
-                                "projectId": folder.folder_id,
-                                "spaceId": folder.space_id,
                                 "handle": handle,
                                 "slug": slug,
                                 "name": name,
@@ -573,33 +519,6 @@ async fn project_metadata(
     admit_project_metadata_proof(call, scope, proof, selection, record_origin, foreign_space)
 }
 
-async fn project_metadata_from_proof(
-    call: &mut ToolCallContext<'_>,
-    scope: SpaceContext,
-    proof: notarium_core::classes::CanonicalMetadataContent,
-    project: Option<FolderRef>,
-    record_origin: bool,
-) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
-    let auth = call.account();
-    let foreign_space = !auth.auth().is_instance_space(&scope.scope().space_id)
-        && auth
-            .auth()
-            .pinned_write_space()
-            .is_some_and(|space| space != &scope.scope().space_id);
-    let project = corpus::provider_selection_project(call, &scope.scope().space_id, project);
-    let selection = match call.provider_selection(&scope, project).await {
-        Ok(value) => value,
-        Err(PortError::Domain(DomainError::Provider {
-            error: ProviderErrorCode::Unavailable,
-        })) => {
-            return Ok(None);
-        }
-        Err(error) if corpus::hidden(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    admit_project_metadata_proof(call, scope, proof, selection, record_origin, foreign_space)
-}
-
 fn admit_project_metadata_proof(
     call: &ToolCallContext<'_>,
     scope: SpaceContext,
@@ -631,9 +550,7 @@ fn admit_project_metadata_proof(
                 Err(error)
             };
         }
-        if record_origin
-            && let Err(error) = call.record_current(proof.current(), selection.project_only)
-        {
+        if record_origin && let Err(error) = call.record_current(proof.current()) {
             if foreign_space {
                 call.commit_external_read();
             }
@@ -687,108 +604,99 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
     if call.auth.taint().is_tainted() {
         return Err(DomainError::CrossSpaceTainted.into());
     }
-    let existing_plan: Option<StartPlan> =
-        call.lookup_journal::<StartPlan>("start-episode").await?;
-    let preflight_plan = if existing_plan.is_none() {
-        let project = match args.project.as_deref() {
-            Some(handle) => Some(resolve_project(call, handle).await?.folder),
-            None => None,
-        };
-        let preflight_episode = match &sel {
-            EpisodeSelector::Id(id) => {
-                let episode = call
-                    .registry
-                    .control
-                    .get_episode(call.account(), id.clone())
-                    .await?;
-                check_requested_project(project.as_ref(), &episode)?;
-                Some(episode)
-            }
-            EpisodeSelector::Name(name) => {
-                let existing = call
-                    .registry
-                    .control
-                    .get_episode_by_name(call.account(), name.clone())
-                    .await?;
-                if let Some(episode) = &existing {
-                    check_requested_project(project.as_ref(), episode)?;
+    const SESSION_LABEL: &str = "notarium.mcp.start-session.v1";
+    let (plan, plan_replayed) = call
+        .journal_plan("start-episode", || async {
+            let project = match args.project.as_deref() {
+                Some(handle) => Some(resolve_project(call, handle).await?.folder),
+                None => None,
+            };
+            let preflight_episode = match &sel {
+                EpisodeSelector::Id(id) => {
+                    let episode = call
+                        .registry
+                        .control
+                        .get_episode(call.account(), id.clone())
+                        .await?;
+                    check_requested_project(project.as_ref(), &episode)?;
+                    Some(episode)
                 }
-                existing
-            }
-            EpisodeSelector::New { .. } => None,
-        };
-        if preflight_episode.is_none() && project.is_none() {
-            if !call.auth.spaces().iter().any(|(id, grant)| {
-                !call.auth.is_instance_space(id) && !grant.read_classes.is_empty()
-            }) || call
-                .auth
-                .spaces()
-                .iter()
-                .any(|(id, grant)| !call.auth.is_instance_space(id) && grant.project_root.is_some())
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if call.auth.is_space_narrowed() {
-                let personal = call
-                    .registry
-                    .control
-                    .whoami(call.account())
-                    .await?
-                    .personal_space;
-                let admitted_personal = personal.as_ref().is_some_and(|ps| {
-                    call.auth.spaces().get(ps).is_some_and(|grant| {
-                        !grant.read_classes.is_empty() && grant.project_root.is_none()
-                    })
-                });
-                if !admitted_personal {
+                EpisodeSelector::Name(name) => {
+                    let existing = call
+                        .registry
+                        .control
+                        .get_episode_by_name(call.account(), name.clone())
+                        .await?;
+                    if let Some(episode) = &existing {
+                        check_requested_project(project.as_ref(), episode)?;
+                    }
+                    existing
+                }
+                EpisodeSelector::New { .. } => None,
+            };
+            if preflight_episode.is_none() && project.is_none() {
+                if !call.auth.spaces().iter().any(|(id, grant)| {
+                    !call.auth.is_instance_space(id) && !grant.read_classes.is_empty()
+                }) || call.auth.is_explicitly_project_pinned()
+                {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                if call.auth.is_space_narrowed() {
+                    let personal = call
+                        .registry
+                        .control
+                        .whoami(call.account())
+                        .await?
+                        .personal_space;
+                    let admitted_personal = personal.as_ref().is_some_and(|ps| {
+                        call.auth.spaces().get(ps).is_some_and(|grant| {
+                            !grant.read_classes.is_empty() && grant.project_root.is_none()
+                        })
+                    });
+                    if !admitted_personal {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
             }
-        }
-        if let Some(project) = &project {
-            project_for_folder(call, project).await?;
-        }
-        let validated_role = if let Some(role_selector) = args.role.as_deref() {
-            let preview_project = if project.is_some() {
-                project.clone()
-            } else {
-                selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
-            };
-            Some(
-                ability_tools::validate_session_role(call, role_selector, preview_project.as_ref())
+            if let Some(project) = &project {
+                project_for_folder(call, project).await?;
+            }
+            let validated_role = if let Some(role_selector) = args.role.as_deref() {
+                let preview_project = if project.is_some() {
+                    project.clone()
+                } else {
+                    selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
+                };
+                Some(
+                    ability_tools::validate_session_role(
+                        call,
+                        role_selector,
+                        preview_project.as_ref(),
+                    )
                     .await?,
-            )
-        } else {
-            None
-        };
-        Some(StartPlan {
-            expected: ControlRevision::ZERO,
-            requested,
-            project,
-            role: validated_role,
+                )
+            } else {
+                None
+            };
+            Ok(StartPlan {
+                expected: ControlRevision::ZERO,
+                requested,
+                project,
+                role: validated_role,
+            })
         })
-    } else {
-        None
-    };
-    const SESSION_LABEL: &str = "notarium.mcp.start-session.v1";
-    let plan_replayed = existing_plan.is_some();
-    let plan: StartPlan = match existing_plan {
-        Some(plan) => plan,
-        None => {
-            let prepared = preflight_plan.expect("preflight_plan built when not yet journaled");
-            call.journal("start-episode", || async move { Ok(prepared) })
-                .await
-                .map_err(|error| {
-                    super::note_tools::batch_operational_error(SESSION_LABEL, error, false)
-                })?
-        }
-    };
+        .await?;
     let sel = match sel {
         EpisodeSelector::New { name, .. } => EpisodeSelector::New {
             name,
             requested: plan.requested,
         },
         other => other,
+    };
+    let persisted_role = if call.auth.bearer_scope() == Some(BearerScope::Read) {
+        None
+    } else {
+        plan.role.clone()
     };
     let opened = call
         .registry
@@ -800,13 +708,11 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                 input: StartEpisode {
                     selector: sel,
                     project_hint: plan.project.clone(),
+                    active_role: persisted_role,
                 },
             },
         )
-        .await
-        .map_err(|error| {
-            super::note_tools::batch_operational_error(SESSION_LABEL, error, plan_replayed)
-        })?;
+        .await?;
     call.mark_committed();
     let (episode, state) = match opened.value {
         EpisodeStartResult::New(episode) => (episode, "new"),
@@ -819,12 +725,10 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         if let Some(project) = &episode.project_hint {
             project_for_folder(call, project).await?;
         }
-        let role = ability_tools::activate_session_role(
+        let role = ability_tools::render_session_role(
             call,
             &episode,
-            args.role.as_deref(),
-            plan.role.as_ref(),
-            plan_replayed,
+            plan.role.as_ref().or(episode.active_role.as_ref()),
         )
         .await?;
         let context = call

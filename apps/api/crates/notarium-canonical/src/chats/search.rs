@@ -1370,7 +1370,8 @@ async fn read_chain(
           AND p.entry_seq <> $5
     ) SELECT entry_seq, parent_seq, branch_depth, kind, author_id, body_format,
              inline_text, payload_blake3, checkpoint_stale, ext_space_tainted
-      FROM chain";
+      FROM chain
+      ORDER BY hops ASC";
     let stop_seq = stop_at.map_or(-1_i64, |seq| seq.get() as i64);
     match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(SQL)

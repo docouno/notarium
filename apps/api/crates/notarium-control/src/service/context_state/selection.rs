@@ -25,9 +25,7 @@ struct SetCandidateRow {
     set_id: String,
     owner_id: String,
     home_space: String,
-    name: String,
     note_refs: String,
-    revision: i64,
 }
 #[derive(sqlx::FromRow)]
 struct FavoriteCandidateRow {
@@ -103,6 +101,11 @@ async fn load_bootstrap_scope_items(
         if sets.len() > MAX_BOOTSTRAP_SCOPE_ROWS {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
+        let target_project = (kind == "project")
+            .then(|| serde_json::from_str::<FolderRef>(target_id).ok())
+            .flatten();
+        let mut parsed_sets = Vec::with_capacity(sets.len());
+        let mut need_check: Vec<(String, SpaceId)> = Vec::new();
         for set in sets {
             let home = SpaceId::parse(&set.home_space)?;
             let Some(grant) = current.auth().spaces().get(&home) else {
@@ -111,36 +114,34 @@ async fn load_bootstrap_scope_items(
             if grant.read_classes.is_empty() {
                 continue;
             }
-            if let Some(confined) = current.auth().confined_projects_in_space(&home) {
-                if confined.is_empty() {
-                    continue;
-                }
-                let matches_current_target = kind == "project"
-                    && set.target_space == home.as_str()
-                    && serde_json::from_str::<FolderRef>(target_id)
-                        .ok()
-                        .is_some_and(|folder| {
-                            folder.space_id == home && confined.contains(&folder.folder_id)
-                        });
-                if !matches_current_target {
-                    let bundle_row = ContextSetsRow {
-                        set_id: set.set_id.clone(),
-                        owner_id: set.owner_id.clone(),
-                        home_space: set.home_space.clone(),
-                        name: set.name,
-                        note_refs: set.note_refs.clone(),
-                        revision: set.revision,
-                        created_at: 0,
-                    };
-                    match service
-                        .check_bundle_attachment_db(tx, current, &bundle_row)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(error) if hidden(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
+            let needs_db_check = if let Some(project_root) = &grant.project_root {
+                let matches_current_target = set.target_space == home.as_str()
+                    && target_project.as_ref().is_some_and(|folder| {
+                        folder.space_id == home && &folder.folder_id == project_root
+                    });
+                !matches_current_target
+            } else {
+                false
+            };
+            if needs_db_check {
+                need_check.push((set.set_id.clone(), home));
+            }
+            parsed_sets.push((set, needs_db_check));
+        }
+        let admitted_sets = if need_check.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            let pairs: Vec<(&str, &SpaceId)> = need_check
+                .iter()
+                .map(|(set_id, home)| (set_id.as_str(), home))
+                .collect();
+            service
+                .check_bundle_attachments_batch_db(tx, current, &pairs)
+                .await?
+        };
+        for (set, needs_db_check) in parsed_sets {
+            if needs_db_check && !admitted_sets.contains(&set.set_id) {
+                continue;
             }
             if set.note_refs.len() > 65536 {
                 return Err(invalid(ValidationReason::InvalidState));
@@ -836,9 +837,46 @@ impl ControlService {
                             entity: after.entity.clone(),
                             rank: after.rank,
                         };
+                        let target_project = (key.kind == "project")
+                            .then(|| serde_json::from_str::<FolderRef>(&key.id).ok())
+                            .flatten();
+                        let mut need_check: Vec<(String, SpaceId)> = Vec::new();
+                        let mut parsed_homes: Vec<Option<SpaceId>> = Vec::with_capacity(batch_len);
+                        for qrow in &batch {
+                            if qrow.kind == "set" {
+                                let _set_id = ContextSetId::parse(&qrow.entity)?;
+                                let home = SpaceId::parse(&qrow.set_home)?;
+                                if let Some(grant) = current.auth().spaces().get(&home)
+                                    && !grant.read_classes.is_empty()
+                                    && let Some(project_root) = &grant.project_root
+                                {
+                                    let matches_current_target = qrow.target_space == home.as_str()
+                                        && target_project.as_ref().is_some_and(|folder| {
+                                            folder.space_id == home
+                                                && &folder.folder_id == project_root
+                                        });
+                                    if !matches_current_target {
+                                        need_check.push((qrow.entity.clone(), home.clone()));
+                                    }
+                                }
+                                parsed_homes.push(Some(home));
+                            } else {
+                                parsed_homes.push(None);
+                            }
+                        }
+                        let admitted_sets = if need_check.is_empty() {
+                            std::collections::BTreeSet::new()
+                        } else {
+                            let pairs: Vec<(&str, &SpaceId)> = need_check
+                                .iter()
+                                .map(|(set_id, home)| (set_id.as_str(), home))
+                                .collect();
+                            self.check_bundle_attachments_batch_db(tx.inner_mut(), &current, &pairs)
+                                .await?
+                        };
                         let mut candidates = Vec::with_capacity(batch_len);
                         let mut skipped_since_last = 0usize;
-                        for qrow in batch {
+                        for (qrow, parsed_home) in batch.into_iter().zip(parsed_homes) {
                             let row = EntryRow {
                                 kind: qrow.kind,
                                 space: qrow.space,
@@ -853,8 +891,7 @@ impl ControlService {
                             };
                             match row.kind.as_str() {
                                 "set" => {
-                                    let _set_id = ContextSetId::parse(&row.entity)?;
-                                    let home = SpaceId::parse(&qrow.set_home)?;
+                                    let home = parsed_home.expect("parsed set home");
                                     let Some(grant) = current.auth().spaces().get(&home) else {
                                         skipped_since_last += 1;
                                         continue;
@@ -863,46 +900,18 @@ impl ControlService {
                                         skipped_since_last += 1;
                                         continue;
                                     }
-                                    if let Some(confined) =
-                                        current.auth().confined_projects_in_space(&home)
-                                    {
-                                        if confined.is_empty() {
+                                    if let Some(project_root) = &grant.project_root {
+                                        let matches_current_target = qrow.target_space
+                                            == home.as_str()
+                                            && target_project.as_ref().is_some_and(|folder| {
+                                                folder.space_id == home
+                                                    && &folder.folder_id == project_root
+                                            });
+                                        if !matches_current_target
+                                            && !admitted_sets.contains(&row.entity)
+                                        {
                                             skipped_since_last += 1;
                                             continue;
-                                        }
-                                        let matches_current_target = key.kind == "project"
-                                            && qrow.target_space == home.as_str()
-                                            && serde_json::from_str::<FolderRef>(&key.id)
-                                                .ok()
-                                                .is_some_and(|folder| {
-                                                    folder.space_id == home
-                                                        && confined.contains(&folder.folder_id)
-                                                });
-                                        if !matches_current_target {
-                                            let bundle_row = ContextSetsRow {
-                                                set_id: row.entity.clone(),
-                                                owner_id: qrow.set_owner.clone(),
-                                                home_space: qrow.set_home.clone(),
-                                                name: String::new(),
-                                                note_refs: String::new(),
-                                                revision: 0,
-                                                created_at: 0,
-                                            };
-                                            match self
-                                                .check_bundle_attachment_db(
-                                                    tx.inner_mut(),
-                                                    &current,
-                                                    &bundle_row,
-                                                )
-                                                .await
-                                            {
-                                                Ok(()) => {}
-                                                Err(error) if hidden(&error) => {
-                                                    skipped_since_last += 1;
-                                                    continue;
-                                                }
-                                                Err(error) => return Err(error),
-                                            }
                                         }
                                     }
                                     candidates.push((

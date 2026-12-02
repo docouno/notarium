@@ -6,161 +6,6 @@ enum ClaimedApproval {
     Ready(Box<dyn ScheduleAbilityLease>),
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "state", content = "outcome", rename_all = "snake_case")]
-enum SavedScheduleRunStatus {
-    Claimed,
-    Running,
-    Terminal(ScheduleOutcome),
-}
-
-impl From<ScheduleRunStatus> for SavedScheduleRunStatus {
-    fn from(value: ScheduleRunStatus) -> Self {
-        match value {
-            ScheduleRunStatus::Claimed => Self::Claimed,
-            ScheduleRunStatus::Running => Self::Running,
-            ScheduleRunStatus::Terminal(outcome) => Self::Terminal(outcome),
-        }
-    }
-}
-
-impl From<SavedScheduleRunStatus> for ScheduleRunStatus {
-    fn from(value: SavedScheduleRunStatus) -> Self {
-        match value {
-            SavedScheduleRunStatus::Claimed => Self::Claimed,
-            SavedScheduleRunStatus::Running => Self::Running,
-            SavedScheduleRunStatus::Terminal(outcome) => Self::Terminal(outcome),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SavedScheduleSkip {
-    Duplicate {
-        schedule: ScheduleId,
-        run: AgentRunId,
-        lease: LeaseEpoch,
-        slot: Timestamp,
-        reserved_next_slot: Option<Timestamp>,
-        keeper_log: Option<ChatThreadId>,
-        claimed_revision: ControlRevision,
-        status: SavedScheduleRunStatus,
-    },
-    UnverifiedFold,
-}
-
-const SCHEDULE_SKIP_ACTOR: &str = "scheduler";
-const SCHEDULE_SKIP_TARGET: &str = "claim_schedule_skip";
-
-fn schedule_skip_key(schedule: &ScheduleId, expected: ControlRevision) -> String {
-    format!("schedule-skip:{}:{}", schedule.as_str(), expected.get())
-}
-
-async fn lookup_schedule_skip(
-    tx: &mut Transaction,
-    owner_id: &str,
-    command_key: &str,
-    fingerprint: &[u8],
-    expected: ControlRevision,
-) -> Result<Option<ScheduleClaim>, PortError> {
-    let saved = rows!(tx,crate::store::target::ControlCommandsRow,fetch_optional,
-        "SELECT * FROM control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3",
-        "SELECT * FROM v1_control.control_commands WHERE owner=$1 AND actor=$2 AND command_key=$3";
-        owner_id, SCHEDULE_SKIP_ACTOR, command_key)?;
-    let Some(saved) = saved else {
-        return Ok(None);
-    };
-    if saved.request_hash != fingerprint
-        || saved.target != SCHEDULE_SKIP_TARGET
-        || saved.expected != expected.get() as i64
-    {
-        return Err(DomainError::IdempotencyKeyReused.into());
-    }
-    let decoded: SavedScheduleSkip = serde_json::from_str(
-        saved
-            .safe_result
-            .as_deref()
-            .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
-    )
-    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let outcome = match decoded {
-        SavedScheduleSkip::UnverifiedFold => ScheduleClaim::SkippedUnverifiedFold,
-        SavedScheduleSkip::Duplicate {
-            schedule,
-            run,
-            lease,
-            slot,
-            reserved_next_slot,
-            keeper_log,
-            claimed_revision,
-            status,
-        } => {
-            let live_slot_ms = ms(slot)?;
-            let restored = match slot_receipt(tx, &schedule, live_slot_ms).await? {
-                Some(live) => receipt(&live)?,
-                None => ScheduleRunReceipt {
-                    schedule,
-                    run,
-                    lease,
-                    slot,
-                    reserved_next_slot,
-                    keeper_log,
-                    claimed_revision,
-                    status: status.into(),
-                },
-            };
-            ScheduleClaim::SkippedDuplicate(restored)
-        }
-    };
-    Ok(Some(outcome))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn save_schedule_skip(
-    tx: &mut Transaction,
-    owner_id: &str,
-    command_key: &str,
-    fingerprint: &[u8],
-    expected: i64,
-    result_revision: ControlRevision,
-    outcome: &ScheduleClaim,
-    now: i64,
-) -> Result<(), PortError> {
-    let saved = match outcome {
-        ScheduleClaim::SkippedUnverifiedFold => SavedScheduleSkip::UnverifiedFold,
-        ScheduleClaim::SkippedDuplicate(r) => SavedScheduleSkip::Duplicate {
-            schedule: r.schedule.clone(),
-            run: r.run.clone(),
-            lease: r.lease,
-            slot: r.slot,
-            reserved_next_slot: r.reserved_next_slot,
-            keeper_log: r.keeper_log.clone(),
-            claimed_revision: r.claimed_revision,
-            status: r.status.into(),
-        },
-        _ => return Err(invalid(ValidationReason::InvalidState)),
-    };
-    let safe_result =
-        serde_json::to_string(&saved).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let record = TargetRecord::from(crate::store::target::ControlCommandsRow {
-        owner: owner_id.to_owned(),
-        actor: SCHEDULE_SKIP_ACTOR.to_owned(),
-        command_key: command_key.to_owned(),
-        request_hash: fingerprint.to_vec(),
-        target: SCHEDULE_SKIP_TARGET.to_owned(),
-        expected,
-        result_revision: Some(result_revision.get() as i64),
-        state: "committed".to_owned(),
-        safe_result: Some(safe_result),
-        expires_at: now
-            .checked_add(30 * 24 * 60 * 60 * 1000)
-            .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?,
-    });
-    record.validate()?;
-    record.insert(tx).await
-}
-
 impl ControlService {
     async fn precheck_schedule_claim(
         &self,
@@ -317,33 +162,11 @@ impl ControlService {
                 if slot > locked_now {
                     return Err(invalid(ValidationReason::InvalidTimestamp));
                 }
-                let previous = slot_receipt(tx.inner_mut(), &request.schedule, slot).await?;
-                if let Some(previous) = &previous
-                    && previous.claim_request_hash == fingerprint
-                {
-                    return Ok((ScheduleClaim::AlreadyClaimed(receipt(previous)?), Vec::new(), Vec::new(), None));
-                }
-                let skip_key = schedule_skip_key(&request.schedule, request.expected);
-                if let Some(replayed) = lookup_schedule_skip(
-                    tx.inner_mut(),
-                    &row.owner_id,
-                    &skip_key,
-                    &fingerprint,
-                    request.expected,
-                )
-                .await?
-                {
-                    return Ok((replayed, Vec::new(), Vec::new(), None));
-                }
-                if let Some(previous) = &previous {
-                    // Older configurations could rewind the current due to an already
-                    // issued slot. Only its live revision may advance past that receipt.
-                    let expected = request.expected.get();
-                    let current = row.revision as u64;
-                    let repairing = row.next_slot_utc_ms == Some(slot) && current == expected;
-                    if previous.claimed_schedule_revision as u64 >= expected || !repairing {
-                        return Err(DomainError::IdempotencyKeyReused.into());
+                if let Some(previous) = slot_receipt(tx.inner_mut(), &request.schedule, slot).await? {
+                    if previous.claim_request_hash == fingerprint {
+                        return Ok((ScheduleClaim::AlreadyClaimed(receipt(&previous)?), Vec::new(), Vec::new(), None));
                     }
+                    return Err(DomainError::IdempotencyKeyReused.into());
                 }
                 if row.deleted_at.is_some() {
                     return Err(DomainError::ResourceNotFound.into());
@@ -366,21 +189,6 @@ impl ControlService {
                 }
 
                 let calendar = Calendar::parse(&info.definition.cron, &info.definition.timezone)?;
-                let civil_slot = calendar.civil_slot_ms(slot)?;
-                let skipped = if let Some(previous) = previous {
-                    Some(ScheduleClaim::SkippedDuplicate(receipt(&previous)?))
-                } else if civil_slot != slot {
-                    match slot_receipt(tx.inner_mut(), &request.schedule, civil_slot).await? {
-                        Some(early) => Some(ScheduleClaim::SkippedDuplicate(receipt(&early)?)),
-                        None if locked_now.saturating_sub(civil_slot.max(row.created_at))
-                            >= super::super::telemetry::MIN_COMPACT_MS &&
-                            missing_cursor_history(tx.inner_mut(), &row, request.expected).await? =>
-                            Some(ScheduleClaim::SkippedUnverifiedFold),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
                 // Control authoritatively computes the next due slot under the writer lock
                 // from its own clock, eliminating cross-clock retries on the scheduler.
                 let trusted_instant = Timestamp::from_unix_parts(locked_now.div_euclid(1000), 0)?;
@@ -397,24 +205,7 @@ impl ControlService {
                         Timestamp::from_unix_parts(secs, nanos).map_err(PortError::from)
                     })
                     .transpose()?;
-                if let Some(outcome) = skipped {
-                    let new_rev =
-                        advance(tx.inner_mut(), &request.schedule, next_slot, &row, locked_now)
-                            .await?;
-                    save_schedule_skip(
-                        tx.inner_mut(),
-                        &row.owner_id,
-                        &skip_key,
-                        &fingerprint,
-                        row.revision,
-                        new_rev,
-                        &outcome,
-                        locked_now,
-                    )
-                    .await?;
-                    return Ok((outcome, Vec::new(), Vec::new(), None));
-                }
-                validate(&info.definition, next_slot_ts, RunLimits::HARD_CEILING, false)?;
+                validate(&info.definition, next_slot_ts, RunLimits::HARD_CEILING)?;
 
                 let scope = ScheduleScope::from(&info.definition);
                 let log_id = schedule_log_id(
@@ -448,11 +239,14 @@ impl ControlService {
                         }
                     }
                 } else {
-                    let admission = super::super::spaces::admission(tx.inner_mut(), &space, false).await?;
-                    let reason = if admission.state == "active" {
-                        SchedulePauseReason::OwnerRevoked
-                    } else {
-                        SchedulePauseReason::SpaceUnavailable
+                    let reason = match super::super::spaces::admission(tx.inner_mut(), &space, false).await {
+                        Ok(admission) if admission.state == "active" => {
+                            SchedulePauseReason::OwnerRevoked
+                        }
+                        Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            SchedulePauseReason::SpaceUnavailable
+                        }
+                        Err(error) => return Err(error),
                     };
                     (Some(reason), None)
                 };
@@ -558,26 +352,6 @@ impl ControlService {
             .await?;
         Ok(receipt)
     }
-}
-
-/// Configuration edits bump both counters; claims and duplicate skips only
-/// bump the schedule revision. If receipts explain all prior cursor advances,
-/// the absence of an early-fold receipt still proves it was never issued.
-async fn missing_cursor_history(
-    tx: &mut Transaction,
-    row: &AgentSchedulesRow,
-    expected: ControlRevision,
-) -> Result<bool, PortError> {
-    let advances = expected.get().saturating_sub(row.config_revision as u64);
-    if advances == 0 {
-        return Ok(false);
-    }
-    let retained = rows!(tx, (i64,), fetch_one,
-        "SELECT COUNT(*) FROM agent_schedule_runs WHERE schedule_id=$1",
-        "SELECT COUNT(*) FROM v1_control.agent_schedule_runs WHERE schedule_id=$1";
-        &row.schedule_id)?
-    .0;
-    Ok((retained as u64) < advances)
 }
 
 pub(super) async fn slot_receipt(

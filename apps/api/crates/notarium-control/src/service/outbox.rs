@@ -190,11 +190,18 @@ impl ControlService {
             return budget.commit_tx(tx).await;
         }
         budget.check(CommitEffect::NotCommitted)?;
+        let waiter = Arc::clone(&self.outbox_waiters)
+            .try_acquire_owned()
+            .map_err(|_| {
+                unavailable(
+                    "control revocation delivery queue full",
+                    CommitEffect::NotCommitted,
+                )
+            })?;
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);
         let outbox_delivery = Arc::clone(&self.outbox_delivery);
-        let outbox_waiters = Arc::clone(&self.outbox_waiters);
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
             tx.commit().await?;
@@ -210,12 +217,6 @@ impl ControlService {
                 cancellation: shutdown.clone(),
                 remaining: remaining(),
             });
-            let waiter = outbox_waiters.try_acquire_owned().map_err(|_| {
-                unavailable(
-                    "control revocation delivery queue full",
-                    CommitEffect::Unknown,
-                )
-            })?;
             let _permit = gate_budget
                 .run(
                     async {

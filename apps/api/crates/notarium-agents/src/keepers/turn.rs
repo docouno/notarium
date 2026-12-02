@@ -111,7 +111,6 @@ pub(super) async fn run_keeper_turn(
                 &[run.as_str().as_bytes(), &step.to_be_bytes()],
             ),
             selection: selection.clone(),
-            secondary_projects: abilities.secondary_projects,
             messages,
             tools: if model.supports_tools {
                 registry.provider_tools(abilities_ctx.auth())
@@ -127,7 +126,7 @@ pub(super) async fn run_keeper_turn(
         let fixed_tokens =
             notarium_control::service::provider::completion_input_estimate(&request)?;
         let (branch, request, compacts_through) = history.plan(request, budget.input_ceiling())?;
-        let egress_delta = prompt::prompt_egress_delta(&request, &turn.context.scope().space_id);
+        let egress_delta = prompt::prompt_egress_delta(&request);
         let compacting = compacts_through.is_some();
         let target_tokens = request.budget.max_output_tokens;
         let step_ctx = turn.context(&budget)?;

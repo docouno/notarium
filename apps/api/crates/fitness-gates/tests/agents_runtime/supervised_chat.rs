@@ -506,6 +506,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
                 input: StartEpisode {
                     selector: EpisodeSelector::Id(chat_episode.clone()),
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -535,6 +536,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
                 input: StartEpisode {
                     selector: EpisodeSelector::Id(chat_episode),
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )

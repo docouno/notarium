@@ -114,7 +114,6 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
         ancestor_folders: vec![],
         folder_write_locked: false,
         note: None,
-        in_space_abilities: false,
     }
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
@@ -364,6 +363,7 @@ fn paginated_seed_and_jobs_preserve_their_own_identity_types_and_cut() {
                     active_run: None,
                     head: ThreadEntrySeq::ZERO,
                     revision: RevisionId::from_bytes([n; 16]),
+                    updated_seq: SpaceSeq::new(u64::from(n)).unwrap(),
                     tainted: false,
                 })
                 .collect(),
@@ -1173,7 +1173,6 @@ impl StructuralReadPort for StructuralFixture {
                         ancestor_folders: vec![],
                         folder_write_locked: false,
                         note: None,
-                        in_space_abilities: false,
                     },
                     Lifecycle::Active,
                     ContentDigest::from_bytes([1; 32]),
