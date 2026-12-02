@@ -2063,3 +2063,175 @@ fn keeper_read_classes_exclude_encrypted_notes() {
         Err(DomainError::ResourceNotFound)
     );
 }
+
+#[test]
+fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
+    use notarium_core::auth::{InAppProviderCeiling, InAppProviderScope};
+
+    let space_id = SpaceId::from_bytes([0x71; 16]);
+    let root = FolderId::from_bytes([0x72; 16]);
+    let proj_a = FolderId::from_bytes([0x73; 16]);
+    let proj_b = FolderId::from_bytes([0x74; 16]);
+    let proj_c = FolderId::from_bytes([0x75; 16]);
+    let space = Space {
+        id: space_id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+
+    // Caller only has UserDoc read grant (no AgentMemory).
+    let caller = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x76; 16]),
+        GrantId::from_bytes([0x77; 16]),
+        BTreeMap::from([(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+        false,
+    ));
+
+    // 1. Mixed space_wide:{AgentMemory} + proj_a:{UserDoc} must prune disjoint space_wide
+    //    and pin to proj_a, denying root, unconsented proj_c, and space-wide chats.
+    let mixed_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::EncryptedNote,
+        ]),
+        spaces: BTreeMap::from([(
+            space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: Some(BTreeSet::from([
+                    DocClass::AgentMemory,
+                    DocClass::EncryptedNote,
+                ])),
+                projects: BTreeMap::from([
+                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
+                    (proj_b.clone(), BTreeSet::from([DocClass::AgentMemory])),
+                ]),
+            },
+        )]),
+    };
+    let narrowed = caller.for_in_app_provider(mixed_scope).unwrap();
+    assert_eq!(
+        narrowed.spaces().get(&space_id).unwrap().project_root,
+        Some(proj_a.clone()),
+        "pruning disjoint space_wide and proj_b must pin grant to single overlapping proj_a"
+    );
+    assert!(
+        !narrowed
+            .in_app_provider()
+            .unwrap()
+            .primary_classes
+            .contains(&DocClass::EncryptedNote),
+        "first for_in_app_provider call must strip EncryptedNote from primary_classes"
+    );
+    assert!(
+        narrowed
+            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root.clone()])
+            .is_ok()
+    );
+    assert_eq!(
+        narrowed.can_view_folder(&space, &root, std::slice::from_ref(&root)),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        narrowed.can_view_folder(&space, &proj_b, &[proj_b.clone(), root.clone()]),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        narrowed.can_view_folder(&space, &proj_c, &[proj_c.clone(), root.clone()]),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        narrowed.can_view_chat(&space, None, false),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert!(narrowed.can_view_chat(&space, Some(&proj_a), false).is_ok());
+
+    // 2. Ceiling with only EncryptedNote on first call must fail ProviderConsentRequired.
+    let encrypted_only = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::EncryptedNote]),
+        spaces: BTreeMap::from([(
+            space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: Some(BTreeSet::from([DocClass::EncryptedNote])),
+                projects: BTreeMap::new(),
+            },
+        )]),
+    };
+    assert_eq!(
+        caller.for_in_app_provider(encrypted_only).unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired)
+    );
+
+    // 3. Post-narrowing restrict_read_classes on a multi-project provider context must
+    //    immediately deny folders and chats whose ceiling classes no longer overlap grant.
+    let broad_caller = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x78; 16]),
+        GrantId::from_bytes([0x79; 16]),
+        BTreeMap::from([(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+        false,
+    ));
+    let multi_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+        spaces: BTreeMap::from([(
+            space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: Some(BTreeSet::from([DocClass::AgentMemory])),
+                projects: BTreeMap::from([(proj_a.clone(), BTreeSet::from([DocClass::UserDoc]))]),
+            },
+        )]),
+    };
+    let multi_ctx = broad_caller.for_in_app_provider(multi_scope).unwrap();
+    let restricted = multi_ctx
+        .restrict_read_classes(&space_id, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    assert_eq!(
+        restricted.can_view_folder(&space, &root, std::slice::from_ref(&root)),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        restricted.can_view_folder(&space, &proj_c, &[proj_c.clone(), root.clone()]),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        restricted.can_view_chat(&space, None, false),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert!(
+        restricted
+            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root])
+            .is_ok()
+    );
+    assert!(
+        restricted
+            .can_view_chat(&space, Some(&proj_a), false)
+            .is_ok()
+    );
+}

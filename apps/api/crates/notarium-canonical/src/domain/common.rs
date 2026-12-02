@@ -5,7 +5,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space},
+    auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space, SpaceKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -1596,6 +1596,79 @@ pub(crate) async fn load_purge_fenced_notes_batch_tx(
 }
 
 #[allow(clippy::type_complexity)]
+type RawFolderTuple = (
+    String,
+    Option<String>,
+    i32,
+    String,
+    String,
+    String,
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    i64,
+);
+
+fn decode_folder_head_tuple(
+    raw: RawFolderTuple,
+) -> Result<crate::runtime::FolderHeadRow, PortError> {
+    let (
+        fid_raw,
+        parent_raw,
+        is_root_raw,
+        slug,
+        slug_fold,
+        display_name,
+        is_proj_raw,
+        project_slug,
+        project_slug_fold,
+        description,
+        cover_raw,
+        write_lock_json,
+        lc_raw,
+        head_rev_raw,
+        updated_seq_raw,
+    ) = raw;
+    let folder_id = FolderId::parse(&fid_raw)
+        .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
+    let parent_folder_id = parent_raw
+        .as_deref()
+        .map(FolderId::parse)
+        .transpose()
+        .map_err(|_| internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id"))?;
+    let cover_note_id = cover_raw
+        .as_deref()
+        .map(NoteId::parse)
+        .transpose()
+        .map_err(|_| internal_not_committed("corrupt_cover_note", "invalid cover_note_id"))?;
+    let head_rev_id = RevisionId::parse(&head_rev_raw)
+        .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
+    let lifecycle = lifecycle_from_db(&lc_raw)?;
+    let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
+    Ok(crate::runtime::FolderHeadRow {
+        folder_id,
+        parent_folder_id,
+        is_root: is_root_raw != 0,
+        slug,
+        slug_fold,
+        display_name,
+        is_project: is_proj_raw != 0,
+        project_slug,
+        project_slug_fold,
+        description,
+        cover_note_id,
+        write_locked: write_lock_json.is_some(),
+        lifecycle,
+        head_rev_id,
+        updated_seq: Some(updated_seq),
+    })
+}
+
 pub(crate) async fn load_folder_heads_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -1605,23 +1678,6 @@ pub(crate) async fn load_folder_heads_batch_tx(
     if folder_ids.is_empty() {
         return Ok(out);
     }
-    type RawFolderTuple = (
-        String,
-        Option<String>,
-        i32,
-        String,
-        String,
-        String,
-        i32,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        i64,
-    );
     for chunk in folder_ids.chunks(200) {
         let rows: Vec<RawFolderTuple> = match tx {
             BackendConn::Sqlite(conn) => {
@@ -1705,64 +1761,121 @@ pub(crate) async fn load_folder_heads_batch_tx(
                     .collect()
             }
         };
-        for (
-            fid_raw,
-            parent_raw,
-            is_root_raw,
-            slug,
-            slug_fold,
-            display_name,
-            is_proj_raw,
-            project_slug,
-            project_slug_fold,
-            description,
-            cover_raw,
-            write_lock_json,
-            lc_raw,
-            head_rev_raw,
-            updated_seq_raw,
-        ) in rows
-        {
-            let folder_id = FolderId::parse(&fid_raw)
-                .map_err(|_| internal_not_committed("corrupt_folder_id", "invalid folder_id"))?;
-            let parent_folder_id = parent_raw
-                .as_deref()
-                .map(FolderId::parse)
-                .transpose()
-                .map_err(|_| {
-                    internal_not_committed("corrupt_parent_folder", "invalid parent_folder_id")
-                })?;
-            let cover_note_id = cover_raw
-                .as_deref()
-                .map(NoteId::parse)
-                .transpose()
-                .map_err(|_| {
-                    internal_not_committed("corrupt_cover_note", "invalid cover_note_id")
-                })?;
-            let head_rev_id = RevisionId::parse(&head_rev_raw)
-                .map_err(|_| internal_not_committed("corrupt_folder_rev", "invalid head_rev_id"))?;
-            let lifecycle = lifecycle_from_db(&lc_raw)?;
-            let updated_seq = crate::codec::i64_to_space_seq(updated_seq_raw)?;
-            out.insert(
-                folder_id.clone(),
-                crate::runtime::FolderHeadRow {
-                    folder_id,
-                    parent_folder_id,
-                    is_root: is_root_raw != 0,
-                    slug,
-                    slug_fold,
-                    display_name,
-                    is_project: is_proj_raw != 0,
-                    project_slug,
-                    project_slug_fold,
-                    description,
-                    cover_note_id,
-                    write_locked: write_lock_json.is_some(),
-                    lifecycle,
-                    head_rev_id,
-                    updated_seq: Some(updated_seq),
-                },
-            );
+        for raw in rows {
+            let row = decode_folder_head_tuple(raw)?;
+            out.insert(row.folder_id.clone(), row);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn load_active_abilities_folders_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    parent_ids: &[FolderId],
+) -> Result<BTreeMap<FolderId, crate::runtime::FolderHeadRow>, PortError> {
+    let mut out = BTreeMap::new();
+    if parent_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<&str> = parent_ids.iter().map(FolderId::as_str).collect();
+    let rows: Vec<RawFolderTuple> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&ids).map_err(|err| {
+                internal_not_committed("encode_abilities_folders_batch", err.to_string())
+            })?;
+            let fetched = sqlx::query(
+                "SELECT fh.folder_id, fh.parent_folder_id, fh.is_root, fh.slug, fh.slug_fold,
+                        fh.display_name, fh.is_project, fh.project_slug, fh.project_slug_fold,
+                        fh.description, fh.cover_note_id, fh.write_lock_json, fh.lifecycle_state,
+                        fh.head_rev_id, fh.updated_seq
+                 FROM json_each(?2) AS j
+                 CROSS JOIN folder_heads fh
+                 WHERE fh.space_id = ?1
+                   AND fh.parent_folder_id = j.value
+                   AND fh.slug_fold = ?3
+                   AND fh.lifecycle_state = 'active'
+                   AND fh.is_root = 0
+                   AND fh.is_project = 0",
+            )
+            .bind(space_id.as_str())
+            .bind(encoded)
+            .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_abilities_folders_batch", err.to_string())
+            })?;
+            fetched
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get("folder_id"),
+                        r.get("parent_folder_id"),
+                        r.get::<i64, _>("is_root") as i32,
+                        r.get("slug"),
+                        r.get("slug_fold"),
+                        r.get("display_name"),
+                        r.get::<i64, _>("is_project") as i32,
+                        r.get("project_slug"),
+                        r.get("project_slug_fold"),
+                        r.get("description"),
+                        r.get("cover_note_id"),
+                        r.get("write_lock_json"),
+                        r.get("lifecycle_state"),
+                        r.get("head_rev_id"),
+                        r.get("updated_seq"),
+                    )
+                })
+                .collect()
+        }
+        BackendConn::Postgres(conn) => {
+            let fetched = sqlx::query(
+                "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                        is_project, project_slug, project_slug_fold, description,
+                        cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
+                 FROM folder_heads
+                 WHERE space_id = $1
+                   AND parent_folder_id = ANY($2::text[])
+                   AND slug_fold = $3
+                   AND lifecycle_state = 'active'
+                   AND is_root = 0
+                   AND is_project = 0",
+            )
+            .bind(space_id.as_str())
+            .bind(&ids)
+            .bind(notarium_syntax::ability::ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_abilities_folders_batch", err))?;
+            fetched
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.get("folder_id"),
+                        r.get("parent_folder_id"),
+                        r.get("is_root"),
+                        r.get("slug"),
+                        r.get("slug_fold"),
+                        r.get("display_name"),
+                        r.get("is_project"),
+                        r.get("project_slug"),
+                        r.get("project_slug_fold"),
+                        r.get("description"),
+                        r.get("cover_note_id"),
+                        r.get("write_lock_json"),
+                        r.get("lifecycle_state"),
+                        r.get("head_rev_id"),
+                        r.get("updated_seq"),
+                    )
+                })
+                .collect()
+        }
+    };
+    for raw in rows {
+        let row = decode_folder_head_tuple(raw)?;
+        if let Some(parent_id) = row.parent_folder_id.clone() {
+            out.insert(parent_id, row);
         }
     }
     Ok(out)
@@ -2217,6 +2330,21 @@ impl FolderAncestryCache {
             .insert((space_id, row.folder_id.clone()), row.into());
     }
 
+    pub(crate) fn cached_is_active_root_project(
+        &self,
+        space_id: &SpaceId,
+        folder_id: &FolderId,
+        root_folder_id: &FolderId,
+    ) -> Option<bool> {
+        self.rows
+            .get(&(space_id.clone(), folder_id.clone()))
+            .map(|row| {
+                row.lifecycle == Lifecycle::Active
+                    && row.is_project
+                    && row.parent_folder_id.as_ref() == Some(root_folder_id)
+            })
+    }
+
     async fn load_row(
         &self,
         tx: &mut BackendConn<'_>,
@@ -2554,6 +2682,72 @@ pub(crate) async fn load_folder_ancestry_tx(
         "folder_depth_exceeded",
         "folder tree exceeded MAX_FOLDER_DEPTH",
     ))
+}
+
+pub(crate) async fn gate_provider_space_abilities_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    root_folder_id: &FolderId,
+    facts: &mut ResourceFacts,
+) -> Result<(), PortError> {
+    if !facts.in_space_abilities || facts.space.kind == SpaceKind::Instance {
+        return Ok(());
+    }
+    let Some(scope) = auth.in_app_provider() else {
+        return Ok(());
+    };
+    let Some(grant) = auth.spaces().get(&facts.space.id) else {
+        facts.in_space_abilities = false;
+        return Ok(());
+    };
+    if !grant.read_classes.contains(&DocClass::Skill) {
+        facts.in_space_abilities = false;
+        return Ok(());
+    }
+    let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
+        facts.in_space_abilities = false;
+        return Ok(());
+    };
+    if ceiling
+        .space_wide
+        .as_ref()
+        .is_some_and(|classes| classes.contains(&DocClass::Skill))
+    {
+        return Ok(());
+    }
+    let candidates: Vec<FolderId> = if let Some(root) = &grant.project_root {
+        if ceiling
+            .classes_for_project(Some(root))
+            .contains(&DocClass::Skill)
+        {
+            vec![root.clone()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        ceiling
+            .projects
+            .iter()
+            .filter(|(_, classes)| classes.contains(&DocClass::Skill))
+            .map(|(project, _)| project.clone())
+            .collect()
+    };
+    if candidates.is_empty() {
+        facts.in_space_abilities = false;
+        return Ok(());
+    }
+    let rows = load_folder_heads_batch_tx(tx, &facts.space.id, &candidates).await?;
+    let any_active = candidates.iter().any(|project| {
+        rows.get(project).is_some_and(|row| {
+            row.lifecycle == Lifecycle::Active
+                && row.is_project
+                && row.parent_folder_id.as_ref() == Some(root_folder_id)
+        })
+    });
+    if !any_active {
+        facts.in_space_abilities = false;
+    }
+    Ok(())
 }
 
 pub(crate) async fn build_resource_facts_tx(

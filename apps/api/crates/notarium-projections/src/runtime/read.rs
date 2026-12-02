@@ -777,7 +777,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.space_abilities_folder_id(),
+                permit.effective_space_abilities_folder(ctx.auth()),
             )?;
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
@@ -987,7 +987,7 @@ impl ProjectionEngine {
                             permit.space(),
                             ctx.auth(),
                             LifecycleMask::Active,
-                            permit.space_abilities_folder_id(),
+                            permit.effective_space_abilities_folder(ctx.auth()),
                         )?);
                     }
                     let mut counts = BTreeMap::new();
@@ -1116,7 +1116,7 @@ impl ProjectionEngine {
                 permit.space(),
                 ctx.auth(),
                 query.lifecycle,
-                permit.space_abilities_folder_id(),
+                permit.effective_space_abilities_folder(ctx.auth()),
             )?;
             let candidates = query::note_source_candidates(&index, query, &entry, universe)?;
             let (candidates, permit) =
@@ -1503,7 +1503,8 @@ impl ListCardPlan {
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
             && self.location.project.is_none()
-            && self.location.norm_path == ".abilities";
+            && self.location.norm_path == ".abilities"
+            && permit.allows_provider_space_abilities(ctx.auth());
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1579,7 +1580,8 @@ impl CardPlan {
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
             && self.location.project.is_none()
-            && self.location.norm_path == ".abilities";
+            && self.location.norm_path == ".abilities"
+            && permit.allows_provider_space_abilities(ctx.auth());
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1667,7 +1669,8 @@ fn recorded_visible(
             note: Some(note.note_id.clone()),
             in_space_abilities: note.doc_class == DocClass::Skill
                 && location.project.is_none()
-                && location.norm_path == ".abilities",
+                && location.norm_path == ".abilities"
+                && permit.allows_provider_space_abilities(ctx.auth()),
         })
         .is_ok()
 }
@@ -1747,11 +1750,12 @@ fn can_view_query_entry(
     Ok(entry)
 }
 
-pub(super) fn authorize_space_entry(
+fn check_space_entry(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
     root: &FolderId,
     active_only: bool,
+    mark_taint: bool,
 ) -> Result<(), PortError> {
     let grant = ctx
         .auth()
@@ -1761,27 +1765,53 @@ pub(super) fn authorize_space_entry(
     if grant.project_root.is_none()
         && let Some(scope) = ctx.auth().in_app_provider()
         && permit.space().kind != notarium_core::auth::SpaceKind::Instance
-        && let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id)
-        && ceiling.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
-        && !ceiling.projects.is_empty()
     {
         ctx.check_current(permit.scope())?;
-        for (project, classes) in &ceiling.projects {
-            if classes.is_empty() {
-                continue;
+        let ceiling = scope
+            .spaces
+            .get(&ctx.scope().space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if !ceiling.has_space_wide_overlap(&grant.read_classes) {
+            for (project, classes) in &ceiling.projects {
+                if !classes
+                    .iter()
+                    .any(|c| *c != DocClass::EncryptedNote && grant.read_classes.contains(c))
+                {
+                    continue;
+                }
+                if let Some(facts) = permit.active_folder_facts(project, active_only) {
+                    let result = if mark_taint {
+                        ctx.auth().authorize_folder_read(
+                            permit.space(),
+                            project,
+                            &facts.ancestor_folders,
+                        )
+                    } else {
+                        ctx.auth()
+                            .can_view_folder(permit.space(), project, &facts.ancestor_folders)
+                    };
+                    if result.is_ok() {
+                        return Ok(());
+                    }
+                }
             }
-            if let Some(facts) = permit.active_folder_facts(project, active_only)
-                && ctx
-                    .auth()
-                    .authorize_folder_read(permit.space(), project, &facts.ancestor_folders)
-                    .is_ok()
-            {
-                return Ok(());
-            }
+            return Err(DomainError::ResourceNotFound.into());
         }
-        return Err(DomainError::ResourceNotFound.into());
     }
-    authorize_query(permit, ctx, root, None, active_only).map(|_| ())
+    if mark_taint {
+        authorize_query(permit, ctx, root, None, active_only).map(|_| ())
+    } else {
+        can_view_query_entry(permit, ctx, root, None, active_only).map(|_| ())
+    }
+}
+
+pub(super) fn authorize_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+) -> Result<(), PortError> {
+    check_space_entry(permit, ctx, root, active_only, true)
 }
 
 pub(super) fn can_view_space_entry(
@@ -1790,35 +1820,7 @@ pub(super) fn can_view_space_entry(
     root: &FolderId,
     active_only: bool,
 ) -> Result<(), PortError> {
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if grant.project_root.is_none()
-        && let Some(scope) = ctx.auth().in_app_provider()
-        && permit.space().kind != notarium_core::auth::SpaceKind::Instance
-        && let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id)
-        && ceiling.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
-        && !ceiling.projects.is_empty()
-    {
-        ctx.check_current(permit.scope())?;
-        for (project, classes) in &ceiling.projects {
-            if classes.is_empty() {
-                continue;
-            }
-            if let Some(facts) = permit.active_folder_facts(project, active_only)
-                && ctx
-                    .auth()
-                    .can_view_folder(permit.space(), project, &facts.ancestor_folders)
-                    .is_ok()
-            {
-                return Ok(());
-            }
-        }
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    can_view_query_entry(permit, ctx, root, None, active_only).map(|_| ())
+    check_space_entry(permit, ctx, root, active_only, false)
 }
 
 pub(super) fn ensure_active(
@@ -2923,7 +2925,7 @@ impl ProjectionEngine {
                     &index,
                     permit.space(),
                     ctx.auth(),
-                    permit.space_abilities_folder_id(),
+                    permit.effective_space_abilities_folder(ctx.auth()),
                 )?;
                 let (visible, permit) = current_bitmap(
                     &index,

@@ -330,19 +330,34 @@ pub trait ControlCatalogPort: Send + Sync {
         projects: Vec<FolderId>,
     ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(async move {
+            if projects.len() > MAX_PROJECT_ABILITIES_PROJECTS {
+                return Err(DomainError::validation(
+                    crate::error::ValidationReason::BudgetExceeded,
+                )
+                .into());
+            }
+            let unique_projects: BTreeSet<FolderId> = projects.into_iter().collect();
             let mut out = Vec::new();
-            for project in projects {
+            for project in unique_projects {
                 match self
                     .list_space_abilities(ctx.clone(), Some(project.clone()))
                     .await
                 {
                     Ok(items) => {
-                        out.extend(items.into_iter().filter(|item| {
-                            matches!(
+                        for item in items {
+                            if matches!(
                                 &item.reference.scope,
                                 AbilityScope::Project(folder) if folder.folder_id == project
-                            )
-                        }));
+                            ) {
+                                if out.len() >= MAX_PROJECT_ABILITIES_BATCH {
+                                    return Err(DomainError::validation(
+                                        crate::error::ValidationReason::BudgetExceeded,
+                                    )
+                                    .into());
+                                }
+                                out.push(item);
+                            }
+                        }
                     }
                     Err(PortError::Domain(
                         DomainError::ResourceNotFound | DomainError::AccessDenied,
@@ -350,6 +365,14 @@ pub trait ControlCatalogPort: Send + Sync {
                     Err(error) => return Err(error),
                 }
             }
+            out.sort_by(|a, b| {
+                a.reference
+                    .scope
+                    .precedence()
+                    .cmp(&b.reference.scope.precedence())
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.reference.identity.cmp(&b.reference.identity))
+            });
             Ok(out)
         })
     }

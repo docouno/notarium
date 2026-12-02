@@ -11,7 +11,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::SpaceLifecycle,
+    auth::{SpaceKind, SpaceLifecycle},
     error::{PortError, ValidationReason},
     ids::{ChatThreadId, NoteId, ProjectionGeneration, SpaceId, SpaceSeq, ThreadEntrySeq},
     model::{HistoryScope, NoteRef, SnapshotCut},
@@ -310,7 +310,27 @@ impl ProjectionEngine {
             let owner = self.backlink_owner(&projection, &scope).await?;
             let source_required = {
                 let read = owner.admit(self, &scope)?;
-                if read.permit.space().lifecycle != SpaceLifecycle::Active {
+                if matches!(
+                    ctx.auth().kind(),
+                    notarium_core::auth::PrincipalKind::SearchIndexing
+                ) || read.permit.space().kind == SpaceKind::Instance
+                    || read.permit.space().lifecycle != SpaceLifecycle::Active
+                {
+                    continue;
+                }
+                let Ok(source_ctx) =
+                    SpaceContext::new(ctx.auth().clone(), scope.clone(), ctx.budget.clone())
+                else {
+                    continue;
+                };
+                if super::read::can_view_space_entry(
+                    &read.permit,
+                    &source_ctx,
+                    read.permit.root_folder_id(),
+                    true,
+                )
+                .is_err()
+                {
                     continue;
                 }
                 // Observing a foreign Space's causal state taints a pinned run.

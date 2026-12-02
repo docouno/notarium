@@ -479,6 +479,36 @@ pub(super) async fn record_folder_origin(
     Ok(())
 }
 
+pub(super) async fn record_space_origin(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<(), PortError> {
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let proof = call
+        .registry
+        .catalog
+        .disclosure(
+            call.account().with_preflight_taint(),
+            CatalogDisclosure::Space(scope.scope().clone()),
+        )
+        .await?;
+    if !matches!(
+        proof.current(),
+        ProviderCurrentContent::Space { history, .. } if history == scope.scope()
+    ) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(selection) =
+        source_policy(call, scope, None, Some(&call.policies), |_| true).await?
+    {
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        call.record_current(proof.current(), None)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn note_document(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,

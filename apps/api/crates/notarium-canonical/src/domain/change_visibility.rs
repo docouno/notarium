@@ -127,7 +127,7 @@ impl<'a> ChangeVisibility<'a> {
                 if head.lifecycle == Lifecycle::Purged {
                     false
                 } else {
-                    let (facts, anc) = self
+                    let (mut facts, anc) = self
                         .live
                         .build_resource_facts_tx(
                             tx,
@@ -138,17 +138,34 @@ impl<'a> ChangeVisibility<'a> {
                             false,
                         )
                         .await?;
+                    super::common::gate_provider_space_abilities_tx(
+                        tx,
+                        self.auth,
+                        &self.space.root_folder_id,
+                        &mut facts,
+                    )
+                    .await?;
                     let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
                     effective != Lifecycle::Purged && self.auth.can_view_resource(&facts).is_ok()
                 }
             } else {
                 false
             }
+        } else if let Some((mut facts, _)) = self
+            .live
+            .live_note_facts(tx, &self.space.space, note, false)
+            .await?
+        {
+            super::common::gate_provider_space_abilities_tx(
+                tx,
+                self.auth,
+                &self.space.root_folder_id,
+                &mut facts,
+            )
+            .await?;
+            self.auth.can_view_resource(&facts).is_ok()
         } else {
-            self.live
-                .live_note_facts(tx, &self.space.space, note, false)
-                .await?
-                .is_some_and(|(facts, _)| self.auth.can_view_resource(&facts).is_ok())
+            false
         };
         self.live_notes.insert(note.clone(), allowed);
         Ok(allowed)
@@ -192,7 +209,7 @@ impl<'a> ChangeVisibility<'a> {
             let RevisionMetadataPayload::Note(meta) = &revision.metadata.payload else {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             };
-            let (facts, ancestry) = self
+            let (mut facts, ancestry) = self
                 .historical
                 .build_resource_facts_tx(
                     tx,
@@ -203,6 +220,13 @@ impl<'a> ChangeVisibility<'a> {
                     false,
                 )
                 .await?;
+            super::common::gate_provider_space_abilities_tx(
+                tx,
+                self.auth,
+                &self.space.root_folder_id,
+                &mut facts,
+            )
+            .await?;
             self.auth.authorize_read(&facts)?;
             let provenance = want_provenance.then(|| {
                 ancestry.note_provenance(

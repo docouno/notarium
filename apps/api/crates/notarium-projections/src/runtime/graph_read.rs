@@ -89,6 +89,11 @@ impl ProjectionEngine {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let scope = ctx.scope();
+            if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
+                && let Ok(permit) = live.try_read()
+            {
+                super::read::authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+            }
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
             let base = match self.published_cut(scope) {
                 Ok(cut) => cut,
@@ -178,7 +183,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.space_abilities_folder_id(),
+                permit.effective_space_abilities_folder(ctx.auth()),
             )?;
             let (authorized, permit) = current_bitmap(
                 &index,
@@ -323,7 +328,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.space_abilities_folder_id(),
+                permit.effective_space_abilities_folder(ctx.auth()),
             )?;
             if !recorded_visible.contains(dense) {
                 return Err(DomainError::ResourceNotFound.into());

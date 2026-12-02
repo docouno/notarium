@@ -828,7 +828,7 @@ impl crate::CanonicalStore {
                                     "SELECT space_id, content_blake3, current_publication_id
                                      FROM blob_catalog
                                      WHERE ref_count > 0
-                                       AND (space_id > ?1 OR (space_id = ?1 AND content_blake3 > ?2))
+                                       AND (space_id, content_blake3) > (?1, ?2)
                                      ORDER BY space_id ASC, content_blake3 ASC
                                      LIMIT ?3",
                                 )

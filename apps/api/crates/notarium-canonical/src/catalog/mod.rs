@@ -147,7 +147,7 @@ async fn note_metadata_with_digest(
     if row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (facts, _) = ancestry
+    let (mut facts, _) = ancestry
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -157,6 +157,13 @@ async fn note_metadata_with_digest(
             true,
         )
         .await?;
+    crate::domain::common::gate_provider_space_abilities_tx(
+        tx,
+        auth,
+        &space.root_folder_id,
+        &mut facts,
+    )
+    .await?;
     auth.can_view_resource(&facts)?;
     Ok((
         CatalogNote {

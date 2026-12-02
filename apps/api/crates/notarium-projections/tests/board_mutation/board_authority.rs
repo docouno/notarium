@@ -1486,6 +1486,282 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     })
     .await
     .expect("SearchIndexing subscriber must receive Lifecycle(Closing) without Job event");
+
+    // 5. Space-level `.abilities` Skill fallback must close as soon as the only
+    //    Skill-consenting project is trashed (even while another UserDoc project
+    //    stays active), and `query_graph` / `can_view_lifecycle_entry` must fail closed.
+    let (ab_scope, ab_owner) = open_space(store).await;
+    let skill_proj = FolderId::from_bytes(random_bytes());
+    let ab_epoch = store
+        .read_space(&ab_scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let (_, skill_proj_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: ab_scope.clone(),
+            active_epoch: ab_epoch,
+            folder_id: skill_proj.clone(),
+            parent: None,
+            slug: "skill-proj".into(),
+            display_name: "Skill Project".into(),
+            is_project: true,
+            project_slug: Some("skill-proj".into()),
+            actor: ab_owner.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let doc_proj = folder(store, &ab_owner, None, "doc-proj", true)
+        .await
+        .unwrap();
+    let abilities_dir = folder(store, &ab_owner, None, ".abilities", false)
+        .await
+        .unwrap();
+    let space_skill_id = NoteId::from_bytes(random_bytes());
+    let ab_skill_writer = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner.auth().principal().clone(),
+                notarium_core::ids::GrantId::from_bytes(random_bytes()),
+                ab_owner.auth().spaces().clone(),
+                true,
+            )
+            .with_human_management(true),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    store
+        .create_note(
+            ab_skill_writer.clone(),
+            mutation(
+                &ab_skill_writer,
+                CreateNote {
+                    note: space_skill_id.clone(),
+                    parent: Some(abilities_dir),
+                    slug: "space-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: space-skill\n---\nSpace skill body.\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _doc_note = create_note(
+        store,
+        &ab_owner,
+        Some(doc_proj.clone()),
+        "active-doc",
+        "# Active\n".into(),
+    )
+    .await;
+    sync(store, runtime, &ab_scope).await;
+
+    let ab_provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: ab_scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        spaces: BTreeMap::from([(
+            ab_scope.space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: None,
+                projects: BTreeMap::from([
+                    (skill_proj.clone(), BTreeSet::from([DocClass::Skill])),
+                    (doc_proj.clone(), BTreeSet::from([DocClass::UserDoc])),
+                ]),
+            },
+        )]),
+    };
+    let ab_agent_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            ab_owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(ab_provider_scope)
+        .unwrap();
+    let ab_ctx = SpaceContext::new(ab_agent_auth.clone(), ab_scope.clone(), budget()).unwrap();
+    // While skill_proj is active, space-level `.abilities/space-skill.md` is visible.
+    assert!(
+        engine
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "space-level .abilities Skill must be visible while Skill-consenting project is active"
+    );
+    let snap_before = engine
+        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        snap_before.lookup(&space_skill_id).unwrap().is_some(),
+        "snapshot must include space-level Skill while skill_proj is active"
+    );
+    let live_ab_list_before =
+        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx.clone(), None)
+            .await
+            .unwrap();
+    assert!(
+        live_ab_list_before
+            .iter()
+            .any(|item| item.name == "space-skill"),
+        "list_space_abilities must include space-skill while skill_proj is active"
+    );
+
+    // Subscribe to lifecycle events with a context narrowed to `{Skill}` only (disjoint
+    // from active `doc_proj: {UserDoc}`), then trash `skill_proj` and publish `Closing`.
+    let skill_only_ctx = SpaceContext::new(
+        ab_agent_auth
+            .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::Skill]))
+            .unwrap(),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut skill_only_stream = bus
+        .subscribe(
+            skill_only_ctx.clone(),
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Trash `skill_proj` while `doc_proj` stays active.
+    let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
+    store
+        .set_folder_lifecycle(
+            &ab_scope,
+            space_meta.active_epoch,
+            &skill_proj,
+            &skill_proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            ab_owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &ab_scope).await;
+
+    // Now space-level `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
+    assert!(
+        !engine
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "space-level .abilities Skill must be hidden once its only Skill-consenting project is trashed"
+    );
+    let snap_after = engine
+        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        snap_after.lookup(&space_skill_id).unwrap().is_none(),
+        "snapshot must exclude space-level Skill once skill_proj is trashed"
+    );
+    let get_err = store
+        .get_note(
+            ab_ctx.clone(),
+            notarium_core::ports::GetNote {
+                note: space_skill_id.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            get_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "canonical get_note must hide space-level Skill once skill_proj is trashed, got {get_err:?}"
+    );
+    let live_ab_list_after =
+        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx, None)
+            .await
+            .unwrap();
+    assert!(
+        live_ab_list_after.is_empty(),
+        "list_space_abilities must hide space-skill once skill_proj is trashed"
+    );
+
+    // `query_graph` with future `CausalBasis::Exact` on `skill_only_ctx` (whose only
+    // overlapping project is now trashed) must fail fast with ResourceNotFound instead
+    // of blocking in `wait_for_cut` until deadline.
+    let future_seq = notarium_core::ids::SpaceSeq::new(
+        store
+            .read_space(&ab_scope.space_id)
+            .await
+            .unwrap()
+            .last_seq
+            .get()
+            + 500,
+    )
+    .unwrap();
+    let future_receipt =
+        notarium_core::receipt::MutationReceiptToken::new(ab_scope.clone(), future_seq).unwrap();
+    let mut short_budget = budget();
+    short_budget.remaining = Duration::from_millis(80);
+    let fast_ctx = SpaceContext::new(
+        skill_only_ctx.auth().clone(),
+        ab_scope.clone(),
+        short_budget,
+    )
+    .unwrap();
+    let graph_err = engine
+        .query_graph(
+            fast_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: space_skill_id,
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: Some(CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([future_receipt]).unwrap(),
+                )),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            graph_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph must fail closed before wait_for_cut on trashed-project caller, got {graph_err:?}"
+    );
+
+    // `can_view_lifecycle_entry` must fail closed (never deliver Closing) once skill_proj
+    // is trashed and active doc_proj has no overlap with `skill_only_ctx`'s `{Skill}` grant.
+    let closing_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope,
+            seq: closing_seq,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Closing),
+        },
+    )
+    .await
+    .unwrap();
+    let lifecycle_res =
+        tokio::time::timeout(Duration::from_millis(250), skill_only_stream.next()).await;
+    if let Ok(Ok(Some(ev))) = lifecycle_res {
+        panic!("trashed-project disjoint provider must not receive Lifecycle event: {ev:?}");
+    }
 }
 
 pub(super) struct OverflowFixture {

@@ -1667,7 +1667,7 @@ impl CanonicalStore {
 
                                 // Current live fence check: if currently purged -> CursorStale;
                                 // if SpaceContext caller, enforce BOTH current live fence AND snapshot facts!
-                                let Some((live_facts, _)) = folder_cache
+                                let Some((mut live_facts, _)) = folder_cache
                                     .live_note_facts(
                                         tx,
                                         &space_rec.space,
@@ -1681,7 +1681,7 @@ impl CanonicalStore {
                                     )
                                     .into());
                                 };
-                                let (snap_facts, ancestry) = historical
+                                let (mut snap_facts, ancestry) = historical
                                     .build_resource_facts_tx(
                                         tx,
                                         &space_rec.space,
@@ -1699,11 +1699,26 @@ impl CanonicalStore {
                                     continue;
                                 }
 
-                                if let Some(auth) = &auth_in
-                                    && (auth.can_view_resource(&live_facts).is_err()
-                                        || auth.can_view_resource(&snap_facts).is_err())
-                                {
-                                    continue;
+                                if let Some(auth) = &auth_in {
+                                    crate::domain::common::gate_provider_space_abilities_tx(
+                                        tx,
+                                        auth,
+                                        &space_rec.root_folder_id,
+                                        &mut live_facts,
+                                    )
+                                    .await?;
+                                    crate::domain::common::gate_provider_space_abilities_tx(
+                                        tx,
+                                        auth,
+                                        &space_rec.root_folder_id,
+                                        &mut snap_facts,
+                                    )
+                                    .await?;
+                                    if auth.can_view_resource(&live_facts).is_err()
+                                        || auth.can_view_resource(&snap_facts).is_err()
+                                    {
+                                        continue;
+                                    }
                                 }
 
                                 if collected_notes.len() == max_items {

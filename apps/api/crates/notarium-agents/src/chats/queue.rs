@@ -483,7 +483,7 @@ impl AgentRunSupervisor {
                                         follow,
                                         next,
                                         branch.thread,
-                                        Some(&run.id),
+                                        Some(run),
                                         Some((&attempt.key, &sender)),
                                     )
                                     .await

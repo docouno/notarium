@@ -690,9 +690,7 @@ impl ToolRegistry {
             };
             let payload = match payload_result {
                 Ok(payload) => {
-                    if matches!(call.target, EgressTarget::ExternalMcp)
-                        && (!tool.writes() || call.has_external_audit())
-                    {
+                    if matches!(call.target, EgressTarget::ExternalMcp) {
                         call.revalidate_external_reads().await?;
                     }
                     payload
@@ -821,7 +819,11 @@ struct ExternalMcpAudit {
         (notarium_core::model::NoteRef, RevisionId),
         notarium_core::classes::ClassifiedMetadata,
     >,
-    trashed_replay_notes: std::collections::BTreeMap<
+    trashed_replay_read_notes: std::collections::BTreeMap<
+        (notarium_core::model::NoteRef, RevisionId),
+        notarium_core::classes::ClassifiedMetadata,
+    >,
+    trashed_replay_write_notes: std::collections::BTreeMap<
         (notarium_core::model::NoteRef, RevisionId),
         notarium_core::classes::ClassifiedMetadata,
     >,
@@ -831,16 +833,6 @@ struct ExternalMcpAudit {
     >,
     space_meta:
         std::collections::BTreeMap<(SpaceId, bool), notarium_core::classes::ProviderCurrentContent>,
-}
-
-impl ExternalMcpAudit {
-    fn is_empty(&self) -> bool {
-        self.spaces.is_empty()
-            && self.notes.is_empty()
-            && self.trashed_replay_notes.is_empty()
-            && self.folders.is_empty()
-            && self.space_meta.is_empty()
-    }
 }
 
 struct ToolCallContext<'a> {
@@ -868,17 +860,6 @@ impl<'a> ToolCallContext<'a> {
         } else {
             command_actor(&self.auth)
         }
-    }
-
-    pub(super) fn has_external_audit(&self) -> bool {
-        if !matches!(self.target, EgressTarget::ExternalMcp) {
-            return false;
-        }
-        !self
-            .external_audit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
     }
 
     pub(super) fn record_external_note_metadata(
@@ -928,7 +909,7 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
-    pub(super) fn record_external_trashed_replay_note_metadata(
+    pub(super) fn record_external_trashed_replay_read_note_metadata(
         &self,
         metadata: notarium_core::classes::ClassifiedMetadata,
     ) {
@@ -937,7 +918,21 @@ impl<'a> ToolCallContext<'a> {
             self.external_audit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .trashed_replay_notes
+                .trashed_replay_read_notes
+                .insert(key, metadata);
+        }
+    }
+
+    pub(super) fn record_external_trashed_replay_write_note_metadata(
+        &self,
+        metadata: notarium_core::classes::ClassifiedMetadata,
+    ) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            let key = (metadata.reference().clone(), metadata.revision().clone());
+            self.external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trashed_replay_write_notes
                 .insert(key, metadata);
         }
     }
@@ -979,8 +974,28 @@ impl<'a> ToolCallContext<'a> {
         for meta in audit.notes.into_values() {
             let _ = notarium_core::classes::ClassEgressFence::mcp_note_metadata(&meta, fresh)?;
         }
-        for meta in audit.trashed_replay_notes.into_values() {
+        for meta in audit.trashed_replay_read_notes.into_values() {
+            if meta.class() == notarium_core::classes::DocClass::EncryptedNote
+                || meta.current_class() == notarium_core::classes::DocClass::EncryptedNote
+            {
+                return Err(invalid(ValidationReason::ClassEgressForbidden));
+            }
             let _ = meta.listing(fresh)?;
+        }
+        for meta in audit.trashed_replay_write_notes.into_values() {
+            if meta.class() == notarium_core::classes::DocClass::EncryptedNote
+                || meta.current_class() == notarium_core::classes::DocClass::EncryptedNote
+            {
+                return Err(invalid(ValidationReason::ClassEgressForbidden));
+            }
+            let _ = meta.listing(fresh)?;
+            if !self.tool.ability_write()
+                && (meta.class() == notarium_core::classes::DocClass::Skill
+                    || meta.current_class() == notarium_core::classes::DocClass::Skill)
+            {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            }
+            meta.authorize_current_write(fresh)?;
         }
         for current in audit.folders.into_values() {
             notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;

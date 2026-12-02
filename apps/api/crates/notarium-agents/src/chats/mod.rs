@@ -248,7 +248,7 @@ struct ActiveRun {
     cancellation: Cancellation,
     lease: RunRevocationLease,
     owner: OwnerLease,
-    _slot: Option<OwnedSemaphorePermit>,
+    _slot: Arc<OwnedSemaphorePermit>,
     admitted: AtomicBool,
 }
 
@@ -761,6 +761,18 @@ impl AgentRunSupervisor {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn available_run_slots(&self) -> usize {
+        self.inner.run_slots.available_permits()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn try_acquire_test_run_slots(&self, count: u32) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.inner.run_slots)
+            .try_acquire_many_owned(count)
+            .ok()
+    }
+
     async fn live_account(&self, account: AccountContext) -> Result<AccountContext, PortError> {
         let auth = self
             .inner
@@ -874,7 +886,7 @@ impl AgentRunSupervisor {
             })
         {
             run.stream
-                .committed(entry, None, Some(&branch.thread.revision))?;
+                .reconcile_committed(entry, Some(&branch.thread.revision))?;
         }
         Ok(())
     }
@@ -967,9 +979,10 @@ impl AgentRunSupervisor {
         account: AccountContext,
         request: StartChatRun,
         thread: ChatThread,
-        predecessor: Option<&AgentRunId>,
+        predecessor: Option<&ActiveRun>,
         sender: Option<(&PendingCredentialKey, &PendingCredential)>,
     ) -> Result<LaunchOutcome, PortError> {
+        let predecessor_id = predecessor.map(|previous| &previous.id);
         if self.inner.shutdown.is_cancelled() {
             return Err(owner_unavailable());
         }
@@ -988,7 +1001,7 @@ impl AgentRunSupervisor {
             ChatThreadKind::KeeperLog => return Err(DomainError::AccessDenied.into()),
         };
         if let Some(existing) = self.active(&request.scope, &request.thread)
-            && Some(&existing.id) != predecessor
+            && Some(&existing.id) != predecessor_id
         {
             return Ok(LaunchOutcome::Settled(owner_unavailable()));
         }
@@ -1005,8 +1018,9 @@ impl AgentRunSupervisor {
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        let slot = if predecessor.is_none() {
-            Some(
+        let slot = match predecessor {
+            Some(previous) => Arc::clone(&previous._slot),
+            None => Arc::new(
                 Arc::clone(&self.inner.run_slots)
                     .try_acquire_owned()
                     .map_err(|_| {
@@ -1015,9 +1029,7 @@ impl AgentRunSupervisor {
                             budget: BudgetKind::Concurrency,
                         })
                     })?,
-            )
-        } else {
-            Arc::clone(&self.inner.run_slots).try_acquire_owned().ok()
+            ),
         };
         let run = new_run()?;
         let mut requested = account.auth().spaces().clone();
@@ -1071,7 +1083,7 @@ impl AgentRunSupervisor {
         let owner = match &self.inner.coordination {
             Coordination::Local => OwnerLease::Local,
             Coordination::Clustered(authority) => {
-                let transition = match (predecessor, thread.active_run.as_ref()) {
+                let transition = match (predecessor_id, thread.active_run.as_ref()) {
                     (Some(previous), _) => RunOwnershipTransition::Handoff {
                         previous: previous.clone(),
                     },
@@ -1114,7 +1126,7 @@ impl AgentRunSupervisor {
         owner.check()?;
         lease.check()?;
         if let Some(previous) = leaf.thread.active_run.as_ref()
-            && predecessor.is_none()
+            && predecessor_id.is_none()
         {
             if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous) {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
@@ -1211,7 +1223,7 @@ impl AgentRunSupervisor {
             thread: request.thread,
             run: run.clone(),
             expected_leaf: request.expected_leaf,
-            previous_run: predecessor.cloned(),
+            previous_run: predecessor_id.cloned(),
         };
         // The canonical executor owns the effect lease through commit. A
         // delayed response must not keep a subsequent logout waiting on it.

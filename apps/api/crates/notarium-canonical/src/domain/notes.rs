@@ -7180,13 +7180,20 @@ pub(super) async fn get_note_impl(
                 }
 
                 // Always enforce CURRENT LIVE canonical ResourceFacts (including class/folder/lock changes)!
-                let (live_facts, live_ancestry) = build_resource_facts_tx(
+                let (mut live_facts, live_ancestry) = build_resource_facts_tx(
                     tx,
                     &space_rec.space,
                     &live_head.parent_folder_id,
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
+                )
+                .await?;
+                super::common::gate_provider_space_abilities_tx(
+                    tx,
+                    &auth,
+                    &space_rec.root_folder_id,
+                    &mut live_facts,
                 )
                 .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
@@ -7243,9 +7250,16 @@ pub(super) async fn get_note_impl(
                 })?;
                 let (facts, ancestry) = if historical {
                     let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                    let (facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
+                    let (mut facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
                         .build_resource_facts_tx(tx, &space_rec.space, &nm.parent_folder_id,
                             nm.doc_class, Some(req_note.clone()), false).await?;
+                    super::common::gate_provider_space_abilities_tx(
+                        tx,
+                        &auth,
+                        &space_rec.root_folder_id,
+                        &mut facts,
+                    )
+                    .await?;
                     auth.authorize_read(&facts)?;
                     (facts, ancestry)
                 } else {
@@ -7431,13 +7445,20 @@ pub(super) async fn get_note_metadata_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 }
 
-                let (live_facts, live_ancestry) = build_resource_facts_tx(
+                let (mut live_facts, live_ancestry) = build_resource_facts_tx(
                     tx,
                     &space_rec.space,
                     &live_head.parent_folder_id,
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
+                )
+                .await?;
+                super::common::gate_provider_space_abilities_tx(
+                    tx,
+                    &auth,
+                    &space_rec.root_folder_id,
+                    &mut live_facts,
                 )
                 .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
@@ -7494,7 +7515,7 @@ pub(super) async fn get_note_metadata_impl(
                 })?;
                 let (recorded_facts, ancestry) = if historical {
                     let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                    let (facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
+                    let (mut facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
                         .build_resource_facts_tx(
                             tx,
                             &space_rec.space,
@@ -7504,6 +7525,13 @@ pub(super) async fn get_note_metadata_impl(
                             false,
                         )
                         .await?;
+                    super::common::gate_provider_space_abilities_tx(
+                        tx,
+                        &auth,
+                        &space_rec.root_folder_id,
+                        &mut facts,
+                    )
+                    .await?;
                     auth.authorize_read(&facts)?;
                     (facts, ancestry)
                 } else {
@@ -7698,7 +7726,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                         out.push(None);
                         continue;
                     }
-                    let (live_facts, live_ancestry) = match live_cache
+                    let (mut live_facts, live_ancestry) = match live_cache
                         .build_resource_facts_tx(
                             tx,
                             &space_rec.space,
@@ -7718,6 +7746,13 @@ pub(super) async fn get_note_metadata_batch_impl(
                         }
                         Err(err) => return Err(err),
                     };
+                    super::common::gate_provider_space_abilities_tx(
+                        tx,
+                        &auth,
+                        &space_rec.root_folder_id,
+                        &mut live_facts,
+                    )
+                    .await?;
                     let live_effective_lc = super::common::combine_lifecycle(
                         live_head.lifecycle,
                         live_ancestry.folder_lifecycle,

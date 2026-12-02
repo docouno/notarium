@@ -937,6 +937,18 @@ async fn resolve_ability(
         || explicit_resolved_space
             .as_ref()
             .is_some_and(|s| is_foreign_non_instance(call, s));
+    let inspected_foreign = candidates.iter().any(|item| {
+        item.metadata
+            .as_ref()
+            .is_some_and(|meta| is_foreign_non_instance(call, &meta.reference().space_id))
+    });
+    let foreign_name_matched = candidates.iter().any(|item| {
+        item.name == wanted
+            && item
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| is_foreign_non_instance(call, &meta.reference().space_id))
+    });
     let matches: Vec<AbilitySummary> = candidates
         .into_iter()
         .filter(|item| {
@@ -958,7 +970,7 @@ async fn resolve_ability(
         .map(|item| item.reference.scope.precedence())
         .min()
     else {
-        if target_foreign {
+        if target_foreign || inspected_foreign {
             call.commit_external_read();
         }
         return Err(DomainError::ResourceNotFound.into());
@@ -974,6 +986,7 @@ async fn resolve_ability(
     }
     if best_matches.len() > 1 {
         if target_foreign
+            || foreign_name_matched
             || best_matches.iter().any(|item| {
                 item.reference
                     .note_ref()
@@ -994,7 +1007,7 @@ async fn resolve_ability(
         call.record_external_space(note.space_id.clone());
     }
     let muted = mutes.contains(&best.reference.identity);
-    Ok((best, muted, project, target_foreign))
+    Ok((best, muted, project, target_foreign || foreign_name_matched))
 }
 
 async fn read_ability_body(
@@ -1625,12 +1638,38 @@ async fn load_pinned_role_snapshot(
             Ok((summary, instructions, foreign))
         }
         AbilityIdentity::Note { note } => {
+            let foreign = is_foreign_non_instance(call, &note.space_id);
+            let live = match call
+                .registry
+                .catalog
+                .ability_summary(call.account(), role.identity.clone())
+                .await
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if foreign {
+                        call.commit_external_read();
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(meta) = &live.metadata {
+                call.record_external_note_metadata(meta.clone());
+            } else {
+                call.record_external_space(note.space_id.clone());
+            }
+            if live.reference.scope != role.scope || live.lifecycle != Lifecycle::Active {
+                if foreign {
+                    call.commit_external_read();
+                }
+                return Err(DomainError::ResourceNotFound.into());
+            }
             let ctx = session::space(call, &note.space_id).await?;
             let snapshot = call
                 .registry
                 .engine
                 .get_note(
-                    ctx.clone(),
+                    ctx.with_preflight_taint(),
                     GetNote {
                         note: note.note_id.clone(),
                         revision: Some(role.revision.clone()),
@@ -1638,12 +1677,20 @@ async fn load_pinned_role_snapshot(
                     },
                 )
                 .await?;
-            if snapshot.document.class() != DocClass::Skill {
+            let metadata = snapshot.document.metadata();
+            if snapshot.document.reference() != note
+                || snapshot.document.revision() != &role.revision
+                || snapshot.document.class() != DocClass::Skill
+                || snapshot.document.lifecycle() != Lifecycle::Active
+                || metadata.current_class() != DocClass::Skill
+                || metadata.current_lifecycle() != Lifecycle::Active
+            {
+                if foreign {
+                    call.commit_external_read();
+                }
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let metadata = snapshot.document.metadata();
             let carrier_text = corpus::note_document(call, &ctx, &snapshot.document).await?;
-            let foreign = is_foreign_non_instance(call, &note.space_id);
             if foreign {
                 call.commit_external_read();
             }

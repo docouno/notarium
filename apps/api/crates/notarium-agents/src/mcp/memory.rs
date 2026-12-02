@@ -224,6 +224,7 @@ pub(super) async fn handle(
         .inspect(call.registry.control.as_ref(), call.account())
         .await?;
     route.scope.check(&snapshot.scope)?;
+    call.record_external_space(snapshot.scope.space_id.clone());
     let scope = call.space(snapshot.scope.clone())?;
     let target = snapshot.resolved.target.clone();
     let category = snapshot.resolved.category.clone();

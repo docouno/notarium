@@ -4503,3 +4503,914 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
     supervisor.shutdown();
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_provider_cursor_role_replay_and_handoff_slot_bounds() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_provider_cursor_role_replay_and_handoff_slot_bounds(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_provider_cursor_role_replay_and_handoff_slot_bounds() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_provider_cursor_role_replay_and_handoff_slot_bounds(true)).await;
+}
+
+async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) {
+    use notarium_agents::chats::StartChatRun;
+    use notarium_core::{
+        auth::SpaceRole,
+        error::BudgetKind,
+        ports::{AuthEvidenceKind, BearerScope, CreatePat, MembershipChange, NewAccount},
+        receipt::CommandIdentity,
+    };
+
+    let mut fixture = RuntimeFixture::open_named(pg, "prov_cursor_handoff").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+
+    let shared = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 1).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xD1; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Handoff Shared Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_space = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let shared_ctx =
+        SpaceContext::new(human.auth().clone(), shared.history.clone(), budget()).unwrap();
+    let shared_epoch = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let shared_proj = FolderId::from_bytes([0xD2; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_epoch,
+            folder_id: shared_proj.clone(),
+            parent: None,
+            slug: "shared-alpha".into(),
+            display_name: "Shared Alpha".into(),
+            is_project: true,
+            project_slug: Some("shared-alpha".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let archive_dir = FolderId::from_bytes([0xD3; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_epoch,
+            folder_id: archive_dir.clone(),
+            parent: Some(shared_proj.clone()),
+            slug: "archive".into(),
+            display_name: "Archive".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+
+    let shared_space_info = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.id == shared.history.space_id)
+        .unwrap();
+    let proj_handle = format!("{}/shared-alpha", shared_space_info.slug);
+
+    // 1. `list_project_abilities`: deduplicates duplicate FolderIds and rejects >512 projects.
+    let role_created = call(
+        &fixture,
+        &human,
+        2,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "moved-replay-role",
+            "instructions": "Pinned role instructions before move.",
+            "scope": {
+                "kind": "project",
+                "project": proj_handle,
+            },
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let moved_role_note_id = NoteId::parse(role_created["noteId"].as_str().unwrap()).unwrap();
+    let single_ab = notarium_core::ports::ControlCatalogPort::list_project_abilities(
+        &fixture.canonical,
+        shared_ctx.clone(),
+        vec![shared_proj.clone()],
+    )
+    .await
+    .unwrap();
+    let dup_ab = notarium_core::ports::ControlCatalogPort::list_project_abilities(
+        &fixture.canonical,
+        shared_ctx.clone(),
+        vec![shared_proj.clone(), shared_proj.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(single_ab.len(), 1);
+    assert_eq!(
+        dup_ab.len(),
+        1,
+        "pg={pg}: list_project_abilities must deduplicate repeated project FolderIds"
+    );
+    let oversized_projects: Vec<FolderId> = (0
+        ..(notarium_core::ports::MAX_PROJECT_ABILITIES_PROJECTS + 1))
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            FolderId::from_bytes(b)
+        })
+        .collect();
+    let cap_err = notarium_core::ports::ControlCatalogPort::list_project_abilities(
+        &fixture.canonical,
+        shared_ctx.clone(),
+        oversized_projects,
+    )
+    .await
+    .expect_err("pg={pg}: >512 projects must fail with BudgetExceeded");
+    assert!(
+        matches!(
+            cap_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: expected BudgetExceeded on >512 projects, got {cap_err:?}"
+    );
+
+    // 2. `load_pinned_role_snapshot`: moving an active bound role note out of `.abilities/`
+    //    must make `use_role` replay fail closed (`ResourceNotFound`) and `start_session`
+    //    replay degrade `activeRole` to `null` (matching `diagnostics: ["role_unavailable"]`).
+    let started = call(
+        &fixture,
+        &human,
+        3,
+        "start_session",
+        json!({
+            "project": proj_handle,
+            "session": { "name": "moved-role-ep" },
+            "role": "moved-replay-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let ep_id = started["session"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(started["activeRole"]["name"], "moved-replay-role");
+    let first_use = call(
+        &fixture,
+        &human,
+        4,
+        "use_role",
+        json!({
+            "session": ep_id,
+            "role": "moved-replay-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(first_use["name"], "moved-replay-role");
+
+    // Move the active role note out of `.abilities/` into `shared-alpha/archive/`!
+    fixture
+        .canonical
+        .move_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([5; 16]),
+                    hash: ContentDigest::from_bytes([5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::MoveNote {
+                    note: moved_role_note_id.clone(),
+                    parent: Some(archive_dir),
+                    slug: "moved-replay-role".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let moved_use_replay = call(
+        &fixture,
+        &human,
+        4,
+        "use_role",
+        json!({
+            "session": ep_id,
+            "role": "moved-replay-role",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            moved_use_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: use_role replay after moving bound role note out of .abilities/ must fail closed, got {:?}",
+        moved_use_replay.err()
+    );
+    let moved_start_replay = call(
+        &fixture,
+        &human,
+        3,
+        "start_session",
+        json!({
+            "project": proj_handle,
+            "session": { "name": "moved-role-ep" },
+            "role": "moved-replay-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(
+        moved_start_replay["activeRole"].is_null(),
+        "pg={pg}: start_session replay after moving bound role note out of .abilities/ must degrade activeRole to null, got {moved_start_replay:?}"
+    );
+
+    // 3. `ExternalMcp` `trashed_replay_write_notes`: mid-call `Editor -> Viewer` demotion
+    //    during trashed `edit_note` replay MUST fail with `SpaceReadOnly` (not pass via
+    //    read-only `listing`), AND `remember_about_user` post-call PAT revocation MUST fail
+    //    with `AuthenticationFailed` on `Ok(payload)`.
+    let bob_id = fixture
+        .control
+        .create_account(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 6).await,
+                input: NewAccount {
+                    username: "bob_replay".into(),
+                    email: None,
+                    display_name: "Bob Replay".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let mem_add = fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([7; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Editor),
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_sess_tok =
+        notarium_control::auth::token::mint(notarium_control::auth::token::TokenKind::Session)
+            .unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_id,
+            &notarium_core::ids::AuthSessionId::from_bytes([0xD5; 16]),
+            &bob_sess_tok,
+            fixture
+                .storage
+                .clock
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+    let bob_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Session,
+            bob_sess_tok.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    let bob_ctx = AccountContext::new(bob_auth, budget());
+
+    let trash_note_id = NoteId::from_bytes([0xD6; 16]);
+    fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([8; 16]),
+                    hash: ContentDigest::from_bytes([8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: trash_note_id.clone(),
+                    parent: Some(shared_proj.clone()),
+                    slug: "trashed-edit-replay".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Trashed Replay\n\nBefore edit.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let edit_args = json!({
+        "ref": trash_note_id,
+        "operation": "findReplace",
+        "find": "Before edit.",
+        "content": "After edit.",
+        "idempotencyKey": "k-trash-edit",
+    });
+    call(&fixture, &bob_ctx, 9, "edit_note", edit_args.clone())
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .delete_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([10; 16]),
+                    hash: ContentDigest::from_bytes([10; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: trash_note_id.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (note_entered, note_release) = fixture.projections.pause_note_read();
+    let bob_replay_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let auth = bob_ctx.auth().clone();
+        let args = edit_args;
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: AccountContext::new(auth, budget()),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([11; 16]),
+                    },
+                    "edit_note",
+                    args,
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), note_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([12; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Viewer),
+                expected: mem_add.revision,
+            },
+        )
+        .await
+        .unwrap();
+    note_release.send(()).unwrap();
+    let bob_replay_res = timeout(Duration::from_secs(5), bob_replay_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            bob_replay_res,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: mid-call Editor->Viewer demotion on trashed edit_note replay must fail with SpaceReadOnly, got {:?}",
+        bob_replay_res.err()
+    );
+
+    // `remember_about_user` post-call PAT revocation must fail with `AuthenticationFailed`.
+    let owner_acct_rev = fixture
+        .control
+        .account(human.clone(), owner_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let owner_pat = fixture
+        .control
+        .create_pat(
+            human.clone(),
+            CreatePat {
+                name: "mem-revoke-pat".into(),
+                scope: BearerScope::Write,
+                ability_write: false,
+                selected_spaces: None,
+                expires_at_ms: None,
+                expected: owner_acct_rev,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let owner_pat_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Pat,
+            owner_pat.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let (mem_entered, mem_release) = fixture.projections.pause_after_memory_append();
+    let mem_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: AccountContext::new(owner_pat_auth, budget()),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([14; 16]),
+                    },
+                    "remember_about_user",
+                    json!({
+                        "category": "preferences",
+                        "observation": "Prefers concise output.",
+                    }),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), mem_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .control
+        .revoke_pat(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 15).await,
+                input: RevokePat {
+                    account: owner_id.clone(),
+                    token: owner_pat.metadata.id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    mem_release.send(()).unwrap();
+    let mem_res = timeout(Duration::from_secs(5), mem_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            mem_res,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: remember_about_user must revalidate PAT on Ok(payload), got {:?}",
+        mem_res.err()
+    );
+
+    // 4. `recent_activity(since: ...)` under `InAppProvider` must record foreign Space
+    //    `space_metadata` in `BranchEgressScope` when emitting `cursor`, AND `resolve_ability`
+    //    bare-name miss with a consented foreign Space ability must commit `BranchTaint`.
+    let _foreign_role = call(
+        &fixture,
+        &human,
+        16,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "foreign-secret-role",
+            "instructions": "Foreign role instructions.",
+            "scope": { "kind": "space", "space": shared.history.space_id },
+        }),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 20, true, 2048,
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        25,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        30,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        35,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+
+    let agent_auth_recent = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD7; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let recent_out = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(agent_auth_recent, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([40; 16]),
+            },
+            "recent_activity",
+            json!({
+                "since": "2099-01-01T00:00:00Z",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        recent_out.structured_content["cursor"].is_string(),
+        "pg={pg}: recent_activity(since) must return cursor"
+    );
+    assert!(
+        recent_out
+            .egress
+            .space_metadata
+            .contains(&shared.history.space_id),
+        "pg={pg}: recent_activity(since) cursor covering empty-match foreign Space must record space_metadata in BranchEgressScope: {:?}",
+        recent_out.egress.space_metadata
+    );
+
+    let agent_auth_miss = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD8; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    assert!(!agent_auth_miss.taint().is_tainted());
+    let miss_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(agent_auth_miss.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([41; 16]),
+            },
+            "get_ability",
+            json!({ "ref": "nonexistent-probe-name" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            miss_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: expected ResourceNotFound on missing ability, got {:?}",
+        miss_res.err()
+    );
+    assert!(
+        agent_auth_miss.taint().is_tainted(),
+        "pg={pg}: unscoped bare-name ability miss inspecting consented foreign Space must commit BranchTaint"
+    );
+
+    let agent_auth_wrong_kind = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xD9; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let wrong_kind_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(agent_auth_wrong_kind.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([42; 16]),
+            },
+            "use_skill",
+            json!({ "skill": "foreign-secret-role" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            wrong_kind_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: expected ResourceNotFound on wrong-kind foreign ability, got {:?}",
+        wrong_kind_res.err()
+    );
+    assert!(
+        agent_auth_wrong_kind.taint().is_tainted(),
+        "pg={pg}: wrong-kind bare-name probe against foreign role must commit BranchTaint"
+    );
+
+    // 5. `MAX_CONCURRENT_CHAT_RUNS` handoff permit inheritance at saturation:
+    //    draining 63/64 slots leaves 1 slot; starting Thread A consumes it (0 available);
+    //    handing off a queued follow-up on Thread A must inherit that exact slot (still 0
+    //    available after predecessor exits), blocking Thread B with `RateLimited(Concurrency)`,
+    //    and releasing the slot only once Thread A's handoff finishes.
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let _drained = supervisor
+        .try_acquire_test_run_slots(63)
+        .expect("fresh supervisor must have 64 run slots");
+    assert_eq!(supervisor.available_run_slots(), 1);
+
+    let personal_ctx = SpaceContext::new(
+        human.auth().clone(),
+        personal_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let thread_a = ChatThreadId::from_bytes([0xDA; 16]);
+    let thread_b = ChatThreadId::from_bytes([0xDB; 16]);
+    for (idx, tid) in [(50u8, &thread_a), (51u8, &thread_b)] {
+        fixture
+            .canonical
+            .create_chat(
+                personal_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_space.history.clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([idx; 16]),
+                        hash: ContentDigest::from_bytes([idx; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateChat {
+                        thread: tid.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner_id.clone(),
+                        project_folder: None,
+                        title: format!("Slot Thread {idx}"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let chat_opts = ChatRunOptions {
+        provider: Some(local.resource.id.clone()),
+        model: Some(local.model.clone()),
+        ..ChatRunOptions::default()
+    };
+    let first_sub = supervisor
+        .enqueue_input(
+            human.clone(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([52; 16]),
+                    hash: ContentDigest::from_bytes([52; 32]),
+                },
+                id: PendingInputId::from_bytes([52; 16]),
+                thread: thread_a.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "First turn at saturation.".into(),
+                mentions_agent: true,
+            },
+            chat_opts.clone(),
+        )
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(first_entry) = first_sub.outcome else {
+        panic!("pg={pg}: expected first turn to append");
+    };
+    let (mut reader1, _) = timeout(
+        Duration::from_secs(10),
+        super::runtime_ability_cases::read_request(&listener),
+    )
+    .await
+    .unwrap();
+    assert_eq!(supervisor.available_run_slots(), 0);
+
+    let queued = supervisor
+        .enqueue_input(
+            human.clone(),
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([53; 16]),
+                    hash: ContentDigest::from_bytes([53; 32]),
+                },
+                id: PendingInputId::from_bytes([53; 16]),
+                thread: thread_a.clone(),
+                expected_leaf: first_entry.value.seq,
+                body: "Follow-up turn at saturation.".into(),
+                mentions_agent: true,
+            },
+            chat_opts.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(queued.outcome, SubmitUserChatOutcome::Queued(_)),
+        "pg={pg}: follow-up while Run 1 is active must queue"
+    );
+    super::runtime_ability_cases::send_ollama(
+        &mut reader1,
+        json!({"role": "assistant", "content": "Reply 1."}),
+        "stop",
+    )
+    .await;
+    drop(reader1);
+
+    let (mut reader2, _) = timeout(
+        Duration::from_secs(10),
+        super::runtime_ability_cases::read_request(&listener),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        supervisor.available_run_slots(),
+        0,
+        "pg={pg}: handed-off run must hold inherited permit after predecessor exits"
+    );
+    let thread_b_msg = fixture
+        .canonical
+        .append_chat(
+            personal_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([54; 16]),
+                    hash: ContentDigest::from_bytes([54; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: thread_b.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Thread B must be rate-limited.".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let thread_b_err = supervisor
+        .start(
+            human.clone(),
+            StartChatRun {
+                scope: personal_space.history.clone(),
+                thread: thread_b,
+                expected_leaf: thread_b_msg.seq,
+                options: chat_opts,
+            },
+        )
+        .await
+        .expect_err("pg={pg}: new thread must be rejected at concurrency cap during handoff");
+    assert!(
+        matches!(
+            thread_b_err,
+            PortError::Domain(DomainError::RateLimited {
+                budget: BudgetKind::Concurrency,
+                ..
+            })
+        ),
+        "pg={pg}: expected RateLimited(Concurrency) on Thread B, got {thread_b_err:?}"
+    );
+
+    super::runtime_ability_cases::send_ollama(
+        &mut reader2,
+        json!({"role": "assistant", "content": "Reply 2."}),
+        "stop",
+    )
+    .await;
+    drop(reader2);
+    timeout(Duration::from_secs(10), async {
+        while supervisor.available_run_slots() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pg={pg}: inherited run permit must release cleanly when handoff chain finishes");
+
+    supervisor.shutdown();
+    fixture.close().await;
+}

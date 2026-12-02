@@ -1090,7 +1090,7 @@ async fn verify_exact_witnesses_live_tx(
             if record.space.kind == SpaceKind::Instance && live_row.doc_class != DocClass::Skill {
                 return Err(DomainError::AccessDenied.into());
             }
-            let (facts, _) = live_ancestry
+            let (mut facts, _) = live_ancestry
                 .build_resource_facts_tx(
                     tx,
                     &record.space,
@@ -1100,6 +1100,13 @@ async fn verify_exact_witnesses_live_tx(
                     true,
                 )
                 .await?;
+            crate::domain::common::gate_provider_space_abilities_tx(
+                tx,
+                auth,
+                &record.root_folder_id,
+                &mut facts,
+            )
+            .await?;
             auth.can_view_resource(&facts)?;
             auth.authorize_read(&facts)?;
             note_facts_cache.insert(&witness.reference, facts);
@@ -1384,7 +1391,7 @@ async fn note_current_batched(
     if live_row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (live_facts, _) = live_ancestry
+    let (mut live_facts, _) = live_ancestry
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -1394,6 +1401,13 @@ async fn note_current_batched(
             true,
         )
         .await?;
+    crate::domain::common::gate_provider_space_abilities_tx(
+        tx,
+        auth,
+        &space.root_folder_id,
+        &mut live_facts,
+    )
+    .await?;
     auth.can_view_resource(&live_facts)?;
     let rev_row = revs
         .and_then(|map| map.get(revision))

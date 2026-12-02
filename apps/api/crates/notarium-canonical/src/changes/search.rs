@@ -858,7 +858,7 @@ async fn load_exact_note(
     })?;
     let cutoff = i64_to_space_seq(visibility)?;
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
-    let (facts, ancestry) = history
+    let (mut facts, ancestry) = history
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -868,6 +868,13 @@ async fn load_exact_note(
             false,
         )
         .await?;
+    crate::domain::common::gate_provider_space_abilities_tx(
+        tx,
+        auth,
+        &space.root_folder_id,
+        &mut facts,
+    )
+    .await?;
     if !history.all_active(&space.space.id, &ancestry.ancestors)
         || auth.can_view_resource(&facts).is_err()
     {
@@ -911,7 +918,7 @@ async fn load_projected_search_rows(
         let digest = meta.content_digest.ok_or_else(|| {
             internal_not_committed("search_note_revision", "active note is missing its carrier")
         })?;
-        let (facts, ancestry) = historical
+        let (mut facts, ancestry) = historical
             .build_resource_facts_tx(
                 tx,
                 &space.space,
@@ -921,6 +928,13 @@ async fn load_projected_search_rows(
                 false,
             )
             .await?;
+        crate::domain::common::gate_provider_space_abilities_tx(
+            tx,
+            auth,
+            &space.root_folder_id,
+            &mut facts,
+        )
+        .await?;
         if !historical.all_active(&space.space.id, &ancestry.ancestors)
             || auth.can_view_resource(&facts).is_err()
         {

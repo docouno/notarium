@@ -20,7 +20,10 @@ use crate::{
     codec::{
         RevisionMetadataPayload, doc_class_from_db, internal_not_committed, lifecycle_from_db,
     },
-    domain::common::{FolderAncestryCache, load_note_head_row_tx},
+    domain::common::{
+        FolderAncestryCache, load_active_abilities_folders_batch_tx, load_folder_heads_batch_tx,
+        load_note_head_row_tx,
+    },
     runtime::{load_folder_head_row, load_space_record, pg_read_error, read_immutable_revision_tx},
     sql_exec::BackendConn,
 };
@@ -28,6 +31,8 @@ use crate::{
 use super::folder_metadata;
 
 const MAX_ABILITIES_PER_FOLDER: i64 = notarium_core::ports::MAX_ABILITIES_PER_FOLDER as i64;
+const MAX_PROJECT_ABILITIES_PROJECTS: usize = notarium_core::ports::MAX_PROJECT_ABILITIES_PROJECTS;
+const MAX_PROJECT_ABILITIES_BATCH: i64 = notarium_core::ports::MAX_PROJECT_ABILITIES_BATCH as i64;
 
 struct SchedulePin {
     guard: Option<super::egress::CanonicalDisclosureGuard>,
@@ -61,7 +66,8 @@ async fn find_active_abilities_folder_tx(
 ) -> Result<Option<FolderId>, PortError> {
     let sql = "SELECT folder_id FROM folder_heads
                WHERE space_id = $1 AND parent_folder_id = $2
-                 AND slug_fold = $3 AND lifecycle_state = 'active' AND is_project = 0
+                 AND slug_fold = $3 AND lifecycle_state = 'active'
+                 AND is_root = 0 AND is_project = 0
                LIMIT 1";
     let raw: Option<String> = match tx {
         BackendConn::Sqlite(c) => sqlx::query_scalar(sql)
@@ -210,6 +216,13 @@ async fn summary_from_note_tx(
         Err(err) => return Err(err),
     };
     facts.note = Some(note_id.clone());
+    crate::domain::common::gate_provider_space_abilities_tx(
+        tx,
+        auth,
+        &space.root_folder_id,
+        &mut facts,
+    )
+    .await?;
     let visible = if ignore_keeper_pin_mask {
         can_view_for_slug_shadowing(auth, &facts)
     } else {
@@ -474,11 +487,14 @@ pub(super) async fn list_space_abilities(
                         .load_ancestry_tx(tx, &space.scope.space_id, &project_id, false)
                         .await?;
                     auth.can_view_folder(&space.space, &project_id, &anc.ancestors)?;
-                    let proj_row =
-                        load_folder_head_row(tx, &space.scope.space_id, &project_id).await?;
-                    if proj_row.lifecycle == Lifecycle::Active
-                        && proj_row.is_project
-                        && proj_row.parent_folder_id.as_ref() == Some(&space.root_folder_id)
+                    let is_active_root_project = cache
+                        .cached_is_active_root_project(
+                            &space.scope.space_id,
+                            &project_id,
+                            &space.root_folder_id,
+                        )
+                        .unwrap_or(false);
+                    if is_active_root_project
                         && let Some(proj_ab) =
                             find_active_abilities_folder_tx(tx, &space.scope.space_id, &project_id)
                                 .await?
@@ -507,14 +523,186 @@ pub(super) async fn list_space_abilities(
         .await
 }
 
+async fn batch_scan_project_abilities_tx(
+    tx: &mut BackendConn<'_>,
+    auth: &EngineAuthContext,
+    space: &SpaceRecord,
+    ab_to_project: &BTreeMap<FolderId, FolderId>,
+    ancestry_cache: &mut FolderAncestryCache,
+    out: &mut Vec<AbilitySummary>,
+) -> Result<(), PortError> {
+    if ab_to_project.is_empty() {
+        return Ok(());
+    }
+    let ab_ids: Vec<&str> = ab_to_project.keys().map(FolderId::as_str).collect();
+    let fetch_limit = MAX_PROJECT_ABILITIES_BATCH + 1;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        String,
+        i64,
+        Option<Vec<u8>>,
+    )> = match tx {
+        BackendConn::Sqlite(c) => {
+            let encoded = serde_json::to_string(&ab_ids).map_err(|err| {
+                internal_not_committed("encode_abilities_notes_batch", err.to_string())
+            })?;
+            sqlx::query(
+                "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
+                        nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+                 FROM json_each(?2) AS j
+                 CROSS JOIN note_heads nh
+                 LEFT JOIN revisions r
+                   ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+                 WHERE nh.space_id = ?1
+                   AND nh.parent_folder_id = j.value
+                   AND nh.doc_class = 'skill'
+                   AND nh.lifecycle_state = 'active'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM revision_purge_fences pf
+                       WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                   )
+                 LIMIT ?3",
+            )
+            .bind(space.scope.space_id.as_str())
+            .bind(encoded)
+            .bind(fetch_limit)
+            .fetch_all(&mut **c)
+            .await
+            .map_err(|e| internal_not_committed("sqlite_list_project_abilities", e.to_string()))?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                    r.get(7),
+                    r.get(8),
+                )
+            })
+            .collect()
+        }
+        BackendConn::Postgres(c) => sqlx::query(
+            "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
+                    nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+             FROM note_heads nh
+             LEFT JOIN revisions r
+               ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+             WHERE nh.space_id = $1
+               AND nh.parent_folder_id = ANY($2::text[])
+               AND nh.doc_class = 'skill'
+               AND nh.lifecycle_state = 'active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM revision_purge_fences pf
+                   WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+               )
+             LIMIT $3",
+        )
+        .bind(space.scope.space_id.as_str())
+        .bind(&ab_ids)
+        .bind(fetch_limit)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(|e| pg_read_error("pg_list_project_abilities", e))?
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+            )
+        })
+        .collect(),
+    };
+    if rows.len() > MAX_PROJECT_ABILITIES_BATCH as usize {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    let mut per_folder: BTreeMap<FolderId, usize> = BTreeMap::new();
+    for (parent_raw, note_raw, slug, class_raw, rev_raw, digest_raw, lc_raw, seq_raw, meta_bytes) in
+        rows
+    {
+        let folder_id = FolderId::parse(&parent_raw)?;
+        let count = per_folder.entry(folder_id.clone()).or_insert(0);
+        *count += 1;
+        if *count > MAX_ABILITIES_PER_FOLDER as usize {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+        }
+        let Some(project_id) = ab_to_project.get(&folder_id) else {
+            continue;
+        };
+        let note_id = NoteId::parse(&note_raw)?;
+        let rev_id = RevisionId::parse(&rev_raw)?;
+        let doc_class = doc_class_from_db(&class_raw)?;
+        let lifecycle = lifecycle_from_db(&lc_raw)?;
+        let updated_seq = crate::codec::i64_to_space_seq(seq_raw)?;
+        let digest = digest_raw
+            .map(|b| {
+                let arr: [u8; 32] = b
+                    .try_into()
+                    .map_err(|_| internal_not_committed("bad_digest", "expected 32 bytes"))?;
+                Ok::<_, PortError>(ContentDigest::from_bytes(arr))
+            })
+            .transpose()?;
+        let scope = AbilityScope::Project(FolderRef {
+            space_id: space.scope.space_id.clone(),
+            folder_id: project_id.clone(),
+        });
+        if let Some(summary) = summary_from_note_tx(
+            tx,
+            auth,
+            space,
+            &note_id,
+            &folder_id,
+            &slug,
+            &rev_id,
+            doc_class,
+            lifecycle,
+            digest,
+            updated_seq,
+            Some(scope),
+            Some(meta_bytes),
+            ancestry_cache,
+            false,
+        )
+        .await?
+        {
+            out.push(summary);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn list_project_abilities(
     store: &CanonicalStore,
     ctx: SpaceContext,
     projects: Vec<FolderId>,
 ) -> Result<Vec<AbilitySummary>, PortError> {
+    if projects.len() > MAX_PROJECT_ABILITIES_PROJECTS {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
     if projects.is_empty() {
         return Ok(Vec::new());
     }
+    let unique_projects: Vec<FolderId> = projects
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     store
@@ -535,11 +723,30 @@ pub(super) async fn list_project_abilities(
                 if space.space.kind == SpaceKind::Instance {
                     return Ok(Vec::new());
                 }
+                let mut batch_ids = Vec::with_capacity(unique_projects.len() + 1);
+                batch_ids.push(space.root_folder_id.clone());
+                batch_ids.extend(unique_projects.iter().cloned());
+                batch_ids.sort();
+                batch_ids.dedup();
+                let preloaded =
+                    load_folder_heads_batch_tx(tx, &space.scope.space_id, &batch_ids).await?;
                 let mut cache = FolderAncestryCache::default();
-                let mut out = Vec::new();
-                for project_id in projects {
+                for row in preloaded.values() {
+                    cache.insert_preloaded_row(space.scope.space_id.clone(), row.clone());
+                }
+                let mut eligible_projects = Vec::new();
+                for project_id in &unique_projects {
+                    let Some(proj_row) = preloaded.get(project_id) else {
+                        continue;
+                    };
+                    if proj_row.lifecycle != Lifecycle::Active
+                        || !proj_row.is_project
+                        || proj_row.parent_folder_id.as_ref() != Some(&space.root_folder_id)
+                    {
+                        continue;
+                    }
                     let anc = match cache
-                        .load_ancestry_tx(tx, &space.scope.space_id, &project_id, false)
+                        .load_ancestry_tx(tx, &space.scope.space_id, project_id, false)
                         .await
                     {
                         Ok(anc) => anc,
@@ -549,34 +756,36 @@ pub(super) async fn list_project_abilities(
                         Err(error) => return Err(error),
                     };
                     if auth
-                        .can_view_folder(&space.space, &project_id, &anc.ancestors)
-                        .is_err()
+                        .can_view_folder(&space.space, project_id, &anc.ancestors)
+                        .is_ok()
                     {
-                        continue;
-                    }
-                    let proj_row =
-                        match load_folder_head_row(tx, &space.scope.space_id, &project_id).await {
-                            Ok(row) => row,
-                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
-                            Err(error) => return Err(error),
-                        };
-                    if proj_row.lifecycle == Lifecycle::Active
-                        && proj_row.is_project
-                        && proj_row.parent_folder_id.as_ref() == Some(&space.root_folder_id)
-                        && let Some(proj_ab) =
-                            find_active_abilities_folder_tx(tx, &space.scope.space_id, &project_id)
-                                .await?
-                    {
-                        let ab_scope = AbilityScope::Project(FolderRef {
-                            space_id: space.scope.space_id.clone(),
-                            folder_id: project_id,
-                        });
-                        scan_abilities_folder_tx(
-                            tx, &auth, &space, &proj_ab, ab_scope, &mut cache, &mut out, false,
-                        )
-                        .await?;
+                        eligible_projects.push(project_id.clone());
                     }
                 }
+                if eligible_projects.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let ab_rows = load_active_abilities_folders_batch_tx(
+                    tx,
+                    &space.scope.space_id,
+                    &eligible_projects,
+                )
+                .await?;
+                let mut ab_to_project = BTreeMap::new();
+                for (project_id, ab_row) in ab_rows {
+                    ab_to_project.insert(ab_row.folder_id.clone(), project_id);
+                    cache.insert_preloaded_row(space.scope.space_id.clone(), ab_row);
+                }
+                let mut out = Vec::new();
+                batch_scan_project_abilities_tx(
+                    tx,
+                    &auth,
+                    &space,
+                    &ab_to_project,
+                    &mut cache,
+                    &mut out,
+                )
+                .await?;
                 out.sort_by(|a, b| {
                     a.reference
                         .scope

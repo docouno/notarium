@@ -19,7 +19,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{ResourceFacts, Space, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, Space, SpaceKind, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -1056,6 +1056,50 @@ impl LiveReadPermit {
         })
     }
 
+    /// Whether Space-level `.abilities/` Skill fallback is currently permitted
+    /// for this caller (for `InAppProviderScope` without Space-wide `Skill`
+    /// consent, requires at least one active `Skill`-consenting project).
+    pub fn allows_provider_space_abilities(&self, auth: &EngineAuthContext) -> bool {
+        let Some(scope) = auth.in_app_provider() else {
+            return true;
+        };
+        let space = self.space();
+        if space.kind == SpaceKind::Instance {
+            return scope.primary_classes.contains(&DocClass::Skill);
+        }
+        let Some(grant) = auth.spaces().get(&space.id) else {
+            return false;
+        };
+        if !grant.read_classes.contains(&DocClass::Skill) {
+            return false;
+        }
+        let Some(ceiling) = scope.spaces.get(&space.id) else {
+            return false;
+        };
+        if ceiling
+            .space_wide
+            .as_ref()
+            .is_some_and(|classes| classes.contains(&DocClass::Skill))
+        {
+            return true;
+        }
+        if let Some(root) = &grant.project_root {
+            return ceiling
+                .classes_for_project(Some(root))
+                .contains(&DocClass::Skill)
+                && self.active_folder_facts(root, true).is_some();
+        }
+        ceiling.projects.iter().any(|(project, classes)| {
+            classes.contains(&DocClass::Skill) && self.active_folder_facts(project, true).is_some()
+        })
+    }
+
+    pub fn effective_space_abilities_folder(&self, auth: &EngineAuthContext) -> Option<&FolderId> {
+        self.allows_provider_space_abilities(auth)
+            .then(|| self.space_abilities_folder_id())
+            .flatten()
+    }
+
     pub fn head(&self) -> SpaceSeq {
         self.state().record.last_seq
     }
@@ -1140,9 +1184,12 @@ impl LiveReadPermit {
         let Some((parent, class, lifecycle)) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
+        let Some((mut facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
+        if facts.in_space_abilities && !self.allows_provider_space_abilities(ctx.auth()) {
+            facts.in_space_abilities = false;
+        }
         if active_ancestors_only && trashed {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }

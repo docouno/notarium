@@ -863,9 +863,6 @@ async fn plan_memory(
     let args = MemoryArgs::parse(args)?;
     let target = args.resolve_target(owner, tool).await?;
     let input = args.into_input(target);
-    let current = input
-        .inspect(owner.registry.control.as_ref(), owner.account())
-        .await?;
     let collapse = |error: PortError| {
         if corpus::hidden(&error) {
             DomainError::ResourceNotFound.into()
@@ -873,7 +870,7 @@ async fn plan_memory(
             error
         }
     };
-    let provider_scope = match &input.target {
+    let pre_admitted_project_scope = match &input.target {
         MemoryTarget::Project { folder } => {
             let scope = super::memory::admit_project_boundary(
                 provider,
@@ -885,9 +882,22 @@ async fn plan_memory(
             corpus::record_folder_origin(provider, &scope, folder, Some(folder.clone()))
                 .await
                 .map_err(collapse)?;
+            Some(scope)
+        }
+        MemoryTarget::User { .. } => None,
+    };
+    let current = input
+        .inspect(owner.registry.control.as_ref(), owner.account())
+        .await?;
+    let provider_scope = match pre_admitted_project_scope {
+        Some(scope) => {
+            scope
+                .scope()
+                .check(&current.scope)
+                .map_err(|e| collapse(e.into()))?;
             scope
         }
-        MemoryTarget::User { .. } => {
+        None => {
             if provider
                 .auth
                 .spaces()
@@ -957,6 +967,7 @@ async fn commit_memory(
     plan: PreparedMemory,
 ) -> Result<Value, PortError> {
     let (scope, identity) = authority(&plan.scope, "append-memory", 0)?;
+    let scope = owner.fence_confirmed_effect(scope).await?;
     let current = owner
         .registry
         .control
@@ -976,7 +987,6 @@ async fn commit_memory(
         MemoryWriteMode::RequireAbsent
     };
     let mutation = input.into_mutation(current.resolved, identity, mode)?;
-    let scope = owner.fence_confirmed_effect(scope).await?;
     let committed = owner.registry.engine.append_memory(scope, mutation).await?;
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
     plan.scope

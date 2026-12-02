@@ -500,7 +500,7 @@ async fn authorize_trashed_replay_source(
         return Err(DomainError::ResourceNotFound.into());
     }
     observed.metadata.listing(scope.auth())?;
-    call.record_external_trashed_replay_note_metadata(observed.metadata.clone());
+    call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     super::super::note_tools::authorize_metadata_note_write(scope, &observed.metadata)?;
     Ok(observed.metadata.class())
@@ -551,7 +551,7 @@ async fn authorize(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 live.metadata.listing(scope.auth())?;
-                call.record_external_trashed_replay_note_metadata(live.metadata.clone());
+                call.record_external_trashed_replay_read_note_metadata(live.metadata.clone());
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
                 target_trashed = true;
             }
@@ -568,7 +568,7 @@ async fn authorize(
             )
             .await?;
             if target_trashed {
-                call.record_external_trashed_replay_note_metadata(current.metadata.clone());
+                call.record_external_trashed_replay_read_note_metadata(current.metadata.clone());
             } else {
                 call.record_external_note_metadata(current.metadata.clone());
             }
@@ -639,7 +639,9 @@ async fn hydrate_journaled(
                         true,
                     )
                     .await?;
-                    call.record_external_trashed_replay_note_metadata(current.metadata.clone());
+                    call.record_external_trashed_replay_read_note_metadata(
+                        current.metadata.clone(),
+                    );
                     let title = current
                         .provenance
                         .as_ref()

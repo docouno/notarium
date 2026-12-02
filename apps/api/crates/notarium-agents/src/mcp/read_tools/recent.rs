@@ -285,6 +285,15 @@ pub(super) async fn recent(
                 // project_hint) observes that Space even when its recent activity list is empty.
                 call.auth.taint().mark_external_read();
                 observed_foreign = true;
+                if !external && let Some(project) = &target.project {
+                    corpus::record_folder_origin(
+                        call,
+                        &read_scope,
+                        project,
+                        prepared.project_only.clone(),
+                    )
+                    .await?;
+                }
             }
             let default_window_after = SpaceSeq::new(
                 target
@@ -779,17 +788,32 @@ pub(super) async fn recent(
             }
             result["truncated"] = json!(truncated);
             if external || !any_project_confined {
-                let cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> = space_progress
-                    .iter()
-                    .map(|(space_id, prog)| {
-                        let seq = if drain_mode {
-                            prog.emitted_through
-                        } else {
-                            prog.last_seq
+                let mut cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> =
+                    Vec::with_capacity(space_progress.len());
+                for (space_id, prog) in &space_progress {
+                    if !external {
+                        let history = notarium_core::model::HistoryScope {
+                            space_id: space_id.clone(),
+                            incarnation: prog.incarnation,
                         };
-                        (space_id.clone(), prog.incarnation, seq)
-                    })
-                    .collect();
+                        let space_ctx = match call.space(history) {
+                            Ok(ctx) => ctx,
+                            Err(err) if corpus::hidden(&err) => continue,
+                            Err(err) => return Err(err),
+                        };
+                        match corpus::record_space_origin(call, &space_ctx).await {
+                            Ok(()) => {}
+                            Err(err) if corpus::hidden(&err) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    let seq = if drain_mode {
+                        prog.emitted_through
+                    } else {
+                        prog.last_seq
+                    };
+                    cursor_entries.push((space_id.clone(), prog.incarnation, seq));
+                }
                 result["cursor"] = json!(encode_cursor(&cursor_entries, since.after_timestamp())?);
                 result["resyncRequired"] = json!(resync_required);
             }

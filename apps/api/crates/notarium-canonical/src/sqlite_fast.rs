@@ -549,13 +549,19 @@ pub(crate) async fn get_note_sqlite_local_fast(
                     return Err(DomainError::ResourceNotFound.into());
                 }
 
-                let (live_facts, ancestry) = build_resource_facts_rusqlite(
+                let (mut live_facts, ancestry) = build_resource_facts_rusqlite(
                     conn,
                     &space_rec.space,
                     &live_head.parent_folder_id,
                     live_head.doc_class,
                     Some(live_head.note_id.clone()),
                     false,
+                )?;
+                gate_provider_space_abilities_rusqlite(
+                    conn,
+                    &auth,
+                    &space_rec.root_folder_id,
+                    &mut live_facts,
                 )?;
                 let live_effective_lc = crate::domain::common::combine_lifecycle(
                     live_head.lifecycle,
@@ -1215,6 +1221,90 @@ fn load_folder_ancestry_rusqlite(
         "folder_depth_exceeded",
         "folder tree exceeded MAX_FOLDER_DEPTH",
     ))
+}
+
+pub(crate) fn gate_provider_space_abilities_rusqlite(
+    conn: &rusqlite::Connection,
+    auth: &notarium_core::auth::EngineAuthContext,
+    root_folder_id: &FolderId,
+    facts: &mut ResourceFacts,
+) -> Result<(), PortError> {
+    if !facts.in_space_abilities || facts.space.kind == notarium_core::auth::SpaceKind::Instance {
+        return Ok(());
+    }
+    let Some(scope) = auth.in_app_provider() else {
+        return Ok(());
+    };
+    let Some(grant) = auth.spaces().get(&facts.space.id) else {
+        facts.in_space_abilities = false;
+        return Ok(());
+    };
+    if !grant.read_classes.contains(&DocClass::Skill) {
+        facts.in_space_abilities = false;
+        return Ok(());
+    }
+    let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
+        facts.in_space_abilities = false;
+        return Ok(());
+    };
+    if ceiling
+        .space_wide
+        .as_ref()
+        .is_some_and(|classes| classes.contains(&DocClass::Skill))
+    {
+        return Ok(());
+    }
+    let candidates: Vec<&FolderId> = if let Some(root) = &grant.project_root {
+        if ceiling
+            .classes_for_project(Some(root))
+            .contains(&DocClass::Skill)
+        {
+            vec![root]
+        } else {
+            Vec::new()
+        }
+    } else {
+        ceiling
+            .projects
+            .iter()
+            .filter(|(_, classes)| classes.contains(&DocClass::Skill))
+            .map(|(project, _)| project)
+            .collect()
+    };
+    if candidates.is_empty() {
+        facts.in_space_abilities = false;
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT 1 FROM folder_heads
+             WHERE space_id = ?1 AND folder_id = ?2
+               AND parent_folder_id = ?3 AND lifecycle_state = 'active' AND is_project = 1
+             LIMIT 1",
+        )
+        .map_err(|err| internal_not_committed("sqlite_provider_skill_project", err.to_string()))?;
+    let mut any_active = false;
+    for project in candidates {
+        let hit: Option<i64> = stmt
+            .query_row(
+                params![
+                    facts.space.id.as_str(),
+                    project.as_str(),
+                    root_folder_id.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| map_interrupt_or_internal(err, "sqlite_provider_skill_project"))?;
+        if hit.is_some() {
+            any_active = true;
+            break;
+        }
+    }
+    if !any_active {
+        facts.in_space_abilities = false;
+    }
+    Ok(())
 }
 
 pub(crate) fn build_resource_facts_rusqlite(

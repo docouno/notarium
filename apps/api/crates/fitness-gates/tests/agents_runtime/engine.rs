@@ -81,6 +81,7 @@ pub struct ProjectionFixtures {
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
+    after_memory_append: Mutex<Option<MutationPause>>,
     lose_note_edit_ack: Mutex<bool>,
     lose_note_create_acks: Mutex<usize>,
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
@@ -187,6 +188,12 @@ impl ProjectionFixtures {
 
     pub fn pause_memory_append(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_memory_append)
+    }
+
+    pub fn pause_after_memory_append(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_memory_append)
     }
 
     pub fn lose_next_note_edit_ack(&self) {
@@ -547,8 +554,13 @@ canonical_port!(NoteWritePort;
 
     fn append_memory(&self, ctx: SpaceContext, request: Mutation<AppendMemory>) -> PortFuture<'_, Committed<MemoryAppendResult>> {
         Box::pin(async move {
-            MutationPause::enter(&self.1.before_memory_append, ctx.budget.cancellation.clone()).await;
-            NoteWritePort::append_memory(&self.0, ctx, request).await
+            let cancel = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
+            let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
+            if result.is_ok() {
+                MutationPause::enter(&self.1.after_memory_append, cancel).await;
+            }
+            result
         })
     }
 );

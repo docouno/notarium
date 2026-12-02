@@ -70,8 +70,6 @@ pub(super) struct CreateProject {
     pub(super) reference: FolderRef,
     pub(super) scope: HistoryScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) project_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) project_prefix_digest: Option<(u16, ContentDigest)>,
 }
 
@@ -106,7 +104,6 @@ pub(super) async fn observe_project(
     Ok(CreateProject {
         reference: project.folder,
         scope: scope.scope().clone(),
-        project_path: None,
         project_prefix_digest,
     })
 }
@@ -228,9 +225,7 @@ async fn project_placement(
         in_space_abilities: false,
     };
     write_scope.auth().authorize_direct_write(&facts, &facts)?;
-    let path = if let Some(saved_path) = project.project_path.clone() {
-        saved_path
-    } else if is_trashed_replay {
+    let path = if is_trashed_replay {
         String::new()
     } else {
         folder_base(call, &write_scope, &project.reference.folder_id)
@@ -608,6 +603,9 @@ async fn prepare_links_journaled(
                             if created_meta.metadata.lifecycle() == Lifecycle::Purged {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            call.record_external_trashed_replay_write_note_metadata(
+                                created_meta.metadata.clone(),
+                            );
                             created_meta.metadata.listing(scope.auth())?;
                             let observed = super::metadata_snapshot(
                                 call,
@@ -620,6 +618,9 @@ async fn prepare_links_journaled(
                             if observed.metadata.lifecycle() != Lifecycle::Trashed {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            call.record_external_trashed_replay_read_note_metadata(
+                                observed.metadata.clone(),
+                            );
                             observed.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, scope, &observed.metadata)
                                 .await?;

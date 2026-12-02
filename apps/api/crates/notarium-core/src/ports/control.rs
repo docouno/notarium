@@ -101,6 +101,12 @@ pub struct SpaceLifecycleChange {
 /// folder (enforced atomically at write time and matched by catalog readers).
 pub const MAX_ABILITIES_PER_FOLDER: usize = 512;
 
+/// Maximum number of project folders accepted by one `list_project_abilities` batch call.
+pub const MAX_PROJECT_ABILITIES_PROJECTS: usize = 512;
+
+/// Maximum cumulative `AbilitySummary` items returned by one `list_project_abilities` batch call.
+pub const MAX_PROJECT_ABILITIES_BATCH: usize = 4096;
+
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]

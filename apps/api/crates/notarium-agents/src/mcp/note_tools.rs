@@ -220,7 +220,7 @@ async fn route_inner(
                     CausalBasis::Await(Default::default()),
                 )
                 .await?;
-                call.record_external_trashed_replay_note_metadata(observed.metadata.clone());
+                call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
                 authorize_metadata_note_write(&scope, &observed.metadata)?;
                 if observed.metadata.lifecycle() == Lifecycle::Trashed {
                     trashed_replay = true;
