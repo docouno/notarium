@@ -566,6 +566,7 @@ async fn administration(pg: bool) {
             .unwrap(),
         budget(),
     );
+    assert!(!iap_ctx.auth().is_space_narrowed());
     for restricted in [&tainted_ctx, &proposal_ro, &iap_ctx] {
         assert!(matches!(
             provider

@@ -3650,5 +3650,297 @@ async fn snapshot_outgoing_and_incoming_enforce_live_fence_and_propagate_not_rea
     ));
 }
 
+#[tokio::test]
+async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memory_suffix_ignored()
+{
+    let scratch = Scratch::new();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        scratch.root(),
+    ))
+    .await
+    .unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        scratch.root(),
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes(rand16()),
+        incarnation: HistoryIncarnation::from_bytes(rand16()),
+    };
+    let root_folder = FolderId::from_bytes(rand16());
+    let actor = PrincipalId::from_bytes(rand16());
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: root_folder.clone(),
+            slug: "cover-trash".into(),
+            kind: SpaceKind::Personal,
+            owner: actor.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let owner = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes(rand16()),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+
+    let project_id = FolderId::from_bytes(rand16());
+    let (_, proj_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: project_id.clone(),
+            parent: None,
+            slug: "proj".into(),
+            display_name: "Project".into(),
+            is_project: true,
+            project_slug: Some("proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let folder_id = FolderId::from_bytes(rand16());
+    let (_, folder_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: folder_id.clone(),
+            parent: Some(project_id.clone()),
+            slug: "docs".into(),
+            display_name: "Docs".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+
+    let cover_id = NoteId::from_bytes(rand16());
+    let child_id = NoteId::from_bytes(rand16());
+    let blank_mem_id = NoteId::from_bytes(rand16());
+    let mut receipts = Vec::new();
+    for (note_id, parent, slug, class, folder_page, body) in [
+        (
+            cover_id.clone(),
+            folder_id.clone(),
+            "index",
+            DocClass::UserDoc,
+            true,
+            "# Docs Cover\nCover body.\n",
+        ),
+        (
+            child_id.clone(),
+            folder_id.clone(),
+            "child",
+            DocClass::UserDoc,
+            false,
+            "# Child\nChild body.\n",
+        ),
+        (
+            blank_mem_id.clone(),
+            project_id.clone(),
+            "memory-",
+            DocClass::AgentMemory,
+            false,
+            "# Blank Memory\nBody.\n",
+        ),
+    ] {
+        let committed = store
+            .create_note(
+                owner.clone(),
+                mutation(
+                    &owner,
+                    CreateNote {
+                        note: note_id,
+                        parent: Some(parent),
+                        slug: slug.into(),
+                        class,
+                        carrier: body.into(),
+                        folder_page,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        receipts.push(committed.receipt);
+    }
+
+    // Active listing separates cover note into `FolderPage.page` and leaves only `child_id` in `children`.
+    let active_query = NoteQuery {
+        folder: Some(folder_id.clone()),
+        recursive: false,
+        classes: BTreeSet::from([DocClass::UserDoc]),
+        lifecycle: LifecycleMask::Active,
+        filter: empty_filter(),
+        tag: None,
+        sort: SortSpec::default(),
+        limit: PageLimit::new(20).unwrap(),
+    };
+    let active_page = engine
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: active_query,
+                causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts)),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        active_page
+            .page
+            .as_ref()
+            .map(|doc| doc.document.reference().note_id.clone()),
+        Some(cover_id.clone())
+    );
+    assert_eq!(active_page.total, 1);
+    assert_eq!(active_page.children.items.len(), 1);
+    assert_eq!(
+        active_page.children.items[0].document.reference().note_id,
+        child_id
+    );
+
+    // Literal `memory-` slug must not insert an empty category string into `known_categories`.
+    let counts = engine
+        .note_reads()
+        .project_note_counts(
+            owner.clone(),
+            notarium_core::model::FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: project_id.clone(),
+            },
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !counts.known_categories.iter().any(|c| c.is_empty()),
+        "known_categories must omit empty suffix from literal memory- slug: {:?}",
+        counts.known_categories
+    );
+
+    // Trash `folder_id` (canonical preserves `cover_note_id = Some(cover_id)`).
+    let _ = (proj_rev, folder_rev);
+    let current_folder_rev = store
+        .resolve_folder_path(owner.clone(), Some(folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let (_, trash_seq) = store
+        .set_folder_lifecycle(
+            &scope,
+            LeaseEpoch::new(1).unwrap(),
+            &folder_id,
+            &current_folder_rev,
+            Lifecycle::Trashed,
+            &actor,
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = trash_seq;
+    // Wait until projection catches up past the folder trash.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = engine
+                .list_notes(
+                    owner.clone(),
+                    ReadRequest::Open {
+                        query: NoteQuery {
+                            folder: Some(folder_id.clone()),
+                            recursive: false,
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                            lifecycle: LifecycleMask::Trashed,
+                            filter: empty_filter(),
+                            tag: None,
+                            sort: SortSpec::default(),
+                            limit: PageLimit::new(20).unwrap(),
+                        },
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+                .unwrap();
+            if page.total == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("trashed folder listing should include both cover note and child note");
+
+    for mask in [LifecycleMask::Trashed, LifecycleMask::ActiveAndTrashed] {
+        let trashed_page = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        folder: Some(folder_id.clone()),
+                        recursive: false,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: mask,
+                        filter: empty_filter(),
+                        tag: None,
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(20).unwrap(),
+                    },
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            trashed_page.page.is_none(),
+            "trashed folder must not return an active FolderPage.page ({mask:?})"
+        );
+        assert_eq!(
+            trashed_page.total, 2,
+            "trashed folder total must include cover note ({mask:?})"
+        );
+        let ids: BTreeSet<_> = trashed_page
+            .children
+            .items
+            .iter()
+            .map(|row| row.document.reference().note_id.clone())
+            .collect();
+        assert!(ids.contains(&cover_id), "cover note missing ({mask:?})");
+        assert!(ids.contains(&child_id), "child note missing ({mask:?})");
+    }
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
 #[path = "projection_regressions/read_windows.rs"]
 mod read_windows;

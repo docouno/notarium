@@ -78,6 +78,15 @@ impl ProjectionEngine {
         store: &DerivedStore,
         erasures: &ProjectionErasures,
     ) -> Result<(), PortError> {
+        if !erasures.purged.is_empty() || !erasures.redacted.is_empty() {
+            self.scrub_space_events(&erasures.scope, erasures.through);
+        }
+        if !erasures.purged.is_empty()
+            && store.generation() == self.generation.load().store.generation()
+        {
+            self.reads
+                .invalidate_history_before(&erasures.scope, erasures.through);
+        }
         let maintenance = Arc::new(Arc::clone(&self.generation_cleanup).lock_owned().await);
         let redacted = erasures
             .redacted

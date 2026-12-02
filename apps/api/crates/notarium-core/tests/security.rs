@@ -3045,7 +3045,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         "InAppProviderScope.primary_project must backfill from primary grant project_root"
     );
 
-    // Calling `narrow_to_project` on an unpinned `InAppProvider` context also backfills `primary_project`.
+    // Calling `restrict_to_project` on an unpinned `InAppProvider` context also backfills `primary_project`.
     let unpinned_iap = human_with_inst
         .for_in_app_provider(
             InAppProviderScope {
@@ -3065,7 +3065,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         )
         .unwrap();
     let project_ref = FolderRef {
-        space_id: primary_id,
+        space_id: primary_id.clone(),
         folder_id: pinned_proj,
     };
     let repinned_iap = unpinned_iap.restrict_to_project(&project_ref).unwrap();
@@ -3073,5 +3073,74 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         repinned_iap.in_app_provider().unwrap().primary_project,
         Some(project_ref),
         "restrict_to_project must backfill InAppProviderScope.primary_project"
+    );
+
+    // `intersect_current` on an `InAppProvider` Keeper must clear `readonly_abilities`
+    // and `readonly_system_abilities` when `current` drops `DocClass::Skill` from `primary_space`.
+    let skill_note = NoteRef {
+        space_id: primary_id.clone(),
+        note_id: NoteId::from_bytes([0xA7; 16]),
+    };
+    let human_for_keeper = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0xA9; 16]),
+            GrantId::from_bytes([0xAA; 16]),
+            BTreeMap::from([(
+                primary_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0xAB; 16],
+        ))),
+    );
+    let keeper_base = human_for_keeper
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0xA8; 16]),
+            primary_id.clone(),
+            None,
+            BTreeSet::from([skill_note.clone()]),
+            BTreeSet::from(["research".to_owned()]),
+        )
+        .unwrap();
+    let keeper_iap = keeper_base
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    assert!(keeper_iap.readonly_abilities().contains(&skill_note));
+    assert!(keeper_iap.readonly_system_abilities().contains("research"));
+    let current_without_skill = keeper_base
+        .restrict_read_classes(&primary_id, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    let intersected = keeper_iap
+        .intersect_current(&current_without_skill)
+        .unwrap();
+    assert!(
+        intersected.readonly_abilities().is_empty(),
+        "intersect_current must clear Keeper readonly_abilities when Skill is dropped"
+    );
+    assert!(
+        intersected.readonly_system_abilities().is_empty(),
+        "intersect_current must clear Keeper readonly_system_abilities when Skill is dropped"
     );
 }

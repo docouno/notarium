@@ -2912,3 +2912,89 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
     drop(hub);
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("collab-rejects-iap-proposal", fast_config()).await;
+    let note = create_note(&store, &owner, 211, "Live doc.\n", None).await;
+    let space_id = owner.scope().space_id.clone();
+
+    let iap_auth = owner
+        .auth()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xB1; 16]),
+                model: ModelProfileId::from_bytes([0xB2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let iap_ctx = SpaceContext::new(iap_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_iap = Cancellation::default();
+    let iap_res = hub
+        .connect(iap_ctx, note.note.clone(), test_auth(&cancel_iap, None))
+        .await;
+    assert!(
+        matches!(iap_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject InAppProvider contexts"
+    );
+
+    let cred = AuthenticatedCredential::Session(AuthSessionId::from_bytes([0xB3; 16]));
+    let human_mgr = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred.clone()),
+    );
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        &human_mgr,
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred),
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let proposal_ro_ctx =
+        SpaceContext::new(proposal_ro_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_ro = Cancellation::default();
+    let ro_res = hub
+        .connect(
+            proposal_ro_ctx,
+            note.note.clone(),
+            test_auth(&cancel_ro, None),
+        )
+        .await;
+    assert!(
+        matches!(ro_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject ProposalHumanAccess::ReadOnly contexts"
+    );
+    assert_eq!(hub.active_room_count(), 0);
+
+    // Unwrapped owner still connects cleanly to the exact same note.
+    let (client, _) = synced_client(&hub, &owner, &note.note, 3301).await;
+    assert_eq!(client.text(), "Live doc.\n");
+    drop(client);
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop(hub);
+    runtime.shutdown().await.unwrap();
+}

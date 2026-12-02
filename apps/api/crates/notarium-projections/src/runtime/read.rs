@@ -138,6 +138,17 @@ impl RetainedReads {
             .retain(|_, read| &read.read.cut.scope != scope);
     }
 
+    pub(super) fn invalidate_history_before(&self, scope: &HistoryScope, through: SpaceSeq) {
+        self.by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, read| {
+                &read.read.cut.scope != scope
+                    || (read.read.cut.projected_seq >= through
+                        && read.cut.cut.projected_seq >= through)
+            });
+    }
+
     pub(super) async fn expire_on_deadline(&self) {
         loop {
             let deadline = {
@@ -1016,7 +1027,9 @@ impl ProjectionEngine {
                                     remember_value(&mut tags, tag);
                                 }
                             }
-                            if let Some(category) = row.slug.strip_prefix("memory-") {
+                            if let Some(category) =
+                                row.slug.strip_prefix("memory-").filter(|c| !c.is_empty())
+                            {
                                 remember_value(&mut categories, category.to_owned());
                             }
                         }
@@ -1100,11 +1113,31 @@ impl ProjectionEngine {
                     .await?;
             (candidates, permit.head(), entry)
         };
-        let cover_note = cut
-            .store
-            .folder_by_id(ctx.scope(), cut.cut.projected_seq, &entry)
-            .await?
-            .and_then(|folder| folder.cover_note_id);
+        let cover_note = if query.lifecycle.includes(Lifecycle::Active) {
+            let candidate = cut
+                .store
+                .folder_by_id(ctx.scope(), cut.cut.projected_seq, &entry)
+                .await?
+                .filter(|folder| {
+                    folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
+                })
+                .and_then(|folder| folder.cover_note_id);
+            match candidate {
+                Some(cover_id) => {
+                    let permit = cut.live.try_read()?;
+                    if current_facts(&permit, ctx, &cover_id, LifecycleMask::Active, false)?
+                        .is_some()
+                    {
+                        Some(cover_id)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         if let Some(id) = cover_note.as_ref().and_then(|note| index.dense_id(note)) {
             candidates.remove(id);
         }

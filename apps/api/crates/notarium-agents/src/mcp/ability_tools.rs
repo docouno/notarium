@@ -323,13 +323,60 @@ async fn collect_candidates(
     if project_ref.is_none() {
         precheck_explicit_project_ability_space(call, &mut space_cache, explicit_project).await?;
     }
-    let project = match project_ref {
+    let explicit_project_constraint = project_ref.is_some() || explicit_project.is_some();
+    let mut project = match project_ref {
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
     let mut explicit_resolved_space = None;
     let mut target_spaces: Vec<(SpaceId, Option<HistoryScope>, Option<FolderId>)> = Vec::new();
-    if let Some(proj) = &project {
+    if let Some(sp) = explicit_space {
+        let resolved = session::resolve_space_for_project(call, sp, project.as_ref()).await?;
+        let space_id = resolved.scope().space_id.clone();
+        space_cache.insert(space_id.clone(), Some(resolved));
+        if let Some(proj) = &project
+            && proj.space_id != space_id
+        {
+            if explicit_project_constraint {
+                if !external && is_foreign_non_instance(call, &proj.space_id) {
+                    let _ = admit_and_witness_foreign_ability_target(
+                        call,
+                        &mut space_cache,
+                        &proj.space_id,
+                        Some(proj),
+                    )
+                    .await?;
+                }
+                if !external && is_foreign_non_instance(call, &space_id) {
+                    let _ = admit_and_witness_foreign_ability_target(
+                        call,
+                        &mut space_cache,
+                        &space_id,
+                        None,
+                    )
+                    .await?;
+                }
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            project = None;
+        }
+        if !external && is_foreign_non_instance(call, &space_id) {
+            let matching_proj = project.as_ref().filter(|p| p.space_id == space_id);
+            let _ = admit_and_witness_foreign_ability_target(
+                call,
+                &mut space_cache,
+                &space_id,
+                matching_proj,
+            )
+            .await?;
+        }
+        explicit_resolved_space = Some(space_id.clone());
+        if let Some(proj) = &project {
+            target_spaces.push((proj.space_id.clone(), None, Some(proj.folder_id.clone())));
+        } else if !call.auth.is_instance_space(&space_id) {
+            target_spaces.push((space_id, None, None));
+        }
+    } else if let Some(proj) = &project {
         if !external && is_foreign_non_instance(call, &proj.space_id) {
             let _ = admit_and_witness_foreign_ability_target(
                 call,
@@ -339,38 +386,7 @@ async fn collect_candidates(
             )
             .await?;
         }
-        if let Some(sp) = explicit_space {
-            let resolved = session::resolve_space_for_project(call, sp, Some(proj)).await?;
-            let space_id = resolved.scope().space_id.clone();
-            space_cache.insert(space_id.clone(), Some(resolved));
-            if !external && is_foreign_non_instance(call, &space_id) {
-                let _ = admit_and_witness_foreign_ability_target(
-                    call,
-                    &mut space_cache,
-                    &space_id,
-                    (space_id == proj.space_id).then_some(proj),
-                )
-                .await?;
-            }
-            if space_id != proj.space_id {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-            explicit_resolved_space = Some(space_id);
-        }
         target_spaces.push((proj.space_id.clone(), None, Some(proj.folder_id.clone())));
-    } else if let Some(sp) = explicit_space {
-        let resolved = session::resolve_space(call, sp).await?;
-        let space_id = resolved.scope().space_id.clone();
-        space_cache.insert(space_id.clone(), Some(resolved));
-        if !external && is_foreign_non_instance(call, &space_id) {
-            let _ =
-                admit_and_witness_foreign_ability_target(call, &mut space_cache, &space_id, None)
-                    .await?;
-        }
-        explicit_resolved_space = Some(space_id.clone());
-        if !call.auth.is_instance_space(&space_id) {
-            target_spaces.push((space_id, None, None));
-        }
     }
     if system_only {
         let items = if in_app_allows_system_abilities(call) {
@@ -947,27 +963,42 @@ async fn resolve_ability(
     if project_ref.is_none() {
         precheck_explicit_project_ability_space(call, &mut space_cache, explicit_project).await?;
     }
-    let project = match project_ref {
+    let explicit_project_constraint = project_ref.is_some() || explicit_project.is_some();
+    let mut project = match project_ref {
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
-    if !external
-        && let Some(proj) = &project
-        && is_foreign_non_instance(call, &proj.space_id)
-    {
-        let _ = admit_and_witness_foreign_ability_target(
-            call,
-            &mut space_cache,
-            &proj.space_id,
-            Some(proj),
-        )
-        .await?;
-    }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
             let resolved = session::resolve_space_for_project(call, sp, project.as_ref()).await?;
             let space_id = resolved.scope().space_id.clone();
             space_cache.insert(space_id.clone(), Some(resolved));
+            if let Some(proj) = &project
+                && proj.space_id != space_id
+            {
+                if explicit_project_constraint {
+                    if !external && is_foreign_non_instance(call, &proj.space_id) {
+                        let _ = admit_and_witness_foreign_ability_target(
+                            call,
+                            &mut space_cache,
+                            &proj.space_id,
+                            Some(proj),
+                        )
+                        .await?;
+                    }
+                    if !external && is_foreign_non_instance(call, &space_id) {
+                        let _ = admit_and_witness_foreign_ability_target(
+                            call,
+                            &mut space_cache,
+                            &space_id,
+                            None,
+                        )
+                        .await?;
+                    }
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
+                project = None;
+            }
             if !external && is_foreign_non_instance(call, &space_id) {
                 let matching_proj = project.as_ref().filter(|p| p.space_id == space_id);
                 let _ = admit_and_witness_foreign_ability_target(
@@ -978,15 +1009,23 @@ async fn resolve_ability(
                 )
                 .await?;
             }
-            if let Some(proj) = &project
-                && proj.space_id != space_id
-            {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
             Some(space_id)
         }
         None => None,
     };
+    if !external
+        && let Some(proj) = &project
+        && explicit_space_id.as_ref() != Some(&proj.space_id)
+        && is_foreign_non_instance(call, &proj.space_id)
+    {
+        let _ = admit_and_witness_foreign_ability_target(
+            call,
+            &mut space_cache,
+            &proj.space_id,
+            Some(proj),
+        )
+        .await?;
+    }
     let scoped_space = explicit_space_id
         .as_ref()
         .or_else(|| project.as_ref().map(|p| &p.space_id));
@@ -1059,7 +1098,11 @@ async fn resolve_ability(
         explicit_space,
         explicit_project,
         project.as_ref(),
-        episode,
+        if explicit_space_id.is_some() && project.is_none() {
+            None
+        } else {
+            episode
+        },
         false,
         false,
     )

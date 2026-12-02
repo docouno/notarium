@@ -447,8 +447,8 @@ impl ToolRegistry {
             .await
             .map_err(|err| pre(telemetry_pre_error(err)))?;
         check_target(&auth, &ctx.target).map_err(pre)?;
-        let auth = match &ctx.target {
-            EgressTarget::ExternalMcp => auth,
+        let (auth, target) = match ctx.target {
+            EgressTarget::ExternalMcp => (auth, EgressTarget::ExternalMcp),
             EgressTarget::InAppProvider {
                 provider,
                 model,
@@ -466,7 +466,8 @@ impl ToolRegistry {
                         remaining: deadline.saturating_duration_since(Instant::now()),
                     },
                 );
-                self.control
+                let narrowed = self
+                    .control
                     .narrow_auth_for_provider(
                         narrow_ctx,
                         NarrowProviderAuth {
@@ -477,7 +478,19 @@ impl ToolRegistry {
                         },
                     )
                     .await
-                    .map_err(|err| pre(telemetry_pre_error(err)))?
+                    .map_err(|err| pre(telemetry_pre_error(err)))?;
+                let synced_project = narrowed
+                    .in_app_provider()
+                    .and_then(|scope| scope.primary_project.clone())
+                    .or(primary_project);
+                (
+                    narrowed,
+                    EgressTarget::InAppProvider {
+                        provider,
+                        model,
+                        primary_project: synced_project,
+                    },
+                )
             }
         };
         if tool.ability_write()
@@ -502,7 +515,7 @@ impl ToolRegistry {
             return Err(pre(invalid(ValidationReason::BudgetExceeded)));
         }
         let call_id = new_request_id().map_err(pre)?;
-        let caller_key = if matches!(ctx.target, EgressTarget::ExternalMcp) {
+        let caller_key = if matches!(target, EgressTarget::ExternalMcp) {
             args.get("idempotencyKey")
                 .and_then(Value::as_str)
                 .unwrap_or(ctx.request_key.as_str())
@@ -529,7 +542,7 @@ impl ToolRegistry {
             .map(EpisodeId::parse)
             .transpose()
             .map_err(|e| pre(e.into()))?;
-        let transport = match ctx.target {
+        let transport = match target {
             EgressTarget::ExternalMcp => AgentTransport::Mcp,
             EgressTarget::InAppProvider { .. } => AgentTransport::Internal,
         };
@@ -538,7 +551,7 @@ impl ToolRegistry {
             registry: self,
             auth: auth.with_staged_taint(),
             caller_taint: caller_taint.clone(),
-            target: ctx.target,
+            target,
             tool,
             request,
             request_key,

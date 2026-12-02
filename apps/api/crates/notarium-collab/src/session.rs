@@ -482,6 +482,8 @@ impl CollabPeerSession {
 pub(crate) fn is_authorized(context: &SpaceContext, role: PeerRole, facts: &ResourceFacts) -> bool {
     facts.space.id == context.scope().space_id
         && facts.class == DocClass::UserDoc
+        && context.auth().in_app_provider().is_none()
+        && context.auth().authorize_proposal_read().is_err()
         && context.auth().authorize_read(facts).is_ok()
         && (role == PeerRole::Viewer || context.auth().authorize_direct_write(facts, facts).is_ok())
 }

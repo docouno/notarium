@@ -247,6 +247,8 @@ pub(super) async fn finish(
     forbid_keeper_chat_mutation(ctx.auth())?;
     let authenticated = if recover {
         ctx.auth().kind() == &PrincipalKind::DirectHuman
+            && ctx.auth().in_app_provider().is_none()
+            && ctx.auth().authorize_proposal_read().is_err()
     } else {
         ctx.auth().kind() == &PrincipalKind::AgentRun(request.expected_run.clone())
     };

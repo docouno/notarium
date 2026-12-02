@@ -134,11 +134,57 @@ pub(in crate::mcp) fn authorize_metadata_note_write(
     scope: &SpaceContext,
     metadata: &notarium_core::classes::ClassifiedMetadata,
 ) -> Result<(), PortError> {
+    if metadata.class() == DocClass::EncryptedNote
+        || metadata.current_class() == DocClass::EncryptedNote
+        || metadata.lifecycle() == Lifecycle::Purged
+        || metadata.current_lifecycle() == Lifecycle::Purged
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     if metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill {
         return Err(DomainError::AbilityWriteForbidden.into());
     }
     metadata.authorize_current_write(scope.auth())?;
     Ok(())
+}
+
+pub(super) async fn verify_note_replay_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    allow_absent: bool,
+    causal: CausalBasis,
+) -> Result<bool, PortError> {
+    let observed = match call
+        .registry
+        .engine
+        .get_note_metadata(
+            scope.clone(),
+            GetNote {
+                note: note.clone(),
+                revision: None,
+                causal,
+            },
+        )
+        .await
+    {
+        Ok(observed) => observed,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_absent => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let reference = NoteRef {
+        space_id: scope.scope().space_id.clone(),
+        note_id: note.clone(),
+    };
+    if observed.metadata.reference() != &reference {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if matches!(call.target, EgressTarget::InAppProvider { .. }) {
+        corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
+    }
+    authorize_metadata_note_write(scope, &observed.metadata)?;
+    call.record_external_trashed_replay_write_note_metadata(observed.metadata);
+    Ok(true)
 }
 
 async fn route(
@@ -260,7 +306,12 @@ async fn snapshot(
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if read.document.class() == DocClass::EncryptedNote {
+    let doc_meta = read.document.metadata();
+    if doc_meta.class() == DocClass::EncryptedNote
+        || doc_meta.current_class() == DocClass::EncryptedNote
+        || doc_meta.lifecycle() == Lifecycle::Purged
+        || doc_meta.current_lifecycle() == Lifecycle::Purged
+    {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(read)
@@ -296,7 +347,11 @@ async fn metadata_snapshot(
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if read.metadata.class() == DocClass::EncryptedNote {
+    if read.metadata.class() == DocClass::EncryptedNote
+        || read.metadata.current_class() == DocClass::EncryptedNote
+        || read.metadata.lifecycle() == Lifecycle::Purged
+        || read.metadata.current_lifecycle() == Lifecycle::Purged
+    {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(read)

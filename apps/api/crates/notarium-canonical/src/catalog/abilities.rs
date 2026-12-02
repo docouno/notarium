@@ -1050,8 +1050,9 @@ pub(super) async fn pin_schedule(
             }
             Ok((history, abilities, false)) => break (guard, history, abilities),
             Err(error) => {
-                guard.release_clean().await;
-                return Err(error);
+                return Err(guard
+                    .finish_snapshot_error(error, &ctx.budget.cancellation)
+                    .await);
             }
         }
     };

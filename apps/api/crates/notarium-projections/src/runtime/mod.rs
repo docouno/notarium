@@ -1597,4 +1597,236 @@ mod event_scrub_tests {
         assert!(late_delta.clone_payload().is_none());
         assert!(newer_delta.clone_payload().is_some());
     }
+
+    #[tokio::test]
+    async fn hydrate_erasure_scrubs_space_events_and_invalidates_pre_purge_retained_reads() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            classes::DocClass,
+            epoch::DataRoot,
+            model::LifecycleMask,
+            ports::{
+                CallBudget, Cancellation, CreateNote, DeleteDisposition, DeleteNote,
+                MaintenanceContext, Mutation, NoteQuery, NoteWritePort, PageLimit, Preconditions,
+                ServiceAuthority, ServicePurpose, SpaceContext,
+            },
+            query::{FieldFilterAstV1, Predicate, ReadRequest, SortSpec},
+            receipt::{AwaitWatermarks, CausalBasis, CommandIdentity},
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("notarium-hydrate-erasure-{}", hex::encode(raw)));
+        std::fs::create_dir_all(&path).unwrap();
+        let root = DataRoot::new(&path);
+
+        let (canonical, canonical_rt) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes(raw),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+        let make_budget = || CallBudget {
+            request: RequestId::from_bytes([0xD5; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        };
+        let runtime = ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: make_budget(),
+            },
+            root,
+            ProjectionGeneration::new(1).unwrap(),
+            ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let engine = runtime.engine();
+
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0xD1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xD2; 16]),
+        };
+        let actor = PrincipalId::from_bytes([0xD3; 16]);
+        canonical
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([0xD4; 16]),
+                slug: "hydrate-erasure".into(),
+                kind: SpaceKind::Personal,
+                owner: actor.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let owner = SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                actor.clone(),
+                GrantId::from_bytes([0xD6; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap();
+
+        let mut receipts = Vec::new();
+        let mut note_ids = Vec::new();
+        for idx in 0u8..2 {
+            let note_id = NoteId::from_bytes([0xE0 + idx; 16]);
+            note_ids.push(note_id.clone());
+            let committed = canonical
+                .create_note(
+                    owner.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: scope.clone(),
+                            actor: actor.clone(),
+                            key: CommandKey::from_bytes([0xE0 + idx; 16]),
+                            hash: ContentDigest::from_bytes([0xE0 + idx; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: CreateNote {
+                            note: note_id,
+                            parent: None,
+                            slug: format!("note-{idx}"),
+                            class: DocClass::UserDoc,
+                            carrier: format!("# Note {idx}\nBody.\n"),
+                            folder_page: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            receipts.push(committed.receipt);
+        }
+
+        // Open a paginated read with `limit = 1` so `engine.reads` retains a pre-purge ReadState.
+        let page1 = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        folder: None,
+                        recursive: true,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: LifecycleMask::Active,
+                        filter: FieldFilterAstV1 {
+                            version: 1,
+                            predicate: Predicate::All(Vec::new()),
+                        },
+                        tag: None,
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(1).unwrap(),
+                    },
+                    causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts)),
+                },
+            )
+            .await
+            .unwrap();
+        let pre_purge_cursor = page1.children.next.expect("paginated read retains cursor");
+
+        // Track a pre-purge BoardDelta on the Space's SpaceEventChannel.
+        let queued_delta = board_events::ScrubbableBoardDelta::new(BoardDelta {
+            scope: scope.clone(),
+            seq: SpaceSeq::new(2).unwrap(),
+            view: ViewRef {
+                note: note_ids[0].clone(),
+                key: ViewKey::from_bytes([2; 16]),
+            },
+            groups: vec![GroupCount {
+                group: GroupKey::Value(ScalarValue::String("todo".into())),
+                count: 1,
+            }],
+            ranks: vec![(note_ids[0].clone(), "000001".into())],
+        });
+        {
+            let mut channels = engine.space_events.write().unwrap();
+            let channel = channels
+                .entry(scope.space_id.clone())
+                .or_insert_with(SpaceEventChannel::new);
+            SpaceEventChannel::track_board_delta(
+                &channel.scrub,
+                &scope,
+                SpaceSeq::new(2).unwrap(),
+                &queued_delta,
+            );
+        }
+        assert!(queued_delta.clone_payload().is_some());
+
+        // Purge note 0 and invoke `hydrate_erasure` directly (mirroring PurgeResync / recovery).
+        let purged = canonical
+            .delete_note(
+                owner.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor,
+                        key: CommandKey::from_bytes([0xE9; 16]),
+                        hash: ContentDigest::from_bytes([0xE9; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note_ids[0].clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let purge_seq = purged.receipt.seq();
+        let erasures = notarium_canonical::ProjectionErasures {
+            scope: scope.clone(),
+            through: purge_seq,
+            purged: vec![note_ids[0].clone()],
+            redacted: Vec::new(),
+        };
+        let active_store = engine.generation.load().store.clone();
+        engine
+            .hydrate_erasure(&active_store, &erasures)
+            .await
+            .unwrap();
+
+        assert!(
+            queued_delta.clone_payload().is_none(),
+            "hydrate_erasure must scrub queued SpaceEventChannel payloads in RAM"
+        );
+        let cont = engine
+            .list_notes(
+                owner,
+                ReadRequest::Continue {
+                    cursor: pre_purge_cursor,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                cont,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+            ),
+            "hydrate_erasure must evict pre-purge RetainedReads cursors from RAM, got {cont:?}"
+        );
+
+        runtime.shutdown().await.unwrap();
+        canonical_rt.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&path);
+    }
 }

@@ -842,7 +842,25 @@ impl SqliteWalCoordinator {
                 }
             }
         };
-        begin_res?;
+        if let Err(err) = begin_res {
+            if extra_cancel.is_cancelled() || budget.cancellation.is_cancelled() {
+                return Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled during BEGIN DEFERRED",
+                ));
+            }
+            if Instant::now() >= snapshot_deadline_std
+                || matches!(err, PortError::DeadlineExceeded(_))
+            {
+                snap_guard.mark_timeout();
+                return Err(deadline_not_committed(
+                    "sqlite_snapshot_begin_deadline",
+                    "SQLite snapshot BEGIN DEFERRED exceeded deadline",
+                ));
+            }
+            self.record_busy_if_any(&format!("{err:?}"));
+            return Err(err);
+        }
 
         Ok((snap_guard, snapshot_deadline_tokio))
     }

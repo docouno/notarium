@@ -11727,3 +11727,1073 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
     proj_harness.shutdown().await;
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_replay_purge_primary_project_and_explicit_space_seams() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_replay_purge_primary_project_and_explicit_space_seams(false).await;
+}
+
+#[tokio::test]
+async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_replay_purge_primary_project_and_explicit_space_seams(true).await;
+}
+
+async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
+    use notarium_agents::mcp::{ConfirmProposedDiff, PersonalToolInvocation};
+    use notarium_core::{
+        auth::{
+            EngineAuthContext, InAppProviderScope, ProposalHumanAccess, ProviderSpaceGrant,
+            VerifiedHuman,
+        },
+        model::FolderRef,
+        ports::{
+            ClaimChatRun, ClaimChatRunOutcome, DeleteDisposition, DeleteNote, ProviderToolCall,
+            ProviderToolCallId,
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let fixture = RuntimeFixture::open_named(pg, "replay_purge_primary_project_space_seams").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human_init = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+
+    // Two Shared Spaces:
+    // - `shared_s`: Space-wide provider consent (for explicit `space` ability lookups & proposals)
+    // - `proj_only_s`: ONLY project-scoped provider consent on `confined_proj` (NO Space-wide attachment)
+    let shared_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 1).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE1; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Shared Replay Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let proj_only_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 2).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Project Only Primary".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_scope = fixture.personal_scope().await;
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap();
+    let personal_proj_id =
+        FolderId::from_bytes([0xE0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: personal_proj_id.clone(),
+            parent: None,
+            slug: "home-proj".into(),
+            display_name: "Home Proj".into(),
+            is_project: true,
+            project_slug: Some("home-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let personal_proj_ref = FolderRef {
+        space_id: personal_scope.scope().space_id.clone(),
+        folder_id: personal_proj_id.clone(),
+    };
+    let personal_proj_handle = format!("{}/home-proj", personal_rec.slug);
+
+    let shared_rec = fixture
+        .canonical
+        .read_space(&shared_s.history.space_id)
+        .await
+        .unwrap();
+    let shared_proj_id = FolderId::from_bytes([0xE1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared_s.history.clone(),
+            active_epoch: shared_rec.active_epoch,
+            folder_id: shared_proj_id.clone(),
+            parent: None,
+            slug: "team-proj".into(),
+            display_name: "Team Proj".into(),
+            is_project: true,
+            project_slug: Some("team-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let shared_proj_handle = format!("{}/team-proj", shared_s.slug);
+
+    let proj_rec = fixture
+        .canonical
+        .read_space(&proj_only_s.history.space_id)
+        .await
+        .unwrap();
+    let confined_proj_id =
+        FolderId::from_bytes([0xE2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: proj_only_s.history.clone(),
+            active_epoch: proj_rec.active_epoch,
+            folder_id: confined_proj_id.clone(),
+            parent: None,
+            slug: "confined-only".into(),
+            display_name: "Confined Only".into(),
+            is_project: true,
+            project_slug: Some("confined-only".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let confined_proj_ref = FolderRef {
+        space_id: proj_only_s.history.space_id.clone(),
+        folder_id: confined_proj_id.clone(),
+    };
+
+    let proj_harness = ProjectorHarness::open(&fixture, "proj_replay_purge_seams").await;
+    let projection = proj_harness.projector.engine();
+    let search = Arc::new(SearchEngine::start(
+        SearchConfig::new(proj_harness.root.clone(), VectorMode::Disabled),
+        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
+    ));
+    search.start_space(personal_scope.scope().clone()).unwrap();
+    search.start_space(shared_s.history.clone()).unwrap();
+    search.start_space(proj_only_s.history.clone()).unwrap();
+    assert!(
+        fixture
+            .projections
+            .real
+            .set(DerivedReads {
+                projection_calls: Default::default(),
+                notes: projection.note_reads(),
+                projection: projection.clone(),
+                search: search.clone(),
+            })
+            .is_ok()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 0x21, true, 1024,
+    )
+    .await;
+    let all_non_enc = BTreeSet::from([
+        DocClass::UserDoc,
+        DocClass::AgentMemory,
+        DocClass::Skill,
+        DocClass::Profile,
+    ]);
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x31,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_scope.scope().space_id.clone(),
+        },
+        all_non_enc.clone(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x41,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared_s.history.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x51,
+        ProviderAttachmentTarget::Space(shared_s.history.space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x61,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: proj_only_s.history.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x71,
+        ProviderAttachmentTarget::Project(confined_proj_ref.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+
+    let purge_note = |seed: u8, note_id: NoteId| {
+        let canonical = fixture.canonical.clone();
+        let scope = personal_scope.clone();
+        let actor = owner_id.clone();
+        async move {
+            canonical
+                .delete_note(
+                    scope.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: scope.scope().clone(),
+                            actor,
+                            key: CommandKey::from_bytes([seed; 16]),
+                            hash: ContentDigest::from_bytes([seed; 32]),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: DeleteNote {
+                            note: note_id,
+                            disposition: DeleteDisposition::Purge,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Direct `create_note` and `create_notes` per-item `idempotencyKey` replay
+    //    must fail closed after Hard-Purge on both ExternalMcp and InAppProvider.
+    // -------------------------------------------------------------------------
+    let ext_create_key = CommandKey::from_bytes([0xC1; 16]);
+    let ext_create_args = json!({
+        "project": personal_proj_handle,
+        "title": "Purged Direct Note",
+        "body": "# Purged Direct Note\nBody.\n",
+    });
+    let ext_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: ext_create_key.clone(),
+            },
+            "create_note",
+            ext_create_args.clone(),
+        )
+        .await
+        .unwrap();
+    let ext_note_id =
+        NoteId::parse(ext_created.structured_content["noteId"].as_str().unwrap()).unwrap();
+    purge_note(0xC2, ext_note_id).await;
+    let ext_replay = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: ext_create_key,
+            },
+            "create_note",
+            ext_create_args,
+        )
+        .await;
+    assert!(
+        matches!(
+            ext_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: ExternalMcp create_note replay after Purge must fail ResourceNotFound, got {:?}",
+        ext_replay.err()
+    );
+
+    // Same for InAppProvider `create_note` replay after Purge:
+    let iap_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xC3; 16]),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let iap_create_key = CommandKey::from_bytes([0xC4; 16]);
+    let iap_create_args = json!({
+        "project": personal_proj_handle,
+        "title": "Purged InApp Note",
+        "body": "# Purged InApp Note\nBody.\n",
+    });
+    let iap_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(iap_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(personal_proj_ref.clone()),
+                },
+                request_key: iap_create_key.clone(),
+            },
+            "create_note",
+            iap_create_args.clone(),
+        )
+        .await
+        .unwrap();
+    let iap_note_id =
+        NoteId::parse(iap_created.structured_content["noteId"].as_str().unwrap()).unwrap();
+    purge_note(0xC5, iap_note_id).await;
+    let iap_replay = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(iap_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(personal_proj_ref.clone()),
+                },
+                request_key: iap_create_key,
+            },
+            "create_note",
+            iap_create_args,
+        )
+        .await;
+    assert!(
+        matches!(
+            iap_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: InAppProvider create_note replay after Purge must fail ResourceNotFound, got {:?}",
+        iap_replay.err()
+    );
+
+    // Per-item `idempotencyKey` reuse in `create_notes` after Purge must also fail closed:
+    let batch_args = json!({
+        "project": personal_proj_handle,
+        "notes": [{
+            "title": "Purged Batch Item",
+            "body": "# Purged Batch Item\nBody.\n",
+            "idempotencyKey": "item-purge-replay-1",
+        }],
+    });
+    let batch_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xC6; 16]),
+            },
+            "create_notes",
+            batch_args.clone(),
+        )
+        .await
+        .unwrap();
+    let batch_note_id = NoteId::parse(
+        batch_created.structured_content["results"][0]["noteId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    purge_note(0xC7, batch_note_id).await;
+    let batch_replay = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xC8; 16]),
+            },
+            "create_notes",
+            batch_args,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        batch_replay.structured_content["results"][0]["ok"],
+        json!(false)
+    );
+    assert_eq!(
+        batch_replay.structured_content["results"][0]["error"],
+        json!("resource_not_found")
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Confirmed proposals (`Create`, `Move`, `Rename`, `Delete`) must fail
+    //    closed on `apply_proposed_diff` replay after Hard-Purge.
+    // -------------------------------------------------------------------------
+    let prop_thread = ChatThreadId::from_bytes([0xD0; 16]);
+    let prop_run = AgentRunId::from_bytes([0xD0; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xD0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xD0; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: prop_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Purge Proposal Replay".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prop_run_auth = human
+        .auth()
+        .for_agent_run(
+            prop_run.clone(),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let prop_run_scope = SpaceContext::new(
+        prop_run_auth.clone(),
+        personal_scope.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .canonical
+            .claim_active_run(
+                prop_run_scope.clone(),
+                ClaimChatRun {
+                    thread: prop_thread.clone(),
+                    run: prop_run,
+                    expected_leaf: ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed
+    );
+    prop_run_auth.taint().mark_external_read();
+
+    // Create a note in Personal for confirmed Move / Rename / Delete proposals.
+    let target_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xD0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_note",
+            json!({
+                "project": personal_proj_handle,
+                "title": "Proposal Target",
+                "body": "# Proposal Target\nInitial.\n",
+            }),
+        )
+        .await
+        .unwrap();
+    let target_id = target_res.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target_note_id = NoteId::parse(&target_id).unwrap();
+    let personal_head = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    projection
+        .wait_for_projected(personal_scope.scope(), personal_head, &budget())
+        .await
+        .unwrap();
+
+    // Helper closure to record & confirm a personal-chat proposal on `prop_thread`.
+    let mut leaf = ThreadEntrySeq::ZERO;
+    let mut confirm_handles: Vec<(&str, ConfirmProposedDiff, NoteId)> = Vec::new();
+    let proposal_cases = vec![
+        (
+            0xD1u8,
+            "create_note",
+            json!({
+                "project": personal_proj_handle,
+                "title": "Confirmed Created Note",
+                "body": "# Confirmed Created Note\nBody.\n",
+            }),
+            None,
+        ),
+        (
+            0xD3u8,
+            "move_note",
+            json!({
+                "ref": target_id,
+                "toFolder": "home-proj/sub",
+            }),
+            Some(target_note_id.clone()),
+        ),
+        (
+            0xD5u8,
+            "rename_note",
+            json!({
+                "ref": target_id,
+                "title": "Proposal Target Renamed",
+            }),
+            Some(target_note_id.clone()),
+        ),
+        (
+            0xD7u8,
+            "delete_note",
+            json!({
+                "ref": target_id,
+            }),
+            Some(target_note_id.clone()),
+        ),
+    ];
+    for (seed, tool, args, known_note) in proposal_cases {
+        let call_key = CommandKey::from_bytes([seed; 16]);
+        let model = fixture
+            .canonical
+            .append_chat(
+                prop_run_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: prop_thread.clone(),
+                        parent: leaf,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text(format!("Propose {tool}")),
+                        tool_calls: vec![ProviderToolCall {
+                            id: ProviderToolCallId::new(call_key.as_str().into()).unwrap(),
+                            name: tool.into(),
+                            arguments: args.as_object().unwrap().clone().into_iter().collect(),
+                        }],
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let prep = local
+            .registry
+            .call_personal_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(prop_run_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: call_key.clone(),
+                },
+                PersonalToolInvocation {
+                    source: personal_scope.scope().clone(),
+                    thread: prop_thread.clone(),
+                    leaf: model.value.seq,
+                    owner: human.clone(),
+                },
+                tool,
+                args,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("pg={pg} prepare {tool} failed: {e:?}"));
+        assert_eq!(
+            prep.structured_content["outcome"],
+            json!("approvalRequired")
+        );
+        let proposal = prep.proposal().expect("proposal payload");
+        let tool_entry = fixture
+            .canonical
+            .append_chat(
+                prop_run_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed + 1; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: prop_thread.clone(),
+                        parent: model.value.seq,
+                        kind: ChatEntryKind::Tool { call_id: call_key },
+                        body: ChatInputBody::Text(prep.content[0].text.clone()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: Some(prep.egress.clone()),
+                        interruption: None,
+                        proposed_diff: Some(proposal.envelope().to_owned()),
+                        proposed_effect: Some(proposal.effect()),
+                        referenced_notes: Vec::new(),
+                        tainted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        leaf = tool_entry.value.seq;
+        let confirm = ConfirmProposedDiff {
+            source: personal_scope.scope().clone(),
+            thread: prop_thread.clone(),
+            entry: tool_entry.value.seq,
+            proposal: proposal.id(),
+        };
+        let applied = local
+            .registry
+            .apply_proposed_diff(human.clone(), confirm.clone())
+            .await
+            .unwrap();
+        let note_id = known_note
+            .unwrap_or_else(|| NoteId::parse(applied.result["noteId"].as_str().unwrap()).unwrap());
+        confirm_handles.push((tool, confirm, note_id));
+    }
+    // Hard-purge both the created note and the target note, then replay all 4 confirmations.
+    let created_prop_note = confirm_handles[0].2.clone();
+    purge_note(0xD9, created_prop_note).await;
+    purge_note(0xDA, target_note_id).await;
+    for (tool, confirm, _) in confirm_handles {
+        let replay = local
+            .registry
+            .apply_proposed_diff(human.clone(), confirm)
+            .await;
+        assert!(
+            matches!(
+                replay,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: confirmed {tool} replay after Purge must fail ResourceNotFound, got {:?}",
+            replay.err()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. `ToolRegistry::call` must sync backfilled `primary_project` into `call.target`
+    //    when the caller passes `primary_project: None` on a project-pinned primary grant.
+    // -------------------------------------------------------------------------
+    let mut pinned_grants = BTreeMap::new();
+    let mut proj_grant = human.auth().spaces()[&proj_only_s.history.space_id].clone();
+    proj_grant.project_root = Some(confined_proj_id.clone());
+    pinned_grants.insert(proj_only_s.history.space_id.clone(), proj_grant);
+    if let Some(inst) = human.auth().instance_space() {
+        pinned_grants.insert(inst.clone(), human.auth().spaces()[inst].clone());
+    }
+    let pinned_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE7; 16]),
+            proj_only_s.history.space_id.clone(),
+            ChatAudience::Shared,
+            pinned_grants,
+        )
+        .unwrap();
+    let backfill_list = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xE7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            "list_abilities",
+            json!({}),
+        )
+        .await
+        .expect("list_abilities with project-pinned grant and primary_project: None must succeed via backfilled target");
+    assert!(backfill_list.structured_content["items"].is_array());
+    let backfill_notes = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_run_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xE7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            "list_notes",
+            json!({ "project": format!("{}/confined-only", proj_only_s.slug) }),
+        )
+        .await
+        .expect("list_notes with project-pinned grant and primary_project: None must succeed via backfilled target");
+    assert!(backfill_notes.structured_content["items"].is_array());
+
+    // -------------------------------------------------------------------------
+    // 4. Explicit `space` must override implicit `episode.project_hint` and
+    //    `InAppProvider.primary_project` without ScopeMismatch or spurious taint,
+    //    while explicit `project` + mismatched `space` still returns ScopeMismatch.
+    // -------------------------------------------------------------------------
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "shared-space-skill",
+                "scope": { "kind": "space", "space": shared_s.slug },
+                "instructions": "Shared space skill instructions.",
+            }),
+        )
+        .await
+        .unwrap();
+    let instance_space_id = human
+        .auth()
+        .instance_space()
+        .cloned()
+        .expect("instance space");
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "inst-global-skill",
+                "scope": { "kind": "instance" },
+                "instructions": "Instance skill instructions.",
+            }),
+        )
+        .await
+        .unwrap();
+    let started = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": personal_proj_handle }),
+        )
+        .await
+        .unwrap();
+    let episode_id = started.structured_content["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // External MCP: explicit `space` overrides `episode.project_hint` cleanly.
+    let ext_list_shared = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({ "space": shared_s.slug, "session": episode_id }),
+        )
+        .await
+        .expect("list_abilities(space, session) must override implicit episode project_hint");
+    assert!(
+        ext_list_shared.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("shared-space-skill"))
+    );
+    let ext_get_shared = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": "shared-space-skill", "space": shared_s.slug, "session": episode_id }),
+        )
+        .await
+        .expect("get_ability(ref, space, session) must override implicit episode project_hint");
+    assert_eq!(
+        ext_get_shared.structured_content["name"],
+        json!("shared-space-skill")
+    );
+    let ext_list_inst = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({ "space": instance_space_id.as_str(), "session": episode_id }),
+        )
+        .await
+        .expect(
+            "list_abilities(instance_space, session) must override implicit episode project_hint",
+        );
+    assert!(
+        ext_list_inst.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("inst-global-skill"))
+    );
+
+    // In-app Personal chat with implicit `primary_project`:
+    // - explicit `space: instance_space` succeeds with ZERO taint;
+    // - explicit `space: shared_s` succeeds (no ScopeMismatch).
+    let chat_run_inst = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9; 16]),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let iap_list_inst = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(chat_run_inst.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(personal_proj_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({ "space": instance_space_id.as_str() }),
+        )
+        .await
+        .expect("in-app list_abilities(space: instance) must override implicit primary_project");
+    assert!(
+        iap_list_inst.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("inst-global-skill"))
+    );
+    assert!(
+        !chat_run_inst.taint().is_tainted(),
+        "pg={pg}: listing Instance Space must not taint an in-app project-attached chat"
+    );
+    let iap_get_shared = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(chat_run_inst.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(personal_proj_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": "shared-space-skill", "space": shared_s.slug }),
+        )
+        .await
+        .expect("in-app get_ability(space: shared) must override implicit primary_project");
+    assert_eq!(
+        iap_get_shared.structured_content["name"],
+        json!("shared-space-skill")
+    );
+    assert!(
+        chat_run_inst.taint().is_tainted(),
+        "pg={pg}: reading a foreign Shared Space ability must taint the Personal chat"
+    );
+
+    // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
+    let explicit_mismatch = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({ "project": shared_proj_handle, "space": personal_rec.slug }),
+        )
+        .await;
+    assert!(matches!(
+        explicit_mismatch,
+        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+            if diagnostic.reason == ValidationReason::ScopeMismatch
+    ));
+
+    // -------------------------------------------------------------------------
+    // 5. `ChatService` interactive entry points reject `InAppProvider` and
+    //    `ProposalHumanAccess::ReadOnly` via `live_account`.
+    // -------------------------------------------------------------------------
+    let _ = confined_proj_ref;
+    let iap_human_auth = human
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_scope.scope().space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            BTreeMap::from([(
+                personal_scope.scope().space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        human.auth(),
+        VerifiedHuman::attest(
+            human.auth().principal().clone(),
+            human.auth().grant().clone(),
+            human.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(human.auth().credential().cloned().expect("credential")),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    for restricted in [iap_human_auth, proposal_ro_auth] {
+        let stop_res = supervisor
+            .stop(
+                AccountContext::new(restricted, budget()),
+                personal_scope.scope().clone(),
+                prop_thread.clone(),
+                AgentRunId::from_bytes([0xD0; 16]),
+            )
+            .await;
+        assert!(
+            matches!(stop_res, Err(PortError::Domain(DomainError::AccessDenied))),
+            "pg={pg}: AgentRunSupervisor::stop must reject restricted auth, got {:?}",
+            stop_res.err()
+        );
+    }
+    supervisor.shutdown();
+
+    search.shutdown().await;
+    proj_harness.shutdown().await;
+    fixture.close().await;
+}

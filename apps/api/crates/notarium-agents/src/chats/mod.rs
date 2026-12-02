@@ -815,6 +815,11 @@ impl AgentRunSupervisor {
     }
 
     async fn live_account(&self, account: AccountContext) -> Result<AccountContext, PortError> {
+        if account.auth().in_app_provider().is_some()
+            || account.auth().authorize_proposal_read().is_ok()
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
         let auth = self
             .inner
             .registry
@@ -824,7 +829,9 @@ impl AgentRunSupervisor {
         if !matches!(
             auth.kind(),
             PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) {
+        ) || auth.in_app_provider().is_some()
+            || auth.authorize_proposal_read().is_ok()
+        {
             return Err(DomainError::AccessDenied.into());
         }
         Ok(AccountContext::new(auth, account.budget))

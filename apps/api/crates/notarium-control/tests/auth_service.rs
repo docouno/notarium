@@ -2103,28 +2103,31 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
             .await,
         Err(PortError::Domain(DomainError::AbilityWriteForbidden))
     ));
-    if let Some(instance_space) = pinned_actor.auth().instance_space().cloned() {
-        assert!(matches!(
-            service
-                .set_ability_mute(
-                    pinned_actor,
-                    AccountMutation {
-                        identity: command(&owner.id, &owner.id, 96, owner_rev),
-                        input: SetAbilityMute {
-                            ability: AbilityIdentity::Note {
-                                note: NoteRef {
-                                    space_id: instance_space,
-                                    note_id: NoteId::from_bytes([96; 16]),
-                                },
+    let instance_space = pinned_actor
+        .auth()
+        .instance_space()
+        .cloned()
+        .expect("instance space");
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                pinned_actor,
+                AccountMutation {
+                    identity: command(&owner.id, &owner.id, 96, owner_rev),
+                    input: SetAbilityMute {
+                        ability: AbilityIdentity::Note {
+                            note: NoteRef {
+                                space_id: instance_space,
+                                note_id: NoteId::from_bytes([96; 16]),
                             },
-                            muted: true,
                         },
+                        muted: true,
                     },
-                )
-                .await,
-            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
-        ));
-    }
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
 
     drop(active_lease);
     drop(service);

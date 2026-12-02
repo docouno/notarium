@@ -107,6 +107,9 @@ impl ControlService {
         ) {
             return Err(denied());
         }
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().authorize_proposal_read().is_ok() {
+            return Err(access_denied());
+        }
         let budget = OperationBudget::new(ctx.budget.clone());
         self.current_auth_with_expiry(&budget, &ctx.budget.request, ctx.auth())
             .await

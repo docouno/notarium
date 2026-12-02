@@ -4,6 +4,7 @@ use notarium_core::{
     ids::{ContentDigest, NoteId},
     model::HistoryScope,
     ports::{Mutation, Preconditions},
+    receipt::{CausalBasis, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -313,6 +314,15 @@ async fn apply_one(
     let scope = write_ctx.restrict_to_project(&project.reference)?;
     let bound = draft.destination.bind(scope.clone(), None)?;
     let leased = owner.fence_confirmed_effect(bound).await?;
+    let check_scope = leased.clone();
+    let checked_before = super::super::verify_note_replay_write(
+        owner,
+        &check_scope,
+        &draft.note,
+        true,
+        CausalBasis::Await(Default::default()),
+    )
+    .await?;
     let committed = owner
         .registry
         .engine
@@ -333,6 +343,16 @@ async fn apply_one(
         )
         .await?;
     owner.mark_committed();
+    if !checked_before {
+        super::super::verify_note_replay_write(
+            owner,
+            &check_scope,
+            &draft.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await?;
+    }
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
         value: committed.value.note_revision(),

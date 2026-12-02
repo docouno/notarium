@@ -369,7 +369,9 @@ impl CollabHub {
         if !matches!(
             ctx.auth().kind(),
             PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) {
+        ) || ctx.auth().in_app_provider().is_some()
+            || ctx.auth().authorize_proposal_read().is_ok()
+        {
             return Err(DomainError::AccessDenied.into());
         }
         let Ok(peer_permit) = self.0.peer_capacity.clone().try_acquire_owned() else {

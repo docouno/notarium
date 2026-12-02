@@ -309,6 +309,116 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             .unwrap()
             .is_empty()
     );
+
+    // InAppProvider and ProposalHumanAccess::ReadOnly contexts must be rejected from
+    // `revalidate_chat_viewer` and from non-agent `fence_canonical_effect` calls.
+    use notarium_core::DomainError;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut consented = BTreeMap::new();
+    for (sid, grant) in ctx.auth().spaces() {
+        if ctx.auth().instance_space() != Some(sid) {
+            consented.insert(
+                sid.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_auth = ctx
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xC1; 16]),
+                model: ModelProfileId::from_bytes([0xC2; 16]),
+                primary_space: personal_space.id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            consented,
+        )
+        .unwrap();
+    let iap_ctx = AccountContext::new(iap_auth.clone(), budget());
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        ctx.auth(),
+        VerifiedHuman::attest(
+            ctx.auth().principal().clone(),
+            ctx.auth().grant().clone(),
+            ctx.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(ctx.auth().credential().cloned().expect("credential")),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let proposal_ro_ctx = AccountContext::new(proposal_ro_auth.clone(), budget());
+
+    assert!(matches!(
+        plane.revalidate_chat_viewer(iap_ctx).await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane.revalidate_chat_viewer(proposal_ro_ctx).await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    let effect_scope = HistoryScope {
+        space_id: personal_space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([0xC9; 16]),
+    };
+    let claim_run_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xC3; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    for effect in [
+        CanonicalEffect::ExternalCorpusWrite,
+        CanonicalEffect::ChatStop,
+        CanonicalEffect::ChatInput,
+        CanonicalEffect::ChatRedaction,
+    ] {
+        let iap_space =
+            SpaceContext::new(iap_auth.clone(), effect_scope.clone(), budget()).unwrap();
+        assert!(
+            matches!(
+                plane
+                    .fence_canonical_effect(iap_auth.clone(), iap_space, effect)
+                    .await,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "fence_canonical_effect({effect:?}) must reject InAppProvider"
+        );
+        let ro_space =
+            SpaceContext::new(proposal_ro_auth.clone(), effect_scope.clone(), budget()).unwrap();
+        assert!(
+            matches!(
+                plane
+                    .fence_canonical_effect(proposal_ro_auth.clone(), ro_space, effect)
+                    .await,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "fence_canonical_effect({effect:?}) must reject ProposalRead"
+        );
+    }
+    let claim_space = SpaceContext::new(claim_run_auth, effect_scope, budget()).unwrap();
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(iap_auth, claim_space.clone(), CanonicalEffect::ChatClaim)
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(proposal_ro_auth, claim_space, CanonicalEffect::ChatClaim)
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
     let boot_ctx = plane
         .bootstrap_context(
             agent_ctx,

@@ -1286,10 +1286,14 @@ pub(in crate::mcp) async fn apply_proposal(
                 CausalBasis::Await(Default::default()),
             )
             .await?;
-            if before.document.class() == DocClass::EncryptedNote {
+            let before_meta = before.document.metadata();
+            if before_meta.class() == DocClass::EncryptedNote
+                || before_meta.current_class() == DocClass::EncryptedNote
+            {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            authorize_metadata_note_write(&fenced, &before.document.metadata())?;
+            authorize_metadata_note_write(&fenced, &before_meta)?;
+            owner.record_external_trashed_replay_write_note_metadata(before_meta);
             let original = before.document.explicit_read(fenced.auth())?;
             if before.document.digest() != plan.base_content_hash {
                 return Err(DomainError::RevisionConflict {
@@ -1330,11 +1334,20 @@ pub(in crate::mcp) async fn apply_proposal(
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            super::verify_note_replay_write(
+                owner,
+                &fenced,
+                &route.note,
+                false,
+                CausalBasis::Await(Default::default()),
+            )
+            .await?;
             let result = owner
                 .registry
                 .engine
                 .delete_note(
-                    owner.fence_confirmed_effect(scope.clone()).await?,
+                    fenced,
                     Mutation {
                         identity,
                         preconditions: preconditions(&route),
@@ -1362,6 +1375,14 @@ pub(in crate::mcp) async fn apply_proposal(
             let (scope, identity) = step(&route.scope, "move_note", 0)?;
             let bound = destination.bind(scope.clone(), Some(&route))?;
             let leased = owner.fence_confirmed_effect(bound).await?;
+            super::verify_note_replay_write(
+                owner,
+                &leased,
+                &route.note,
+                false,
+                CausalBasis::Await(Default::default()),
+            )
+            .await?;
             let result = owner
                 .registry
                 .engine
@@ -1389,11 +1410,20 @@ pub(in crate::mcp) async fn apply_proposal(
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            super::verify_note_replay_write(
+                owner,
+                &fenced,
+                &route.note,
+                false,
+                CausalBasis::Await(Default::default()),
+            )
+            .await?;
             let result = owner
                 .registry
                 .engine
                 .rename_note(
-                    owner.fence_confirmed_effect(scope.clone()).await?,
+                    fenced,
                     Mutation {
                         identity,
                         preconditions: preconditions(&route),

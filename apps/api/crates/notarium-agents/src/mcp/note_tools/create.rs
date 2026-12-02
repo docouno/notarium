@@ -9,7 +9,7 @@ use notarium_core::{
     model::{FolderRef, HistoryScope, Lifecycle},
     patch::CarrierEditOrigin,
     ports::{Committed, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions, SpaceContext},
-    receipt::CommandIdentity,
+    receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
     value::{Timestamp, YamlValue},
 };
@@ -711,9 +711,32 @@ async fn execute(
             folder_page: prepared.folder_page,
         },
     };
-    let writer = call.corpus_writer(scope).await?;
+    let check_replay = placement.replayed || prepared.draft.idempotency_key.is_some();
+    let checked_before = if check_replay {
+        super::verify_note_replay_write(
+            call,
+            &scope,
+            &prepared.note,
+            true,
+            CausalBasis::Await(Default::default()),
+        )
+        .await?
+    } else {
+        false
+    };
+    let writer = call.corpus_writer(scope.clone()).await?;
     let committed = call.registry.engine.create_note_at(writer, write).await?;
     call.mark_committed();
+    if check_replay && !checked_before {
+        super::verify_note_replay_write(
+            call,
+            &scope,
+            &prepared.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await?;
+    }
     let parent = committed.value.parent.clone();
     let committed = Committed {
         value: committed.value.note_revision(),

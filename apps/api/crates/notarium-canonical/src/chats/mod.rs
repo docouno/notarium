@@ -1874,7 +1874,9 @@ async fn append_chat_impl(
         PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
     );
     if request.input.kind == ChatEntryKind::Human
-        && ctx.auth().kind() != &PrincipalKind::DirectHuman
+        && (ctx.auth().kind() != &PrincipalKind::DirectHuman
+            || ctx.auth().in_app_provider().is_some()
+            || ctx.auth().authorize_proposal_read().is_ok())
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
@@ -3185,7 +3187,10 @@ async fn consume_chat_input_impl(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "consume_chat_input");
     validate_mutation_identity(&ctx, &request.identity)?;
     forbid_keeper_chat_mutation(ctx.auth())?;
-    if ctx.auth().kind() != &PrincipalKind::DirectHuman {
+    if ctx.auth().kind() != &PrincipalKind::DirectHuman
+        || ctx.auth().in_app_provider().is_some()
+        || ctx.auth().authorize_proposal_read().is_ok()
+    {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     crate::domain::common::require_revision_only(&request.preconditions)?;

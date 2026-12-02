@@ -1372,6 +1372,29 @@ impl EngineAuthContext {
                 grant.write_classes.remove(&DocClass::Profile);
             }
         }
+        if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
+            result.keeper = Some(Box::new(KeeperAuthScope {
+                readonly_abilities: self
+                    .readonly_abilities()
+                    .intersection(current.readonly_abilities())
+                    .filter(|note| {
+                        result
+                            .spaces
+                            .get(&note.space_id)
+                            .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
+                    })
+                    .cloned()
+                    .collect(),
+                readonly_system_abilities: self
+                    .readonly_system_abilities()
+                    .intersection(current.readonly_system_abilities())
+                    .cloned()
+                    .collect(),
+                readonly_abilities_in_project_only: self.readonly_abilities_in_project_only()
+                    || current.readonly_abilities_in_project_only(),
+                keeper_log: self.keeper_log().cloned(),
+            }));
+        }
         if let Some(scope) = result.in_app_provider.as_deref_mut() {
             let had_primary = self.spaces.contains_key(&scope.primary_space);
             let cur_primary = current.spaces.get(&scope.primary_space).ok_or_else(|| {
@@ -1400,23 +1423,6 @@ impl EngineAuthContext {
         result.explicit_project_pinned = self.explicit_project_pinned
             || current.explicit_project_pinned
             || Self::has_project_pin(&result.spaces, result.instance_space.as_ref());
-        if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
-            result.keeper = Some(Box::new(KeeperAuthScope {
-                readonly_abilities: self
-                    .readonly_abilities()
-                    .intersection(current.readonly_abilities())
-                    .cloned()
-                    .collect(),
-                readonly_system_abilities: self
-                    .readonly_system_abilities()
-                    .intersection(current.readonly_system_abilities())
-                    .cloned()
-                    .collect(),
-                readonly_abilities_in_project_only: self.readonly_abilities_in_project_only()
-                    || current.readonly_abilities_in_project_only(),
-                keeper_log: self.keeper_log().cloned(),
-            }));
-        }
         result.spaces_narrowed = self.spaces_narrowed
             || current.spaces_narrowed
             || result.spaces.len() < current.spaces.len();

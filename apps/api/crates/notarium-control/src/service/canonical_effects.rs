@@ -27,9 +27,17 @@ impl ControlService {
         {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
         }
+        if authority.authorize_proposal_read().is_ok()
+            || ctx.auth().authorize_proposal_read().is_ok()
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
+        let non_provider =
+            authority.in_app_provider().is_none() && ctx.auth().in_app_provider().is_none();
         match effect {
             CanonicalEffect::ExternalCorpusWrite | CanonicalEffect::ChatStop
-                if authority.kind() == ctx.auth().kind()
+                if non_provider
+                    && authority.kind() == ctx.auth().kind()
                     && matches!(
                         authority.kind(),
                         PrincipalKind::DirectHuman
@@ -46,17 +54,20 @@ impl ControlService {
             CanonicalEffect::ConfirmedProposal => authority.authorize_proposal_confirmation()?,
             CanonicalEffect::ChatRollback => authority.authorize_human_management()?,
             CanonicalEffect::ChatInput
-                if authority.kind() == &PrincipalKind::DirectHuman
+                if non_provider
+                    && authority.kind() == &PrincipalKind::DirectHuman
                     && ctx.auth().kind() == &PrincipalKind::DirectHuman => {}
             CanonicalEffect::ChatRedaction
-                if (authority.kind() == &PrincipalKind::DirectHuman
-                    || (matches!(
-                        authority.kind(),
-                        PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-                    ) && authority.bearer_scope() == Some(BearerScope::Write)))
+                if non_provider
+                    && (authority.kind() == &PrincipalKind::DirectHuman
+                        || (matches!(
+                            authority.kind(),
+                            PrincipalKind::Pat | PrincipalKind::OAuth { .. }
+                        ) && authority.bearer_scope() == Some(BearerScope::Write)))
                     && ctx.auth().kind() == authority.kind() => {}
             CanonicalEffect::ChatClaim
-                if authority.kind() == &PrincipalKind::DirectHuman
+                if non_provider
+                    && authority.kind() == &PrincipalKind::DirectHuman
                     && matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_)) => {}
             CanonicalEffect::ExternalCorpusWrite
             | CanonicalEffect::AgentRuntimeWrite

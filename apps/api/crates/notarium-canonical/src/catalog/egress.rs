@@ -115,6 +115,12 @@ impl SqliteDisclosureSnapshot {
             Self::Unmanaged(conn) => rollback_sqlite_clean(conn.disarm()).await,
         }
     }
+
+    fn mark_timeout(&mut self) {
+        if let Self::Managed(guard) = self {
+            guard.mark_timeout();
+        }
+    }
 }
 
 enum DisclosureConnection {
@@ -222,6 +228,47 @@ impl CanonicalDisclosureGuard {
     pub(super) fn snapshot_deadline(&self) -> Instant {
         self.snapshot_deadline
     }
+
+    fn mark_timeout(&mut self) {
+        if let DisclosureConnection::Sqlite {
+            snapshot: Some(snap),
+            ..
+        } = &mut self.connection
+        {
+            snap.mark_timeout();
+        }
+    }
+
+    /// Finalizes a failed snapshot attempt: abort-drops on cancellation, deadline,
+    /// or non-domain I/O errors (reclassifying SQLite `SQLITE_INTERRUPT` and
+    /// recording WAL timeout telemetry) instead of stalling on a synchronous `ROLLBACK`.
+    pub(super) async fn finish_snapshot_error(
+        mut self,
+        error: PortError,
+        budget_cancel: &Cancellation,
+    ) -> PortError {
+        if self.cancellation.is_cancelled() || budget_cancel.is_cancelled() {
+            drop(self);
+            return cancelled();
+        }
+        if Instant::now() >= self.snapshot_deadline
+            || matches!(error, PortError::DeadlineExceeded(_))
+        {
+            self.mark_timeout();
+            drop(self);
+            return expired();
+        }
+        if matches!(error, PortError::Cancelled(_)) {
+            drop(self);
+            return error;
+        }
+        if matches!(error, PortError::Domain(_)) {
+            self.release_clean().await;
+        } else {
+            drop(self);
+        }
+        error
+    }
 }
 
 pub(super) fn expired() -> PortError {
@@ -299,10 +346,13 @@ impl CanonicalStore {
                         } else {
                             None
                         };
-                    let conn = pool
-                        .acquire()
-                        .await
-                        .map_err(|e| pg_read_error("egress_acquire", e))?;
+                    let conn = pool.acquire().await.map_err(|e| {
+                        crate::codec::unavailable_retryable(
+                            "egress_acquire",
+                            e.to_string(),
+                            std::time::Duration::from_millis(25),
+                        )
+                    })?;
                     let mut guarded = CloseOnAbort::new(conn);
                     let begin_sql = if hold_for_share {
                         // READ COMMITTED lets `FOR SHARE` wait via EvalPlanQual across
@@ -489,8 +539,9 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             let (current, verified_spaces) = match snapshot_result {
                 Ok(ok) => ok,
                 Err(error) => {
-                    guard.release_clean().await;
-                    return Err(error);
+                    return Err(guard
+                        .finish_snapshot_error(error, &ctx.budget.cancellation)
+                        .await);
                 }
             };
             guard.finish_snapshot().await;
@@ -1777,4 +1828,129 @@ async fn space_projects_content(
         root: space.root_folder_id.clone(),
     };
     Ok(CanonicalMetadataContent::from_canonical(current, text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        ids::{FolderId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId, SpaceSeq},
+    };
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn sqlite_disclosure_snapshot_error_reclassifies_interrupt_and_records_wal_timeout() {
+        let id = crate::codec::csprng_16().unwrap();
+        let path = std::env::temp_dir().join(format!("notarium-egress-err-{}", hex::encode(id)));
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes(id),
+            DataRoot::new(&path),
+        ))
+        .await
+        .unwrap();
+
+        let space_id = SpaceId::from_bytes([0xE1; 16]);
+        let incarnation = HistoryIncarnation::from_bytes([0xE2; 16]);
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: space_id.clone(),
+                incarnation,
+                root_folder_id: FolderId::from_bytes([0xE3; 16]),
+                slug: "egress-timeout".to_owned(),
+                kind: SpaceKind::Personal,
+                owner: PrincipalId::from_bytes([0xE4; 16]),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+
+        let wal = store.inner.wal_coord.get().expect("sqlite wal_coord");
+        let spaces = BTreeSet::from([space_id.clone()]);
+
+        // 1. Simulated SQLITE_INTERRUPT (`PortError::Internal`) after `snapshot_deadline`
+        //    must reclassify to `DeadlineExceeded`, abort-drop without stalling, and
+        //    increment WAL `timed_out_reads` telemetry.
+        let before_timeouts = wal.telemetry().timed_out_reads;
+        let budget = CallBudget {
+            request: RequestId::from_bytes([0xE5; 16]),
+            remaining: Duration::from_millis(15),
+            cancellation: Cancellation::default(),
+        };
+        let cancel = Cancellation::default();
+        let guard = store
+            .pin_disclosure(&budget, &spaces, &cancel, PgDisclosureMode::ShortSnapshot)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let err = guard
+            .finish_snapshot_error(
+                internal_not_committed("simulated_sqlite_interrupt", "interrupted"),
+                &budget.cancellation,
+            )
+            .await;
+        assert!(
+            matches!(err, PortError::DeadlineExceeded(_)),
+            "expected DeadlineExceeded on post-deadline SQLITE_INTERRUPT, got {err:?}"
+        );
+        // Wait briefly for detached storage_executor cleanup to complete and record telemetry.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while wal.telemetry().timed_out_reads <= before_timeouts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("detached snapshot abort must record WAL timed_out_reads telemetry");
+
+        // 2. Cancellation reclassifies `Internal` to `Cancelled` and releases the WAL slot cleanly.
+        let before_cancels = wal.telemetry().cancelled_or_dropped_reads;
+        let budget2 = CallBudget {
+            request: RequestId::from_bytes([0xE6; 16]),
+            remaining: Duration::from_secs(5),
+            cancellation: Cancellation::default(),
+        };
+        let cancel2 = Cancellation::default();
+        let guard2 = store
+            .pin_disclosure(&budget2, &spaces, &cancel2, PgDisclosureMode::ShortSnapshot)
+            .await
+            .unwrap();
+        cancel2.cancel();
+        let err2 = guard2
+            .finish_snapshot_error(
+                internal_not_committed("simulated_sqlite_interrupt", "interrupted"),
+                &budget2.cancellation,
+            )
+            .await;
+        assert!(
+            matches!(err2, PortError::Cancelled(_)),
+            "expected Cancelled on cancelled SQLITE_INTERRUPT, got {err2:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while wal.telemetry().cancelled_or_dropped_reads <= before_cancels {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("detached snapshot cancel must record WAL cancelled_or_dropped_reads telemetry");
+
+        // 3. Subsequent disclosure pin succeeds cleanly (no leaked WAL reader slot).
+        let budget3 = CallBudget {
+            request: RequestId::from_bytes([0xE7; 16]),
+            remaining: Duration::from_secs(5),
+            cancellation: Cancellation::default(),
+        };
+        let cancel3 = Cancellation::default();
+        let guard3 = store
+            .pin_disclosure(&budget3, &spaces, &cancel3, PgDisclosureMode::ShortSnapshot)
+            .await
+            .unwrap();
+        guard3.release_clean().await;
+
+        runtime.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&path);
+    }
 }

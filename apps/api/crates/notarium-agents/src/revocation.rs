@@ -320,7 +320,9 @@ impl RevocationHub {
         if !matches!(
             auth.kind(),
             PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) {
+        ) || auth.in_app_provider().is_some()
+            || auth.authorize_proposal_read().is_ok()
+        {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
         let selectors = auth.selectors_for_revocation([space])?;
@@ -376,7 +378,9 @@ impl RevocationHub {
         if !matches!(
             auth.kind(),
             PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) {
+        ) || auth.in_app_provider().is_some()
+            || auth.authorize_proposal_read().is_ok()
+        {
             return Err(invalid(ValidationReason::InvalidAuthority));
         }
         let selectors = auth.selectors_for_revocation(std::iter::once(&key.scope.space_id))?;
