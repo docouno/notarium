@@ -12,6 +12,7 @@ use super::{
     episodes::{SESSION_BY_OWNER_NAME_POSTGRES_SQL, SESSION_BY_OWNER_NAME_SQLITE_SQL},
     provider::{
         admission::{CALL_RUN_EPOCHS_POSTGRES_SQL, CALL_RUN_EPOCHS_SQLITE_SQL},
+        inventory::{RESOURCE_VISIBLE_POSTGRES_SQL, RESOURCE_VISIBLE_SQLITE_SQL},
         offers::{
             LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL, LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
             LIST_OFFERS_SPACE_POSTGRES_SQL, LIST_OFFERS_SPACE_SQLITE_SQL,
@@ -28,9 +29,14 @@ use super::{
         LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL,
     },
     spaces::{WHOAMI_PROVIDER_POSTGRES_SQL, WHOAMI_PROVIDER_SQLITE_SQL},
-    telemetry::cleanup::{
-        DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL, DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL,
-        DELETE_SCHEDULES_RETENTION_POSTGRES_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
+    telemetry::{
+        cleanup::{
+            CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL, CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
+            CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL, CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
+            DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL, DELETE_SCHEDULE_RUNS_RETENTION_SQLITE_SQL,
+            DELETE_SCHEDULES_RETENTION_POSTGRES_SQL, DELETE_SCHEDULES_RETENTION_SQLITE_SQL,
+        },
+        queries::{LIST_AGENT_CALLS_POSTGRES_SQL, LIST_AGENT_CALLS_SQLITE_SQL},
     },
 };
 use crate::store::ControlStore;
@@ -379,6 +385,40 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .bind(&space_id)
             .bind(&set_id)
             .bind(i64::from(p) + 100)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO space_admission(space_id,state,admission_epoch,revision)
+             VALUES (?1,'active',1,1)",
+        )
+        .bind(&space_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO space_members(space_id,user_id,role,admission,revision,created_at)
+             VALUES (?1,?2,'owner','active',1,1)",
+        )
+        .bind(&space_id)
+        .bind(&uid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for c in 0..32u8 {
+            let ac_id = format!("ac_{u:02x}_{c:02x}");
+            let started = 1000 + i64::from(u) * 100 + i64::from(c);
+            let finished = (c < 20).then_some(started + 50);
+            sqlx::query(
+                "INSERT INTO agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed)
+                 VALUES (?1,?2,?2,NULL,'mcp',?1,NULL,'search','read','notes',?3,?4,50,'succeeded',NULL,10,10,'{}',?5,1,0,0,0)",
+            )
+            .bind(&ac_id)
+            .bind(&uid)
+            .bind(started)
+            .bind(finished)
+            .bind(&[0xCCu8; 32][..])
             .execute(&mut conn)
             .await
             .unwrap();
@@ -763,6 +803,74 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                 && !joined_narrow.contains("TEMP B-TREE"),
             "{phase} narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
         );
+
+        // 21. list_agent_calls (tuple seek on `agent_call_owner`, zero TEMP B-TREE / SCAN)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_AGENT_CALLS_SQLITE_SQL}"
+        )))
+        .bind(&first_uid)
+        .bind(1005i64)
+        .bind("ac_00_05")
+        .bind(21i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(phase, "list_agent_calls", "agent_call_owner", &rows);
+
+        // 22. resource_visible (`attachment_resource` + PK probes, zero TEMP B-TREE FOR DISTINCT)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {RESOURCE_VISIBLE_SQLITE_SQL}"
+        )))
+        .bind(&first_res)
+        .bind(&first_uid)
+        .bind(&spaces_json)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let joined_vis: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_vis.contains("SEARCH p USING INDEX attachment_resource")
+                && !joined_vis.contains("SCAN p")
+                && !joined_vis.contains("SCAN m")
+                && !joined_vis.contains("SCAN a")
+                && !joined_vis.contains("TEMP B-TREE"),
+            "{phase} resource_visible must seek attachment_resource without table scans or temp B-trees, got:\n{joined_vis}"
+        );
+
+        // 23. agent_calls retention cleanup (two indexed passes: `agent_call_retention` + `agent_call_pending`)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL}"
+        )))
+        .bind(1100i64)
+        .bind(100i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "cleanup_finished_agent_calls",
+            "agent_call_retention",
+            &rows,
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL}"
+        )))
+        .bind(1100i64)
+        .bind(100i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        check_plan(
+            phase,
+            "cleanup_pending_agent_calls",
+            "agent_call_pending",
+            &rows,
+        );
     }
 
     conn.close().await.unwrap();
@@ -1103,6 +1211,40 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
             .await
             .unwrap();
         }
+        sqlx::query(
+            "INSERT INTO v1_control.space_admission(space_id,state,admission_epoch,revision)
+             VALUES ($1,'active',1,1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&space_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v1_control.space_members(space_id,user_id,role,admission,revision,created_at)
+             VALUES ($1,$2,'owner','active',1,1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&space_id)
+        .bind(&uid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for c in 0..32u8 {
+            let ac_id = format!("ac_{u:02x}_{c:02x}");
+            let started = 1000 + i64::from(u) * 100 + i64::from(c);
+            let finished = (c < 20).then_some(started + 50);
+            sqlx::query(
+                "INSERT INTO v1_control.agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed)
+                 VALUES ($1,$2,$2,NULL,'mcp',$1,NULL,'search','read','notes',$3,$4,50,'succeeded',NULL,10,10,'{}',$5,1,0,0,0)",
+            )
+            .bind(&ac_id)
+            .bind(&uid)
+            .bind(started)
+            .bind(finished)
+            .bind(&[0xCCu8; 32][..])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
     }
     // Add enough bulk filler rows across every queried table so PostgreSQL's
     // real cost-based planner (with enable_seqscan=on) reflects realistic table
@@ -1240,6 +1382,55 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
                 CASE WHEN g % 2 = 0 THEN '{\"space_id\":\"sp_bulk_' || ((g % 2500) + 1) || '\",\"note_id\":\"nt_bulk_' || g || '\"}' ELSE 'set_bulk_' || g END,
                 g, 1
          FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.space_admission(space_id,state,admission_epoch,revision)
+         SELECT 'sp_bulk_' || g, 'active', 1, 1
+         FROM generate_series(1, 2500) AS g
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.space_members(space_id,user_id,role,admission,revision,created_at)
+         SELECT 'sp_bulk_' || g, 'usr_bulk_' || g, 'owner', 'active', 1, 1
+         FROM generate_series(1, 2500) AS g
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.agent_calls(call_id,owner_id,principal,agent,transport,request_id,episode_id,tool,effect,domain,started_at,finished_at,duration_ms,outcome,reason,input_bytes,output_bytes,summaries,fingerprint,projection_version,redacted,truncated,detail_capture_failed)
+         SELECT 'ac_bulk_' || g, 'usr_bulk_' || ((g % 2500) + 1), 'usr_bulk_' || ((g % 2500) + 1),
+                NULL, 'mcp', 'ac_bulk_' || g, NULL, 'search', 'read', 'notes',
+                5000 + g,
+                CASE WHEN g % 2 = 0 THEN 5050 + g ELSE NULL END,
+                50, 'succeeded', NULL, 10, 10, '{}', decode(repeat('cc', 32), 'hex'), 1, 0, 0, 0
+         FROM generate_series(1, 5000) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // Seed recent active detail/retrieval children (only ~10% of calls, matching
+    // production where `cleanup_telemetry` prunes expired child rows first).
+    sqlx::query(
+        "INSERT INTO v1_control.agent_call_details(call_id,payload,created_at,expires_at)
+         SELECT 'ac_bulk_' || g, repeat('x', 512), 5000 + g, 9000 + g
+         FROM generate_series(4501, 5000) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.agent_retrievals(retrieval_id,owner_id,principal,agent,call_id,tool,query_summary,filters,hit_refs,result_count,top_score,created_at)
+         SELECT 'ret_bulk_' || g, 'usr_bulk_' || ((g % 2500) + 1), 'usr_bulk_' || ((g % 2500) + 1),
+                NULL, 'ac_bulk_' || g, 'search', repeat('q', 256), '{}', '[]', 0, NULL, 5000 + g
+         FROM generate_series(4501, 5000) AS g",
     )
     .execute(&mut conn)
     .await
@@ -1578,6 +1769,113 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
             && !joined_narrow.contains("Join Filter"),
         "pg narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms without Seq Scan/Sort/Join Filter, got:\n{joined_narrow}"
     );
+
+    // 21. list_agent_calls (tuple range-seek in Index Cond; Sort-free Index Scan on `agent_call_owner`)
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_AGENT_CALLS_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind(1005i64)
+    .bind("ac_00_05")
+    .bind(21i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let joined_calls = rows.join("\n");
+    assert!(
+        joined_calls.contains("Index Cond:")
+            && joined_calls.contains("ROW(started_at, call_id) >")
+            && !joined_calls.contains("Seq Scan")
+            && !joined_calls.contains("Filter:"),
+        "pg list_agent_calls must push tuple predicate into Index Cond without Seq Scan or post-Filter, got:\n{joined_calls}"
+    );
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    sqlx::query("SET LOCAL enable_bitmapscan = off")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let ordered_calls: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_AGENT_CALLS_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind(1005i64)
+    .bind("ac_00_05")
+    .bind(21i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let joined_ordered = ordered_calls.join("\n");
+    assert!(
+        joined_ordered.contains("Index Scan using agent_call_owner")
+            && joined_ordered.contains("ROW(started_at, call_id) >")
+            && !joined_ordered.contains("Seq Scan")
+            && !joined_ordered.contains("Sort"),
+        "pg list_agent_calls must support Sort-free Index Scan using agent_call_owner, got:\n{joined_ordered}"
+    );
+
+    // 22. resource_visible (`attachment_*` + PK lookups, zero Seq Scan / Sort / HashAggregate)
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {RESOURCE_VISIBLE_POSTGRES_SQL}"
+    )))
+    .bind(&first_res)
+    .bind(&first_uid)
+    .bind(&spaces_arr)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let joined_vis = rows.join("\n");
+    assert!(
+        joined_vis.contains("attachment_")
+            && !joined_vis.contains("Seq Scan")
+            && !joined_vis.contains("Sort")
+            && !joined_vis.contains("HashAggregate"),
+        "pg resource_visible must use attachment_* + PK indexes with LIMIT 1 without Seq Scan/Sort/HashAggregate, got:\n{joined_vis}"
+    );
+    check_pg_plan("resource_visible", "attachment_", &rows);
+
+    // 23. agent_calls retention cleanup (2 indexed passes: `agent_call_retention` + `agent_call_pending`)
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL}"
+    )))
+    .bind(6000i64)
+    .bind(20i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let joined_fin = rows.join("\n");
+    assert!(
+        joined_fin.contains("agent_call_retention")
+            && !joined_fin.contains("Seq Scan")
+            && !joined_fin.contains("Sort"),
+        "pg cleanup_finished_agent_calls must use agent_call_retention without Seq Scan or Sort, got:\n{joined_fin}"
+    );
+    check_pg_plan(
+        "cleanup_finished_agent_calls",
+        "agent_call_retention",
+        &rows,
+    );
+
+    sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL}"
+    )))
+    .bind(6000i64)
+    .bind(20i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+    let joined_pend = rows.join("\n");
+    assert!(
+        joined_pend.contains("agent_call_pending")
+            && !joined_pend.contains("Seq Scan")
+            && !joined_pend.contains("Sort"),
+        "pg cleanup_pending_agent_calls must use agent_call_pending without Seq Scan or Sort, got:\n{joined_pend}"
+    );
+    check_pg_plan("cleanup_pending_agent_calls", "agent_call_pending", &rows);
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

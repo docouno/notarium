@@ -1275,11 +1275,15 @@ impl ProviderService {
                                 .into(),
                         );
                     }
+                    let primary_project = effective_primary_project.map(|folder_id| FolderRef {
+                        space_id: request.primary_space.clone(),
+                        folder_id: folder_id.clone(),
+                    });
                     let scope = InAppProviderScope {
                         provider: request.resource,
                         model: request.model,
                         primary_space: request.primary_space,
-                        primary_project: request.primary_project,
+                        primary_project,
                         primary_classes,
                     };
                     auth.for_in_app_provider(scope, consented_spaces)

@@ -532,6 +532,81 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     ])
                     .unwrap();
             }
+            let mut bc_stmt = conn
+                .prepare(
+                    "INSERT INTO blob_catalog(space_id,content_blake3,raw_size,compressed_size,ref_count,current_publication_id,admission_state,blob_state,touched_at_ms)
+                     VALUES (?1,?2,10,10,0,NULL,'open','staging',?3)",
+                )
+                .unwrap();
+            let mut bp_stmt = conn
+                .prepare(
+                    "INSERT INTO blob_publications(space_id,publication_id,content_blake3,owner_epoch,codec,state,manifest_sealed,part_count,raw_size,compressed_size,created_at_ms,updated_at_ms)
+                     VALUES (?1,?2,?3,1,'local_zstd_v1',?4,1,1,10,10,?5,?5)",
+                )
+                .unwrap();
+            let mut br_stmt = conn
+                .prepare(
+                    "INSERT INTO blob_retirements(space_id,retirement_id,history_incarnation,owner_epoch,reason,purge_id,status,created_at_ms,completed_at_ms)
+                     VALUES (?1,?2,?3,1,'gc',NULL,?4,?5,?6)",
+                )
+                .unwrap();
+            let mut brt_stmt = conn
+                .prepare(
+                    "INSERT INTO blob_retirement_targets(space_id,retirement_id,publication_id,part_index,content_blake3,codec,physical_key,marker_verified,data_version_ids_json,versions_deleted,target_completed)
+                     VALUES (?1,?2,?3,0,?4,'local_zstd_v1','k',0,NULL,0,0)",
+                )
+                .unwrap();
+            for i in 1..=400i64 {
+                let mut dig = [0u8; 32];
+                dig[0..8].copy_from_slice(&i.to_be_bytes());
+                bc_stmt
+                    .execute(rusqlite::params![
+                        scope.space_id.as_str(),
+                        &dig[..],
+                        1000 + i
+                    ])
+                    .unwrap();
+                let pub_state = match i % 4 {
+                    0 => "active",
+                    1 => "staging",
+                    2 => "retiring",
+                    _ => "retired",
+                };
+                let pub_id = format!("pub_{i:04}");
+                bp_stmt
+                    .execute(rusqlite::params![
+                        scope.space_id.as_str(),
+                        &pub_id,
+                        &dig[..],
+                        pub_state,
+                        1000 + i,
+                    ])
+                    .unwrap();
+                let ret_id = format!("ret_{i:04}");
+                let (status, done_ms) = if i <= 395 {
+                    ("completed", Some(2000 + i))
+                } else {
+                    ("pending", None)
+                };
+                br_stmt
+                    .execute(rusqlite::params![
+                        scope.space_id.as_str(),
+                        &ret_id,
+                        scope.incarnation.as_bytes().as_slice(),
+                        status,
+                        1000 + i,
+                        done_ms,
+                    ])
+                    .unwrap();
+                brt_stmt
+                    .execute(rusqlite::params![
+                        scope.space_id.as_str(),
+                        &ret_id,
+                        &pub_id,
+                        &dig[..],
+                    ])
+                    .unwrap();
+            }
         }
         for phase in ["pre-ANALYZE", "post-ANALYZE"] {
             if phase == "post-ANALYZE" {
@@ -963,6 +1038,57 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                     && !purge_rk_target_details.contains("SCAN revisions"),
                 "{phase} purge rank revisions(target) must seek idx_revisions_projection_rank_target, got:\n{purge_rk_target_details}"
             );
+
+            // Verify blob retirement pending lookup and unused-digest retirement use their partial/status indexes.
+            let mut sample_digest = [0u8; 32];
+            sample_digest[0..8].copy_from_slice(&398i64.to_be_bytes());
+            let pending_ret_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::blobs::PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL
+                ))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        scope.incarnation.as_bytes().as_slice(),
+                        &sample_digest[..],
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                pending_ret_details.contains(
+                    "SEARCH r USING INDEX idx_blob_retirements_status (status=? AND space_id=?)"
+                ) && !pending_ret_details.contains("SCAN r")
+                    && !pending_ret_details.contains("SCAN blob_retirements")
+                    && !pending_ret_details.contains("SCAN t"),
+                "{phase} pending_retirement_for_digest must drive from idx_blob_retirements_status, got:\n{pending_ret_details}"
+            );
+
+            let retire_unused_details = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    notarium_canonical::blobs::RETIRE_UNUSED_DIGEST_SQL
+                ))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![9999i64, scope.space_id.as_str(), &sample_digest[..]],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                retire_unused_details.contains("uq_blob_publications_active_digest")
+                    && retire_unused_details.contains("idx_blob_publications_digest_state")
+                    && !retire_unused_details.contains("SCAN blob_publications"),
+                "{phase} RETIRE_UNUSED_DIGEST must probe both partial blob_publications indexes, got:\n{retire_unused_details}"
+            );
         }
     }
     runtime.shutdown().await.unwrap();
@@ -1318,6 +1444,101 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
         .execute(&mut conn)
         .await
         .unwrap();
+
+    // Seed blob tables on PG16 and verify pending_retirement_for_digest + RETIRE_UNUSED_DIGEST plans.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO blob_catalog(space_id,content_blake3,raw_size,compressed_size,ref_count,current_publication_id,admission_state,blob_state,touched_at_ms)
+         SELECT $1, decode(lpad(to_hex(i), 64, '0'), 'hex'), 10, 10, 0, NULL, 'open', 'staging', 1000 + i
+         FROM generate_series(1, 1500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO blob_publications(space_id,publication_id,content_blake3,owner_epoch,codec,state,manifest_sealed,part_count,raw_size,compressed_size,created_at_ms,updated_at_ms)
+         SELECT $1, format('pub_%04s', i), decode(lpad(to_hex(i), 64, '0'), 'hex'), 1, 'local_zstd_v1',
+                CASE i % 4 WHEN 0 THEN 'active' WHEN 1 THEN 'staging' WHEN 2 THEN 'retiring' ELSE 'retired' END,
+                1, 1, 10, 10, 1000 + i, 1000 + i
+         FROM generate_series(1, 1500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO blob_retirements(space_id,retirement_id,history_incarnation,owner_epoch,reason,purge_id,status,created_at_ms,completed_at_ms)
+         SELECT $1, format('ret_%04s', i), $2, 1, 'gc', NULL,
+                CASE WHEN i <= 1495 THEN 'completed' ELSE 'pending' END,
+                1000 + i,
+                CASE WHEN i <= 1495 THEN 2000 + i ELSE NULL END
+         FROM generate_series(1, 1500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO blob_retirement_targets(space_id,retirement_id,publication_id,part_index,content_blake3,codec,physical_key,marker_verified,data_version_ids_json,versions_deleted,target_completed)
+         SELECT $1, format('ret_%04s', i), format('pub_%04s', i), 0, decode(lpad(to_hex(i), 64, '0'), 'hex'), 'local_zstd_v1', 'k', 0, NULL, 0, 0
+         FROM generate_series(1, 1500) AS g(i)",
+    ))
+    .bind(scope.space_id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "ANALYZE blob_catalog; ANALYZE blob_publications; ANALYZE blob_retirements; ANALYZE blob_retirement_targets",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let mut pg_sample_digest = [0u8; 32];
+    pg_sample_digest[24..32].copy_from_slice(&1498i64.to_be_bytes());
+    let pg_pending_ret = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::blobs::PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL
+    )))
+    .bind(scope.space_id.as_str())
+    .bind(scope.incarnation.as_bytes().as_slice())
+    .bind(&pg_sample_digest[..])
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        pg_pending_ret.contains("idx_blob_retirements_status")
+            && !pg_pending_ret.contains("Seq Scan"),
+        "PG16 pending_retirement_for_digest must use idx_blob_retirements_status without Seq Scan, got:\n{pg_pending_ret}"
+    );
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe("BEGIN"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let pg_retire_unused = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+        notarium_canonical::blobs::RETIRE_UNUSED_DIGEST_SQL
+    )))
+    .bind(9999i64)
+    .bind(scope.space_id.as_str())
+    .bind(&pg_sample_digest[..])
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        pg_retire_unused.contains("uq_blob_publications_active_digest")
+            && pg_retire_unused.contains("idx_blob_publications_digest_state")
+            && !pg_retire_unused.contains("Seq Scan"),
+        "PG16 RETIRE_UNUSED_DIGEST must use both partial blob_publications indexes without Seq Scan, got:\n{pg_retire_unused}"
+    );
 
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;

@@ -82,9 +82,9 @@ summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
 against each derived entry's `created_space_seq`. When exact witnesses in a
 single class/project bucket exceed `BUCKET_COLLAPSE_THRESHOLD`, the canonical
 store rejects caller-supplied buckets and performs server-owned bucket collapse
-after live verification, stamping a per-Space `verified_at_seq` watermark that
-fails closed (`SourceMismatch`) if any subsequent egress-relevant mutation
-appears in `idx_change_log_egress_fence`.
+after live verification, stamping a per-Space `(verified_incarnation, verified_at_seq)`
+watermark that fails closed (`SourceMismatch`) if any subsequent egress-relevant
+mutation appears in `idx_change_log_egress_fence`.
 `ClassEgressFence::revalidate` checks the exact source and current provider
 disclosure before dispatch. The metadata port carries identities, placement,
 lifecycle and proofs.

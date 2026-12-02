@@ -880,18 +880,32 @@ impl EngineAuthContext {
             }
             next_spaces.insert(space_id, grant);
         }
-        if let Some(primary_grant) = next_spaces.get(&effective.primary_space) {
+        if let Some(primary_grant) = next_spaces.get_mut(&effective.primary_space) {
             if let (Some(req_proj), Some(grant_root)) =
                 (&effective.primary_project, &primary_grant.project_root)
                 && &req_proj.folder_id != grant_root
             {
                 effective.primary_classes.clear();
             } else {
+                if effective.primary_project.is_none()
+                    && let Some(grant_root) = &primary_grant.project_root
+                {
+                    effective.primary_project = Some(FolderRef {
+                        space_id: effective.primary_space.clone(),
+                        folder_id: grant_root.clone(),
+                    });
+                }
                 effective.primary_classes.retain(|c| {
                     *c != DocClass::EncryptedNote
                         && (!shared_audience || *c != DocClass::Profile)
                         && primary_grant.read_classes.contains(c)
                 });
+                primary_grant
+                    .read_classes
+                    .retain(|c| effective.primary_classes.contains(c));
+                if drop_empty_spaces && primary_grant.read_classes.is_empty() {
+                    next_spaces.remove(&effective.primary_space);
+                }
             }
         }
         if let Some((inst_id, mut inst_grant)) = instance_entry
@@ -999,6 +1013,8 @@ impl EngineAuthContext {
                 *c != DocClass::EncryptedNote
                     && (!shared_audience || *c != DocClass::Profile)
                     && consent.read_classes.contains(c)
+                    && (space_id != effective.primary_space
+                        || effective.primary_classes.contains(c))
             });
             if shared_audience {
                 grant.write_classes.remove(&DocClass::Profile);
@@ -1010,17 +1026,22 @@ impl EngineAuthContext {
                 continue;
             }
             grant.project_root = grant.project_root.or_else(|| consent.project_root.clone());
-            if space_id == effective.primary_space
-                && let Some(primary_proj) = &effective.primary_project
-            {
-                if grant
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| root != &primary_proj.folder_id)
-                {
-                    continue;
+            if space_id == effective.primary_space {
+                if let Some(primary_proj) = &effective.primary_project {
+                    if grant
+                        .project_root
+                        .as_ref()
+                        .is_some_and(|root| root != &primary_proj.folder_id)
+                    {
+                        continue;
+                    }
+                    grant.project_root = Some(primary_proj.folder_id.clone());
+                } else if let Some(root) = &grant.project_root {
+                    effective.primary_project = Some(FolderRef {
+                        space_id: space_id.clone(),
+                        folder_id: root.clone(),
+                    });
                 }
-                grant.project_root = Some(primary_proj.folder_id.clone());
             }
             if grant.read_classes.is_empty() {
                 continue;

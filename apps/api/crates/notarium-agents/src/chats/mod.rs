@@ -411,6 +411,19 @@ impl AgentRunSupervisor {
         if let Some(run) =
             active.filter(|run| run.scope == scope && run.admitted.load(Ordering::Acquire))
         {
+            if run.stream.is_redacted()
+                && branch
+                    .thread
+                    .active_run
+                    .as_ref()
+                    .is_none_or(|active_id| active_id == &run.id)
+            {
+                run.stream.reconcile_redaction(
+                    branch.thread.updated_seq,
+                    None,
+                    &branch.thread.revision,
+                );
+            }
             self.refresh_head(&run, Some((ctx, branch.thread.head)), false)
                 .await?;
             revocation.check()?;
@@ -741,6 +754,27 @@ impl AgentRunSupervisor {
                             Some(current.thread.head),
                             &committed.value.thread_revision,
                         );
+                    } else if let Ok(latest_ctx) = SpaceContext::new(
+                        account.auth().clone(),
+                        scope.clone(),
+                        cleanup_budget(&account.budget.request),
+                    )
+                    .map_err(PortError::from)
+                    .or_else(|_| active.cleanup_context())
+                        && let Ok(latest) = service
+                            .thread_at(latest_ctx, &thread, ThreadEntrySeq::ZERO)
+                            .await
+                        && latest
+                            .thread
+                            .active_run
+                            .as_ref()
+                            .is_none_or(|active_id| active_id == &active.id)
+                    {
+                        active.stream.reconcile_redaction(
+                            latest.thread.updated_seq,
+                            None,
+                            &latest.thread.revision,
+                        );
                     }
                     active.cancellation.cancel();
                 }
@@ -882,7 +916,7 @@ impl AgentRunSupervisor {
         provided: Option<(SpaceContext, ThreadEntrySeq)>,
         include_own: bool,
     ) -> Result<(), PortError> {
-        if run.kind != ChatThreadKind::SpaceGroup && !include_own {
+        if run.kind != ChatThreadKind::SpaceGroup && !include_own && !run.stream.is_redacted() {
             return Ok(());
         }
         let (ctx, head) = match provided {
@@ -912,6 +946,14 @@ impl AgentRunSupervisor {
             }
         };
         let tail = self.thread_at(ctx, &run.thread, head).await?;
+        if tail
+            .thread
+            .active_run
+            .as_ref()
+            .is_some_and(|active_id| active_id != &run.id)
+        {
+            return Ok(());
+        }
         if tail.thread.head == head {
             if let Some(entry) = tail.entries.iter().find(|entry| {
                 entry.seq == head
@@ -932,10 +974,10 @@ impl AgentRunSupervisor {
                     Some(&tail.thread.revision),
                     tail.thread.updated_seq,
                 )?;
-            } else if include_own {
+            } else if include_own || run.stream.is_redacted() {
                 run.stream.reconcile_redaction(
                     tail.thread.updated_seq,
-                    Some(tail.thread.head),
+                    include_own.then_some(tail.thread.head),
                     &tail.thread.revision,
                 );
             }

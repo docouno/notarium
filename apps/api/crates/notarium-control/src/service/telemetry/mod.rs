@@ -2,7 +2,7 @@
 mod calls;
 pub(crate) mod cleanup;
 mod ports;
-mod queries;
+pub(crate) mod queries;
 use super::{
     ControlService,
     authority::*,

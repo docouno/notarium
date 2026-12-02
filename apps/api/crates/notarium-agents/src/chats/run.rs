@@ -17,11 +17,9 @@ impl AgentRunSupervisor {
                 RunTaskStart::Admitted(leaf) => self.run_turn(&run, leaf).await,
                 RunTaskStart::DrainOnly(error) => Err(error),
             };
-            let own_reconciled = if result.is_err() && !self.inner.shutdown.is_cancelled() {
-                self.refresh_head(&run, None, true).await.is_ok()
-            } else {
-                true
-            };
+            if result.is_err() && !self.inner.shutdown.is_cancelled() {
+                let _ = self.refresh_head(&run, None, true).await;
+            }
             const MAX_DRAIN_INTERNAL_RETRIES: u8 = 8;
             let mut delay = Duration::from_millis(25);
             let mut unsettled = None;
@@ -104,7 +102,7 @@ impl AgentRunSupervisor {
                                 drop(admission);
                             } else {
                                 if !self.inner.shutdown.is_cancelled() {
-                                    let _ = self.refresh_head(&run, None, !own_reconciled).await;
+                                    let _ = self.refresh_head(&run, None, true).await;
                                 }
                                 self.finish_and_remove_run(&run, result.err().or(Some(error)));
                                 drop(admission);
@@ -113,7 +111,7 @@ impl AgentRunSupervisor {
                         }
                         _ => {
                             if !self.inner.shutdown.is_cancelled() {
-                                let _ = self.refresh_head(&run, None, !own_reconciled).await;
+                                let _ = self.refresh_head(&run, None, true).await;
                             }
                             self.finish_and_remove_run(&run, result.err().or(Some(error)));
                             drop(admission);
@@ -122,7 +120,7 @@ impl AgentRunSupervisor {
                     },
                     Ok(()) => {
                         if !self.inner.shutdown.is_cancelled() {
-                            let _ = self.refresh_head(&run, None, !own_reconciled).await;
+                            let _ = self.refresh_head(&run, None, true).await;
                         }
                         self.finish_and_remove_run(&run, result.err());
                         drop(admission);

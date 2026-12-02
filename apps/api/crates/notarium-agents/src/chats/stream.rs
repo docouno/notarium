@@ -105,15 +105,17 @@ struct EphemeralToolCall {
 
 struct EphemeralStep {
     step: u32,
+    base_leaf: ThreadEntrySeq,
     text: String,
     tool_calls: Vec<EphemeralToolCall>,
     tool_call_bytes: usize,
 }
 
 impl EphemeralStep {
-    fn new(step: u32) -> Self {
+    fn new(step: u32, base_leaf: ThreadEntrySeq) -> Self {
         Self {
             step,
+            base_leaf,
             text: String::new(),
             tool_calls: Vec::new(),
             tool_call_bytes: 0,
@@ -146,7 +148,7 @@ struct StreamState {
     entry_tainted: bool,
     last_step: Option<u32>,
     ephemeral: Option<EphemeralStep>,
-    aborted_step: Option<u32>,
+    aborted_step: Option<(u32, ThreadEntrySeq)>,
     sync_seq: u64,
     ephemeral_seq: u64,
 }
@@ -180,7 +182,7 @@ impl StreamState {
             .as_ref()
             .filter(|step| step.has_output())
             .map(|step| step.step)
-            .or(self.aborted_step)
+            .or_else(|| self.aborted_step.map(|(step, _)| step))
     }
 
     fn snapshot(&self, run: &AgentRunId) -> StreamSnapshot {
@@ -217,7 +219,7 @@ impl StreamState {
             if let Some(step) = self.ephemeral.take()
                 && step.has_output()
             {
-                self.aborted_step = Some(step.step);
+                self.aborted_step = Some((step.step, step.base_leaf));
             }
             self.redacted = true;
             self.sync_seq = self.sync_seq.saturating_add(1);
@@ -284,6 +286,12 @@ impl RunStream {
         }
     }
 
+    pub(crate) fn is_redacted(&self) -> bool {
+        let mut state = lock(&self.state);
+        self.sync_redaction(&mut state);
+        state.redacted
+    }
+
     pub fn begin_step(&self, step: u32) -> DomainResult<()> {
         let mut state = lock(&self.state);
         self.sync_redaction(&mut state);
@@ -294,7 +302,8 @@ impl RunStream {
         if state.ephemeral.is_some() || state.last_step.is_some_and(|previous| step <= previous) {
             return Err(invalid_state());
         }
-        state.ephemeral = Some(EphemeralStep::new(step));
+        let base_leaf = state.committed_leaf;
+        state.ephemeral = Some(EphemeralStep::new(step, base_leaf));
         state.last_step = Some(step);
         Ok(())
     }
@@ -383,10 +392,11 @@ impl RunStream {
         }
         let mut changed = false;
         if state.redacted {
-            if entry.kind == ChatEntryKind::Model
+            if matches!(entry.kind, ChatEntryKind::Model | ChatEntryKind::Redacted)
                 && entry.run.as_ref() == Some(&self.run)
-                && state.aborted_step.is_some()
-                && step.is_none_or(|s| state.aborted_step == Some(s))
+                && state.aborted_step.is_some_and(|(aborted, base_leaf)| {
+                    step.is_none_or(|want| aborted == want) && entry.seq > base_leaf
+                })
             {
                 state.aborted_step = None;
                 changed = true;
@@ -397,7 +407,13 @@ impl RunStream {
                 .as_ref()
                 .is_some_and(|current| current.step == step);
             if seq <= state.head_seq && entry.seq <= state.committed_leaf && !matches_ephemeral {
-                return Ok(false);
+                let taint_changed = entry.tainted && !state.entry_tainted;
+                state.entry_tainted |= entry.tainted;
+                if taint_changed {
+                    state.sync_seq = state.sync_seq.saturating_add(1);
+                    self.changed.send_replace(state.signal());
+                }
+                return Ok(taint_changed);
             }
             if !matches_ephemeral {
                 return Err(invalid_state());
@@ -409,12 +425,14 @@ impl RunStream {
         if state.advance_head(seq, Some(entry.seq), revision) {
             changed = true;
         }
+        let taint_changed = entry.tainted && !state.entry_tainted;
         state.entry_tainted |= entry.tainted;
-        if changed {
+        if changed || taint_changed {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(false)
     }
 
     /// Monotonically reconcile the stream head from a canonical branch read
@@ -433,14 +451,14 @@ impl RunStream {
         if state.terminal.is_some() {
             return Ok(false);
         }
-        let clears_own_step = entry.kind == ChatEntryKind::Model
+        let step_base = state
+            .ephemeral
+            .as_ref()
+            .map(|step| step.base_leaf)
+            .or_else(|| state.aborted_step.map(|(_, base_leaf)| base_leaf));
+        let clears_own_step = matches!(entry.kind, ChatEntryKind::Model | ChatEntryKind::Redacted)
             && entry.run.as_ref() == Some(&self.run)
-            && (state.ephemeral.is_some() || state.aborted_step.is_some());
-        if seq < state.head_seq
-            || (seq == state.head_seq && entry.seq <= state.committed_leaf && !clears_own_step)
-        {
-            return Ok(false);
-        }
+            && step_base.is_some_and(|base| entry.seq > base);
         if clears_own_step {
             state.ephemeral = None;
             state.aborted_step = None;
@@ -498,7 +516,7 @@ impl RunStream {
         if let Some(step) = state.ephemeral.take()
             && step.has_output()
         {
-            state.aborted_step = Some(step.step);
+            state.aborted_step = Some((step.step, step.base_leaf));
         }
         state.terminal = Some(terminal);
         state.sync_seq = state.sync_seq.saturating_add(1);

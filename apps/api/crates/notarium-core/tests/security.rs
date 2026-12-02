@@ -3002,4 +3002,76 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         "secondary Space whose intersected read_classes are empty must be dropped from spaces()"
     );
     assert!(disjoint_iap.spaces().contains_key(&primary_id));
+
+    // Narrower `scope.primary_classes` must intersect `spaces[primary_space].read_classes`,
+    // and `primary_grant.project_root` must backfill `InAppProviderScope.primary_project`.
+    let pinned_proj = FolderId::from_bytes([0x99; 16]);
+    let narrowed_primary_iap = human_with_inst
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: Some(pinned_proj.clone()),
+                },
+            )]),
+        )
+        .unwrap();
+    assert_eq!(
+        narrowed_primary_iap
+            .spaces()
+            .get(&primary_id)
+            .unwrap()
+            .read_classes,
+        BTreeSet::from([DocClass::UserDoc]),
+        "spaces[primary_space].read_classes must be intersected with scope.primary_classes"
+    );
+    assert_eq!(
+        narrowed_primary_iap
+            .in_app_provider()
+            .unwrap()
+            .primary_project,
+        Some(FolderRef {
+            space_id: primary_id.clone(),
+            folder_id: pinned_proj.clone(),
+        }),
+        "InAppProviderScope.primary_project must backfill from primary grant project_root"
+    );
+
+    // Calling `narrow_to_project` on an unpinned `InAppProvider` context also backfills `primary_project`.
+    let unpinned_iap = human_with_inst
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let project_ref = FolderRef {
+        space_id: primary_id,
+        folder_id: pinned_proj,
+    };
+    let repinned_iap = unpinned_iap.restrict_to_project(&project_ref).unwrap();
+    assert_eq!(
+        repinned_iap.in_app_provider().unwrap().primary_project,
+        Some(project_ref),
+        "restrict_to_project must backfill InAppProviderScope.primary_project"
+    );
 }

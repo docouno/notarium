@@ -5,6 +5,11 @@ pub(crate) const DELETE_SCHEDULE_RUNS_RETENTION_POSTGRES_SQL: &str = "DELETE FRO
 pub(crate) const DELETE_SCHEDULES_RETENTION_SQLITE_SQL: &str = "DELETE FROM agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2)";
 pub(crate) const DELETE_SCHEDULES_RETENTION_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_schedules WHERE schedule_id IN (SELECT s.schedule_id FROM v1_control.agent_schedules s WHERE s.deleted_at IS NOT NULL AND s.deleted_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_schedule_runs r WHERE r.schedule_id=s.schedule_id) ORDER BY s.deleted_at,s.schedule_id LIMIT $2 FOR UPDATE OF s SKIP LOCKED)";
 
+pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL: &str = "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2)";
+pub(crate) const CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_calls WHERE call_id IN (SELECT c.call_id FROM v1_control.agent_calls c WHERE c.finished_at IS NOT NULL AND c.finished_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.call_id LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+pub(crate) const CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL: &str = "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE c.finished_at IS NULL AND c.started_at<=$1 AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.started_at LIMIT $2)";
+pub(crate) const CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL: &str = "DELETE FROM v1_control.agent_calls WHERE call_id IN (SELECT c.call_id FROM v1_control.agent_calls c WHERE c.finished_at IS NULL AND c.started_at<=$1 AND NOT EXISTS(SELECT 1 FROM v1_control.agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_call_details d WHERE d.call_id=c.call_id) ORDER BY c.finished_at,c.started_at LIMIT $2 FOR UPDATE OF c SKIP LOCKED)";
+
 impl ControlService {
     pub async fn cleanup_telemetry(
         &self,
@@ -78,9 +83,19 @@ impl ControlService {
                     if remaining > 0 {
                         let deleted = execute!(
                             tx.inner_mut(),
-                            "DELETE FROM agent_calls WHERE call_id IN (SELECT c.call_id FROM agent_calls c WHERE ((c.finished_at IS NOT NULL AND c.finished_at<=$1) OR (c.finished_at IS NULL AND c.started_at<=$2)) AND NOT EXISTS(SELECT 1 FROM agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM agent_call_details d WHERE d.call_id=c.call_id) ORDER BY coalesce(c.finished_at,c.started_at),c.call_id LIMIT $3)",
-                            "DELETE FROM v1_control.agent_calls WHERE call_id IN (SELECT c.call_id FROM v1_control.agent_calls c WHERE ((c.finished_at IS NOT NULL AND c.finished_at<=$1) OR (c.finished_at IS NULL AND c.started_at<=$2)) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_retrievals r WHERE r.call_id=c.call_id) AND NOT EXISTS(SELECT 1 FROM v1_control.agent_call_details d WHERE d.call_id=c.call_id) ORDER BY coalesce(c.finished_at,c.started_at),c.call_id LIMIT $3 FOR UPDATE OF c SKIP LOCKED)";
-                            compact, cutoff_24h, remaining
+                            CLEANUP_FINISHED_AGENT_CALLS_SQLITE_SQL,
+                            CLEANUP_FINISHED_AGENT_CALLS_POSTGRES_SQL;
+                            compact, remaining
+                        )? as i64;
+                        result.calls += deleted as u16;
+                        remaining -= deleted;
+                    }
+                    if remaining > 0 {
+                        let deleted = execute!(
+                            tx.inner_mut(),
+                            CLEANUP_PENDING_AGENT_CALLS_SQLITE_SQL,
+                            CLEANUP_PENDING_AGENT_CALLS_POSTGRES_SQL;
+                            cutoff_24h, remaining
                         )? as i64;
                         result.calls += deleted as u16;
                         remaining -= deleted;

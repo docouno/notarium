@@ -4030,16 +4030,22 @@ async fn redact_chat_entry_impl(
                 };
 
                 // Mark ONLY true descendant `compaction` checkpoints stale via idx_chat_entries_compaction + skip pointers.
-                let invalidated_contexts = mark_descendant_compactions_stale_tx(
-                    tx,
-                    &scope,
-                    &input.thread,
-                    input.entry,
-                    target_depth,
-                    seq_i64,
-                    &mut zero_ref_digests,
-                )
-                .await?;
+                // Re-redacting an already-redacted tombstone cannot expose earlier content and must not
+                // invalidate post-redaction compactions created after the original redaction.
+                let invalidated_contexts = if redacted_kind == "redacted" {
+                    Vec::new()
+                } else {
+                    mark_descendant_compactions_stale_tx(
+                        tx,
+                        &scope,
+                        &input.thread,
+                        input.entry,
+                        target_depth,
+                        seq_i64,
+                        &mut zero_ref_digests,
+                    )
+                    .await?
+                };
 
                 // End peer admission and record the physical work with the reference removal.
                 // A backup holds the bytes, but cannot extend ownership of a chat payload.
@@ -4356,104 +4362,124 @@ async fn mark_descendant_compactions_stale_tx(
     redaction_seq: i64,
     zero_refs: &mut Vec<ContentDigest>,
 ) -> Result<Vec<ThreadEntrySeq>, PortError> {
+    const PAGE_SIZE: usize = 256;
     let space_id = &scope.space_id;
-    let target_i64 = target_entry_seq.get() as i64;
-    let candidates: Vec<(i64, i32)> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-             FROM chat_entries INDEXED BY idx_chat_entries_compaction
-             WHERE space_id = ? AND thread_id = ?
-               AND kind = 'compaction' AND checkpoint_stale = 0
-               AND entry_seq > ?
-             ORDER BY entry_seq ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_i64)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT entry_seq, CAST(branch_depth AS INTEGER)
-             FROM chat_entries
-             WHERE space_id = $1 AND thread_id = $2
-               AND kind = 'compaction' AND checkpoint_stale = 0
-               AND entry_seq > $3
-             ORDER BY entry_seq ASC",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(target_i64)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
-    };
+    let mut cursor_seq = target_entry_seq.get() as i64;
+    let mut out = Vec::new();
 
-    let mut eligible = Vec::new();
-    let mut jump_reqs = Vec::new();
-    for (cand_raw, cand_depth) in candidates {
-        if cand_depth < 0 || (cand_depth as u32) <= target_depth {
-            continue;
-        }
-        let cand_seq = queue::seq_from_db(cand_raw)?;
-        eligible.push((cand_raw, cand_seq));
-        jump_reqs.push((thread_id.clone(), cand_seq, target_depth));
-    }
-    let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
-    let mut raw_seqs = Vec::new();
-    for (cand_raw, cand_seq) in eligible {
-        if jumped.get(&(thread_id.clone(), cand_seq, target_depth)) == Some(&target_entry_seq) {
-            raw_seqs.push(cand_raw);
-        }
-    }
-
-    let mut out = Vec::with_capacity(raw_seqs.len());
-    for raw in raw_seqs {
-        let created_at: i64 = match tx {
-            BackendConn::Sqlite(conn) => {
-                sqlx::query_scalar(
-                    "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
-                            payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
-                            body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, ?4)
-                     WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3 RETURNING created_space_seq",
-                )
-                .bind(space_id.as_str())
-                .bind(thread_id.as_str())
-                .bind(raw)
-                .bind(redaction_seq)
-                .fetch_one(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_mark_compaction_stale", err.to_string())
-                })?
-            }
-            BackendConn::Postgres(conn) => {
-                sqlx::query_scalar(
-                    "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
-                            payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
-                            body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, $4)
-                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3 RETURNING created_space_seq",
-                )
-                .bind(space_id.as_str())
-                .bind(thread_id.as_str())
-                .bind(raw)
-                .bind(redaction_seq)
-                .fetch_one(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_mark_compaction_stale", err.to_string())
-                })?
-            }
+    loop {
+        let candidates: Vec<(i64, i32)> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+                 FROM chat_entries INDEXED BY idx_chat_entries_compaction
+                 WHERE space_id = ? AND thread_id = ?
+                   AND kind = 'compaction' AND checkpoint_stale = 0
+                   AND entry_seq > ?
+                 ORDER BY entry_seq ASC
+                 LIMIT ?",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor_seq)
+            .bind(PAGE_SIZE as i64)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_desc_compactions", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT entry_seq, CAST(branch_depth AS INTEGER)
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND kind = 'compaction' AND checkpoint_stale = 0
+                   AND entry_seq > $3
+                 ORDER BY entry_seq ASC
+                 LIMIT $4",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor_seq)
+            .bind(PAGE_SIZE as i64)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_desc_compactions", err.to_string()))?,
         };
-        crate::projection_chat::clear_chat_note_refs_tx(tx, space_id, thread_id, raw).await?;
-        let owner = format!("{}:{raw}", thread_id.as_str());
-        zero_refs.extend(
-            release_owner_blob_refs_tx(tx, space_id, BlobOwnerKind::ChatEntry, &owner).await?,
-        );
-        sanitize_chat_entry_receipt_tx(tx, scope, created_at).await?;
-        out.push(ThreadEntrySeq::new(u64::try_from(raw).map_err(|_| {
-            internal_not_committed("corrupt_compaction_seq", "negative entry_seq")
-        })?)?);
+        if candidates.is_empty() {
+            break;
+        }
+        let fetched = candidates.len();
+        cursor_seq = candidates
+            .last()
+            .expect("non-empty compaction candidate page")
+            .0;
+
+        let mut eligible = Vec::new();
+        let mut jump_reqs = Vec::new();
+        for (cand_raw, cand_depth) in candidates {
+            if cand_depth < 0 || (cand_depth as u32) <= target_depth {
+                continue;
+            }
+            let cand_seq = queue::seq_from_db(cand_raw)?;
+            eligible.push((cand_raw, cand_seq));
+            jump_reqs.push((thread_id.clone(), cand_seq, target_depth));
+        }
+        let jumped = search::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &jump_reqs).await?;
+        let mut raw_seqs = Vec::new();
+        for (cand_raw, cand_seq) in eligible {
+            if jumped.get(&(thread_id.clone(), cand_seq, target_depth)) == Some(&target_entry_seq) {
+                raw_seqs.push(cand_raw);
+            }
+        }
+
+        for raw in raw_seqs {
+            let created_at: i64 = match tx {
+                BackendConn::Sqlite(conn) => {
+                    sqlx::query_scalar(
+                        "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
+                                payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
+                                body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, ?4)
+                         WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3 RETURNING created_space_seq",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(thread_id.as_str())
+                    .bind(raw)
+                    .bind(redaction_seq)
+                    .fetch_one(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_mark_compaction_stale", err.to_string())
+                    })?
+                }
+                BackendConn::Postgres(conn) => {
+                    sqlx::query_scalar(
+                        "UPDATE chat_entries SET checkpoint_stale = 1, kind='redacted', inline_text=NULL,
+                                payload_blake3=NULL, referenced_notes_json='[]', compacts_through=NULL,
+                                body_format=0, redacted_at_seq=COALESCE(redacted_at_seq, $4)
+                         WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3 RETURNING created_space_seq",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(thread_id.as_str())
+                    .bind(raw)
+                    .bind(redaction_seq)
+                    .fetch_one(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("pg_mark_compaction_stale", err.to_string())
+                    })?
+                }
+            };
+            crate::projection_chat::clear_chat_note_refs_tx(tx, space_id, thread_id, raw).await?;
+            let owner = format!("{}:{raw}", thread_id.as_str());
+            zero_refs.extend(
+                release_owner_blob_refs_tx(tx, space_id, BlobOwnerKind::ChatEntry, &owner).await?,
+            );
+            sanitize_chat_entry_receipt_tx(tx, scope, created_at).await?;
+            out.push(ThreadEntrySeq::new(u64::try_from(raw).map_err(|_| {
+                internal_not_committed("corrupt_compaction_seq", "negative entry_seq")
+            })?)?);
+        }
+
+        if fetched < PAGE_SIZE {
+            break;
+        }
     }
 
     Ok(out)

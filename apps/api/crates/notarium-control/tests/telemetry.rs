@@ -204,6 +204,102 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert!(limited.detail.unwrap().resources.is_empty());
+
+    // Verify keyset pagination across calls with limit=1 (exercises tuple cursor `(started_at, call_id)`).
+    let mut seen_calls = Vec::new();
+    let mut call_cursor = None;
+    loop {
+        let page = service
+            .list_agent_calls(
+                ctx.clone(),
+                ControlPageRequest::new(1, call_cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        seen_calls.extend(page.items.into_iter().map(|c| c.start.call));
+        if page.continuation.is_none() {
+            break;
+        }
+        call_cursor = page.continuation;
+    }
+    assert_eq!(seen_calls.len(), 2);
+
+    // Tainted, ProposalRead, and un-narrowed InAppProvider contexts must be rejected from telemetry reads.
+    let tainted_auth = ctx.auth().with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let tainted_ctx = AccountContext::new(tainted_auth, budget());
+    let mut verified_prop = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        verified_prop = verified_prop.with_credential(cred);
+    }
+    let proposal_ro = AccountContext::new(
+        EngineAuthContext::for_proposal_human(
+            ctx.auth(),
+            verified_prop,
+            ProposalHumanAccess::ReadOnly,
+        )
+        .unwrap(),
+        budget(),
+    );
+    let personal_space = boot.account.personal_space.clone().unwrap();
+    let mut all_consented = BTreeMap::new();
+    for (sp, grant) in ctx.auth().spaces() {
+        if !ctx.auth().is_instance_space(sp) {
+            all_consented.insert(
+                sp.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_auth = ctx
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x55; 16]),
+                model: ModelProfileId::from_bytes([0x56; 16]),
+                primary_space: personal_space,
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([
+                    notarium_core::classes::DocClass::UserDoc,
+                    notarium_core::classes::DocClass::Skill,
+                ]),
+            },
+            all_consented,
+        )
+        .unwrap();
+    assert!(!iap_auth.is_space_narrowed());
+    let iap_ctx = AccountContext::new(iap_auth, budget());
+    for restricted in [&tainted_ctx, &proposal_ro, &iap_ctx] {
+        assert!(matches!(
+            service
+                .get_agent_call(restricted.clone(), RequestId::from_bytes([2; 16]))
+                .await,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::AccessDenied
+            ))
+        ));
+        assert!(matches!(
+            service
+                .list_agent_calls(
+                    restricted.clone(),
+                    ControlPageRequest::new(10, None).unwrap()
+                )
+                .await,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::AccessDenied
+            ))
+        ));
+    }
     service
         .finish_agent_call(maintenance(), finish(2, payload.clone()))
         .await

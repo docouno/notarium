@@ -5,7 +5,7 @@ mod attachments;
 mod configuration;
 mod dispatch;
 mod execution;
-mod inventory;
+pub(crate) mod inventory;
 pub(crate) mod offers;
 mod ports;
 mod records;

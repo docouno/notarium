@@ -77,6 +77,62 @@ pub(super) struct Draft {
     pub(super) payload: Value,
 }
 
+async fn precheck_project_proposal_space(
+    call: &ToolCallContext<'_>,
+    handle: &str,
+    required_class: Option<notarium_core::classes::DocClass>,
+) -> Result<(SpaceContext, bool), PortError> {
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    let (space_slug, _) = session::project_handle(handle)?;
+    let scope = session::space_by_slug(call, space_slug).await?;
+    let is_foreign = matches!(call.target, EgressTarget::InAppProvider { .. })
+        && !scope.auth().is_instance_space(&scope.scope().space_id)
+        && scope
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &scope.scope().space_id);
+    if is_foreign {
+        let Some(grant) = scope.auth().spaces().get(&scope.scope().space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if grant.project_root.is_some() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if let Some(class) = required_class
+            && !grant.read_classes.contains(&class)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let selection = call
+            .provider_selection(&scope, None)
+            .await
+            .map_err(collapse)?;
+        if let Some(sel) = selection {
+            if sel.project_only.is_some() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if let Some(class) = required_class
+                && !sel.policy.allowed_classes.contains(&class)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+    }
+    Ok((scope, is_foreign))
+}
+
+async fn commit_foreign_project_miss(call: &ToolCallContext<'_>, scope: &SpaceContext) {
+    call.commit_external_read();
+    let _ = corpus::record_space_origin(call, scope).await;
+    let _ = call.record_space_projects_witness(&scope.scope().space_id);
+}
+
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
@@ -115,52 +171,68 @@ async fn admit_proposal_targets(
             let handle = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+                call,
+                handle,
+                Some(notarium_core::classes::DocClass::UserDoc),
+            )
+            .await?;
             let project = session::resolve_project(call, handle)
                 .await
                 .map_err(collapse)?;
-            let scope = session::space(call, &project.folder.space_id)
-                .await
-                .map_err(collapse)?;
-            let folder = call
-                .registry
-                .catalog
-                .folder(
-                    call.account().with_preflight_taint(),
-                    project.folder.clone(),
+            let post_resolve = async {
+                let scope = session::space(call, &project.folder.space_id)
+                    .await
+                    .map_err(collapse)?;
+                let folder = call
+                    .registry
+                    .catalog
+                    .folder(
+                        call.account().with_preflight_taint(),
+                        project.folder.clone(),
+                    )
+                    .await
+                    .map_err(collapse)?;
+                corpus::admit_folder_write(
+                    call,
+                    &scope,
+                    &project.folder,
+                    Some(project.folder.clone()),
+                    &folder.ancestor_folders,
+                    notarium_core::classes::DocClass::UserDoc,
                 )
                 .await
                 .map_err(collapse)?;
-            corpus::admit_folder_write(
-                call,
-                &scope,
-                &project.folder,
-                Some(project.folder.clone()),
-                &folder.ancestor_folders,
-                notarium_core::classes::DocClass::UserDoc,
-            )
-            .await
-            .map_err(collapse)?;
-            corpus::record_folder_origin(
-                call,
-                &scope,
-                &project.folder,
-                Some(project.folder.clone()),
-            )
-            .await
-            .map_err(collapse)?;
-            let owner_scope = planning.space(scope.scope().clone())?;
-            let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
-            let facts = notarium_core::auth::ResourceFacts {
-                space: folder.space,
-                class: notarium_core::classes::DocClass::UserDoc,
-                project: Some(project.folder.folder_id.clone()),
-                ancestor_folders: folder.ancestor_folders,
-                folder_write_locked: folder.write_locked,
-                note: None,
-            };
-            owner_write_scope
-                .auth()
-                .authorize_direct_write(&facts, &facts)?;
+                corpus::record_folder_origin(
+                    call,
+                    &scope,
+                    &project.folder,
+                    Some(project.folder.clone()),
+                )
+                .await
+                .map_err(collapse)?;
+                let owner_scope = planning.space(scope.scope().clone())?;
+                let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
+                let facts = notarium_core::auth::ResourceFacts {
+                    space: folder.space,
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    project: Some(project.folder.folder_id.clone()),
+                    ancestor_folders: folder.ancestor_folders,
+                    folder_write_locked: folder.write_locked,
+                    note: None,
+                };
+                owner_write_scope
+                    .auth()
+                    .authorize_direct_write(&facts, &facts)?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = post_resolve {
+                if is_foreign {
+                    commit_foreign_project_miss(call, &precheck_scope).await;
+                }
+                return Err(err);
+            }
             Ok(())
         }
         ToolName::Link => {
@@ -225,6 +297,17 @@ async fn admit_proposal_targets(
         }
         ToolName::RememberAboutProject => {
             let parsed = MemoryArgs::parse(args.clone())?;
+            let handle = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+                call,
+                handle,
+                parsed
+                    .has_version_token()
+                    .then_some(notarium_core::classes::DocClass::AgentMemory),
+            )
+            .await?;
             let target = parsed
                 .resolve_target(call, ToolName::RememberAboutProject)
                 .await
@@ -232,28 +315,35 @@ async fn admit_proposal_targets(
             let MemoryTarget::Project { folder } = &target else {
                 return Err(invalid(ValidationReason::InvalidQuery));
             };
-            let scope =
-                super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
-                    .await
-                    .map_err(collapse)?;
-            corpus::record_folder_origin(call, &scope, folder, Some(folder.clone()))
-                .await
-                .map_err(collapse)?;
-            let owner_scope = planning.space(scope.scope().clone())?;
-            let info = call
-                .registry
-                .catalog
-                .folder(planning.account(), folder.clone())
-                .await?;
-            let facts = notarium_core::auth::ResourceFacts {
-                space: info.space,
-                class: notarium_core::classes::DocClass::AgentMemory,
-                project: Some(folder.folder_id.clone()),
-                ancestor_folders: info.ancestor_folders,
-                folder_write_locked: info.write_locked,
-                note: None,
-            };
-            owner_scope.auth().authorize_direct_write(&facts, &facts)?;
+            let post_resolve = async {
+                let scope =
+                    super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
+                        .await
+                        .map_err(collapse)?;
+                let owner_scope = planning.space(scope.scope().clone())?;
+                let info = call
+                    .registry
+                    .catalog
+                    .folder(planning.account(), folder.clone())
+                    .await?;
+                let facts = notarium_core::auth::ResourceFacts {
+                    space: info.space,
+                    class: notarium_core::classes::DocClass::AgentMemory,
+                    project: Some(folder.folder_id.clone()),
+                    ancestor_folders: info.ancestor_folders,
+                    folder_write_locked: info.write_locked,
+                    note: None,
+                };
+                owner_scope.auth().authorize_direct_write(&facts, &facts)?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = post_resolve {
+                if is_foreign {
+                    commit_foreign_project_miss(call, &precheck_scope).await;
+                }
+                return Err(err);
+            }
             Ok(())
         }
         _ => Err(invalid(ValidationReason::InvalidQuery)),
@@ -721,10 +811,32 @@ pub(super) async fn needs_proposal(
         .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
     let external = |space: &SpaceId| pin != space;
     let result = match call.tool {
-        ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject => {
+        ToolName::CreateNote | ToolName::CreateNotes => {
             let project = args["project"]
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            precheck_project_proposal_space(
+                call,
+                project,
+                Some(notarium_core::classes::DocClass::UserDoc),
+            )
+            .await?;
+            let project = session::resolve_project(call, project).await?;
+            external(&project.folder.space_id)
+        }
+        ToolName::RememberAboutProject => {
+            let parsed = MemoryArgs::parse(args.clone())?;
+            let project = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            precheck_project_proposal_space(
+                call,
+                project,
+                parsed
+                    .has_version_token()
+                    .then_some(notarium_core::classes::DocClass::AgentMemory),
+            )
+            .await?;
             let project = session::resolve_project(call, project).await?;
             external(&project.folder.space_id)
         }

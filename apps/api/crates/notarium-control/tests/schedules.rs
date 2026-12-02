@@ -2425,6 +2425,128 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         "non-concurrent role change with approved_skills=None must return InvalidState (not ControlRevisionConflict), got {role_change_res:?}"
     );
 
+    // 7. `get_schedule`, `list_schedules`, `get_schedule_run`, and `list_schedule_runs` must
+    //    reject `InAppProvider`, `ProposalHumanAccess::ReadOnly`, and tainted callers.
+    let tainted_auth = ctx.auth().with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let tainted_space =
+        SpaceContext::new(tainted_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let tainted_acc = AccountContext::new(tainted_auth, budget());
+    let mut verified_prop = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        verified_prop = verified_prop.with_credential(cred);
+    }
+    let prop_ro_auth = EngineAuthContext::for_proposal_human(
+        ctx.auth(),
+        verified_prop,
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let prop_ro_space =
+        SpaceContext::new(prop_ro_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let prop_ro_acc = AccountContext::new(prop_ro_auth, budget());
+    let mut all_consented = BTreeMap::new();
+    for (sp, grant) in ctx.auth().spaces() {
+        if !ctx.auth().is_instance_space(sp) {
+            all_consented.insert(
+                sp.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_auth = ctx
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x77; 16]),
+                model: ModelProfileId::from_bytes([0x78; 16]),
+                primary_space: personal.history.space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            all_consented,
+        )
+        .unwrap();
+    let iap_space =
+        SpaceContext::new(iap_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let iap_acc = AccountContext::new(iap_auth, budget());
+
+    fn check_err<T: std::fmt::Debug>(
+        label: &str,
+        expect_tainted: bool,
+        res: Result<T, PortError>,
+        op: &str,
+    ) {
+        if expect_tainted {
+            assert!(
+                matches!(res, Err(PortError::Domain(DomainError::CrossSpaceTainted))),
+                "{label} {op} must fail CrossSpaceTainted, got {res:?}"
+            );
+        } else {
+            assert!(
+                matches!(res, Err(PortError::Domain(DomainError::AccessDenied))),
+                "{label} {op} must fail AccessDenied, got {res:?}"
+            );
+        }
+    }
+
+    for (label, sp_ctx, acc_ctx, expect_tainted) in [
+        ("tainted", tainted_space, tainted_acc, true),
+        ("proposal_ro", prop_ro_space, prop_ro_acc, false),
+        ("in_app_provider", iap_space, iap_acc, false),
+    ] {
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .get_schedule(sp_ctx.clone(), created[0].id.clone())
+                .await,
+            "get_schedule",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .list_schedules(sp_ctx, ControlPageRequest::new(10, None).unwrap())
+                .await,
+            "list_schedules",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .get_schedule_run(
+                    ScheduleRunContext::Owner(Box::new(acc_ctx.clone())),
+                    created[0].id.clone(),
+                    claimed_runs[0].clone(),
+                )
+                .await,
+            "get_schedule_run",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .list_schedule_runs(
+                    ScheduleRunContext::Owner(Box::new(acc_ctx)),
+                    created[0].id.clone(),
+                    ControlPageRequest::new(10, None).unwrap(),
+                )
+                .await,
+            "list_schedule_runs",
+        );
+    }
+
     drop(service);
     fixture.close().await;
 }

@@ -55,10 +55,20 @@ fn timed_cursor(
     Ok(cursor)
 }
 impl ControlService {
+    fn reject_restricted_schedule_reader(auth: &EngineAuthContext) -> Result<(), PortError> {
+        if auth.in_app_provider().is_some() || auth.authorize_proposal_read().is_ok() {
+            return Err(access_denied());
+        }
+        if auth.taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        Ok(())
+    }
     fn authorize_schedule_reader(
         auth: &EngineAuthContext,
         schedule_id: &str,
     ) -> Result<(), PortError> {
+        Self::reject_restricted_schedule_reader(auth)?;
         match auth.kind() {
             PrincipalKind::AgentRun(_) | PrincipalKind::SearchIndexing => {
                 Err(DomainError::ResourceNotFound.into())
@@ -108,10 +118,15 @@ impl ControlService {
         ctx: AccountContext,
         id: ScheduleId,
     ) -> Result<(AgentSchedule, CatalogSpace), PortError> {
+        Self::reject_restricted_schedule_reader(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        if let Err(err) = Self::reject_restricted_schedule_reader(&auth) {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(err);
+        }
         let row = budget
             .run(
                 schedule_read(tx.inner_mut(), &id),
@@ -148,10 +163,15 @@ impl ControlService {
         page: ControlPageRequest,
     ) -> Result<ControlPage<AgentSchedule>, PortError> {
         const MAX_SCAN: usize = 4096;
+        Self::reject_restricted_schedule_reader(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        if let Err(err) = Self::reject_restricted_schedule_reader(&auth) {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(err);
+        }
         let (current, scope, items, has_more) = budget
             .run(
                 async {
@@ -418,6 +438,7 @@ impl ControlService {
                 Ok((tx, None))
             }
             ScheduleRunContext::Owner(ctx) => {
+                Self::reject_restricted_schedule_reader(ctx.auth())?;
                 let (mut tx, auth) = self
                     .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
                     .await?;

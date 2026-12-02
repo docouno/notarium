@@ -96,10 +96,30 @@ pub(super) enum PgDisclosureMode {
     HoldForShare,
 }
 
+enum SqliteDisclosureSnapshot {
+    Managed(crate::wal::ActiveSqliteSnapshotGuard),
+    Unmanaged(CloseOnAbort<sqlx::pool::PoolConnection<sqlx::Sqlite>>),
+}
+
+impl SqliteDisclosureSnapshot {
+    fn conn_mut(&mut self) -> &mut sqlx::SqliteConnection {
+        match self {
+            Self::Managed(guard) => guard.conn_mut(),
+            Self::Unmanaged(conn) => conn.as_mut(),
+        }
+    }
+
+    async fn finish_clean(self) {
+        match self {
+            Self::Managed(guard) => guard.rollback_and_finish_cleanly(ROLLBACK_TIMEOUT).await,
+            Self::Unmanaged(conn) => rollback_sqlite_clean(conn.disarm()).await,
+        }
+    }
+}
+
 enum DisclosureConnection {
     Sqlite {
-        snapshot: Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
-        wal_guard: Option<crate::wal::ReaderGateGuard>,
+        snapshot: Option<SqliteDisclosureSnapshot>,
         _pin: crate::runtime::disclosure::DisclosurePin,
     },
     Postgres {
@@ -119,15 +139,8 @@ pub(crate) struct CanonicalDisclosureGuard {
 impl Drop for CanonicalDisclosureGuard {
     fn drop(&mut self) {
         match &mut self.connection {
-            DisclosureConnection::Sqlite {
-                snapshot,
-                wal_guard,
-                ..
-            } => {
-                if let Some(mut conn) = snapshot.take() {
-                    conn.close_on_drop();
-                }
-                let _ = wal_guard.take();
+            DisclosureConnection::Sqlite { snapshot, .. } => {
+                let _ = snapshot.take();
             }
             DisclosureConnection::Postgres {
                 conn, _hold_permit, ..
@@ -144,9 +157,12 @@ impl Drop for CanonicalDisclosureGuard {
 impl CanonicalDisclosureGuard {
     pub(crate) fn connection(&mut self) -> BackendConn<'_> {
         match &mut self.connection {
-            DisclosureConnection::Sqlite { snapshot, .. } => {
-                BackendConn::Sqlite(snapshot.as_mut().expect("open SQLite disclosure snapshot"))
-            }
+            DisclosureConnection::Sqlite { snapshot, .. } => BackendConn::Sqlite(
+                snapshot
+                    .as_mut()
+                    .expect("open SQLite disclosure snapshot")
+                    .conn_mut(),
+            ),
             DisclosureConnection::Postgres { conn, .. } => {
                 BackendConn::Postgres(conn.as_mut().expect("open PostgreSQL disclosure snapshot"))
             }
@@ -155,16 +171,9 @@ impl CanonicalDisclosureGuard {
 
     pub(super) async fn finish_snapshot(&mut self) {
         match &mut self.connection {
-            DisclosureConnection::Sqlite {
-                snapshot,
-                wal_guard,
-                ..
-            } => {
-                if let Some(conn) = snapshot.take() {
-                    rollback_sqlite_clean(conn).await;
-                }
-                if let Some(guard) = wal_guard.take() {
-                    guard.finish_cleanly();
+            DisclosureConnection::Sqlite { snapshot, .. } => {
+                if let Some(snap) = snapshot.take() {
+                    snap.finish_clean().await;
                 }
             }
             DisclosureConnection::Postgres {
@@ -187,16 +196,9 @@ impl CanonicalDisclosureGuard {
 
     pub(super) async fn release_clean(mut self) {
         match &mut self.connection {
-            DisclosureConnection::Sqlite {
-                snapshot,
-                wal_guard,
-                ..
-            } => {
-                if let Some(conn) = snapshot.take() {
-                    rollback_sqlite_clean(conn).await;
-                }
-                if let Some(guard) = wal_guard.take() {
-                    guard.finish_cleanly();
+            DisclosureConnection::Sqlite { snapshot, .. } => {
+                if let Some(snap) = snapshot.take() {
+                    snap.finish_clean().await;
                 }
             }
             DisclosureConnection::Postgres {
@@ -251,30 +253,28 @@ impl CanonicalStore {
                 } => {
                     let pin = disclosures.pin(spaces).await;
                     self.ensure_open()?;
-                    let (wal_guard, snapshot_deadline) =
-                        if let Some(wal) = self.inner.wal_coord.get() {
-                            let (guard, read_deadline) =
-                                wal.acquire_reader_gate_slot(Some(budget)).await?;
-                            let wal_cap = Instant::now()
-                                .checked_add(wal.read_deadline())
-                                .unwrap_or(read_deadline);
-                            (Some(guard), deadline.min(read_deadline).min(wal_cap))
-                        } else {
-                            (None, deadline)
-                        };
-                    let conn = read_pool
-                        .acquire()
-                        .await
-                        .map_err(|e| internal_not_committed("egress_acquire", e.to_string()))?;
-                    let mut guarded = CloseOnAbort::new(conn);
-                    sqlx::raw_sql("BEGIN DEFERRED")
-                        .execute(&mut **guarded.as_mut())
-                        .await
-                        .map_err(|e| internal_not_committed("egress_begin", e.to_string()))?;
+                    let (snapshot, snapshot_deadline) = if let Some(wal) =
+                        self.inner.wal_coord.get()
+                    {
+                        let (guard, snap_deadline) = wal
+                            .open_snapshot_guard(read_pool, budget, cancellation, deadline)
+                            .await?;
+                        (SqliteDisclosureSnapshot::Managed(guard), snap_deadline)
+                    } else {
+                        let conn = read_pool
+                            .acquire()
+                            .await
+                            .map_err(|e| internal_not_committed("egress_acquire", e.to_string()))?;
+                        let mut guarded = CloseOnAbort::new(conn);
+                        sqlx::raw_sql("BEGIN DEFERRED")
+                            .execute(&mut **guarded.as_mut())
+                            .await
+                            .map_err(|e| internal_not_committed("egress_begin", e.to_string()))?;
+                        (SqliteDisclosureSnapshot::Unmanaged(guarded), deadline)
+                    };
                     (
                         DisclosureConnection::Sqlite {
-                            snapshot: Some(guarded.disarm()),
-                            wal_guard,
+                            snapshot: Some(snapshot),
                             _pin: pin,
                         },
                         snapshot_deadline,

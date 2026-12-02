@@ -1088,17 +1088,22 @@ pub(crate) async fn jump_to_ancestors_at_depth_batch_tx(
                  SELECT thread_id, start_seq, target_depth, entry_seq
                  FROM jump
                  WHERE branch_depth = target_depth";
-            let threads: Vec<&str> = requests.iter().map(|(t, _, _)| t.as_str()).collect();
-            let starts: Vec<i64> = requests.iter().map(|(_, s, _)| s.get() as i64).collect();
-            let targets: Vec<i64> = requests.iter().map(|(_, _, d)| i64::from(*d)).collect();
-            sqlx::query_as(SQL)
-                .bind(space_id.as_str())
-                .bind(&threads)
-                .bind(&starts)
-                .bind(&targets)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|error| pg_read_error("pg_jump_ancestors_batch", error))?
+            let mut acc = Vec::with_capacity(requests.len());
+            for chunk in requests.chunks(256) {
+                let threads: Vec<&str> = chunk.iter().map(|(t, _, _)| t.as_str()).collect();
+                let starts: Vec<i64> = chunk.iter().map(|(_, s, _)| s.get() as i64).collect();
+                let targets: Vec<i64> = chunk.iter().map(|(_, _, d)| i64::from(*d)).collect();
+                let part = sqlx::query_as::<_, (String, i64, i64, i64)>(SQL)
+                    .bind(space_id.as_str())
+                    .bind(&threads)
+                    .bind(&starts)
+                    .bind(&targets)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|error| pg_read_error("pg_jump_ancestors_batch", error))?;
+                acc.extend(part);
+            }
+            acc
         }
     };
     for (thread_raw, start_raw, depth_raw, landed_raw) in rows {

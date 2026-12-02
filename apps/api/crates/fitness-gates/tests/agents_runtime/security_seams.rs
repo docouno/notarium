@@ -1404,7 +1404,7 @@ async fn exact_causal_graph_and_control_replay_seams(
     let owner = &fresh_owner;
 
     // Control replay compatibility: guard variant must not alter the hashed
-    // payload for start_or_resume_episode or set_ability_preference.
+    // payload for start_or_resume_episode or set_ability_mute.
     let ep_identity = identity(fixture, owner, 123).await;
     let first_ep = fixture
         .control

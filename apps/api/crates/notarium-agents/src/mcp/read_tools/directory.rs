@@ -47,6 +47,30 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         .as_deref()
         .map(|raw| call.registry.note_cursors.open(call.auth.principal(), raw))
         .transpose()?;
+    // Reject cross-Space cursors before `targets(...)` invokes `resolve_project`
+    // so mismatched foreign project slugs cannot taint while valid ones stay untainted.
+    if let Some(prev) = &previous {
+        if let Some(handle) = args.project.as_deref() {
+            let (space_slug, _) = session::project_handle(handle)?;
+            let resolved_space = session::space_by_slug(call, space_slug).await?;
+            if prev.scope.space_id != resolved_space.scope().space_id {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        } else if let Some(ep_id) = args.session.as_ref() {
+            let loaded = call
+                .registry
+                .control
+                .get_episode(call.account(), ep_id.clone())
+                .await?;
+            if loaded
+                .project_hint
+                .as_ref()
+                .is_some_and(|hint| prev.scope.space_id != hint.space_id)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+    }
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), false).await?;
     let targeted_project = resolved.targeted_project;
     let Some(target) = resolved.targets.into_iter().next() else {

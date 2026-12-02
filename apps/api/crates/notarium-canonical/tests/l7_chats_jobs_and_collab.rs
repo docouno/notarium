@@ -6051,6 +6051,309 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         )
         .await
         .unwrap();
+
+    // 5. Repeat `redact_chat_entry` (with a new CommandKey) on an already-redacted
+    //    tombstone must NOT invalidate post-redaction compactions or poison
+    //    `acquire_egress` for descendants built after the original redaction.
+    let repeat_thread = sample_thread_id(0x77);
+    store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: repeat_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Repeat Redact Idempotence".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let r_e1 = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: repeat_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Sensitive initial turn".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let run_repeat = sample_run_id(0x77);
+    let agent_repeat = claim_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        &repeat_thread,
+        &run_repeat,
+        r_e1.seq,
+    )
+    .await;
+    let r_e2 = store
+        .append_chat(
+            agent_repeat.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: repeat_thread.clone(),
+                    parent: r_e1.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Reply before redaction".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(BranchEgressScope::default()),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    store
+        .finish_run_if_queue_empty(
+            agent_repeat,
+            ChatRunRequest {
+                thread: repeat_thread.clone(),
+                expected_run: run_repeat,
+            },
+        )
+        .await
+        .unwrap();
+    // First redaction of E1.
+    let before_first_redact = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: repeat_thread.clone(),
+                leaf: r_e2.seq,
+                before: None,
+                max_entries: PageLimit::new(1).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .redact_chat_entry(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                RedactChatEntry {
+                    thread: repeat_thread.clone(),
+                    entry: r_e1.seq,
+                    expected_thread_revision: before_first_redact.thread.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Append post-redaction Human E3, Compaction C1, and Model descendant E5.
+    let r_e3 = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: repeat_thread.clone(),
+                    parent: r_e2.seq,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Clean post-redaction turn".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let run_repeat_2 = sample_run_id(0x78);
+    let agent_repeat_2 = claim_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        &repeat_thread,
+        &run_repeat_2,
+        r_e3.seq,
+    )
+    .await;
+    let r_c1 = store
+        .append_chat(
+            agent_repeat_2.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: repeat_thread.clone(),
+                    parent: r_e3.seq,
+                    kind: ChatEntryKind::Compaction,
+                    body: ChatInputBody::Text("Post-redaction summary".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: Some(r_e3.seq),
+                    egress_delta: Some(BranchEgressScope::default()),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let r_e5 = store
+        .append_chat(
+            agent_repeat_2.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: repeat_thread.clone(),
+                    parent: r_c1.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Descendant after compaction".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(BranchEgressScope::default()),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    store
+        .finish_run_if_queue_empty(
+            agent_repeat_2,
+            ChatRunRequest {
+                thread: repeat_thread.clone(),
+                expected_run: run_repeat_2,
+            },
+        )
+        .await
+        .unwrap();
+    // Repeat redaction of already-redacted E1 with a brand-new CommandKey.
+    let before_repeat_redact = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: repeat_thread.clone(),
+                leaf: r_e5.seq,
+                before: None,
+                max_entries: PageLimit::new(1).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let repeat_redacted = store
+        .redact_chat_entry(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                RedactChatEntry {
+                    thread: repeat_thread.clone(),
+                    entry: r_e1.seq,
+                    expected_thread_revision: before_repeat_redact.thread.revision,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        repeat_redacted.value.invalidated_contexts.is_empty(),
+        "re-redacting an already-redacted tombstone must not invalidate post-redaction compactions, got {:?}",
+        repeat_redacted.value.invalidated_contexts
+    );
+    let post_repeat_branch = store
+        .read_chat(
+            ctx.clone(),
+            ChatRead {
+                thread: repeat_thread.clone(),
+                leaf: r_e5.seq,
+                before: None,
+                max_entries: PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let c1_after = post_repeat_branch
+        .entries
+        .iter()
+        .find(|entry| entry.seq == r_c1.seq)
+        .expect("compaction entry must remain readable");
+    assert_eq!(
+        c1_after.kind,
+        ChatEntryKind::Compaction,
+        "post-redaction compaction C1 must NOT be wiped to Redacted on repeat redaction of E1"
+    );
+    let post_repeat_entries = store
+        .read_chat_contents(
+            ctx.clone(),
+            notarium_core::ports::ChatContentRead {
+                thread: repeat_thread.clone(),
+                leaf: r_e5.seq,
+                entries: vec![r_e5.seq],
+            },
+        )
+        .await
+        .unwrap();
+    let e5_origin = post_repeat_entries
+        .iter()
+        .find(|item| item.content.entry == r_e5.seq)
+        .expect("descendant E5 must remain readable")
+        .content
+        .origin();
+    let mut e5_lease = store
+        .acquire_egress(
+            AccountContext::new(ctx.auth().clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: vec![e5_origin],
+                primary: scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("acquire_egress for descendant E5 must stay valid after repeat redaction of E1");
+    e5_lease.close().await.unwrap();
 }
 
 #[tokio::test]

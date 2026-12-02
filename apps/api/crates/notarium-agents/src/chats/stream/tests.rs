@@ -870,3 +870,72 @@ async fn redaction_race_still_advances_leaf_and_clears_step_without_rewinding_re
     assert_eq!(snap_b.incomplete_step, None);
     assert!(snap_b.redacted);
 }
+
+#[tokio::test]
+async fn reconcile_committed_handles_lower_seq_own_step_redacted_tombstone_and_base_leaf() {
+    // 1. Lower-SpaceSeq own-step Model entry arriving after higher-SpaceSeq redaction
+    //    must still clear `aborted_step`, advance `committed_leaf`, and preserve newer revision.
+    let (stream_a, redaction_a) = stream_with_redaction();
+    let rev_redact_a = rev(0xE1);
+    let rev_step_a = rev(0xE2);
+    stream_a.begin_step(0).unwrap();
+    stream_a.text_delta(0, "in-flight").unwrap();
+    trigger_redaction(&redaction_a, true);
+    assert!(stream_a.reconcile_redaction(sseq(20), Some(seq(1)), &rev_redact_a));
+    let model_a = entry(&stream_a, 1, 2, ChatEntryKind::Model);
+    assert!(
+        stream_a
+            .reconcile_committed(&model_a, Some(&rev_step_a), sseq(15))
+            .unwrap(),
+        "lower-SpaceSeq own-step Model entry must advance leaf and clear aborted_step"
+    );
+    let snap_a = snapshot(&mut stream_a.subscribe(None)).await;
+    assert_eq!(snap_a.committed_leaf, seq(2));
+    assert_eq!(snap_a.revision, rev_redact_a);
+    assert_eq!(snap_a.incomplete_step, None);
+    assert!(snap_a.redacted);
+
+    // 2. Reconciling an earlier Model entry (seq <= base_leaf) must NOT wipe a newer in-flight step.
+    let stream_b = stream();
+    let step0_entry = entry(&stream_b, 1, 2, ChatEntryKind::Model);
+    stream_b.begin_step(0).unwrap();
+    stream_b.text_delta(0, "step0").unwrap();
+    assert!(
+        stream_b
+            .committed(&step0_entry, Some(0), Some(&rev(0xE3)), sseq(12))
+            .unwrap()
+    );
+    stream_b.begin_step(1).unwrap();
+    stream_b.text_delta(1, "step1 active").unwrap();
+    assert!(
+        !stream_b
+            .reconcile_committed(&step0_entry, Some(&rev(0xE3)), sseq(12))
+            .unwrap(),
+        "earlier Model entry at seq <= base_leaf must not wipe newer ephemeral step"
+    );
+    let snap_b = snapshot(&mut stream_b.subscribe(None)).await;
+    assert_eq!(snap_b.committed_leaf, seq(2));
+    assert_eq!(snap_b.incomplete_step, Some(1));
+
+    // 3. Own-step Redacted tombstone (same run, seq > base_leaf, tainted=true) clears `aborted_step`,
+    //    advances `committed_leaf`, and monotonically propagates `entry_tainted`.
+    let (stream_c, redaction_c) = stream_with_redaction();
+    let rev_redact_c = rev(0xE4);
+    stream_c.begin_step(0).unwrap();
+    stream_c.text_delta(0, "redacted own step").unwrap();
+    trigger_redaction(&redaction_c, true);
+    assert!(stream_c.reconcile_redaction(sseq(25), None, &rev_redact_c));
+    let mut own_tombstone = entry(&stream_c, 1, 2, ChatEntryKind::Redacted);
+    own_tombstone.tainted = true;
+    assert!(
+        stream_c
+            .reconcile_committed(&own_tombstone, Some(&rev_redact_c), sseq(25))
+            .unwrap(),
+        "own-step Redacted tombstone must clear aborted_step and advance leaf"
+    );
+    let snap_c = snapshot(&mut stream_c.subscribe(None)).await;
+    assert_eq!(snap_c.committed_leaf, seq(2));
+    assert_eq!(snap_c.revision, rev_redact_c);
+    assert_eq!(snap_c.incomplete_step, None);
+    assert!(lock(&stream_c.state).entry_tainted);
+}

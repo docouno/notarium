@@ -218,6 +218,7 @@ impl ControlService {
                     match &input.ability {
                         AbilityIdentity::System { .. } => {
                             if auth.is_space_narrowed()
+                                || auth.is_explicitly_project_pinned()
                                 || auth
                                     .spaces()
                                     .values()
@@ -242,6 +243,7 @@ impl ControlService {
                                 || grant.project_root.is_some()
                                 || (auth.is_instance_space(&note.space_id)
                                     && (auth.is_space_narrowed()
+                                        || auth.is_explicitly_project_pinned()
                                         || auth
                                             .spaces()
                                             .values()

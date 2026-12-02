@@ -9330,10 +9330,11 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         .await
         .unwrap()
         .value;
+    let human_p1_auth = human.auth().restrict_to_project(&p1).unwrap();
     let listed_scheds = fixture
         .control
         .list_schedules(
-            SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget()).unwrap(),
+            SpaceContext::new(human_p1_auth.clone(), shared_s.history.clone(), budget()).unwrap(),
             ControlPageRequest::new(20, None).unwrap(),
         )
         .await
@@ -9347,7 +9348,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
         let got = fixture
             .control
             .get_schedule(
-                SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget())
+                SpaceContext::new(human_p1_auth.clone(), shared_s.history.clone(), budget())
                     .unwrap(),
                 hidden_id.clone(),
             )
@@ -9357,6 +9358,29 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ));
     }
+    // An InAppProvider-narrowed context must be rejected outright from schedule reads.
+    assert!(matches!(
+        fixture
+            .control
+            .list_schedules(
+                SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget())
+                    .unwrap(),
+                ControlPageRequest::new(20, None).unwrap(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        fixture
+            .control
+            .get_schedule(
+                SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget())
+                    .unwrap(),
+                sched_p1.id.clone(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
 
     // 7. `query_disclosure` under project-confined `p1` InAppProvider enforces project confinement.
     let iap_shared_sc =
@@ -10855,6 +10879,849 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
         "pg={pg}: replaying delete_ability after hard-purge must fail ResourceNotFound, got {:?}",
         replay_del_after_purge.err()
     );
+
+    search.shutdown().await;
+    proj_harness.shutdown().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_mcp_cursor_proposal_ability_seams() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_mcp_cursor_proposal_ability_seams(false).await;
+}
+
+#[tokio::test]
+async fn postgres_mcp_cursor_proposal_ability_seams() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_mcp_cursor_proposal_ability_seams(true).await;
+}
+
+async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
+    use notarium_core::{
+        model::FolderRef,
+        ports::{DeleteDisposition, DeleteNote},
+    };
+
+    let fixture = RuntimeFixture::open_named(pg, "mcp_cursor_proposal_ability_seams").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human_init = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+
+    // Create two Shared Spaces:
+    // - `skill_only_s`: consented ONLY for `DocClass::Skill` (no `UserDoc` / `AgentMemory`)
+    // - `proj_only_s`: consented ONLY to one project `confined_proj`
+    let skill_only_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 1).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xF1; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Skill Only Foreign".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let proj_only_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 2).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xF2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Project Confined Primary".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_scope = fixture.personal_scope().await;
+
+    // Seed real projects in both Shared Spaces and two UserDoc notes in Personal for `list_notes` cursor.
+    let skill_rec = fixture
+        .canonical
+        .read_space(&skill_only_s.history.space_id)
+        .await
+        .unwrap();
+    let skill_proj_id = FolderId::from_bytes([0xF1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: skill_only_s.history.clone(),
+            active_epoch: skill_rec.active_epoch,
+            folder_id: skill_proj_id.clone(),
+            parent: None,
+            slug: "real-foreign-proj".into(),
+            display_name: "Real Foreign Proj".into(),
+            is_project: true,
+            project_slug: Some("real-foreign-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_rec = fixture
+        .canonical
+        .read_space(&proj_only_s.history.space_id)
+        .await
+        .unwrap();
+    let confined_proj_id =
+        FolderId::from_bytes([0xF2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: proj_only_s.history.clone(),
+            active_epoch: proj_rec.active_epoch,
+            folder_id: confined_proj_id.clone(),
+            parent: None,
+            slug: "confined-proj".into(),
+            display_name: "Confined Proj".into(),
+            is_project: true,
+            project_slug: Some("confined-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let confined_proj = FolderRef {
+        space_id: proj_only_s.history.space_id.clone(),
+        folder_id: confined_proj_id.clone(),
+    };
+
+    let proj_harness = ProjectorHarness::open(&fixture, "proj_cursor_proposal_seams").await;
+    let projection = proj_harness.projector.engine();
+    let search = Arc::new(SearchEngine::start(
+        SearchConfig::new(proj_harness.root.clone(), VectorMode::Disabled),
+        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
+    ));
+    search.start_space(personal_scope.scope().clone()).unwrap();
+    search.start_space(skill_only_s.history.clone()).unwrap();
+    search.start_space(proj_only_s.history.clone()).unwrap();
+    assert!(
+        fixture
+            .projections
+            .real
+            .set(DerivedReads {
+                projection_calls: Default::default(),
+                notes: projection.note_reads(),
+                projection: projection.clone(),
+                search: search.clone(),
+            })
+            .is_ok()
+    );
+
+    let mut last_personal_seq = SpaceSeq::ZERO;
+    for idx in 1u8..=2 {
+        let committed = fixture
+            .canonical
+            .create_note(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xF3, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xF3 + idx; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: NoteId::from_bytes([
+                            0xF3, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        parent: None,
+                        slug: format!("cursor-note-{idx}"),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# Cursor Note {idx}\n"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        last_personal_seq = committed.receipt.seq();
+    }
+    projection
+        .wait_for_projected(personal_scope.scope(), last_personal_seq, &budget())
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 0x20, true, 1024,
+    )
+    .await;
+    let all_non_enc = BTreeSet::from([DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory]);
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x30,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_scope.scope().space_id.clone(),
+        },
+        all_non_enc.clone(),
+    )
+    .await;
+    // `skill_only_s`: Skill-only consent (no UserDoc, no AgentMemory).
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x40,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: skill_only_s.history.space_id.clone(),
+        },
+        BTreeSet::from([DocClass::Skill]),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x50,
+        ProviderAttachmentTarget::Space(skill_only_s.history.space_id.clone()),
+        BTreeSet::from([DocClass::Skill]),
+    )
+    .await;
+    // `proj_only_s`: project-ONLY consent on `confined_proj`.
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x60,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: proj_only_s.history.space_id.clone(),
+        },
+        all_non_enc.clone(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x70,
+        ProviderAttachmentTarget::Project(confined_proj.clone()),
+        all_non_enc,
+    )
+    .await;
+
+    // 1. Cross-Space cursor rejection on `list_notes` with a missing foreign project slug must
+    //    reject with `ResourceNotFound` BEFORE `resolve_project`, keeping `BranchTaint` untainted.
+    let personal_run_ctx = || {
+        let auth = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xF4; 16]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        AccountContext::new(auth, budget())
+    };
+    let page1 = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: personal_run_ctx(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xF4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_notes",
+            json!({ "limit": 1 }),
+        )
+        .await
+        .unwrap();
+    let personal_cursor = page1.structured_content["nextCursor"]
+        .as_str()
+        .expect("personal list_notes limit=1 must emit nextCursor")
+        .to_owned();
+    let cross_cursor_acc = personal_run_ctx();
+    let cross_cursor_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: cross_cursor_acc.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xF4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_notes",
+            json!({
+                "project": format!("{}/missing-foreign-slug", skill_only_s.slug),
+                "cursor": personal_cursor,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            cross_cursor_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: cross-Space cursor must fail ResourceNotFound, got {:?}",
+        cross_cursor_err.err()
+    );
+    assert!(
+        !cross_cursor_acc.auth().taint().is_tainted(),
+        "pg={pg}: cross-Space cursor reject with missing foreign slug must stay untainted"
+    );
+
+    // 2. Personal-chat proposals (`create_note`, `remember_about_project` with `versionToken`)
+    //    targeting a foreign Skill-only Space must stay symmetrically untainted for BOTH missing
+    //    and existing foreign project slugs.
+    let prop_thread = ChatThreadId::from_bytes([0xF5; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xF5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xF5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: prop_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Proposal Oracle Check".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prop_human = fixture
+        .canonical
+        .append_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xF5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xF6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: prop_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Propose in foreign space".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let prop_binding = notarium_agents::mcp::PersonalToolInvocation {
+        owner: human.clone(),
+        source: personal_scope.scope().clone(),
+        thread: prop_thread,
+        leaf: prop_human.seq,
+    };
+    let fake_rev = RevisionId::from_bytes([0x55; 16]).to_string();
+    for (idx, (tool, args)) in [
+        (
+            "create_note",
+            json!({
+                "project": format!("{}/missing-foreign-slug", skill_only_s.slug),
+                "title": "Probe Missing",
+                "body": "# Probe Missing\n",
+            }),
+        ),
+        (
+            "create_note",
+            json!({
+                "project": format!("{}/real-foreign-proj", skill_only_s.slug),
+                "title": "Probe Real",
+                "body": "# Probe Real\n",
+            }),
+        ),
+        (
+            "remember_about_project",
+            json!({
+                "project": format!("{}/missing-foreign-slug", skill_only_s.slug),
+                "category": "decisions",
+                "observation": "probe missing",
+                "versionToken": fake_rev,
+            }),
+        ),
+        (
+            "remember_about_project",
+            json!({
+                "project": format!("{}/real-foreign-proj", skill_only_s.slug),
+                "category": "decisions",
+                "observation": "probe real",
+                "versionToken": fake_rev,
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let probe_acc = personal_run_ctx();
+        let res = local
+            .registry
+            .call_personal_tool(
+                McpInvocationContext {
+                    account: probe_acc.clone(),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xF5,
+                        (idx as u8) + 10,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                    ]),
+                },
+                prop_binding.clone(),
+                tool,
+                args,
+            )
+            .await;
+        assert!(
+            matches!(res, Err(PortError::Domain(DomainError::ResourceNotFound))),
+            "pg={pg}: {tool} case {idx} on Skill-only foreign Space must fail ResourceNotFound, got {:?}",
+            res.err()
+        );
+        assert!(
+            !probe_acc.auth().taint().is_tainted(),
+            "pg={pg}: {tool} case {idx} on Skill-only foreign Space must stay symmetrically untainted"
+        );
+    }
+
+    // 3. `list_abilities(view: "runtime", q: ...)` with `scope: None` must witness a shadowing
+    //    note ability even when the winner itself does not match `q` (on both InAppProvider and ExternalMcp).
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap();
+    let personal_proj_id =
+        FolderId::from_bytes([0xF6, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: personal_proj_id,
+            parent: None,
+            slug: "shadow-proj".into(),
+            display_name: "Shadow Proj".into(),
+            is_project: true,
+            project_slug: Some("shadow-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let personal_slug = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.history.space_id == personal_scope.scope().space_id)
+        .unwrap()
+        .slug;
+    let personal_proj_handle = format!("{personal_slug}/shadow-proj");
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xF6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "q-shadow-skill",
+                "description": "unique-lower-needle-phrase",
+                "scope": { "kind": "space" },
+                "instructions": "Space version matched by q.",
+            }),
+        )
+        .await
+        .unwrap();
+    let shadow_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xF6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "q-shadow-skill",
+                "description": "override-without-original-phrase",
+                "scope": { "kind": "project", "project": personal_proj_handle },
+                "instructions": "Project winner shadowing space version.",
+            }),
+        )
+        .await
+        .unwrap();
+    let shadow_note_id = NoteId::parse(
+        shadow_created.structured_content["noteId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let shadow_q_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: personal_run_ctx(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xF6, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "project": personal_proj_handle,
+                "q": "unique-lower-needle-phrase",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        shadow_q_res.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pg={pg}: lower-precedence space ability must be shadowed in runtime view"
+    );
+    assert!(
+        shadow_q_res
+            .egress
+            .notes
+            .iter()
+            .any(|witness| witness.reference.note_id == shadow_note_id),
+        "pg={pg}: list_abilities(view=runtime, q=...) with scope=None must witness shadowing Project note {shadow_note_id}, got {:?}",
+        shadow_q_res.egress.notes
+    );
+    let ext_shadow_q_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xF6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({
+                "view": "runtime",
+                "project": personal_proj_handle,
+                "q": "unique-lower-needle-phrase",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        ext_shadow_q_res.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pg={pg}: lower-precedence space ability must remain shadowed under ExternalMcp"
+    );
+
+    // 4. Explicit `space` + `project` on a project-confined primary Space must succeed on
+    //    `list_abilities` and `get_ability` under `InAppProvider`.
+    let proj_handle = format!("{}/confined-proj", proj_only_s.slug);
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xF7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "confined-proj-skill",
+                "scope": { "kind": "project", "project": proj_handle },
+                "instructions": "Project-confined skill body.",
+            }),
+        )
+        .await
+        .unwrap();
+    let confined_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xF7; 16]),
+            proj_only_s.history.space_id.clone(),
+            ChatAudience::Shared,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let confined_run_acc = AccountContext::new(confined_run_auth, budget());
+    let listed_confined = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: confined_run_acc.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(confined_proj.clone()),
+                },
+                request_key: CommandKey::from_bytes([0xF7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            "list_abilities",
+            json!({
+                "space": proj_only_s.slug,
+                "project": proj_handle,
+            }),
+        )
+        .await
+        .expect("list_abilities with explicit space + project on project-confined primary Space must succeed");
+    assert!(
+        listed_confined.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("confined-proj-skill")),
+        "pg={pg}: project-confined list_abilities must return confined-proj-skill"
+    );
+    let got_confined = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: confined_run_acc,
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(confined_proj),
+                },
+                request_key: CommandKey::from_bytes([0xF7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            "get_ability",
+            json!({
+                "ref": "confined-proj-skill",
+                "space": proj_only_s.slug,
+                "project": proj_handle,
+            }),
+        )
+        .await
+        .expect("get_ability with explicit space + project on project-confined primary Space must succeed");
+    assert_eq!(
+        got_confined.structured_content["name"],
+        json!("confined-proj-skill")
+    );
+
+    // 5. Mute-only `edit_ability` replay after trashing/purging the underlying note succeeds
+    //    cleanly without recording forbidden external audit entries.
+    let mute_ab = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xF8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "mute-replay-degrade",
+                "scope": { "kind": "space" },
+                "instructions": "mute replay body",
+            }),
+        )
+        .await
+        .unwrap();
+    let mute_ref = mute_ab.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mute_note_id =
+        NoteId::parse(mute_ab.structured_content["noteId"].as_str().unwrap()).unwrap();
+    let mute_key = CommandKey::from_bytes([0xF8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let mute_args = json!({ "ref": mute_ref, "muted": true });
+    let first_mute = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: mute_key.clone(),
+            },
+            "edit_ability",
+            mute_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_mute.structured_content["muted"], json!(true));
+    // Trash the note, replay mute-only edit_ability (must succeed), then purge and replay again (must degrade cleanly).
+    fixture
+        .canonical
+        .delete_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xF8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xF8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: mute_note_id.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let replay_after_trash = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: mute_key.clone(),
+            },
+            "edit_ability",
+            mute_args.clone(),
+        )
+        .await
+        .expect("mute-only edit_ability replay after Trash must succeed");
+    assert_eq!(replay_after_trash.structured_content["muted"], json!(true));
+    fixture
+        .canonical
+        .delete_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id,
+                    key: CommandKey::from_bytes([
+                        0xF8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xF9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: DeleteNote {
+                    note: mute_note_id,
+                    disposition: DeleteDisposition::Purge,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let replay_after_purge = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human,
+                target: EgressTarget::ExternalMcp,
+                request_key: mute_key,
+            },
+            "edit_ability",
+            mute_args,
+        )
+        .await
+        .expect("mute-only edit_ability replay after Purge must degrade cleanly");
+    assert_eq!(replay_after_purge.structured_content["muted"], json!(true));
 
     search.shutdown().await;
     proj_harness.shutdown().await;

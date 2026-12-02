@@ -272,7 +272,11 @@ impl ControlService {
                             .into());
                         }
                         None => {
-                            let _ = approved.as_ref().map_err(Clone::clone)?;
+                            if let Err(err) = &approved
+                                && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
+                            {
+                                return Err(err.clone());
+                            }
                             return Err(DomainError::ControlRevisionConflict {
                                 current: ControlRevision::new(row.revision as u64)?,
                             }

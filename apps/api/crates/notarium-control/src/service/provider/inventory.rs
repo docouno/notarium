@@ -2,10 +2,7 @@ use super::{ProviderService, records::*};
 use crate::{
     error::invalid,
     store::{
-        ReadTransaction, Transaction,
-        lease::OperationBudget,
-        statements::{page_rows, rows},
-        target::*,
+        ReadTransaction, Transaction, lease::OperationBudget, statements::page_rows, target::*,
     },
 };
 use notarium_core::{
@@ -27,6 +24,9 @@ struct Cursor {
     resource_revision: Option<i64>,
     last: String,
 }
+pub(crate) const RESOURCE_VISIBLE_SQLITE_SQL: &str = "SELECT CAST(1 AS BIGINT) FROM provider_attachments p INDEXED BY attachment_resource JOIN space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space IN (SELECT value FROM json_each($3)) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
+pub(crate) const RESOURCE_VISIBLE_POSTGRES_SQL: &str = "SELECT 1::BIGINT FROM v1_control.provider_attachments p JOIN v1_control.space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND p.target_space = ANY($3::TEXT[]) AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner')) LIMIT 1";
+
 pub(super) async fn resource_visible(
     tx: &mut Transaction,
     auth: &notarium_core::auth::EngineAuthContext,
@@ -36,20 +36,36 @@ pub(super) async fn resource_visible(
     if row.owner_id == owner && !auth.is_space_narrowed() {
         return Ok(());
     }
-    let spaces = rows!(
-        tx,
-        (String,),
-        fetch_all,
-        "SELECT DISTINCT p.target_space FROM provider_attachments p JOIN space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner'))",
-        "SELECT DISTINCT p.target_space FROM v1_control.provider_attachments p JOIN v1_control.space_members m ON m.space_id=p.target_space AND m.user_id=$2 JOIN v1_control.space_admission a ON a.space_id=m.space_id WHERE p.resource_id=$1 AND m.admission='active' AND a.state='active' AND ((p.target_kind='personal' AND p.target_owner=$2) OR (p.target_kind IN ('space','project') AND p.target_owner IS NULL AND m.role='owner'))";
-        &row.id,
-        owner
-    )?;
-    for (space,) in spaces {
-        let space_id = SpaceId::parse(&space)?;
-        if auth.spaces().contains_key(&space_id) {
-            return Ok(());
+    let candidate_spaces: Vec<String> = auth
+        .spaces()
+        .keys()
+        .map(|space_id| space_id.as_str().to_owned())
+        .collect();
+    if candidate_spaces.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let visible: Option<(i64,)> = match tx {
+        Transaction::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&candidate_spaces)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            sqlx::query_as::<_, (i64,)>(RESOURCE_VISIBLE_SQLITE_SQL)
+                .bind(&row.id)
+                .bind(owner)
+                .bind(&encoded)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(crate::error::database_not_committed)?
         }
+        Transaction::Postgres(conn) => sqlx::query_as::<_, (i64,)>(RESOURCE_VISIBLE_POSTGRES_SQL)
+            .bind(&row.id)
+            .bind(owner)
+            .bind(&candidate_spaces)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(crate::error::database_not_committed)?,
+    };
+    if visible.is_some() {
+        return Ok(());
     }
     Err(DomainError::ResourceNotFound.into())
 }

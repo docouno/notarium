@@ -131,6 +131,7 @@ impl ControlService {
         if ctx.auth().taint().is_tainted() {
             return Err(DomainError::CrossSpaceTainted.into());
         }
+        require_unpinned_project(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut rtx = self.store.read(budget.clone()).await?;
         let auth = budget

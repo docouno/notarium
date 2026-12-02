@@ -152,8 +152,10 @@ Key schema invariants enforced directly in the v1 baseline:
 - `chat_entries` and `chat_pending_inputs` store payloads up to `32 KiB` inline
   and enforce the `64 MiB` verified CAS decode cap; `chat_entries` also stores
   `compacts_through` for compaction cuts, `branch_egress_json` and
-  `egress_anchor_seq` for branch disclosure proofs, and `redacted_at_seq`
-  (indexed by `idx_chat_entries_redacted_change`) for temporal redaction checks;
+  `egress_anchor_seq` for branch disclosure proofs, `idx_chat_entries_thread_compaction_created`
+  for branch compaction lookup, and `redacted_at_seq` (indexed per-thread by
+  `idx_chat_entries_thread_redacted` and Space-wide by
+  `idx_chat_entries_redacted_change`) for temporal redaction checks;
   `chat_proposals` stores typed tool proposals in SQL rather than
   sentinel-framed message text; `chat_threads` records `active_run_epoch` and
   `active_run_generation`; `chat_entry_note_refs` indexes each note reference's

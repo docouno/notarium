@@ -2063,6 +2063,69 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
         0
     );
 
+    // Explicitly project-pinned callers must be rejected from space management
+    // and from global/instance ability mutes even when targeting an unpinned Space.
+    let personal_space = owner.personal_space.clone().expect("personal space");
+    let pin_folder = FolderRef {
+        space_id: personal_space.clone(),
+        folder_id: FolderId::from_bytes([94; 16]),
+    };
+    let pinned_actor = AccountContext::new(
+        actor.auth().restrict_to_project(&pin_folder).unwrap(),
+        budget(),
+    );
+    assert!(pinned_actor.auth().is_explicitly_project_pinned());
+    assert!(matches!(
+        service
+            .admit_space_management(pinned_actor.clone(), scope.clone())
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    let owner_rev = service
+        .account(actor.clone(), owner.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    assert!(matches!(
+        service
+            .set_ability_mute(
+                pinned_actor.clone(),
+                AccountMutation {
+                    identity: command(&owner.id, &owner.id, 95, owner_rev),
+                    input: SetAbilityMute {
+                        ability: AbilityIdentity::System {
+                            name: "research".into(),
+                        },
+                        muted: true,
+                    },
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    if let Some(instance_space) = pinned_actor.auth().instance_space().cloned() {
+        assert!(matches!(
+            service
+                .set_ability_mute(
+                    pinned_actor,
+                    AccountMutation {
+                        identity: command(&owner.id, &owner.id, 96, owner_rev),
+                        input: SetAbilityMute {
+                            ability: AbilityIdentity::Note {
+                                note: NoteRef {
+                                    space_id: instance_space,
+                                    note_id: NoteId::from_bytes([96; 16]),
+                                },
+                            },
+                            muted: true,
+                        },
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ));
+    }
+
     drop(active_lease);
     drop(service);
     fixture.close().await;

@@ -340,7 +340,7 @@ async fn collect_candidates(
             .await?;
         }
         if let Some(sp) = explicit_space {
-            let resolved = session::resolve_space(call, sp).await?;
+            let resolved = session::resolve_space_for_project(call, sp, Some(proj)).await?;
             let space_id = resolved.scope().space_id.clone();
             space_cache.insert(space_id.clone(), Some(resolved));
             if !external && is_foreign_non_instance(call, &space_id) {
@@ -666,9 +666,22 @@ async fn list_with_project(
         })
         .collect();
 
+    let matches_needle = |item: &AbilitySummary| -> bool {
+        let Some(q) = &needle else {
+            return true;
+        };
+        item.name.to_lowercase().contains(q)
+            || item
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(q))
+    };
+
+    let track_shadow_witnesses =
+        view == View::Runtime && (args.scope.is_some() || needle.is_some());
     let mut shadowed_keys: BTreeSet<(u8, String)> = BTreeSet::new();
     let mut winners_by_key: BTreeMap<(u8, String), Vec<AbilitySummary>> = BTreeMap::new();
-    if !external && view == View::Runtime && args.scope.is_some() {
+    if track_shadow_witnesses {
         for (item, muted) in &eligible {
             if !*muted {
                 let key = (
@@ -701,10 +714,11 @@ async fn list_with_project(
             if let Some(&best) = best_prec.get(&key)
                 && best != item.reference.scope.precedence()
             {
-                if !external
-                    && args.scope.is_some_and(|scope_filter| {
+                if track_shadow_witnesses
+                    && args.scope.is_none_or(|scope_filter| {
                         scope_matches_filter(&item.reference.scope, scope_filter)
                     })
+                    && matches_needle(&item)
                 {
                     shadowed_keys.insert(key);
                 }
@@ -717,15 +731,8 @@ async fn list_with_project(
         {
             continue;
         }
-        if let Some(q) = &needle {
-            let name_match = item.name.to_lowercase().contains(q);
-            let desc_match = item
-                .description
-                .as_deref()
-                .is_some_and(|d| d.to_lowercase().contains(q));
-            if !name_match && !desc_match {
-                continue;
-            }
+        if !matches_needle(&item) {
+            continue;
         }
         if view != View::Runtime || seen.insert(item.reference.identity.clone()) {
             items.push((item, muted));
@@ -741,13 +748,21 @@ async fn list_with_project(
     items.truncate(limit);
 
     // Witness every higher-precedence note ability that shadowed a filtered-in
-    // candidate (e.g., an Instance/Space/Project note shadowing a System
-    // ability during `list_abilities(view: "runtime", scope: "system")`) so the
-    // observable absence is backed by live egress witnesses.
-    if !external && !shadowed_keys.is_empty() {
+    // candidate (e.g., an Instance/Space/Project note shadowing a lower-precedence
+    // ability during `list_abilities(view: "runtime", scope: ... / q: ...)`) so the
+    // observable absence is backed by live egress witnesses and external audit
+    // metadata on both InAppProvider and ExternalMcp transports.
+    if !shadowed_keys.is_empty() {
+        let returned_ids: BTreeSet<AbilityIdentity> = items
+            .iter()
+            .map(|(item, _)| item.reference.identity.clone())
+            .collect();
         for key in shadowed_keys {
             if let Some(winners) = winners_by_key.remove(&key) {
                 for winner in winners {
+                    if returned_ids.contains(&winner.reference.identity) {
+                        continue;
+                    }
                     if let Some(meta) = &winner.metadata {
                         let space_id = &meta.reference().space_id;
                         let scope = match space_cache.get(space_id) {
@@ -950,7 +965,7 @@ async fn resolve_ability(
     }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
-            let resolved = session::resolve_space(call, sp).await?;
+            let resolved = session::resolve_space_for_project(call, sp, project.as_ref()).await?;
             let space_id = resolved.scope().space_id.clone();
             space_cache.insert(space_id.clone(), Some(resolved));
             if !external && is_foreign_non_instance(call, &space_id) {

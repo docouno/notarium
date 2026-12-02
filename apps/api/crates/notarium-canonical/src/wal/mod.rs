@@ -243,27 +243,27 @@ impl Drop for ReaderGateGuard {
     }
 }
 
-struct ActiveSqliteSnapshotGuard {
+pub(crate) struct ActiveSqliteSnapshotGuard {
     slot: Option<ReaderGateGuard>,
     interrupt_flag: Arc<AtomicBool>,
     pooled: Option<PoolConnection<Sqlite>>,
 }
 
 impl ActiveSqliteSnapshotGuard {
-    fn conn_mut(&mut self) -> &mut SqliteConnection {
+    pub(crate) fn conn_mut(&mut self) -> &mut SqliteConnection {
         self.pooled
             .as_mut()
             .expect("pooled connection present while active")
     }
 
-    fn mark_timeout(&mut self) {
+    pub(crate) fn mark_timeout(&mut self) {
         self.slot
             .as_mut()
             .expect("active reader slot")
             .mark_timeout();
     }
 
-    async fn finish_cleanly(mut self) {
+    pub(crate) async fn finish_cleanly(mut self) {
         if let Some(pooled) = self.pooled.as_mut()
             && let Ok(mut locked) = pooled.lock_handle().await
         {
@@ -276,6 +276,21 @@ impl ActiveSqliteSnapshotGuard {
             drop(self.pooled.take());
         }
         slot.finish_cleanly();
+    }
+
+    /// Rolls back an active read snapshot transaction within `timeout` and
+    /// returns the pooled connection cleanly. On timeout, error, or future
+    /// cancellation, dropping `self` interrupts SQLite and hands `ROLLBACK +
+    /// close + slot release` to `storage_executor`.
+    pub(crate) async fn rollback_and_finish_cleanly(mut self, timeout: Duration) {
+        let rolled_back = matches!(
+            tokio::time::timeout(timeout, sqlx::raw_sql("ROLLBACK").execute(self.conn_mut()),)
+                .await,
+            Ok(Ok(_))
+        );
+        if rolled_back {
+            self.finish_cleanly().await;
+        }
     }
 }
 
@@ -718,6 +733,118 @@ impl SqliteWalCoordinator {
             },
             caller_deadline_tokio,
         ))
+    }
+
+    /// Opens a WAL-gate-admitted SQLite `BEGIN DEFERRED` snapshot protected by
+    /// `sqlite3_progress_handler` (bound to `interrupt_flag`, `budget.cancellation`,
+    /// `extra_cancel`, and `min(caller_deadline, gate_deadline, now + read_deadline)`)
+    /// and detached cleanup on `storage_executor` if dropped without clean rollback.
+    pub(crate) async fn open_snapshot_guard(
+        self: &Arc<Self>,
+        read_pool: &sqlx::SqlitePool,
+        budget: &CallBudget,
+        extra_cancel: &notarium_core::ports::Cancellation,
+        caller_deadline: tokio::time::Instant,
+    ) -> Result<(ActiveSqliteSnapshotGuard, tokio::time::Instant), PortError> {
+        let (slot, gate_deadline) = self.acquire_reader_gate_slot(Some(budget)).await?;
+        let effective_caller = caller_deadline.min(gate_deadline);
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
+        let mut snap_guard = ActiveSqliteSnapshotGuard {
+            slot: Some(slot),
+            interrupt_flag: Arc::clone(&interrupt_flag),
+            pooled: None,
+        };
+
+        let pooled = tokio::select! {
+            biased;
+            _ = extra_cancel.cancelled() => {
+                return Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled while acquiring connection",
+                ));
+            }
+            error = read_cancelled(Some(budget)) => return Err(error),
+            res = read_pool.acquire() => match res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    self.record_busy_if_any(&err.to_string());
+                    return Err(unavailable_retryable(
+                        "sqlite_acquire_snapshot",
+                        err.to_string(),
+                        Duration::from_millis(25),
+                    ));
+                }
+            },
+            _ = tokio::time::sleep_until(effective_caller) => {
+                snap_guard.mark_timeout();
+                return Err(deadline_not_committed(
+                    "sqlite_acquire_snapshot_deadline",
+                    "deadline exceeded acquiring SQLite snapshot connection",
+                ));
+            }
+        };
+
+        let now_tokio = tokio::time::Instant::now();
+        if effective_caller <= now_tokio {
+            snap_guard.pooled = Some(pooled);
+            snap_guard.mark_timeout();
+            return Err(deadline_not_committed(
+                "sqlite_snapshot_budget_exhausted",
+                "snapshot budget exhausted after pool acquire",
+            ));
+        }
+
+        let snapshot_deadline_tokio = now_tokio
+            .checked_add(self.read_deadline())
+            .map_or(effective_caller, |read| read.min(effective_caller));
+        let snapshot_deadline_std = snapshot_deadline_tokio.into_std();
+
+        snap_guard.pooled = Some(pooled);
+        {
+            let mut locked = snap_guard
+                .conn_mut()
+                .lock_handle()
+                .await
+                .map_err(|err| internal_not_committed("sqlite_lock_handle", err.to_string()))?;
+            let flag_cl = Arc::clone(&interrupt_flag);
+            let budget_cancel = budget.cancellation.clone();
+            let extra_cancel_cl = extra_cancel.clone();
+            locked.set_progress_handler(128, move || {
+                if flag_cl.load(Ordering::Relaxed)
+                    || budget_cancel.is_cancelled()
+                    || extra_cancel_cl.is_cancelled()
+                {
+                    return false;
+                }
+                Instant::now() < snapshot_deadline_std
+            });
+        }
+
+        let begin_res = {
+            let conn = snap_guard.conn_mut();
+            tokio::select! {
+                biased;
+                _ = extra_cancel.cancelled() => Err(cancelled_not_committed(
+                    "sqlite_snapshot_cancelled",
+                    "SQLite snapshot cancelled during BEGIN DEFERRED",
+                )),
+                error = read_cancelled(Some(budget)) => Err(error),
+                res = sqlx::raw_sql("BEGIN DEFERRED").execute(conn) => res
+                    .map(|_| ())
+                    .map_err(|err| internal_not_committed("egress_begin", err.to_string())),
+                _ = tokio::time::sleep_until(snapshot_deadline_tokio) => {
+                    interrupt_flag.store(true, Ordering::SeqCst);
+                    snap_guard.mark_timeout();
+                    Err(deadline_not_committed(
+                        "sqlite_snapshot_begin_deadline",
+                        "SQLite snapshot BEGIN DEFERRED exceeded deadline",
+                    ))
+                }
+            }
+        };
+        begin_res?;
+
+        Ok((snap_guard, snapshot_deadline_tokio))
     }
 
     /// Executes an ordinary short-lived read transaction with reader-gate admission,

@@ -177,6 +177,14 @@ pub(in super::super) async fn resolve_space(
     call: &ToolCallContext<'_>,
     value: &str,
 ) -> Result<SpaceContext, PortError> {
+    resolve_space_for_project(call, value, None).await
+}
+
+pub(in super::super) async fn resolve_space_for_project(
+    call: &ToolCallContext<'_>,
+    value: &str,
+    project: Option<&FolderRef>,
+) -> Result<SpaceContext, PortError> {
     let scope = if let Ok(id) = SpaceId::parse(value)
         && call.account().auth().spaces().contains_key(&id)
     {
@@ -184,7 +192,8 @@ pub(in super::super) async fn resolve_space(
     } else {
         space_by_slug(call, value).await?
     };
-    admit_in_app_address(call, &scope, None).await?;
+    let matching_project = project.filter(|proj| proj.space_id == scope.scope().space_id);
+    admit_in_app_address(call, &scope, matching_project).await?;
     Ok(scope)
 }
 

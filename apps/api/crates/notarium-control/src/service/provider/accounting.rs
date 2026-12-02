@@ -476,25 +476,27 @@ impl ProviderService {
         ctx: AccountContext,
         id: RequestId,
     ) -> Result<ProviderCallStatus, PortError> {
-        if matches!(
-            ctx.auth().kind(),
-            notarium_core::auth::PrincipalKind::AgentRun(_)
-                | notarium_core::auth::PrincipalKind::Keeper(_)
-        ) {
-            return Err(DomainError::AccessDenied.into());
-        }
+        let check = |auth: &notarium_core::auth::EngineAuthContext| -> Result<(), PortError> {
+            if matches!(
+                auth.kind(),
+                notarium_core::auth::PrincipalKind::AgentRun(_)
+                    | notarium_core::auth::PrincipalKind::Keeper(_)
+            ) || auth.is_space_narrowed()
+                || auth.in_app_provider().is_some()
+                || auth.authorize_proposal_read().is_ok()
+                || auth.taint().is_tainted()
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
+            super::super::authority::require_unpinned_human(auth)
+        };
+        check(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .control
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
-        if let Err(err) = super::super::authority::require_unpinned_human(&auth).and_then(|()| {
-            if auth.is_space_narrowed() {
-                Err(DomainError::AccessDenied.into())
-            } else {
-                Ok(())
-            }
-        }) {
+        if let Err(err) = check(&auth) {
             let _ = budget.run(tx.rollback(), CommitEffect::NotCommitted).await;
             return Err(err);
         }

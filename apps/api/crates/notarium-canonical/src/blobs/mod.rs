@@ -4007,19 +4007,42 @@ async fn disarm_publication_discard_tx(
     Ok(())
 }
 
+#[doc(hidden)]
+pub const PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL: &str =
+    "SELECT r.retirement_id FROM blob_retirements r INDEXED BY idx_blob_retirements_status
+        CROSS JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+        WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
+        AND r.retirement_id <> t.publication_id
+        ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
+
+#[doc(hidden)]
+pub const PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL: &str =
+    "SELECT r.retirement_id FROM blob_retirements r
+        JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+        WHERE r.status = 'pending' AND r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3
+        AND r.retirement_id <> t.publication_id
+        ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
+
+#[doc(hidden)]
+pub const RETIRE_UNUSED_DIGEST_SQL: &str =
+    "UPDATE blob_catalog SET blob_state='retired', touched_at_ms=$1
+        WHERE space_id=$2 AND content_blake3=$3 AND admission_state='open' AND blob_state='staging'
+        AND ref_count=0 AND current_publication_id IS NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM blob_publications WHERE space_id=$2 AND content_blake3=$3 AND state = 'active'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM blob_publications WHERE space_id=$2 AND content_blake3=$3 AND state <> 'active' AND state <> 'retired'
+        )";
+
 async fn pending_retirement_for_digest_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     digest: ContentDigest,
 ) -> Result<Option<String>, PortError> {
-    const SQL: &str = "SELECT r.retirement_id FROM blob_retirements r
-        JOIN blob_retirement_targets t ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
-        WHERE r.space_id = $1 AND r.history_incarnation = $2 AND t.content_blake3 = $3 AND r.status = 'pending'
-        AND r.retirement_id <> t.publication_id
-        ORDER BY r.created_at_ms, r.retirement_id LIMIT 1";
     match tx {
         BackendConn::Sqlite(conn) => {
-            sqlx::query_scalar(SQL)
+            sqlx::query_scalar(PENDING_RETIREMENT_FOR_DIGEST_SQLITE_SQL)
                 .bind(scope.space_id.as_str())
                 .bind(scope.incarnation.as_bytes().as_slice())
                 .bind(digest.as_bytes().as_slice())
@@ -4027,7 +4050,7 @@ async fn pending_retirement_for_digest_tx(
                 .await
         }
         BackendConn::Postgres(conn) => {
-            sqlx::query_scalar(SQL)
+            sqlx::query_scalar(PENDING_RETIREMENT_FOR_DIGEST_POSTGRES_SQL)
                 .bind(scope.space_id.as_str())
                 .bind(scope.incarnation.as_bytes().as_slice())
                 .bind(digest.as_bytes().as_slice())
@@ -4716,10 +4739,7 @@ async fn finalize_retirement_tx(
 
     // Keep the immutable publication audit, but a discarded upload cannot leave
     // a digest indefinitely advertised as staging. A sibling in flight still owns it.
-    const RETIRE_UNUSED_DIGEST: &str = "UPDATE blob_catalog SET blob_state='retired', touched_at_ms=$1
-        WHERE space_id=$2 AND content_blake3=$3 AND admission_state='open' AND blob_state='staging'
-        AND ref_count=0 AND current_publication_id IS NULL AND NOT EXISTS (
-            SELECT 1 FROM blob_publications WHERE space_id=$2 AND content_blake3=$3 AND state <> 'retired')";
+    const RETIRE_UNUSED_DIGEST: &str = RETIRE_UNUSED_DIGEST_SQL;
     for (d_bytes, publication_only) in target_digests {
         match tx {
             BackendConn::Sqlite(conn) => {

@@ -658,12 +658,18 @@ async fn load_mute_only_metadata(
                 Err(err) if corpus::hidden(&err) => return Ok((String::new(), None, Vec::new())),
                 Err(err) => return Err(err),
             };
-            call.record_external_trashed_replay_read_note_metadata(snapshot.document.metadata());
-            if snapshot.document.class() != DocClass::Skill {
+            if snapshot.document.class() != DocClass::Skill
+                || snapshot.document.metadata().current_class() != DocClass::Skill
+            {
                 return Ok((String::new(), None, Vec::new()));
             }
             let source = match snapshot.document.explicit_read(space_ctx.auth()) {
-                Ok(text) => text,
+                Ok(text) => {
+                    call.record_external_trashed_replay_read_note_metadata(
+                        snapshot.document.metadata(),
+                    );
+                    text
+                }
                 Err(err) => {
                     let port_err: PortError = err.into();
                     if corpus::hidden(&port_err) {
