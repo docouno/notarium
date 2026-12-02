@@ -353,9 +353,8 @@ impl ControlService {
             Ok((revision,committed_schedule,events,enqueued))
         },CommitEffect::NotCommitted).await?;
             self.commit_revocations(tx, &budget, &enqueued).await?;
-            for event in &events {
-                self.flush_event(&budget, event).await?;
-            }
+            self.flush_pending_events(&budget, &events, &enqueued)
+                .await?;
             Ok(ControlCommit {
                 revision,
                 value: committed_value,

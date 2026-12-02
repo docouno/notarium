@@ -392,49 +392,117 @@ pub(super) async fn preview(
     request: ConfirmProposedDiff,
 ) -> Result<ProposedDiffPreview, PortError> {
     let (_, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
-    let mut preview = ProposedDiffPreview {
-        proposal_id: request.proposal,
-        tool: owner.tool.name().to_owned(),
-        change: None,
-        unified_preview: None,
-        unified_preview_truncated: None,
-        memory: None,
-    };
+    owner.record_external_space(request.source.space_id.clone());
+    let mut target_spaces = std::collections::BTreeSet::new();
     match &envelope.action {
         ProposedAction::Notes(notes) => {
-            preview.change = Some(note_tools::describe_proposal(&mut owner, notes).await?);
-            if let Some(rendered) = note_tools::preview_proposal(&mut owner, notes).await? {
-                preview.unified_preview = Some(rendered.diff);
-                preview.unified_preview_truncated = Some(rendered.truncated);
-            }
+            let space_id = notes.target_space().clone();
+            owner.record_external_space(space_id.clone());
+            target_spaces.insert(space_id);
         }
         ProposedAction::Memory(plan) => {
-            let current = registry
-                .control
-                .inspect_memory_target(owner.account(), plan.target.clone(), plan.category.clone())
-                .await?;
-            check_memory_target(plan, &current)?;
-            let mut memory = json!({
-                "target": match &plan.target {
-                    MemoryTarget::User { .. } => "user",
-                    MemoryTarget::Project { .. } => "project",
-                },
-                "spaceId": plan.scope.space_id,
-                "category": plan.category,
-                "observation": plan.observation,
-                "summary": plan.summary,
-                "versionToken": plan.expected_revision,
-            });
-            if let MemoryTarget::Project { folder } = &plan.target {
-                memory["projectFolder"] = json!(folder.folder_id);
-            }
-            preview.memory = Some(memory);
+            let space_id = plan.scope.space_id.clone();
+            owner.record_external_space(space_id.clone());
+            target_spaces.insert(space_id);
         }
         ProposedAction::Links(links) => {
-            preview.change = Some(organize::describe_links(&owner, links).await?);
+            for item in links {
+                if let Some(space_id) = item.target_space() {
+                    owner.record_external_space(space_id.clone());
+                    target_spaces.insert(space_id.clone());
+                }
+            }
         }
     }
-    Ok(preview)
+
+    let preview_result: Result<ProposedDiffPreview, PortError> = async {
+        let mut preview = ProposedDiffPreview {
+            proposal_id: request.proposal,
+            tool: owner.tool.name().to_owned(),
+            change: None,
+            unified_preview: None,
+            unified_preview_truncated: None,
+            memory: None,
+        };
+        match &envelope.action {
+            ProposedAction::Notes(notes) => {
+                preview.change = Some(note_tools::describe_proposal(&mut owner, notes).await?);
+                if let Some(rendered) = note_tools::preview_proposal(&mut owner, notes).await? {
+                    preview.unified_preview = Some(rendered.diff);
+                    preview.unified_preview_truncated = Some(rendered.truncated);
+                }
+            }
+            ProposedAction::Memory(plan) => {
+                let current = registry
+                    .control
+                    .inspect_memory_target(
+                        owner.account(),
+                        plan.target.clone(),
+                        plan.category.clone(),
+                    )
+                    .await?;
+                check_memory_target(plan, &current)?;
+                let mut memory = json!({
+                    "target": match &plan.target {
+                        MemoryTarget::User { .. } => "user",
+                        MemoryTarget::Project { .. } => "project",
+                    },
+                    "spaceId": plan.scope.space_id,
+                    "category": plan.category,
+                    "observation": plan.observation,
+                    "summary": plan.summary,
+                    "versionToken": plan.expected_revision,
+                });
+                if let MemoryTarget::Project { folder } = &plan.target {
+                    memory["projectFolder"] = json!(folder.folder_id);
+                }
+                preview.memory = Some(memory);
+            }
+            ProposedAction::Links(links) => {
+                preview.change = Some(organize::describe_links(&owner, links).await?);
+            }
+        }
+        Ok(preview)
+    }
+    .await;
+
+    let verify_live_human = || async {
+        let fresh = registry
+            .control
+            .revalidate_proposal_human(owner.account(), ProposalHumanAccess::Write)
+            .await?;
+        owner.revalidate_external_reads_with(&fresh)?;
+        for space_id in &target_spaces {
+            let grant = fresh
+                .spaces()
+                .get(space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            if grant.role == notarium_core::auth::SpaceRole::Viewer {
+                return Err(DomainError::SpaceReadOnly.into());
+            }
+        }
+        Ok::<(), PortError>(())
+    };
+
+    match preview_result {
+        Ok(preview) => {
+            verify_live_human().await?;
+            Ok(preview)
+        }
+        Err(error) => {
+            if matches!(
+                error,
+                PortError::Domain(ref domain)
+                    if !matches!(
+                        domain,
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                    )
+            ) {
+                verify_live_human().await?;
+            }
+            Err(error)
+        }
+    }
 }
 
 async fn resolve_for_human<'a>(
@@ -798,15 +866,55 @@ async fn plan_memory(
     let current = input
         .inspect(owner.registry.control.as_ref(), owner.account())
         .await?;
-    if input.version_token.is_some() && current.revision.is_some() {
-        let collapse = |error: PortError| {
-            if corpus::hidden(&error) {
-                DomainError::ResourceNotFound.into()
-            } else {
-                error
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    let provider_scope = match &input.target {
+        MemoryTarget::Project { folder } => {
+            let scope = super::memory::admit_project_boundary(
+                provider,
+                folder,
+                input.version_token.is_some(),
+            )
+            .await
+            .map_err(collapse)?;
+            corpus::record_folder_origin(provider, &scope, folder, Some(folder.clone()))
+                .await
+                .map_err(collapse)?;
+            scope
+        }
+        MemoryTarget::User { .. } => {
+            if provider
+                .auth
+                .spaces()
+                .get(&current.scope.space_id)
+                .is_some_and(|grant| grant.project_root.is_some())
+            {
+                return Err(DomainError::ResourceNotFound.into());
             }
-        };
-        let provider_scope = provider.space(current.scope.clone()).map_err(collapse)?;
+            let scope = provider.space(current.scope.clone()).map_err(collapse)?;
+            let folder_ref = notarium_core::model::FolderRef {
+                space_id: current.scope.space_id.clone(),
+                folder_id: current.parent.clone(),
+            };
+            let required_class = input
+                .version_token
+                .is_some()
+                .then_some(notarium_core::classes::DocClass::AgentMemory);
+            corpus::admit_folder_boundary(provider, &scope, &folder_ref, None, &[], required_class)
+                .await
+                .map_err(collapse)?;
+            corpus::record_folder_origin(provider, &scope, &folder_ref, None)
+                .await
+                .map_err(collapse)?;
+            scope
+        }
+    };
+    if input.version_token.is_some() && current.revision.is_some() {
         corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
             .await
             .map_err(collapse)?;

@@ -2678,8 +2678,74 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
         .unwrap()
         .unwrap();
     assert!(
-        space_revoke_res.is_err(),
-        "pg={pg}: external get_note must reject after mid-call Space membership removal instead of returning v3"
+        matches!(
+            space_revoke_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: external get_note must reject with ResourceNotFound after mid-call Space membership removal, got {:?}",
+        space_revoke_res.err()
+    );
+
+    // Part A3: External `edit_note` (`findReplace`) with PAT revoked mid-read MUST return
+    // `AuthenticationFailed` instead of leaking post-revocation body match/mismatch oracles.
+    let pat_edit_ctx = fixture.pat(BearerScope::Write, false).await;
+    let pat_edit_id = match pat_edit_ctx.auth().credential() {
+        Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+        other => panic!("expected PAT credential, got {other:?}"),
+    };
+    let (edit_read_entered, edit_read_release) = fixture.projections.pause_note_read();
+    let edit_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let note_id_str = note_id.clone();
+        async move {
+            registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: pat_edit_ctx,
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([174; 16]),
+                    },
+                    "edit_note",
+                    json!({
+                        "ref": note_id_str,
+                        "operation": "findReplace",
+                        "find": "definitely-absent-substring-probe",
+                        "content": "replacement",
+                    }),
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), edit_read_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .control
+        .revoke_pat(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 175).await,
+                input: RevokePat {
+                    account: owner_id.clone(),
+                    token: pat_edit_id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    edit_read_release.send(()).unwrap();
+    let edit_race_res = timeout(Duration::from_secs(5), edit_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            edit_race_res,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: external edit_note findReplace after mid-call PAT revocation must return AuthenticationFailed (not content oracle), got {:?}",
+        edit_race_res.err()
     );
 
     // -----------------------------------------------------------------------
@@ -2778,6 +2844,30 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
         ExclusiveDataRoot::attest_open_writer(),
     );
 
+    let shared_epoch_b = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let project_scoped_folder = FolderId::from_bytes([176; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_epoch_b,
+            folder_id: project_scoped_folder.clone(),
+            parent: None,
+            slug: "shared-group-proj".into(),
+            display_name: "Shared Group Project".into(),
+            is_project: true,
+            project_slug: Some("shared-group-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+
     let shared_thread = ChatThreadId::from_bytes([0xEB; 16]);
     fixture
         .canonical
@@ -2795,7 +2885,7 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
                     thread: shared_thread.clone(),
                     kind: ChatThreadKind::SpaceGroup,
                     owner: owner_id.clone(),
-                    project_folder: None,
+                    project_folder: Some(project_scoped_folder.clone()),
                     title: "Shared Colleague Run".into(),
                 },
             },
@@ -2849,6 +2939,54 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
         .await
         .unwrap()
         .expect("active colleague run must accept subscription");
+
+    // Before testing revoked rollback, verify `stop` rejects both a project-scoped
+    // Editor (`SpaceReadOnly`) and a cross-space tainted Editor (`CrossSpaceTainted`)
+    // without cancelling colleague's active `SpaceGroup` run.
+    let bob_project_scoped = AccountContext::new(
+        bob_ctx_b
+            .auth()
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: shared.history.space_id.clone(),
+                folder_id: project_scoped_folder,
+            })
+            .unwrap(),
+        budget(),
+    );
+    let stop_scoped_err = supervisor
+        .stop(
+            bob_project_scoped,
+            shared.history.clone(),
+            shared_thread.clone(),
+            active_run_id.clone(),
+        )
+        .await
+        .expect_err("pg={pg}: project-scoped Editor must not stop a SpaceGroup run");
+    assert!(
+        matches!(
+            stop_scoped_err,
+            PortError::Domain(DomainError::SpaceReadOnly)
+        ),
+        "pg={pg}: expected SpaceReadOnly for project-scoped stop, got {stop_scoped_err:?}"
+    );
+    let bob_tainted_auth = bob_ctx_b.auth().with_staged_taint();
+    bob_tainted_auth.taint().mark_external_read();
+    let stop_tainted_err = supervisor
+        .stop(
+            AccountContext::new(bob_tainted_auth, budget()),
+            shared.history.clone(),
+            shared_thread.clone(),
+            active_run_id.clone(),
+        )
+        .await
+        .expect_err("pg={pg}: cross-space tainted Editor must not stop a SpaceGroup run");
+    assert!(
+        matches!(
+            stop_tainted_err,
+            PortError::Domain(DomainError::CrossSpaceTainted)
+        ),
+        "pg={pg}: expected CrossSpaceTainted for tainted stop, got {stop_tainted_err:?}"
+    );
 
     // Pause Bob's `rollback_run` right inside `catalog().space(...)`, log Bob out,
     // then release. `rollback_run` MUST fail BEFORE `stop_and_drain_run`!
@@ -2950,6 +3088,1261 @@ async fn exercise_external_mcp_post_read_revocation_and_rollback_guard(pg: bool)
         .unwrap(),
         "Colleague answer survived revoked rollback."
     );
+
+    supervisor.shutdown();
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_mcp_ability_preview_and_keeper_regressions() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_mcp_ability_preview_and_keeper_regressions(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_mcp_ability_preview_and_keeper_regressions() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_mcp_ability_preview_and_keeper_regressions(true)).await;
+}
+
+async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
+    use notarium_agents::keepers::KeeperScheduler;
+    use notarium_control::auth::token::{TokenKind, mint};
+    use notarium_core::{
+        auth::SpaceRole,
+        model::FolderRef,
+        ports::{
+            AuthEvidenceKind, BearerScope, CreatePat, MembershipChange, RedactChatEntry,
+            ScheduleOutcome, ScheduleResult,
+        },
+        receipt::CommandIdentity,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut fixture = RuntimeFixture::open_named(pg, "mcp_ab_keeper_reg").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+
+    let shared = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 201).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([201; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Sec Shared Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_ctx =
+        SpaceContext::new(human.auth().clone(), shared.history.clone(), budget()).unwrap();
+    let shared_space_info = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.id == shared.history.space_id)
+        .unwrap();
+    let shared_epoch = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let shared_project = FolderId::from_bytes([202; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_epoch,
+            folder_id: shared_project.clone(),
+            parent: None,
+            slug: "shared-proj".into(),
+            display_name: "Shared Project".into(),
+            is_project: true,
+            project_slug: Some("shared-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let encrypted_id = NoteId::from_bytes([203; 16]);
+    fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([203; 16]),
+                    hash: ContentDigest::from_bytes([203; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: encrypted_id.clone(),
+                    parent: Some(shared_project.clone()),
+                    slug: "secret-encrypted".into(),
+                    class: DocClass::EncryptedNote,
+                    carrier: AGE_ARMOR.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. `delete_ability(ref: "<encrypted_note_id>")` by a Viewer in Shared Space
+    //    must return `ResourceNotFound` (NEVER `SpaceReadOnly`).
+    // -----------------------------------------------------------------------
+    let bob_account = fixture
+        .control
+        .create_account(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 204).await,
+                input: NewAccount {
+                    username: "bob_sec_viewer".into(),
+                    email: None,
+                    display_name: "Bob Sec Viewer".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let bob_id = bob_account.id;
+    fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([206; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Viewer),
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_tok = mint(TokenKind::Session).unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_id,
+            &AuthSessionId::from_bytes([207; 16]),
+            &bob_tok,
+            fixture.storage.clock.0.load(Ordering::SeqCst),
+        )
+        .await;
+    let bob_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Session,
+            bob_tok.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    let bob_ctx = AccountContext::new(bob_auth, budget());
+    let bob_info = fixture
+        .control
+        .account(bob_ctx.clone(), bob_id.clone())
+        .await
+        .unwrap();
+    let bob_pat = fixture
+        .control
+        .create_pat(
+            bob_ctx,
+            CreatePat {
+                name: "bob-ability-write".into(),
+                scope: BearerScope::Write,
+                ability_write: true,
+                selected_spaces: None,
+                expires_at_ms: None,
+                expected: bob_info.revision,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let bob_pat_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Pat,
+            bob_pat.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let del_enc_res = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(bob_pat_auth, budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([209; 16]),
+            },
+            "delete_ability",
+            json!({ "ref": encrypted_id }),
+        )
+        .await;
+    assert!(
+        matches!(
+            del_enc_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: delete_ability on EncryptedNote in Viewer Shared Space must return ResourceNotFound (not SpaceReadOnly), got {:?}",
+        del_enc_res.err()
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. `start_session(role=...)` pre-episode budget validation AND idempotent
+    //    replay pinning (`start_session` + `use_role`) after post-commit edits.
+    // -----------------------------------------------------------------------
+    let huge_instructions = "oversized role instructions body ".repeat(2600);
+    let _ = call(
+        &fixture,
+        &human,
+        210,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "sec-huge-role",
+            "description": "Exceeds 16k activation token ceiling",
+            "instructions": huge_instructions,
+            "scope": { "kind": "space" },
+        }),
+    )
+    .await
+    .unwrap();
+    let created_retry_role = call(
+        &fixture,
+        &human,
+        211,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "sec-retry-role",
+            "description": "Compact initial role",
+            "instructions": "Original compact instructions rev1.",
+            "scope": { "kind": "space" },
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let retry_role_ref = created_retry_role["ref"].as_str().unwrap().to_owned();
+    let retry_role_rev1 = created_retry_role["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Oversized role must fail with BudgetExceeded WITHOUT creating episode "sec-never-squatted".
+    let squat_res = call(
+        &fixture,
+        &human,
+        212,
+        "start_session",
+        json!({
+            "session": { "name": "sec-never-squatted" },
+            "role": "sec-huge-role",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            squat_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: expected BudgetExceeded on oversized start_session role, got {:?}",
+        squat_res.err()
+    );
+    let clean_start = call(
+        &fixture,
+        &human,
+        213,
+        "start_session",
+        json!({
+            "session": { "name": "sec-never-squatted" },
+            "role": "sec-retry-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(
+        clean_start["session"]["state"], "new",
+        "pg={pg}: failed oversized start_session must not squat/create episode row"
+    );
+    assert_eq!(clean_start["activeRole"]["versionToken"], retry_role_rev1);
+    let replay_session_id = clean_start["session"]["id"].as_str().unwrap().to_owned();
+
+    // Call `use_role(session=...)` once with request_key 214 (binds rev1), then bloat
+    // the live role past 16k tokens and replay BOTH `start_session` (key 213) and
+    // `use_role` (key 214) — both must replay pinned rev1 cleanly!
+    let first_use = call(
+        &fixture,
+        &human,
+        214,
+        "use_role",
+        json!({
+            "session": replay_session_id,
+            "role": "sec-retry-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(first_use["versionToken"], retry_role_rev1);
+
+    let _ = call(
+        &fixture,
+        &human,
+        215,
+        "edit_ability",
+        json!({
+            "ref": retry_role_ref,
+            "instructions": huge_instructions,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let replayed_start = call(
+        &fixture,
+        &human,
+        213,
+        "start_session",
+        json!({
+            "session": { "name": "sec-never-squatted" },
+            "role": "sec-retry-role",
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("pg={pg}: idempotent start_session replay after role bloat must succeed with pinned rev1: {e:?}"))
+    .structured_content;
+    assert_eq!(
+        replayed_start["activeRole"]["versionToken"], retry_role_rev1,
+        "pg={pg}: replayed start_session must return pinned rev1 matching episode.active_role"
+    );
+    assert_eq!(
+        replayed_start["activeRole"]["instructions"],
+        "Original compact instructions rev1."
+    );
+
+    let replayed_use = call(
+        &fixture,
+        &human,
+        214,
+        "use_role",
+        json!({
+            "session": replay_session_id,
+            "role": "sec-retry-role",
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("pg={pg}: idempotent use_role replay after role bloat must succeed with pinned rev1: {e:?}"))
+    .structured_content;
+    assert_eq!(
+        replayed_use["versionToken"], retry_role_rev1,
+        "pg={pg}: replayed use_role must return pinned rev1"
+    );
+    assert_eq!(
+        replayed_use["instructions"],
+        "Original compact instructions rev1."
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. `preview_proposed_diff` mid-call session revocation must fail closed
+    //    and never return `unified_preview` to a revoked session.
+    // -----------------------------------------------------------------------
+    let personal_space = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let personal_epoch = fixture
+        .canonical
+        .read_space(&personal_space.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let personal_proj = FolderId::from_bytes([216; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_space.history.clone(),
+            active_epoch: personal_epoch,
+            folder_id: personal_proj.clone(),
+            parent: None,
+            slug: "home-proj".into(),
+            display_name: "Home Proj".into(),
+            is_project: true,
+            project_slug: Some("home-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let personal_ctx = SpaceContext::new(
+        human.auth().clone(),
+        personal_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let prop_note_id = NoteId::from_bytes([217; 16]);
+    fixture
+        .canonical
+        .create_note(
+            personal_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([217; 16]),
+                    hash: ContentDigest::from_bytes([217; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: prop_note_id.clone(),
+                    parent: Some(personal_proj.clone()),
+                    slug: "preview-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Preview Target\n\nOriginal line before edit.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 218, true, 2048,
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        220,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space.history.space_id.clone(),
+        },
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        225,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        230,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+
+    let (confirm_req, _) = super::proposal_note_cases::pending_note_action(
+        &fixture,
+        &personal_ctx,
+        &local.resource.id,
+        &local.model,
+        235,
+        "edit_note",
+        json!({
+            "ref": prop_note_id,
+            "operation": "findReplace",
+            "find": "Original line before edit.",
+            "content": "Updated line for preview.",
+        }),
+    )
+    .await;
+    let owner_sess_tok = mint(TokenKind::Session).unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &owner_id,
+            &AuthSessionId::from_bytes([238; 16]),
+            &owner_sess_tok,
+            fixture.storage.clock.0.load(Ordering::SeqCst),
+        )
+        .await;
+    let owner_sess_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Session,
+            owner_sess_tok.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    let (prev_entered, prev_release) = fixture.projections.pause_note_read();
+    let preview_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let req = confirm_req.clone();
+        async move {
+            registry
+                .preview_proposed_diff(AccountContext::new(owner_sess_auth, budget()), req)
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), prev_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .control
+        .logout(support::evidence(
+            AuthEvidenceKind::Session,
+            owner_sess_tok.secret.expose(),
+        ))
+        .await
+        .unwrap();
+    prev_release.send(()).unwrap();
+    let preview_res = timeout(Duration::from_secs(5), preview_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            preview_res,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: preview_proposed_diff after mid-call session logout must fail with AuthenticationFailed, got {preview_res:?}"
+    );
+
+    // -----------------------------------------------------------------------
+    // 3b. Proposal planning TOCTOU: moving a note out of a project-only consented
+    //     project into an unconsented sibling project AFTER `admit_proposal_targets`
+    //     and BEFORE `plan_proposal`'s `corpus::note_document` MUST fail closed with
+    //     `ResourceNotFound` (no `findReplace` body oracle, no proposal generated).
+    // -----------------------------------------------------------------------
+    let proj_only_space = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 247).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([247; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Project Only Consent Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human_with_proj_space = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let proj_only_ctx = SpaceContext::new(
+        human_with_proj_space.auth().clone(),
+        proj_only_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let proj_only_epoch = fixture
+        .canonical
+        .read_space(&proj_only_space.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let consented_proj_id = FolderId::from_bytes([248; 16]);
+    let unconsented_proj_id = FolderId::from_bytes([249; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: proj_only_space.history.clone(),
+            active_epoch: proj_only_epoch,
+            folder_id: consented_proj_id.clone(),
+            parent: None,
+            slug: "consented-proj".into(),
+            display_name: "Consented Project".into(),
+            is_project: true,
+            project_slug: Some("consented-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: proj_only_space.history.clone(),
+            active_epoch: proj_only_epoch,
+            folder_id: unconsented_proj_id.clone(),
+            parent: None,
+            slug: "unconsented-proj".into(),
+            display_name: "Unconsented Project".into(),
+            is_project: true,
+            project_slug: Some("unconsented-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    approve_disclosure(
+        &fixture,
+        &human_with_proj_space,
+        &local,
+        249,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: proj_only_space.history.space_id.clone(),
+        },
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human_with_proj_space,
+        &local,
+        250,
+        ProviderAttachmentTarget::Project(FolderRef {
+            space_id: proj_only_space.history.space_id.clone(),
+            folder_id: consented_proj_id.clone(),
+        }),
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    let race_note_id = NoteId::from_bytes([251; 16]);
+    fixture
+        .canonical
+        .create_note(
+            proj_only_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: proj_only_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([251; 16]),
+                    hash: ContentDigest::from_bytes([251; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: race_note_id.clone(),
+                    parent: Some(consented_proj_id.clone()),
+                    slug: "toctou-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# TOCTOU Target\n\nConfidential note body.\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let toctou_thread = ChatThreadId::from_bytes([252; 16]);
+    let toctou_run = AgentRunId::from_bytes([252; 16]);
+    let toctou_run_auth = human_with_proj_space
+        .auth()
+        .for_agent_run(
+            toctou_run.clone(),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human_with_proj_space.auth().spaces().clone(),
+        )
+        .unwrap();
+    let toctou_run_scope = SpaceContext::new(
+        toctou_run_auth.clone(),
+        personal_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            personal_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([252; 16]),
+                    hash: ContentDigest::from_bytes([252; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: toctou_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Proposal TOCTOU".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .canonical
+            .claim_active_run(
+                toctou_run_scope.clone(),
+                ClaimChatRun {
+                    thread: toctou_thread.clone(),
+                    run: toctou_run,
+                    expected_leaf: ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed
+    );
+    let toctou_key = CommandKey::from_bytes([253; 16]);
+    let toctou_args = json!({
+        "ref": race_note_id,
+        "operation": "findReplace",
+        "find": "definitely-absent-toctou-probe",
+        "content": "replacement",
+    });
+    let toctou_model = fixture
+        .canonical
+        .append_chat(
+            toctou_run_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: toctou_key.clone(),
+                    hash: ContentDigest::from_bytes([253; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: toctou_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Propose an edit after move.".into()),
+                    tool_calls: vec![notarium_core::ports::provider::ProviderToolCall {
+                        id: notarium_core::ports::provider::ProviderToolCallId::new(
+                            toctou_key.as_str().into(),
+                        )
+                        .unwrap(),
+                        name: "edit_note".into(),
+                        arguments: toctou_args
+                            .as_object()
+                            .unwrap()
+                            .clone()
+                            .into_iter()
+                            .collect(),
+                    }],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    toctou_run_auth.taint().mark_external_read();
+    let (toctou_entered, toctou_release) = fixture.projections.pause_note_read();
+    let mut toctou_task = tokio::spawn({
+        let registry = Arc::clone(&fixture.registry);
+        let provider_id = local.resource.id.clone();
+        let model_id = local.model.clone();
+        let source_scope = personal_space.history.clone();
+        let owner = human_with_proj_space.clone();
+        async move {
+            registry
+                .call_personal_tool(
+                    McpInvocationContext {
+                        account: AccountContext::new(toctou_run_auth, budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: provider_id,
+                            model: model_id,
+                            primary_project: None,
+                        },
+                        request_key: toctou_key,
+                    },
+                    notarium_agents::mcp::PersonalToolInvocation {
+                        source: source_scope,
+                        thread: toctou_thread,
+                        leaf: toctou_model.value.seq,
+                        owner,
+                    },
+                    "edit_note",
+                    toctou_args,
+                )
+                .await
+        }
+    });
+    tokio::select! {
+        entered = timeout(Duration::from_secs(5), toctou_entered) => {
+            entered.expect("plan_proposal must reach snapshot() after admit_proposal_targets").unwrap();
+        }
+        res = &mut toctou_task => {
+            panic!(
+                "pg={pg}: call_personal_tool exited before plan_proposal snapshot() with {:?}",
+                res.unwrap().err()
+            );
+        }
+    }
+    fixture
+        .canonical
+        .move_note(
+            proj_only_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: proj_only_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([254; 16]),
+                    hash: ContentDigest::from_bytes([254; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::MoveNote {
+                    note: race_note_id,
+                    parent: Some(unconsented_proj_id),
+                    slug: "toctou-target".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    toctou_release.send(()).unwrap();
+    let toctou_res = timeout(Duration::from_secs(5), toctou_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            toctou_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: moving note into unconsented project before plan_proposal must fail closed with ResourceNotFound (not content oracle), got {:?}",
+        toctou_res.err()
+    );
+
+    // -----------------------------------------------------------------------
+    // 4. Zero-taint cross-space oracles in `ability_tools` (`list_abilities` & `get_ability`):
+    //    - malformed syntax `ref: ".."` rejects BEFORE resolving foreign project (no oracle)
+    //    - `ScopeMismatch` involving a consented foreign Space commits `BranchTaint`!
+    // -----------------------------------------------------------------------
+    let run_auth_1 = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([239; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let bad_syntax_res = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(run_auth_1.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([239; 16]),
+            },
+            "get_ability",
+            json!({
+                "ref": "..",
+                "project": format!("{}/shared-proj", shared_space_info.slug),
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_syntax_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "pg={pg}: expected InvalidState for malformed selector, got {:?}",
+        bad_syntax_res.err()
+    );
+    assert!(
+        !run_auth_1.taint().is_tainted(),
+        "pg={pg}: malformed selector must reject before touching foreign project"
+    );
+
+    let run_auth_2 = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([240; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    assert!(!run_auth_2.taint().is_tainted());
+    let mismatch_res = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(run_auth_2.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([240; 16]),
+            },
+            "list_abilities",
+            json!({
+                "project": format!("{}/home-proj", personal_space.slug),
+                "space": shared_space_info.slug,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            mismatch_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ),
+        "pg={pg}: expected ScopeMismatch, got {:?}",
+        mismatch_res.err()
+    );
+    assert!(
+        run_auth_2.taint().is_tainted(),
+        "pg={pg}: ScopeMismatch probing a consented foreign Space must taint the caller"
+    );
+
+    // -----------------------------------------------------------------------
+    // 5. Keeper `read_classes` excludes `DocClass::EncryptedNote` at `claim_schedule`
+    //    AND redacting an active `KeeperLog` immediately cancels the local Keeper run.
+    // -----------------------------------------------------------------------
+    let keeper_role_res = call(
+        &fixture,
+        &human,
+        241,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "sec-keeper-role",
+            "description": "Keeper role for redaction test",
+            "instructions": "Run briefly and wait.",
+            "scope": { "kind": "space", "space": shared_space_info.slug },
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let keeper_role_id =
+        AbilityIdentity::parse_mute_key(keeper_role_res["ref"].as_str().unwrap()).unwrap();
+    let keeper_role_rev =
+        RevisionId::parse(keeper_role_res["versionToken"].as_str().unwrap()).unwrap();
+    let approved_role = AbilityRef {
+        identity: keeper_role_id,
+        scope: AbilityScope::Space(shared.history.space_id.clone()),
+        revision: keeper_role_rev,
+    };
+    let due_ts = Timestamp::parse("2025-05-01T03:00:00Z").unwrap();
+    fixture
+        .storage
+        .clock
+        .0
+        .store(due_ts.unix_seconds() * 1000, Ordering::SeqCst);
+    let sched_id = ScheduleId::from_bytes([242; 16]);
+    let sched_project = FolderRef {
+        space_id: shared.history.space_id.clone(),
+        folder_id: shared_project.clone(),
+    };
+    local
+        .provider
+        .set_preference(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 243).await,
+                input: SetProviderPreference {
+                    scope: ProviderPreferenceScope::Project(sched_project.clone()),
+                    kind: PreferenceModelKind::Completion,
+                    resource: local.resource.id.clone(),
+                    model: local.model.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let schedule = fixture
+        .control
+        .create_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 242).await,
+                input: CreateSchedule {
+                    id: sched_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: Some(sched_project.clone()),
+                        title: "Sec Keeper Redact".into(),
+                        init_prompt: "Check project status.".into(),
+                        cron: "0 0 3 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: approved_role.clone(),
+                        limits: RunLimits {
+                            max_steps: 2,
+                            max_tokens: 16_384,
+                            timeout_ms: 20_000,
+                        },
+                    },
+                    approved_skills: Vec::new(),
+                    next_slot: due_ts,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 5a: Direct `claim_schedule` check: Keeper context MUST exclude `DocClass::EncryptedNote`
+    //     and direct canonical `get_note` on `encrypted_id` must return `ResourceNotFound`.
+    let claim_probe = fixture
+        .control
+        .claim_schedule(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+                budget: budget(),
+            },
+            ClaimSchedule {
+                schedule: sched_id.clone(),
+                slot: due_ts,
+                current_role: approved_role,
+                expected: schedule.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        context: keeper_ctx,
+        run: probe_run,
+        lease: probe_lease,
+        ..
+    } = claim_probe
+    else {
+        panic!("pg={pg}: expected ScheduleClaim::Claimed");
+    };
+    let keeper_grant = keeper_ctx
+        .auth()
+        .spaces()
+        .get(&shared.history.space_id)
+        .unwrap();
+    assert!(
+        !keeper_grant.read_classes.contains(&DocClass::EncryptedNote),
+        "pg={pg}: claimed Keeper context must exclude DocClass::EncryptedNote"
+    );
+    let keeper_enc_err = fixture
+        .canonical
+        .get_note(
+            *keeper_ctx.clone(),
+            GetNote {
+                note: encrypted_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .expect_err(
+            "pg={pg}: direct canonical get_note on EncryptedNote with Keeper context must fail",
+        );
+    assert!(
+        matches!(
+            keeper_enc_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound for Keeper direct EncryptedNote read, got {keeper_enc_err:?}"
+    );
+    let keeper_log_id = keeper_ctx
+        .auth()
+        .keeper_log()
+        .cloned()
+        .expect("claimed Keeper context must carry keeper_log");
+    fixture
+        .canonical
+        .create_chat(
+            *keeper_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([244; 16]),
+                    hash: ContentDigest::from_bytes([244; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: keeper_log_id.clone(),
+                    kind: ChatThreadKind::KeeperLog,
+                    owner: owner_id.clone(),
+                    project_folder: Some(shared_project),
+                    title: "Sec Keeper Redact".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let seed_entry = fixture
+        .canonical
+        .append_chat(
+            *keeper_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([245; 16]),
+                    hash: ContentDigest::from_bytes([245; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: keeper_log_id.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Seed entry to redact during Keeper run.".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let seed_rev = seed_entry
+        .thread_revision
+        .expect("append_chat must populate thread_revision");
+    fixture
+        .control
+        .record_schedule_result(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+                budget: budget(),
+            },
+            ScheduleResult {
+                schedule: sched_id,
+                run: probe_run,
+                lease: probe_lease,
+                outcome: ScheduleOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 5b: Drive an active Keeper run via `KeeperScheduler`; while its provider request is
+    //     in flight, owner redacts the KeeperLog entry via `AgentRunSupervisor::redact_chat_entry`.
+    //     The active local Keeper MUST be cancelled immediately via RevocationHub!
+    let scheduler = KeeperScheduler::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let tick_ts = Timestamp::parse("2025-05-02T03:05:00Z").unwrap();
+    fixture
+        .storage
+        .clock
+        .0
+        .store(tick_ts.unix_seconds() * 1000, Ordering::SeqCst);
+    let mut keeper_worker = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick(tick_ts).await.unwrap() }
+    });
+    let (_keeper_wire, _keeper_req) = tokio::select! {
+        req = timeout(Duration::from_secs(10), super::runtime_ability_cases::read_request(&listener)) => {
+            req.expect("pg={pg}: Keeper must dispatch provider request")
+        }
+        res = &mut keeper_worker => panic!("pg={pg}: Keeper exited before provider request: {res:?}"),
+    };
+    supervisor
+        .redact_chat_entry(
+            human,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history,
+                    actor: owner_id,
+                    key: CommandKey::from_bytes([246; 16]),
+                    hash: ContentDigest::from_bytes([246; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: RedactChatEntry {
+                    thread: keeper_log_id,
+                    entry: seed_entry.seq,
+                    expected_thread_revision: seed_rev,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let tick_summary = timeout(Duration::from_secs(5), keeper_worker)
+        .await
+        .expect("pg={pg}: redacting KeeperLog must immediately cancel the active local Keeper")
+        .unwrap();
+    assert_eq!(tick_summary.claimed, 1);
 
     supervisor.shutdown();
     fixture.close().await;

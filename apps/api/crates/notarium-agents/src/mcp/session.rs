@@ -776,7 +776,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         for reference in &context.selection.pinned {
             if let Some(note) = bootstrap_note(call, reference).await? {
                 let body = ClassEgressFence::mcp_note(&note.document, call.account().auth())?;
-                call.record_external_note_metadata(note.document.metadata());
                 let summary = bounded_text(body, remaining.min(4096));
                 remaining -= summary.len();
                 selection.push(json!({
@@ -791,7 +790,6 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         }
         for reference in &context.selection.favorites {
             if let Some(note) = bootstrap_note_metadata(call, reference).await? {
-                call.record_external_note_metadata(note.metadata.clone());
                 favorites.push(json!({
                     "noteId": reference.note_id,
                     "spaceId": reference.space_id,
@@ -1039,7 +1037,10 @@ async fn bootstrap_note_metadata(
     match ClassEgressFence::mcp_note_metadata(&snapshot.metadata, scope.auth())
         .map_err(PortError::from)
     {
-        Ok(_) => Ok(Some(snapshot)),
+        Ok(_) => {
+            call.record_external_note_metadata(snapshot.metadata.clone());
+            Ok(Some(snapshot))
+        }
         Err(error) if corpus::hidden(&error) => Ok(None),
         Err(error) => Err(error),
     }
@@ -1073,7 +1074,10 @@ async fn bootstrap_note(
     match ClassEgressFence::mcp_note_metadata(&snapshot.document.metadata(), scope.auth())
         .map_err(PortError::from)
     {
-        Ok(_) => Ok(Some(snapshot)),
+        Ok(_) => {
+            call.record_external_note_metadata(snapshot.document.metadata());
+            Ok(Some(snapshot))
+        }
         Err(error) if corpus::hidden(&error) => Ok(None),
         Err(error) => Err(error),
     }

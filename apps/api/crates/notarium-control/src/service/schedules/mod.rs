@@ -375,6 +375,7 @@ impl ControlService {
             return Ok(None);
         }
         let mut read_classes = DocClass::all();
+        read_classes.remove(&DocClass::EncryptedNote);
         if owner.personal_space_id.as_deref() != Some(space.as_str()) {
             read_classes.remove(&DocClass::Profile);
         }

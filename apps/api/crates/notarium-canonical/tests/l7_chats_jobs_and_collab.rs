@@ -351,7 +351,7 @@ impl QueuePhysical<'_> {
                 );
                 let local_store =
                     notarium_canonical::blobs::local::LocalBlobStore::open(root).unwrap();
-                for (sp, pub_id) in local_store.list_all_publications() {
+                for (sp, pub_id) in local_store.list_all_publications().unwrap() {
                     if sp == scope.space_id {
                         assert!(
                             local_store

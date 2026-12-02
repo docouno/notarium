@@ -506,9 +506,6 @@ impl ControlService {
                 }, Vec::new(), Some(claimed_at)))
             }, CommitEffect::NotCommitted).await?;
             self.commit_revocations(tx, &budget, &events).await?;
-            for event in &events {
-                self.flush_event(&budget, event).await?;
-            }
             if let (ScheduleClaim::Claimed { context, .. }, Some(claimed_at)) =
                 (&mut result, claimed_at)
             {
@@ -550,9 +547,8 @@ impl ControlService {
             Ok((receipt(&row)?,vec![event.clone()],vec![event]))
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
-        for event in &events {
-            self.flush_event(&budget, event).await?;
-        }
+        self.flush_pending_events(&budget, &events, &enqueued)
+            .await?;
         Ok(receipt)
     }
 }

@@ -18,6 +18,15 @@ pub(in crate::mcp) enum ProposalLink {
     Rejected { error: String },
 }
 
+impl ProposalLink {
+    pub(in crate::mcp) fn target_space(&self) -> Option<&notarium_core::ids::SpaceId> {
+        match self {
+            Self::Ready(plan) => Some(&plan.scope.space_id),
+            Self::Rejected { .. } => None,
+        }
+    }
+}
+
 fn human(call: &ToolCallContext<'_>) -> Result<(), PortError> {
     call.auth.authorize_human_management()?;
     if call.auth.taint().is_tainted() {
@@ -321,6 +330,7 @@ pub(in crate::mcp) async fn describe_links(
             }
         };
         let checked = async {
+            call.record_external_space(plan.scope.space_id.clone());
             let scope = call.space(plan.scope.clone())?;
             proposal_class(authorize(call, &scope, plan, false).await?)
         }

@@ -101,6 +101,8 @@ pub(super) async fn observe_note(
         && call.tool != ToolName::DeleteNote
     {
         corpus::note_metadata(call, &scope, &current.metadata).await?;
+    } else if matches!(call.target, EgressTarget::ExternalMcp) {
+        call.record_external_note_metadata(current.metadata.clone());
     }
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {

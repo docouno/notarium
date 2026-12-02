@@ -101,9 +101,9 @@ impl OAuthService {
         self.control
             .commit_revocations(tx, &budget, &enqueued)
             .await?;
-        for event in saved.events {
-            self.control.flush_event(&budget, &event).await?;
-        }
+        self.control
+            .flush_pending_events(&budget, &saved.events, &enqueued)
+            .await?;
         Ok(ControlCommit {
             revision,
             value: (),

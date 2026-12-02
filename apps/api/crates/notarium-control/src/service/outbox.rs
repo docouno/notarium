@@ -142,6 +142,9 @@ fn decode_event(
 use std::{sync::Arc, time::Duration};
 
 const DETACHED_DELIVERY_BUDGET: Duration = Duration::from_secs(30);
+/// Bounded below `MAX_QUEUED_WRITERS` (64) so concurrent detached revocation
+/// deliveries and `delivered_at` mark writes can never starve Control writes.
+pub(super) const MAX_CONCURRENT_REVOCATION_DELIVERIES: usize = 32;
 
 impl ControlService {
     /// Commit the Control SQL transaction first, then deliver all newly enqueued
@@ -151,6 +154,8 @@ impl ControlService {
     /// Both the SQL commit and the subsequent local revocation delivery run in a
     /// detached task once started so cancelling or dropping the caller future on
     /// the `COMMIT` boundary cannot orphan durable SQLite revocations undelivered.
+    /// Concurrency is bounded by `outbox_delivery`, shares one deadline across the
+    /// batch, and honours service shutdown cancellation.
     pub(super) async fn commit_revocations(
         &self,
         mut tx: crate::store::WriteTransaction,
@@ -181,15 +186,43 @@ impl ControlService {
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);
+        let outbox_delivery = Arc::clone(&self.outbox_delivery);
+        let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
             tx.commit().await?;
+            let batch_deadline = tokio::time::Instant::now() + DETACHED_DELIVERY_BUDGET;
+            let remaining =
+                || batch_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let gate_request = to_revoke
+                .first()
+                .map(|(_, req, ..)| req.clone())
+                .unwrap_or_else(|| RequestId::from_bytes([0u8; 16]));
+            let gate_budget = OperationBudget::new(CallBudget {
+                request: gate_request,
+                cancellation: shutdown.clone(),
+                remaining: remaining(),
+            });
+            let _permit = gate_budget
+                .run(
+                    async {
+                        outbox_delivery.acquire_owned().await.map_err(|_| {
+                            unavailable(
+                                "control revocation delivery gate closed",
+                                CommitEffect::Unknown,
+                            )
+                        })
+                    },
+                    CommitEffect::Unknown,
+                )
+                .await?;
+
             let mut delivered_ids = Vec::with_capacity(to_revoke.len());
             let mut first_error: Option<PortError> = None;
             for (event_id, request, selector, authority_version, reason) in to_revoke {
                 let delivery_budget = OperationBudget::new(CallBudget {
                     request: request.clone(),
-                    cancellation: Cancellation::default(),
-                    remaining: DETACHED_DELIVERY_BUDGET,
+                    cancellation: shutdown.clone(),
+                    remaining: remaining(),
                 });
                 let step = delivery_budget
                     .run(
@@ -222,8 +255,8 @@ impl ControlService {
                     .unwrap_or_else(|_| RequestId::from_bytes([0u8; 16]));
                 let mark_budget = OperationBudget::new(CallBudget {
                     request: mark_request,
-                    cancellation: Cancellation::default(),
-                    remaining: DETACHED_DELIVERY_BUDGET,
+                    cancellation: shutdown,
+                    remaining: remaining(),
                 });
                 let mark: Result<(), PortError> = async {
                     let mut mark_tx = store.write(mark_budget.clone()).await?;
@@ -245,7 +278,7 @@ impl ControlService {
                             CommitEffect::Unknown,
                         )
                         .await?;
-                    mark_tx.commit().await
+                    mark_budget.commit_tx(mark_tx).await
                 }
                 .await;
                 if let Err(error) = mark
@@ -267,36 +300,82 @@ impl ControlService {
             .await
     }
 
+    pub(super) async fn flush_pending_events(
+        &self,
+        budget: &OperationBudget,
+        events: &[RequestId],
+        already_delivered: &[RequestId],
+    ) -> Result<(), PortError> {
+        for event in events {
+            if !already_delivered.contains(event) {
+                self.flush_event(budget, event).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn flush_event(
         &self,
         budget: &OperationBudget,
         id: &RequestId,
     ) -> Result<(), PortError> {
+        let mut read_tx = self
+            .store
+            .read(budget.clone())
+            .await
+            .map_err(|_: PortError| {
+                unavailable(
+                    "control committed revocation pending",
+                    CommitEffect::Unknown,
+                )
+            })?;
+        let event = budget
+            .run(
+                async {
+                    rows!(read_tx.inner_mut(), RevocationEventsRow, fetch_one,
+                        "SELECT * FROM revocation_events WHERE event_id=$1",
+                        "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
+                        id.as_str())
+                },
+                CommitEffect::Unknown,
+            )
+            .await
+            .map_err(|_: PortError| {
+                unavailable(
+                    "control committed revocation pending",
+                    CommitEffect::Unknown,
+                )
+            })?;
+        let _ = read_tx.finish().await;
+        if event.delivered_at.is_some() {
+            return Ok(());
+        }
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);
+        let outbox_delivery = Arc::clone(&self.outbox_delivery);
+        let shutdown = self.shutdown.clone();
         let event_id = id.clone();
         let handle = tokio::spawn(async move {
             let detached = OperationBudget::new(CallBudget {
                 request: event_id.clone(),
-                cancellation: Cancellation::default(),
+                cancellation: shutdown,
                 remaining: DETACHED_DELIVERY_BUDGET,
             });
-            let event = detached
+            let _permit = detached
                 .run(
                     async {
-                        read_rows!(&store.backend, RevocationEventsRow, fetch_one,
-                            "SELECT * FROM revocation_events WHERE event_id=$1",
-                            "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
-                            event_id.as_str())
+                        outbox_delivery.acquire_owned().await.map_err(|_| {
+                            unavailable(
+                                "control revocation delivery gate closed",
+                                CommitEffect::Unknown,
+                            )
+                        })
                     },
                     CommitEffect::Unknown,
                 )
                 .await?;
-            if event.delivered_at.is_none() {
-                deliver_revocation_parts(&store, &revoker, &clock, &detached, event).await?;
-            }
-            Ok(())
+            deliver_revocation_parts(&store, &revoker, &clock, &detached, event).await
         });
         budget
             .await_spawned(handle, "control revocation flush")

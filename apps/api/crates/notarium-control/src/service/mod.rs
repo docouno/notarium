@@ -75,6 +75,13 @@ pub struct ControlService {
     clock: Arc<dyn ControlClock>,
     config: ControlConfig,
     installation: InstallationId,
+    outbox_delivery: Arc<tokio::sync::Semaphore>,
+    shutdown: Cancellation,
+}
+impl Drop for ControlService {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 impl ControlService {
     /// The composition owner publishes a consistent paired data-root epoch first.
@@ -118,6 +125,10 @@ impl ControlService {
             clock,
             config,
             installation,
+            outbox_delivery: Arc::new(tokio::sync::Semaphore::new(
+                outbox::MAX_CONCURRENT_REVOCATION_DELIVERIES,
+            )),
+            shutdown: Cancellation::default(),
         };
         service.resume_pending_spaces(&operation).await?;
         loop {

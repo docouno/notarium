@@ -238,8 +238,21 @@ async fn collect_candidates(
     let mut target_spaces: Vec<(SpaceId, Option<FolderId>)> = Vec::new();
     if let Some(proj) = &project {
         if let Some(sp) = explicit_space {
-            let resolved = session::resolve_space(call, sp).await?;
+            let resolved = match session::resolve_space(call, sp).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    if is_foreign_non_instance(call, &proj.space_id) {
+                        call.commit_external_read();
+                    }
+                    return Err(err);
+                }
+            };
             if resolved.scope().space_id != proj.space_id {
+                if is_foreign_non_instance(call, &proj.space_id)
+                    || is_foreign_non_instance(call, &resolved.scope().space_id)
+                {
+                    call.commit_external_read();
+                }
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             explicit_resolved_space = Some(resolved.scope().space_id.clone());
@@ -294,32 +307,54 @@ async fn collect_candidates(
         }
     }
 
+    const MAX_ABILITY_PROJECTS_SCANNED: usize = 512;
+    const MAX_ABILITY_CANDIDATES: usize = 4096;
+
     let mut out = Vec::new();
+    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
     if in_app_allows_system_abilities(call) {
         out.extend(list_system_abilities(&call.account()));
     }
 
     if let Some(instance_id) = call.auth.instance_space().cloned() {
         match session::space(call, &instance_id).await {
-            Ok(ctx) => match call
-                .registry
-                .catalog
-                .list_space_abilities(ctx.with_preflight_taint(), None)
-                .await
-            {
-                Ok(items) => out.extend(items),
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            },
-            Err(err) if corpus::hidden(&err) => {}
+            Ok(ctx) => {
+                space_cache.insert(instance_id, Some(ctx.clone()));
+                match call
+                    .registry
+                    .catalog
+                    .list_space_abilities(ctx.with_preflight_taint(), None)
+                    .await
+                {
+                    Ok(items) => {
+                        if out.len().saturating_add(items.len()) > MAX_ABILITY_CANDIDATES {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        out.extend(items);
+                    }
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) if corpus::hidden(&err) => {
+                space_cache.insert(instance_id, None);
+            }
             Err(err) => return Err(err),
         }
     }
 
+    let mut projects_scanned = 0_usize;
     for (space_id, proj_folder) in target_spaces {
         let ctx = match session::space(call, &space_id).await {
-            Ok(ctx) => ctx,
-            Err(err) if corpus::hidden(&err) => continue,
+            Ok(ctx) => {
+                space_cache.insert(space_id.clone(), Some(ctx.clone()));
+                ctx
+            }
+            Err(err) if corpus::hidden(&err) => {
+                space_cache.insert(space_id, None);
+                continue;
+            }
             Err(err) => return Err(err),
         };
         let mut seen_ids: BTreeSet<AbilityIdentity> = BTreeSet::new();
@@ -332,6 +367,9 @@ async fn collect_candidates(
             Ok(items) => {
                 for item in items {
                     if seen_ids.insert(item.reference.identity.clone()) {
+                        if out.len() >= MAX_ABILITY_CANDIDATES {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
                         out.push(item);
                     }
                 }
@@ -356,6 +394,10 @@ async fn collect_candidates(
                     Err(err) => return Err(err),
                 };
                 for project in page.items {
+                    if projects_scanned >= MAX_ABILITY_PROJECTS_SCANNED {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    projects_scanned += 1;
                     let proj_id = project.folder.folder_id;
                     match call
                         .registry
@@ -366,6 +408,9 @@ async fn collect_candidates(
                         Ok(items) => {
                             for item in items {
                                 if seen_ids.insert(item.reference.identity.clone()) {
+                                    if out.len() >= MAX_ABILITY_CANDIDATES {
+                                        return Err(invalid(ValidationReason::BudgetExceeded));
+                                    }
                                     out.push(item);
                                 }
                             }
@@ -382,29 +427,34 @@ async fn collect_candidates(
         }
     }
 
-    // Filter out items that fail InAppProvider metadata fence without tainting,
-    // or record ExternalMcp metadata/space visibility checks for post-read revalidation.
-    if matches!(call.target, EgressTarget::ExternalMcp) {
-        for item in &out {
-            if let Some(meta) = &item.metadata {
-                call.record_external_note_metadata(meta.clone());
-            } else if let Some(note) = item.reference.note_ref() {
-                call.record_external_space(note.space_id.clone());
-            }
-        }
-    } else {
+    // Filter out items that fail InAppProvider metadata fence without tainting.
+    // ExternalMcp records Space visibility via `session::space` above and per-item
+    // metadata visibility on the filtered/selected items returned to the caller.
+    if !matches!(call.target, EgressTarget::ExternalMcp) {
         let mut admitted = Vec::with_capacity(out.len());
         for item in out {
             let Some(meta) = &item.metadata else {
                 admitted.push(item);
                 continue;
             };
-            let scope = match session::space(call, &meta.reference().space_id).await {
-                Ok(scope) => scope.with_preflight_taint(),
-                Err(err) if corpus::hidden(&err) => continue,
-                Err(err) => return Err(err),
+            let space_id = meta.reference().space_id.clone();
+            let cached = if let Some(entry) = space_cache.get(&space_id) {
+                entry.clone()
+            } else {
+                let fetched = match session::space(call, &space_id).await {
+                    Ok(scope) => Some(scope),
+                    Err(err) if corpus::hidden(&err) => None,
+                    Err(err) => return Err(err),
+                };
+                space_cache.insert(space_id, fetched.clone());
+                fetched
             };
-            match corpus::note_metadata_visible_preflight(call, &scope, meta).await {
+            let Some(scope) = cached else {
+                continue;
+            };
+            match corpus::note_metadata_visible_preflight(call, &scope.with_preflight_taint(), meta)
+                .await
+            {
                 Ok(()) => admitted.push(item),
                 Err(err) if corpus::hidden(&err) => {}
                 Err(err) => return Err(err),
@@ -579,9 +629,18 @@ async fn list_with_project(
 
     let outcome: Result<Value, PortError> = async {
         let mut rendered = Vec::with_capacity(items.len());
+        let mut space_cache: std::collections::HashMap<SpaceId, SpaceContext> =
+            std::collections::HashMap::new();
         for (item, muted) in items {
             if let Some(meta) = &item.metadata {
-                let scope = session::space(call, &meta.reference().space_id).await?;
+                let space_id = &meta.reference().space_id;
+                let scope = if let Some(cached) = space_cache.get(space_id) {
+                    cached.clone()
+                } else {
+                    let fetched = session::space(call, space_id).await?;
+                    space_cache.insert(space_id.clone(), fetched.clone());
+                    fetched
+                };
                 corpus::note_metadata(call, &scope, meta).await?;
                 if is_foreign_non_instance(call, &meta.reference().space_id) {
                     foreign_observed = true;
@@ -634,11 +693,12 @@ pub(super) async fn parse_explicit_identity(
             .locate_note(call.account(), note_id)
             .await
         {
-            Ok(located) => {
+            Ok(located) if located.facts.class == DocClass::Skill => {
                 return Ok(Some(AbilityIdentity::Note {
                     note: located.reference,
                 }));
             }
+            Ok(_) => return Ok(None),
             Err(err) if corpus::hidden(&err) => return Ok(None),
             Err(err) => return Err(err),
         }
@@ -658,10 +718,12 @@ async fn resolve_ability(
     allow_muted: bool,
 ) -> Result<(AbilitySummary, bool, Option<FolderRef>, bool), PortError> {
     let trimmed = selector.trim();
-    if (trimmed.starts_with("note:") || trimmed.starts_with("system:"))
-        && AbilityIdentity::parse_mute_key(trimmed).is_err()
-    {
+    let explicit_syntax = trimmed.starts_with("note:") || trimmed.starts_with("system:");
+    if explicit_syntax && AbilityIdentity::parse_mute_key(trimmed).is_err() {
         return Err(invalid(ValidationReason::InvalidId));
+    }
+    if !explicit_syntax && NoteId::parse_v1(trimmed).is_err() {
+        let _ = normalize_ability_name(trimmed)?;
     }
     let mutes = call
         .registry
@@ -676,11 +738,31 @@ async fn resolve_ability(
     if let Some(identity) = parse_explicit_identity(call, selector).await? {
         let explicit_space_id = match explicit_space {
             Some(sp) => {
-                let resolved = session::resolve_space(call, sp).await?;
+                let resolved = match session::resolve_space(call, sp).await {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        if project
+                            .as_ref()
+                            .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+                            || matches!(
+                                &identity,
+                                AbilityIdentity::Note { note } if is_foreign_non_instance(call, &note.space_id)
+                            )
+                        {
+                            call.commit_external_read();
+                        }
+                        return Err(err);
+                    }
+                };
                 let space_id = resolved.scope().space_id.clone();
                 if let Some(proj) = &project
                     && proj.space_id != space_id
                 {
+                    if is_foreign_non_instance(call, &proj.space_id)
+                        || is_foreign_non_instance(call, &space_id)
+                    {
+                        call.commit_external_read();
+                    }
                     return Err(invalid(ValidationReason::ScopeMismatch));
                 }
                 Some(space_id)
@@ -826,6 +908,11 @@ async fn resolve_ability(
         .into_iter()
         .next()
         .ok_or(DomainError::ResourceNotFound)?;
+    if let Some(meta) = &best.metadata {
+        call.record_external_note_metadata(meta.clone());
+    } else if let Some(note) = best.reference.note_ref() {
+        call.record_external_space(note.space_id.clone());
+    }
     let muted = mutes.contains(&best.reference.identity);
     Ok((best, muted, project, target_foreign))
 }
@@ -1233,6 +1320,23 @@ async fn use_ability(
         return Err(invalid(ValidationReason::InvalidLimit));
     }
 
+    if kind == AbilityKind::Role
+        && let Some(episode_id) = &args.session
+        && !matches!(
+            call.auth.kind(),
+            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+        )
+        && let Some(saved) = call
+            .lookup_journal::<RoleBindPlan>("bind-episode-role")
+            .await?
+    {
+        replay_bind_episode_role(call, episode_id, &saved).await?;
+        let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
+            .await?
+            .expect("non-degrading replay always returns a role payload");
+        return Ok(payload);
+    }
+
     let (summary, _, project, target_foreign) = resolve_ability(
         call,
         &selector,
@@ -1299,8 +1403,7 @@ async fn use_ability(
                 PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
             )
         {
-            bind_episode_role_from_mcp(call, episode_id, &summary.reference, project.as_ref())
-                .await?;
+            bind_episode_role_from_mcp(call, episode_id, &summary, project.as_ref()).await?;
         }
 
         Ok(json!({
@@ -1329,12 +1432,54 @@ struct RoleBindPlan {
     already_active: bool,
     role: AbilityRef,
     project_hint: Option<FolderRef>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    skill_links: Vec<AbilitySkillLink>,
+}
+
+async fn replay_bind_episode_role(
+    call: &ToolCallContext<'_>,
+    episode_id: &EpisodeId,
+    plan: &RoleBindPlan,
+) -> Result<(), PortError> {
+    if matches!(
+        call.auth.kind(),
+        PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+    ) || call.auth.chat_audience() == Some(ChatAudience::Shared)
+        || call.auth.bearer_scope() == Some(BearerScope::Read)
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
+    if call.auth.taint().is_tainted() {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    if plan.already_active {
+        return Ok(());
+    }
+    call.registry
+        .control
+        .update_episode(
+            call.account(),
+            AccountMutation {
+                identity: call.account_identity(ControlRevision::ZERO, "activate-role-effect", 0),
+                input: EpisodeMutation::BindRole(BindEpisodeRole {
+                    episode: episode_id.clone(),
+                    active_role: plan.role.clone(),
+                    project_hint: plan.project_hint.clone(),
+                }),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 async fn bind_episode_role_from_mcp(
     call: &ToolCallContext<'_>,
     episode_id: &EpisodeId,
-    role: &AbilityRef,
+    summary: &AbilitySummary,
     project: Option<&FolderRef>,
 ) -> Result<(), PortError> {
     if matches!(
@@ -1359,48 +1504,145 @@ async fn bind_episode_role_from_mcp(
                 .control
                 .get_episode(call.account(), episode_id.clone())
                 .await?;
-            let already_active = episode.active_role.as_ref() == Some(role)
+            let already_active = episode.active_role.as_ref() == Some(&summary.reference)
                 && episode.project_hint.as_ref() == project
                 && !episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
             let prepared = RoleBindPlan {
                 already_active,
-                role: role.clone(),
+                role: summary.reference.clone(),
                 project_hint: project.cloned(),
+                name: summary.name.clone(),
+                description: summary.description.clone(),
+                skill_links: summary.skill_links.clone(),
             };
             call.journal("bind-episode-role", || async move { Ok(prepared) })
                 .await?
         }
     };
-    if plan.already_active {
-        return Ok(());
+    replay_bind_episode_role(call, episode_id, &plan).await
+}
+
+async fn replay_pinned_role_payload(
+    call: &mut ToolCallContext<'_>,
+    saved: &RoleBindPlan,
+    budget_override: Option<usize>,
+    allow_degrade_none: bool,
+) -> Result<Option<Value>, PortError> {
+    if let Some(note) = saved.role.note_ref() {
+        call.record_external_space(note.space_id.clone());
     }
-    call.registry
-        .control
-        .update_episode(
-            call.account(),
-            AccountMutation {
-                identity: call.account_identity(ControlRevision::ZERO, "activate-role-effect", 0),
-                input: EpisodeMutation::BindRole(BindEpisodeRole {
-                    episode: episode_id.clone(),
-                    active_role: plan.role,
-                    project_hint: plan.project_hint,
-                }),
-            },
+    let pinned_summary = AbilitySummary {
+        reference: saved.role.clone(),
+        kind: AbilityKind::Role,
+        name: saved.name.clone(),
+        description: saved.description.clone(),
+        healthy: true,
+        lifecycle: Lifecycle::Active,
+        skill_links: saved.skill_links.clone(),
+        metadata: None,
+    };
+    let mut foreign_observed = saved
+        .project_hint
+        .as_ref()
+        .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+        || saved
+            .role
+            .note_ref()
+            .is_some_and(|note| is_foreign_non_instance(call, &note.space_id));
+    let outcome: Result<Option<Value>, PortError> = async {
+        let (instructions, body_foreign) = match read_ability_body(call, &pinned_summary).await {
+            Ok(loaded) => loaded,
+            Err(err) if corpus::hidden(&err) => {
+                if allow_degrade_none {
+                    return Ok(None);
+                }
+                let fallback_budget = budget_override.unwrap_or(DEFAULT_ACTIVATION_TOKENS);
+                return Ok(Some(json!({
+                    "ref": saved.role.identity.mute_key(),
+                    "versionToken": saved.role.revision,
+                    "kind": "role",
+                    "name": saved.name,
+                    "description": saved.description,
+                    "scope": scope_json(&saved.role.scope),
+                    "instructions": "",
+                    "skills": [],
+                    "omittedSkills": [],
+                    "budgetTokens": fallback_budget,
+                    "usedTokens": 0,
+                })));
+            }
+            Err(err) => return Err(err),
+        };
+        foreign_observed |= body_foreign;
+        let mut used_tokens = estimate_conservative_tokens(&pinned_summary.name)
+            .saturating_add(
+                pinned_summary
+                    .description
+                    .as_deref()
+                    .map_or(0, estimate_conservative_tokens),
+            )
+            .saturating_add(estimate_conservative_tokens(&instructions));
+        let effective_budget = match budget_override {
+            Some(budget) => budget,
+            None => DEFAULT_ACTIVATION_TOKENS
+                .max(used_tokens)
+                .min(MAX_ACTIVATION_TOKENS),
+        };
+        let mutes = call
+            .registry
+            .control
+            .list_ability_mutes(call.account())
+            .await?;
+        let attached = match resolve_attached_skills(call, &pinned_summary, &mutes).await {
+            Ok(skills) => skills,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState =>
+            {
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let (loaded_skills, omitted_skills) = pack_attached_skills(
+            call,
+            attached,
+            effective_budget,
+            &mut used_tokens,
+            &mut foreign_observed,
         )
         .await?;
-    Ok(())
+        Ok(Some(json!({
+            "ref": saved.role.identity.mute_key(),
+            "versionToken": saved.role.revision,
+            "kind": "role",
+            "name": pinned_summary.name,
+            "description": pinned_summary.description,
+            "scope": scope_json(&saved.role.scope),
+            "instructions": instructions,
+            "skills": loaded_skills,
+            "omittedSkills": omitted_skills,
+            "budgetTokens": effective_budget,
+            "usedTokens": used_tokens,
+        })))
+    }
+    .await;
+    if foreign_observed {
+        call.commit_external_read();
+    }
+    outcome
 }
 
 /// Validates that a role requested on `start_session` exists, is active/healthy,
-/// and is not muted in the episode's target project scope.
+/// is not muted in the episode's target project scope, fits the activation token
+/// budget, and has unambiguous attached skill links — before creating or resuming
+/// an episode in Control.
 pub(super) async fn validate_session_role(
-    call: &ToolCallContext<'_>,
+    call: &mut ToolCallContext<'_>,
     selector: &str,
     project: Option<&FolderRef>,
 ) -> Result<(), PortError> {
-    let _ = resolve_ability(
+    let (summary, _, _, _) = resolve_ability(
         call,
         selector,
         Some(AbilityKind::Role),
@@ -1411,6 +1653,24 @@ pub(super) async fn validate_session_role(
         false,
     )
     .await?;
+    let (instructions, _) = read_ability_body(call, &summary).await?;
+    let used_tokens = estimate_conservative_tokens(&summary.name)
+        .saturating_add(
+            summary
+                .description
+                .as_deref()
+                .map_or(0, estimate_conservative_tokens),
+        )
+        .saturating_add(estimate_conservative_tokens(&instructions));
+    if used_tokens > MAX_ACTIVATION_TOKENS {
+        return Err(invalid(ValidationReason::BudgetExceeded));
+    }
+    let mutes = call
+        .registry
+        .control
+        .list_ability_mutes(call.account())
+        .await?;
+    let _ = resolve_attached_skills(call, &summary, &mutes).await?;
     Ok(())
 }
 
@@ -1422,6 +1682,35 @@ pub(super) async fn activate_session_role(
     episode: &AgentEpisode,
     requested: Option<&str>,
 ) -> Result<Option<Value>, PortError> {
+    if requested.is_some()
+        && call.auth.bearer_scope() != Some(BearerScope::Read)
+        && let Some(saved) = call
+            .lookup_journal::<RoleBindPlan>("start-session-bind-role-plan")
+            .await?
+    {
+        if !saved.already_active {
+            call.registry
+                .control
+                .update_episode(
+                    call.account(),
+                    AccountMutation {
+                        identity: call.account_identity(
+                            ControlRevision::ZERO,
+                            "start-session-bind-role",
+                            0,
+                        ),
+                        input: EpisodeMutation::BindRole(BindEpisodeRole {
+                            episode: episode.id.clone(),
+                            active_role: saved.role.clone(),
+                            project_hint: saved.project_hint.clone(),
+                        }),
+                    },
+                )
+                .await?;
+        }
+        return replay_pinned_role_payload(call, &saved, None, true).await;
+    }
+
     let project_ref = episode.project_hint.as_ref();
     let (summary, target_foreign) = if let Some(selector) = requested {
         let (summary, _, _, target_foreign) = resolve_ability(
@@ -1507,24 +1796,20 @@ pub(super) async fn activate_session_role(
         )
         .await?;
         if requested.is_some() && call.auth.bearer_scope() != Some(BearerScope::Read) {
-            let plan = match call
-                .lookup_journal::<RoleBindPlan>("start-session-bind-role-plan")
-                .await?
-            {
-                Some(saved) => saved,
-                None => {
-                    let prepared = RoleBindPlan {
-                        already_active: episode.active_role.as_ref() == Some(&summary.reference),
-                        role: summary.reference.clone(),
-                        project_hint: episode.project_hint.clone(),
-                    };
-                    call.journal(
-                        "start-session-bind-role-plan",
-                        || async move { Ok(prepared) },
-                    )
-                    .await?
-                }
+            let prepared = RoleBindPlan {
+                already_active: episode.active_role.as_ref() == Some(&summary.reference),
+                role: summary.reference.clone(),
+                project_hint: episode.project_hint.clone(),
+                name: summary.name.clone(),
+                description: summary.description.clone(),
+                skill_links: summary.skill_links.clone(),
             };
+            let plan = call
+                .journal(
+                    "start-session-bind-role-plan",
+                    || async move { Ok(prepared) },
+                )
+                .await?;
             if !plan.already_active {
                 call.registry
                     .control
@@ -1616,9 +1901,10 @@ pub async fn bind_chat_role(
             .locate_note(owner_account.clone(), note_id)
             .await
         {
-            Ok(located) => Some(AbilityIdentity::Note {
+            Ok(located) if located.facts.class == DocClass::Skill => Some(AbilityIdentity::Note {
                 note: located.reference,
             }),
+            Ok(_) => None,
             Err(err) if corpus::hidden(&err) => None,
             Err(err) => return Err(err),
         }

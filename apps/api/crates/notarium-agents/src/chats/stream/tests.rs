@@ -59,6 +59,7 @@ fn entry(stream: &RunStream, parent: u64, index: u64, kind: ChatEntryKind) -> Ch
         body: ChatBody::Inline(String::new()),
         tainted: false,
         referenced_notes: Vec::new(),
+        thread_revision: None,
     }
 }
 

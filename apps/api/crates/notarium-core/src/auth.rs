@@ -462,6 +462,25 @@ impl InAppProviderScope {
                 .values()
                 .any(|classes| classes.contains(&DocClass::Skill))
     }
+
+    /// Returns true if every class in `classes` is allowed across the entire
+    /// `project` scope (or space-wide when `project` is `None`) in `space`.
+    pub fn covers_source_classes<'a>(
+        &self,
+        space: &Space,
+        project: Option<&FolderId>,
+        classes: impl IntoIterator<Item = &'a DocClass>,
+    ) -> bool {
+        if space.kind == SpaceKind::Instance {
+            return self.primary_classes.contains(&DocClass::Skill)
+                && classes.into_iter().all(|class| *class == DocClass::Skill);
+        }
+        let Some(ceiling) = self.spaces.get(&space.id) else {
+            return false;
+        };
+        let allowed = ceiling.classes_for_project(project);
+        classes.into_iter().all(|class| allowed.contains(class))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -805,6 +824,7 @@ impl EngineAuthContext {
         let may_pin_in_project =
             !matches!(self.kind, PrincipalKind::Keeper(_)) && grant.project_root.is_some();
         grant.project_root = project_root;
+        grant.read_classes.remove(&DocClass::EncryptedNote);
         grant
             .write_classes
             .retain(|class| *class == DocClass::AgentMemory);

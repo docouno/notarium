@@ -445,15 +445,25 @@ fn has_full_plain_graph_access(ctx: &SpaceContext) -> bool {
     let Some(grant) = ctx.auth().spaces().get(&ctx.scope().space_id) else {
         return false;
     };
+    const PLAIN_CLASSES: [DocClass; 4] = [
+        DocClass::UserDoc,
+        DocClass::AgentMemory,
+        DocClass::Skill,
+        DocClass::Profile,
+    ];
+    if let Some(scope) = ctx.auth().in_app_provider() {
+        let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id) else {
+            return false;
+        };
+        let wide = ceiling.classes_for_project(None);
+        if !PLAIN_CLASSES.iter().all(|class| wide.contains(class)) {
+            return false;
+        }
+    }
     grant.project_root.is_none()
-        && [
-            DocClass::UserDoc,
-            DocClass::AgentMemory,
-            DocClass::Skill,
-            DocClass::Profile,
-        ]
-        .iter()
-        .all(|class| grant.read_classes.contains(class))
+        && PLAIN_CLASSES
+            .iter()
+            .all(|class| grant.read_classes.contains(class))
 }
 
 fn lens_scope(

@@ -279,9 +279,9 @@ for the durable claim and credential contracts.
 permission fences and calendar behavior. The
 `fitness-gates` integration suite in `tests/agents_runtime.rs` composes the
 registry and runtimes with SQLite and PostgreSQL 16 storage and offline
-loopback providers. The project-scoped MCP test runs the projection and
-search engines against SQLite, then checks listing, inline views, search
-and recall after canonical writes. Fault-injection fixtures exercise retries
+loopback providers. The project-scoped MCP tests run the projection and
+search engines against SQLite and PostgreSQL 16, then check listing, inline
+views, search and recall after canonical writes. Fault-injection fixtures exercise retries
 and lost acknowledgements. Canonical and control tests cover database receipts,
 schema upgrades and recovery. HTTP transport and production cluster authority have separate
 integration requirements.

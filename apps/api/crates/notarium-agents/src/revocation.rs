@@ -229,6 +229,7 @@ impl RevocationHub {
         self.inner.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn register_run(
         &self,
         ctx: MaintenanceContext,

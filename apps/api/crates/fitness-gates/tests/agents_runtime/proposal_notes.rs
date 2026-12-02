@@ -473,7 +473,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     }
 }
 
-async fn pending_note_action(
+pub(super) async fn pending_note_action(
     fixture: &RuntimeFixture,
     personal: &SpaceContext,
     provider: &ProviderResourceId,

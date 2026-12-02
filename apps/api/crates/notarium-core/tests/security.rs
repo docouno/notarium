@@ -2008,3 +2008,58 @@ fn attached_skills_match_links_rejects_shadowed_slug_duplicates() {
         "shadowed lower-precedence slug skill must be rejected"
     );
 }
+
+#[test]
+fn keeper_read_classes_exclude_encrypted_notes() {
+    let space = SpaceId::from_bytes([0x66; 16]);
+    let mut map = BTreeMap::new();
+    map.insert(
+        space.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    );
+    let owner = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x66; 16]),
+        GrantId::from_bytes([0x66; 16]),
+        map,
+        true,
+    ));
+    let keeper = owner
+        .for_keeper(
+            AgentRunId::from_bytes([0x66; 16]),
+            space.clone(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let grant = keeper.spaces().get(&space).unwrap();
+    assert!(
+        !grant.read_classes.contains(&DocClass::EncryptedNote),
+        "Keeper read_classes must never include EncryptedNote"
+    );
+    let encrypted = ResourceFacts {
+        space: Space {
+            id: space,
+            kind: SpaceKind::Personal,
+            lifecycle: SpaceLifecycle::Active,
+        },
+        class: DocClass::EncryptedNote,
+        project: None,
+        ancestor_folders: vec![FolderId::from_bytes([0x66; 16])],
+        folder_write_locked: false,
+        note: Some(NoteId::from_bytes([0x66; 16])),
+        in_space_abilities: false,
+    };
+    assert_eq!(
+        keeper.authorize_read(&encrypted),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        keeper.can_view_resource(&encrypted),
+        Err(DomainError::ResourceNotFound)
+    );
+}

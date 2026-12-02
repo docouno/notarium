@@ -204,9 +204,9 @@ impl OAuthService {
         self.control
             .commit_revocations(tx, &budget, &enqueued)
             .await?;
-        for event in events {
-            self.control.flush_event(&budget, &event).await?;
-        }
+        self.control
+            .flush_pending_events(&budget, &events, &enqueued)
+            .await?;
         result.ok_or_else(invalid_grant)
     }
     pub(super) async fn revoke_token(
@@ -271,9 +271,9 @@ impl OAuthService {
         self.control
             .commit_revocations(tx, &budget, &enqueued)
             .await?;
-        for event in events {
-            self.control.flush_event(&budget, &event).await?;
-        }
+        self.control
+            .flush_pending_events(&budget, &events, &enqueued)
+            .await?;
         Ok(())
     }
 }

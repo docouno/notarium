@@ -1271,7 +1271,7 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
     );
     let local_probe =
         notarium_canonical::blobs::local::LocalBlobStore::open(&blob_a.data_root()).unwrap();
-    let pubs_before = local_probe.list_all_publications();
+    let pubs_before = local_probe.list_all_publications().unwrap();
     assert_eq!(
         pubs_before.len(),
         1,
@@ -1351,5 +1351,215 @@ async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() 
         snap.document.explicit_read(owner_ctx.auth()).unwrap(),
         body_text
     );
+    reopened_rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked_cas() {
+    use notarium_canonical::BlobBackendConfig;
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, RequestId},
+        ports::{
+            CallBudget, Cancellation, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            SpaceContext,
+        },
+        receipt::{CausalBasis, CommandIdentity},
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let sql_a = TempDataRoot::new("l2-pair2-sql-a");
+    let blob_a = TempDataRoot::new("l2-pair2-blob-a");
+    let blob_empty = TempDataRoot::new("l2-pair2-blob-empty");
+    let blob_partial = TempDataRoot::new("l2-pair2-blob-partial");
+    let sql_fresh = TempDataRoot::new("l2-pair2-sql-fresh");
+
+    let installation = sample_installation_id(0x96);
+    let make_pair = |sql_root: &TempDataRoot, blob_root: &TempDataRoot| {
+        let mut cfg = CanonicalConfig::local_default(installation.clone(), sql_root.data_root());
+        cfg.blobs = BlobBackendConfig::Local {
+            data_root: blob_root.data_root(),
+        };
+        cfg
+    };
+
+    let (store_a, runtime_a) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x96),
+        incarnation: sample_incarnation(0x96),
+    };
+    let owner = sample_principal_id(0x96);
+    store_a
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x96),
+            slug: "pairing-space-2".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x96; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        )),
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes([0x96; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let note_1 = NoteId::from_bytes([0x96; 16]);
+    let note_2 = NoteId::from_bytes([0x97; 16]);
+    for (idx, (id, slug, body)) in [
+        (note_1.clone(), "note-one", "# One\n\nbody-one-sentinel\n"),
+        (note_2.clone(), "note-two", "# Two\n\nbody-two-sentinel\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = 0xA0_u8 + idx as u8;
+        store_a
+            .create_note(
+                owner_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([tag; 16]),
+                        hash: ContentDigest::from_bytes([tag; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: id,
+                        parent: None,
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: body.into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    runtime_a.shutdown().await.unwrap();
+
+    // Case A: Populated SQLite paired with an empty/missing local CAS must fail closed
+    // without writing `.pairing.json`.
+    let err_empty = CanonicalRuntime::open(make_pair(&sql_a, &blob_empty))
+        .await
+        .expect_err("populated SQLite + empty CAS must fail closed");
+    assert!(matches!(err_empty, PortError::Internal(_)));
+    assert!(
+        !blob_empty
+            .data_root()
+            .root()
+            .join("blobs/.pairing.json")
+            .exists(),
+        "empty CAS must not be stamped with .pairing.json"
+    );
+
+    // Case B: Partial unmarked CAS containing only 1 of 2 live publications must fail closed
+    // without writing `.pairing.json` or deleting the surviving blob.
+    let local_probe =
+        notarium_canonical::blobs::local::LocalBlobStore::open(&blob_a.data_root()).unwrap();
+    let pubs = local_probe.list_all_publications().unwrap();
+    assert_eq!(pubs.len(), 2, "expected 2 physical note blobs");
+    drop(local_probe);
+    let src_blob_1 = blob_a.data_root().blob(&pubs[0].0, &pubs[0].1);
+    let dst_blob_1 = blob_partial.data_root().blob(&pubs[0].0, &pubs[0].1);
+    fs::create_dir_all(dst_blob_1.parent().unwrap()).unwrap();
+    fs::copy(&src_blob_1, &dst_blob_1).unwrap();
+    let err_partial = CanonicalRuntime::open(make_pair(&sql_a, &blob_partial))
+        .await
+        .expect_err("partial unmarked CAS missing a live publication must fail closed");
+    assert!(matches!(err_partial, PortError::Internal(_)));
+    assert!(
+        !blob_partial
+            .data_root()
+            .root()
+            .join("blobs/.pairing.json")
+            .exists(),
+        "partial unmarked CAS must not be stamped with .pairing.json"
+    );
+    assert!(
+        dst_blob_1.is_file(),
+        "rejected partial CAS open must preserve existing blob files"
+    );
+
+    // Case C (Unix): Unreadable space directory in an unmarked CAS must fail closed
+    // when opening a fresh SQLite dir instead of treating I/O error as empty CAS.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+        fs::remove_file(&pairing_file).unwrap();
+        let space_dir = blob_a
+            .data_root()
+            .root()
+            .join("blobs")
+            .join(scope.space_id.as_str());
+        let saved_mode = fs::metadata(&space_dir).unwrap().permissions().mode();
+        fs::set_permissions(&space_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let open_res = CanonicalRuntime::open(make_pair(&sql_fresh, &blob_a)).await;
+        // Restore permissions immediately before assertions so TempDataRoot cleanup always succeeds.
+        fs::set_permissions(&space_dir, fs::Permissions::from_mode(saved_mode)).unwrap();
+        assert!(
+            open_res.is_err(),
+            "unreadable unmarked CAS directory must fail closed on fresh SQLite open"
+        );
+        assert!(
+            !sql_fresh.data_root().canonical().exists(),
+            "failed pre-open scan must not create canonical.sqlite"
+        );
+        assert!(
+            !pairing_file.exists(),
+            "failed pre-open scan must not stamp .pairing.json"
+        );
+    }
+
+    // Positive control: original (sql_a, blob_a) pair still opens cleanly and reads both notes.
+    let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .expect("restoring original SQLite + CAS pair must succeed");
+    for (id, expected) in [
+        (note_1, "# One\n\nbody-one-sentinel\n"),
+        (note_2, "# Two\n\nbody-two-sentinel\n"),
+    ] {
+        let snap = reopened
+            .get_note(
+                owner_ctx.clone(),
+                GetNote {
+                    note: id,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.document.explicit_read(owner_ctx.auth()).unwrap(),
+            expected
+        );
+    }
     reopened_rt.shutdown().await.unwrap();
 }

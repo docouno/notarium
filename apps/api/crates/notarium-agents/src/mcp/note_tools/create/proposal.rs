@@ -28,6 +28,12 @@ pub(in crate::mcp) struct ProposedCreates {
     steps: Vec<CreateStep>,
 }
 
+impl ProposedCreates {
+    pub(in crate::mcp) fn target_space(&self) -> &notarium_core::ids::SpaceId {
+        &self.project.scope.space_id
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum CreateStep {

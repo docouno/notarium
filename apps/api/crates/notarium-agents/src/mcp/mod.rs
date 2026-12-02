@@ -547,7 +547,7 @@ impl ToolRegistry {
             deadline,
             cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(Vec::new()),
+            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: false,
         };
@@ -647,9 +647,9 @@ impl ToolRegistry {
                 call.journal("invocation", || async { Ok(true) }).await?;
             }
             let mut display = None;
-            let payload = match tool {
+            let payload_result: Result<Value, PortError> = match tool {
                 ToolName::Whoami | ToolName::GetMyProjects | ToolName::StartSession => {
-                    box_tool(|| session::handle(&mut call, tool, args)).await?
+                    box_tool(|| session::handle(&mut call, tool, args)).await
                 }
                 ToolName::ListAbilities
                 | ToolName::GetAbility
@@ -658,41 +658,63 @@ impl ToolRegistry {
                 | ToolName::CreateAbility
                 | ToolName::EditAbility
                 | ToolName::DeleteAbility => {
-                    box_tool(|| ability_tools::handle(&mut call, tool, args)).await?
+                    box_tool(|| ability_tools::handle(&mut call, tool, args)).await
                 }
                 ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-                    box_tool(|| memory::handle(&mut call, tool, args)).await?
+                    box_tool(|| memory::handle(&mut call, tool, args)).await
                 }
-                ToolName::GetNote => {
-                    let note = box_tool(|| get_note::get(&mut call, args)).await?;
-                    display = Some(note.display);
-                    note.structured
-                }
+                ToolName::GetNote => match box_tool(|| get_note::get(&mut call, args)).await {
+                    Ok(note) => {
+                        display = Some(note.display);
+                        Ok(note.structured)
+                    }
+                    Err(error) => Err(error),
+                },
                 ToolName::ListNotes
                 | ToolName::RecentActivity
                 | ToolName::Search
-                | ToolName::Recall => {
-                    box_tool(|| read_tools::handle(&mut call, tool, args)).await?
-                }
+                | ToolName::Recall => box_tool(|| read_tools::handle(&mut call, tool, args)).await,
                 ToolName::CreateNote
                 | ToolName::CreateNotes
                 | ToolName::EditNote
                 | ToolName::DeleteNote
                 | ToolName::MoveNote
                 | ToolName::RenameNote => {
-                    box_tool(|| note_tools::handle(&mut call, tool, args)).await?
+                    box_tool(|| note_tools::handle(&mut call, tool, args)).await
                 }
                 ToolName::MoveFolder
                 | ToolName::RenameFolder
                 | ToolName::RenameProject
                 | ToolName::Link
-                | ToolName::LinkMany => {
-                    box_tool(|| organize::handle(&mut call, tool, args)).await?
+                | ToolName::LinkMany => box_tool(|| organize::handle(&mut call, tool, args)).await,
+            };
+            let payload = match payload_result {
+                Ok(payload) => {
+                    if matches!(call.target, EgressTarget::ExternalMcp)
+                        && (!tool.writes() || call.has_external_audit())
+                    {
+                        call.revalidate_external_reads().await?;
+                    }
+                    payload
+                }
+                Err(error) => {
+                    if matches!(call.target, EgressTarget::ExternalMcp)
+                        && call.has_external_audit()
+                        && matches!(
+                            error,
+                            PortError::Domain(ref domain)
+                                if !matches!(
+                                    domain,
+                                    DomainError::AuthenticationFailed
+                                        | DomainError::RateLimited { .. }
+                                )
+                        )
+                    {
+                        call.revalidate_external_reads().await?;
+                    }
+                    return Err(error);
                 }
             };
-            if matches!(call.target, EgressTarget::ExternalMcp) && !tool.writes() {
-                call.revalidate_external_reads().await?;
-            }
             let output = McpToolResult::new(tool, payload, display, call.clone_egress())?;
             let _ = call.take_egress();
             Ok(output)
@@ -793,10 +815,28 @@ fn command_actor(auth: &EngineAuthContext) -> &str {
     }
 }
 
-enum ExternalMcpCheck {
-    NoteMetadata(notarium_core::classes::ClassifiedMetadata),
-    CanonicalMetadata(notarium_core::classes::CanonicalMetadataContent),
-    Space(SpaceId),
+#[derive(Default)]
+struct ExternalMcpAudit {
+    spaces: std::collections::BTreeSet<SpaceId>,
+    notes: std::collections::BTreeMap<
+        (notarium_core::model::NoteRef, RevisionId),
+        notarium_core::classes::ClassifiedMetadata,
+    >,
+    folders: std::collections::BTreeMap<
+        notarium_core::model::FolderRef,
+        notarium_core::classes::ProviderCurrentContent,
+    >,
+    space_meta:
+        std::collections::BTreeMap<(SpaceId, bool), notarium_core::classes::ProviderCurrentContent>,
+}
+
+impl ExternalMcpAudit {
+    fn is_empty(&self) -> bool {
+        self.spaces.is_empty()
+            && self.notes.is_empty()
+            && self.folders.is_empty()
+            && self.space_meta.is_empty()
+    }
 }
 
 struct ToolCallContext<'a> {
@@ -812,7 +852,7 @@ struct ToolCallContext<'a> {
     deadline: Instant,
     cancellation: Cancellation,
     egress: std::sync::Mutex<BranchEgressScope>,
-    external_audit: std::sync::Mutex<Vec<ExternalMcpCheck>>,
+    external_audit: std::sync::Mutex<ExternalMcpAudit>,
     policies: corpus::CandidatePolicies,
     confirmed_proposal: bool,
 }
@@ -826,15 +866,29 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
+    pub(super) fn has_external_audit(&self) -> bool {
+        if !matches!(self.target, EgressTarget::ExternalMcp) {
+            return false;
+        }
+        !self
+            .external_audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub(super) fn record_external_note_metadata(
         &self,
         metadata: notarium_core::classes::ClassifiedMetadata,
     ) {
         if matches!(self.target, EgressTarget::ExternalMcp) {
+            let key = (metadata.reference().clone(), metadata.revision().clone());
             self.external_audit
                 .lock()
-                .expect("external audit lock")
-                .push(ExternalMcpCheck::NoteMetadata(metadata));
+                .unwrap_or_else(|e| e.into_inner())
+                .notes
+                .entry(key)
+                .or_insert(metadata);
         }
     }
 
@@ -843,10 +897,30 @@ impl<'a> ToolCallContext<'a> {
         metadata: notarium_core::classes::CanonicalMetadataContent,
     ) {
         if matches!(self.target, EgressTarget::ExternalMcp) {
-            self.external_audit
+            let current = metadata.into_current();
+            let mut guard = self
+                .external_audit
                 .lock()
-                .expect("external audit lock")
-                .push(ExternalMcpCheck::CanonicalMetadata(metadata));
+                .unwrap_or_else(|e| e.into_inner());
+            match &current {
+                notarium_core::classes::ProviderCurrentContent::Folder { reference, .. } => {
+                    guard.folders.insert(reference.clone(), current);
+                }
+                notarium_core::classes::ProviderCurrentContent::Space { space, .. } => {
+                    guard.space_meta.insert((space.id.clone(), false), current);
+                }
+                notarium_core::classes::ProviderCurrentContent::SpaceProjects { space, .. } => {
+                    guard.space_meta.insert((space.id.clone(), true), current);
+                }
+                notarium_core::classes::ProviderCurrentContent::Note(meta) => {
+                    let key = (meta.reference().clone(), meta.revision().clone());
+                    guard.notes.entry(key).or_insert_with(|| meta.clone());
+                }
+                notarium_core::classes::ProviderCurrentContent::Chat { space, .. } => {
+                    guard.spaces.insert(space.id.clone());
+                }
+                notarium_core::classes::ProviderCurrentContent::SystemAbility { .. } => {}
+            }
         }
     }
 
@@ -854,9 +928,46 @@ impl<'a> ToolCallContext<'a> {
         if matches!(self.target, EgressTarget::ExternalMcp) {
             self.external_audit
                 .lock()
-                .expect("external audit lock")
-                .push(ExternalMcpCheck::Space(space_id));
+                .unwrap_or_else(|e| e.into_inner())
+                .spaces
+                .insert(space_id);
         }
+    }
+
+    /// Re-check every recorded external MCP read against an already-revalidated
+    /// live `EngineAuthContext`.
+    pub(super) fn revalidate_external_reads_with(
+        &self,
+        fresh: &EngineAuthContext,
+    ) -> Result<(), PortError> {
+        if !matches!(self.target, EgressTarget::ExternalMcp) {
+            return Ok(());
+        }
+        let audit = std::mem::take(
+            &mut *self
+                .external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for space_id in audit.spaces {
+            if fresh
+                .spaces()
+                .get(&space_id)
+                .is_none_or(|grant| grant.read_classes.is_empty())
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+        for meta in audit.notes.into_values() {
+            let _ = notarium_core::classes::ClassEgressFence::mcp_note_metadata(&meta, fresh)?;
+        }
+        for current in audit.folders.into_values() {
+            notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;
+        }
+        for current in audit.space_meta.into_values() {
+            notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;
+        }
+        Ok(())
     }
 
     /// Re-check live credential and Space/class/project visibility in Control
@@ -874,28 +985,7 @@ impl<'a> ToolCallContext<'a> {
         if !allowed(&fresh, self.tool) {
             return Err(DomainError::AccessDenied.into());
         }
-        let checks = std::mem::take(&mut *self.external_audit.lock().expect("external audit lock"));
-        for check in checks {
-            match check {
-                ExternalMcpCheck::NoteMetadata(meta) => {
-                    let _ =
-                        notarium_core::classes::ClassEgressFence::mcp_note_metadata(&meta, &fresh)?;
-                }
-                ExternalMcpCheck::CanonicalMetadata(meta) => {
-                    let _ = notarium_core::classes::ClassEgressFence::mcp_metadata(&meta, &fresh)?;
-                }
-                ExternalMcpCheck::Space(space_id) => {
-                    if fresh
-                        .spaces()
-                        .get(&space_id)
-                        .is_none_or(|grant| grant.read_classes.is_empty())
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.revalidate_external_reads_with(&fresh)
     }
 
     /// Mark external-read taint on both the staged tool auth and the caller's
@@ -920,7 +1010,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: self.deadline,
             cancellation: self.cancellation.clone(),
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(Vec::new()),
+            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: false,
         }
@@ -947,7 +1037,7 @@ impl<'a> ToolCallContext<'a> {
             deadline: deadline_from(budget.remaining),
             cancellation: budget.cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(Vec::new()),
+            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
             confirmed_proposal: true,
         })

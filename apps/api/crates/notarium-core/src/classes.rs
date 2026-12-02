@@ -1156,6 +1156,10 @@ impl CanonicalMetadataContent {
     pub fn current(&self) -> &ProviderCurrentContent {
         &self.current
     }
+
+    pub fn into_current(self) -> ProviderCurrentContent {
+        self.current
+    }
 }
 
 impl fmt::Debug for CanonicalMetadataContent {
@@ -1242,6 +1246,13 @@ impl ClassEgressFence {
     ) -> DomainResult<&'a str> {
         Self::authorize_metadata(&content.current, auth)?;
         Ok(&content.text)
+    }
+
+    pub fn authorize_mcp_metadata(
+        current: &ProviderCurrentContent,
+        auth: &EngineAuthContext,
+    ) -> DomainResult<()> {
+        Self::authorize_metadata(current, auth)
     }
 
     pub fn provider_metadata(

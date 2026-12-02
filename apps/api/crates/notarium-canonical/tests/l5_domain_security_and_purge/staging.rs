@@ -58,6 +58,7 @@ pub(super) async fn verify_write_admission(
             notarium_canonical::blobs::local::LocalBlobStore::open(&root.data_root()).unwrap();
         let remaining: Vec<_> = local_store
             .list_all_publications()
+            .unwrap()
             .into_iter()
             .filter(|(sp, _)| sp == &scope.space_id)
             .collect();

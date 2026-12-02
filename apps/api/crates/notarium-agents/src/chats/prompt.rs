@@ -1186,6 +1186,7 @@ mod tests {
             tainted: false,
             compacts_through: None,
             referenced_notes: Vec::new(),
+            thread_revision: None,
         };
         let entries = vec![
             entry(1, ChatEntryKind::Human),

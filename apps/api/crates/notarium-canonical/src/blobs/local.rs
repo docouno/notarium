@@ -499,20 +499,36 @@ impl LocalBlobStore {
 
     /// Enumerates physical `.zst` publication files present under `blobs/<space>/<aa>/<pub_id>.zst`
     /// without following symlinks, returning `(space_id, publication_id)` for startup orphan sweep.
-    pub fn list_all_publications(&self) -> Vec<(SpaceId, String)> {
-        let Ok(blobs_dir) = self.open_dir("blobs", false) else {
-            return Vec::new();
+    /// Propagates filesystem/permission errors fail-closed (an incomplete scan is never emptiness).
+    pub fn list_all_publications(&self) -> Result<Vec<(SpaceId, String)>, PortError> {
+        let blobs_dir = match self.open_dir("blobs", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_scan_blobs_dir",
+                    err.to_string(),
+                ));
+            }
         };
         collect_publications_in_dir(&blobs_dir.dir, false)
     }
 
     /// Returns true if `blobs/` contains at least one physical `.zst` publication file
     /// without loading the entire catalog into memory.
-    pub fn has_any_publications(&self) -> bool {
-        let Ok(blobs_dir) = self.open_dir("blobs", false) else {
-            return false;
+    /// Propagates filesystem/permission errors fail-closed.
+    pub fn has_any_publications(&self) -> Result<bool, PortError> {
+        let blobs_dir = match self.open_dir("blobs", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_probe_blobs_dir",
+                    err.to_string(),
+                ));
+            }
         };
-        !collect_publications_in_dir(&blobs_dir.dir, true).is_empty()
+        Ok(!collect_publications_in_dir(&blobs_dir.dir, true)?.is_empty())
     }
 
     /// Read-only pre-open check used before bootstrapping a fresh SQLite file so
@@ -548,7 +564,7 @@ impl LocalBlobStore {
                 ));
             }
         }
-        Ok(!collect_publications_in_dir(&blobs_dir, true).is_empty())
+        Ok(!collect_publications_in_dir(&blobs_dir, true)?.is_empty())
     }
 
     pub fn read_pairing_identity(
@@ -961,12 +977,17 @@ impl LocalBlobStore {
     }
 }
 
-fn collect_publications_in_dir(blobs_dir: &Dir, stop_at_first: bool) -> Vec<(SpaceId, String)> {
-    let Ok(spaces) = blobs_dir.entries() else {
-        return Vec::new();
-    };
+fn collect_publications_in_dir(
+    blobs_dir: &Dir,
+    stop_at_first: bool,
+) -> Result<Vec<(SpaceId, String)>, PortError> {
+    let spaces = blobs_dir
+        .entries()
+        .map_err(|err| internal_not_committed("local_cas_scan_spaces", err.to_string()))?;
     let mut out = Vec::new();
-    for space_entry in spaces.flatten() {
+    for space_entry in spaces {
+        let space_entry = space_entry
+            .map_err(|err| internal_not_committed("local_cas_scan_space_entry", err.to_string()))?;
         let Ok(space_name) = space_entry.file_name().into_string() else {
             continue;
         };
@@ -976,26 +997,41 @@ fn collect_publications_in_dir(blobs_dir: &Dir, stop_at_first: bool) -> Vec<(Spa
         let Ok(space_id) = SpaceId::parse(&space_name) else {
             continue;
         };
-        let Ok(space_dir) = blobs_dir.open_dir_nofollow(&space_name) else {
-            continue;
-        };
-        let Ok(shards) = space_dir.entries() else {
-            continue;
-        };
-        for shard_entry in shards.flatten() {
+        let space_dir = blobs_dir.open_dir_nofollow(&space_name).map_err(|err| {
+            internal_not_committed("local_cas_scan_open_space", format!("{space_name}: {err}"))
+        })?;
+        let shards = space_dir.entries().map_err(|err| {
+            internal_not_committed("local_cas_scan_shards", format!("{space_name}: {err}"))
+        })?;
+        for shard_entry in shards {
+            let shard_entry = shard_entry.map_err(|err| {
+                internal_not_committed("local_cas_scan_shard_entry", format!("{space_name}: {err}"))
+            })?;
             let Ok(shard_name) = shard_entry.file_name().into_string() else {
                 continue;
             };
             if shard_name.len() != 2 || !shard_name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }
-            let Ok(shard_dir) = space_dir.open_dir_nofollow(&shard_name) else {
-                continue;
-            };
-            let Ok(files) = shard_dir.entries() else {
-                continue;
-            };
-            for file_entry in files.flatten() {
+            let shard_dir = space_dir.open_dir_nofollow(&shard_name).map_err(|err| {
+                internal_not_committed(
+                    "local_cas_scan_open_shard",
+                    format!("{space_name}/{shard_name}: {err}"),
+                )
+            })?;
+            let files = shard_dir.entries().map_err(|err| {
+                internal_not_committed(
+                    "local_cas_scan_files",
+                    format!("{space_name}/{shard_name}: {err}"),
+                )
+            })?;
+            for file_entry in files {
+                let file_entry = file_entry.map_err(|err| {
+                    internal_not_committed(
+                        "local_cas_scan_file_entry",
+                        format!("{space_name}/{shard_name}: {err}"),
+                    )
+                })?;
                 let Ok(file_name) = file_entry.file_name().into_string() else {
                     continue;
                 };
@@ -1005,20 +1041,23 @@ fn collect_publications_in_dir(blobs_dir: &Dir, stop_at_first: bool) -> Vec<(Spa
                 if !safe_component(pub_id) || local_blob_shard(pub_id) != shard_name {
                     continue;
                 }
-                let Ok(meta) = shard_dir.symlink_metadata(&file_name) else {
-                    continue;
-                };
+                let meta = shard_dir.symlink_metadata(&file_name).map_err(|err| {
+                    internal_not_committed(
+                        "local_cas_scan_file_stat",
+                        format!("{space_name}/{shard_name}/{file_name}: {err}"),
+                    )
+                })?;
                 if !meta.is_file() {
                     continue;
                 }
                 out.push((space_id.clone(), pub_id.to_owned()));
                 if stop_at_first {
-                    return out;
+                    return Ok(out);
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn safe_component(comp: &str) -> bool {

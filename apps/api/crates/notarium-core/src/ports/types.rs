@@ -526,6 +526,8 @@ pub struct ChatEntry {
     pub tainted: bool,
     pub compacts_through: Option<ThreadEntrySeq>,
     pub referenced_notes: Vec<NoteRef>,
+    /// Thread head revision produced by the commit that appended this entry (if known).
+    pub thread_revision: Option<RevisionId>,
 }
 #[derive(Clone, Debug)]
 pub struct ChatRead {
@@ -1193,6 +1195,7 @@ pub struct SubmitUserChatInput {
     pub mentions_agent: bool,
 }
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum SubmitUserChatOutcome {
     Appended(Committed<ChatEntry>),
     Queued(QueuedChatInput),

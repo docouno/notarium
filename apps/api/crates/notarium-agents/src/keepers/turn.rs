@@ -156,7 +156,7 @@ pub(super) async fn run_keeper_turn(
         } else {
             b"model".as_slice()
         };
-        head = turn
+        let appended = turn
             .append(
                 &budget,
                 &branch.thread,
@@ -181,8 +181,9 @@ pub(super) async fn run_keeper_turn(
                     tainted: false,
                 },
             )
-            .await?
-            .seq;
+            .await?;
+        head = appended.seq;
+        let mut expected_revision = appended.thread_revision;
         if compacting {
             continue;
         }
@@ -191,14 +192,27 @@ pub(super) async fn run_keeper_turn(
         }
         for call in calls {
             let key = call_key(&call)?;
-            let current = turn.read_log(turn.live_context(&budget).await?).await?;
-            if current.head != head {
+            let branch_now = turn
+                .read_log_at(turn.live_context(&budget).await?, head)
+                .await?;
+            let current = branch_now.thread;
+            let head_redacted = branch_now.entries.iter().any(|entry| {
+                entry.seq == head
+                    && (entry.kind == ChatEntryKind::Redacted
+                        || matches!(entry.body, ChatBody::Redacted))
+            });
+            if current.head != head
+                || expected_revision
+                    .as_ref()
+                    .is_some_and(|expected| expected != &current.revision)
+                || head_redacted
+            {
                 return Err(conflict(&current));
             }
             let (display, egress) = turn
                 .invoke(&budget, &selection, call, key.clone(), tool_display_budget)
                 .await?;
-            head = turn
+            let appended_tool = turn
                 .append(
                     &budget,
                     &current,
@@ -221,8 +235,9 @@ pub(super) async fn run_keeper_turn(
                         tainted: false,
                     },
                 )
-                .await?
-                .seq;
+                .await?;
+            head = appended_tool.seq;
+            expected_revision = appended_tool.thread_revision;
         }
     }
 }
@@ -339,6 +354,17 @@ impl KeeperTurn<'_> {
     }
 
     async fn read_log(&self, context: SpaceContext) -> Result<ChatThread, PortError> {
+        Ok(self
+            .read_log_at(context, ThreadEntrySeq::ZERO)
+            .await?
+            .thread)
+    }
+
+    async fn read_log_at(
+        &self,
+        context: SpaceContext,
+        leaf: ThreadEntrySeq,
+    ) -> Result<notarium_core::ports::ChatBranch, PortError> {
         let branch = self
             .registry
             .engine()
@@ -346,14 +372,14 @@ impl KeeperTurn<'_> {
                 context,
                 ChatRead {
                     thread: self.log.clone(),
-                    leaf: ThreadEntrySeq::ZERO,
+                    leaf,
                     before: None,
                     max_entries: PageLimit::new(1)?,
                 },
             )
             .await?;
         self.check_log(&branch.thread)?;
-        Ok(branch.thread)
+        Ok(branch)
     }
 
     async fn ensure_log(&self, budget: &CompletionRunBudget) -> Result<ChatThread, PortError> {

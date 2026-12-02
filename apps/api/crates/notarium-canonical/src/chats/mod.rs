@@ -237,6 +237,8 @@ struct StoredChatEntryV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacts_through: Option<ThreadEntrySeq>,
     referenced_notes: Vec<NoteRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread_revision: Option<RevisionId>,
 }
 
 impl From<&ChatEntry> for StoredChatEntryV1 {
@@ -255,6 +257,7 @@ impl From<&ChatEntry> for StoredChatEntryV1 {
             tainted: e.tainted,
             compacts_through: e.compacts_through,
             referenced_notes: e.referenced_notes.clone(),
+            thread_revision: e.thread_revision.clone(),
         }
     }
 }
@@ -275,6 +278,7 @@ impl From<StoredChatEntryV1> for ChatEntry {
             tainted: s.tainted,
             compacts_through: s.compacts_through,
             referenced_notes: s.referenced_notes,
+            thread_revision: s.thread_revision,
         }
     }
 }
@@ -2700,6 +2704,7 @@ async fn append_chat_tx(
         tainted: effective_tainted,
         compacts_through: input.compacts_through,
         referenced_notes: input.referenced_notes,
+        thread_revision: Some(new_thread_rev.clone()),
     };
     let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
     let stored_full = StoredCommittedChatEntryV1 {
@@ -3681,6 +3686,7 @@ async fn consume_chat_input_impl(
                     tainted: effective_tainted,
                     compacts_through: None,
                     referenced_notes: Vec::new(),
+                    thread_revision: Some(new_thread_rev.clone()),
                 };
                 let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
                 let stored_full = StoredCommittedConsumedPendingV1 {

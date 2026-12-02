@@ -467,7 +467,12 @@ impl KeeperScheduler {
                 context.budget.cancellation = turn_cancellation.clone();
                 let run_lease = validate_claim(&schedule, &run, lease, &context)
                     .and_then(|()| {
-                        self.inner.revocations.register_run(
+                        let keeper_log = context
+                            .auth()
+                            .keeper_log()
+                            .cloned()
+                            .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
+                        self.inner.revocations.register_run_with_sender(
                             maintenance(
                                 ServicePurpose::Revocation,
                                 context.budget.request.clone(),
@@ -476,6 +481,8 @@ impl KeeperScheduler {
                             context.auth(),
                             None,
                             turn_cancellation.clone(),
+                            Some((context.scope().clone(), keeper_log)),
+                            None,
                         )
                     })
                     .ok();

@@ -163,18 +163,17 @@ impl BoardSourceFacts {
         let provider_covers_source = match auth.in_app_provider() {
             None => true,
             Some(scope) => {
-                if space.kind == notarium_core::auth::SpaceKind::Instance {
-                    self.source_classes
-                        .iter()
-                        .all(|class| *class == DocClass::Skill)
-                        && scope.primary_classes.contains(&DocClass::Skill)
-                } else {
-                    let ceiling = scope.spaces.get(&space.id)?;
-                    let cut_classes = ceiling.classes_for_project(cut_project);
-                    let current_classes = ceiling.classes_for_project(current_project.as_ref());
-                    self.source_classes.is_subset(&cut_classes)
-                        && self.source_classes.is_subset(&current_classes)
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && !scope.spaces.contains_key(&space.id)
+                {
+                    return None;
                 }
+                scope.covers_source_classes(space, cut_project, &self.source_classes)
+                    && scope.covers_source_classes(
+                        space,
+                        current_project.as_ref(),
+                        &self.source_classes,
+                    )
             }
         };
         Some(

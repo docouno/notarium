@@ -729,7 +729,7 @@ impl crate::CanonicalStore {
             .await
             .map_err(|err| {
                 internal_not_committed("local_cas_pairing_probe_join", err.to_string())
-            })?;
+            })??;
         if !has_pubs {
             let has_active_db_pubs: bool = self
                 .with_read_tx(|tx| {
@@ -749,17 +749,19 @@ impl crate::CanonicalStore {
                     })
                 })
                 .await?;
-            if !has_active_db_pubs {
-                let local_write = Arc::clone(local);
-                let pairing_owned = pairing.clone();
-                tokio::task::spawn_blocking(move || {
-                    local_write.write_pairing_identity(&pairing_owned)
-                })
+            if has_active_db_pubs {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_mismatch",
+                    "canonical SQLite database references active blobs absent from empty local CAS",
+                ));
+            }
+            let local_write = Arc::clone(local);
+            let pairing_owned = pairing.clone();
+            tokio::task::spawn_blocking(move || local_write.write_pairing_identity(&pairing_owned))
                 .await
                 .map_err(|err| {
                     internal_not_committed("local_cas_pairing_write_join", err.to_string())
                 })??;
-            }
             return Ok(());
         }
 
@@ -770,68 +772,103 @@ impl crate::CanonicalStore {
             ));
         }
 
-        // Legacy/restored local CAS without `.pairing.json`: require at least one
-        // physical publication to match an active `blob_publications` row in SQLite
-        // before binding and allowing startup orphan deletion.
+        // Legacy/restored local CAS without `.pairing.json`: verify every live
+        // referenced publication in `blob_catalog` exists on disk (or, when no
+        // live references exist, that at least one non-retired publication
+        // matches SQLite) before stamping `.pairing.json`.
         let local_scan = Arc::clone(local);
         let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
             .await
             .map_err(|err| {
                 internal_not_committed("local_cas_pairing_scan_join", err.to_string())
-            })?;
-        let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
-        for (space_id, pub_id) in entries {
-            by_space.entry(space_id).or_default().push(pub_id);
-        }
-        let mut matched_any = false;
-        'probe: for (space_id, pub_ids) in by_space {
-            for chunk in pub_ids.chunks(512) {
-                let space_chk = space_id.clone();
-                let chunk_vec: Vec<String> = chunk.to_vec();
-                let found: bool = self
-                    .with_read_tx(|tx| {
-                        Box::pin(async move {
-                            let BackendConn::Sqlite(conn) = tx else {
-                                unreachable!("local pairing requires LocalSqlite profile");
-                            };
-                            let encoded = serde_json::to_string(&chunk_vec).map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_encode_pairing_pub_batch",
-                                    err.to_string(),
-                                )
-                            })?;
-                            let row: Option<String> = sqlx::query_scalar(
-                                "SELECT publication_id FROM blob_publications
-                                 WHERE space_id = ?1
-                                   AND state <> 'retired'
-                                   AND publication_id IN (SELECT value FROM json_each(?2))
-                                 LIMIT 1",
-                            )
-                            .bind(space_chk.as_str())
-                            .bind(encoded)
-                            .fetch_optional(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_batch_pairing_publications",
-                                    err.to_string(),
-                                )
-                            })?;
-                            Ok(row.is_some())
-                        })
+            })??;
+        let on_disk: HashSet<(SpaceId, String)> = entries.iter().cloned().collect();
+        let live_refs: Vec<(String, String)> = self
+            .with_read_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!("local pairing requires LocalSqlite profile");
+                    };
+                    sqlx::query_as(
+                        "SELECT space_id, current_publication_id
+                         FROM blob_catalog
+                         WHERE ref_count > 0 AND current_publication_id IS NOT NULL",
+                    )
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_pairing_live_refs", err.to_string())
                     })
-                    .await?;
-                if found {
-                    matched_any = true;
-                    break 'probe;
+                })
+            })
+            .await?;
+        if !live_refs.is_empty() {
+            for (space_str, pub_id) in live_refs {
+                let space_id = SpaceId::parse(&space_str).map_err(|err| {
+                    internal_not_committed("sqlite_pairing_live_space_id", err.to_string())
+                })?;
+                if !on_disk.contains(&(space_id, pub_id)) {
+                    return Err(internal_not_committed(
+                        "local_cas_pairing_mismatch",
+                        "unmarked local CAS is missing live publications referenced by canonical SQLite",
+                    ));
                 }
             }
-        }
-        if !matched_any {
-            return Err(internal_not_committed(
-                "local_cas_pairing_mismatch",
-                "populated local CAS contains no active publications matching canonical SQLite",
-            ));
+        } else {
+            let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
+            for (space_id, pub_id) in entries {
+                by_space.entry(space_id).or_default().push(pub_id);
+            }
+            let mut matched_any = false;
+            'probe: for (space_id, pub_ids) in by_space {
+                for chunk in pub_ids.chunks(512) {
+                    let space_chk = space_id.clone();
+                    let chunk_vec: Vec<String> = chunk.to_vec();
+                    let found: bool = self
+                        .with_read_tx(|tx| {
+                            Box::pin(async move {
+                                let BackendConn::Sqlite(conn) = tx else {
+                                    unreachable!("local pairing requires LocalSqlite profile");
+                                };
+                                let encoded = serde_json::to_string(&chunk_vec).map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_encode_pairing_pub_batch",
+                                        err.to_string(),
+                                    )
+                                })?;
+                                let row: Option<String> = sqlx::query_scalar(
+                                    "SELECT publication_id FROM blob_publications
+                                     WHERE space_id = ?1
+                                       AND state <> 'retired'
+                                       AND publication_id IN (SELECT value FROM json_each(?2))
+                                     LIMIT 1",
+                                )
+                                .bind(space_chk.as_str())
+                                .bind(encoded)
+                                .fetch_optional(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_batch_pairing_publications",
+                                        err.to_string(),
+                                    )
+                                })?;
+                                Ok(row.is_some())
+                            })
+                        })
+                        .await?;
+                    if found {
+                        matched_any = true;
+                        break 'probe;
+                    }
+                }
+            }
+            if !matched_any {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_mismatch",
+                    "populated local CAS contains no active publications matching canonical SQLite",
+                ));
+            }
         }
 
         let local_write = Arc::clone(local);
@@ -855,7 +892,9 @@ impl crate::CanonicalStore {
         let local_scan = Arc::clone(local);
         let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
             .await
-            .map_err(|err| internal_not_committed("local_cas_orphan_scan_join", err.to_string()))?;
+            .map_err(|err| {
+                internal_not_committed("local_cas_orphan_scan_join", err.to_string())
+            })??;
         if entries.is_empty() {
             return Ok(0);
         }

@@ -1035,7 +1035,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
                 &owner,
                 CreateNote {
                     note: hidden_profile_id,
-                    parent: Some(hidden_project),
+                    parent: Some(hidden_project.clone()),
                     slug: "hidden-unranked-profile".into(),
                     class: DocClass::Profile,
                     carrier: "---\nstatus: secret-hidden-group\n---\n".into(),
@@ -1059,6 +1059,8 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             owner.auth().spaces().clone(),
         )
         .unwrap();
+    let visible_project_id = visible_project.clone();
+    let hidden_project_id = hidden_project.clone();
     let ceiling = InAppProviderCeiling {
         space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
         projects: BTreeMap::from([(visible_project, BTreeSet::from([DocClass::Profile]))]),
@@ -1088,7 +1090,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         after: store.read_space(&scope.space_id).await.unwrap().last_seq,
     };
     let mut mixed_stream = bus
-        .subscribe(mixed_subscriber, after.clone())
+        .subscribe(mixed_subscriber.clone(), after.clone())
         .await
         .unwrap();
     let mut owner_stream = bus.subscribe(owner.clone(), after).await.unwrap();
@@ -1144,6 +1146,199 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     })
     .await
     .expect("mixed-ceiling provider subscriber must receive ResyncRequired");
+
+    // 2. `has_full_plain_graph_access` must reject `GraphTier::Superclusters` and
+    //    `GraphTier::Lens { cluster: Some(..) }` under a mixed `InAppProviderScope` whose
+    //    union covers all 4 plain classes while `space_wide` omits `Profile`.
+    let graph_ceiling = InAppProviderCeiling {
+        space_wide: Some(BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::Skill,
+        ])),
+        projects: BTreeMap::from([(
+            visible_project_id.clone(),
+            BTreeSet::from([DocClass::Profile]),
+        )]),
+    };
+    let graph_provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([
+            DocClass::UserDoc,
+            DocClass::AgentMemory,
+            DocClass::Skill,
+            DocClass::Profile,
+        ]),
+        spaces: BTreeMap::from([(scope.space_id.clone(), graph_ceiling)]),
+    };
+    let mixed_graph_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(graph_provider_scope)
+        .unwrap();
+    let mixed_graph_ctx = SpaceContext::new(mixed_graph_auth, scope.clone(), budget()).unwrap();
+    let sc_err = engine
+        .query_graph(
+            mixed_graph_ctx.clone(),
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Superclusters,
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(sc_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "mixed-ceiling provider must be denied GraphTier::Superclusters, got {sc_err:?}"
+    );
+    let lens_err = engine
+        .query_graph(
+            mixed_graph_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Lens {
+                    cluster: Some(notarium_core::ids::ClusterId::from_bytes([2; 16])),
+                    project: None,
+                    tags: Vec::new(),
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(lens_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "mixed-ceiling provider must be denied GraphTier::Lens cluster query, got {lens_err:?}"
+    );
+
+    // 4. `space_delivery` must mask `seq` to `delivered` on `Lifecycle` events for
+    //    project-scoped subscribers and must not deliver `Job` events to `SearchIndexing`.
+    let delivered_before_hidden = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let project_scoped = SpaceContext::new(
+        owner
+            .auth()
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: visible_project_id,
+            })
+            .unwrap(),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut scoped_stream = bus
+        .subscribe(
+            project_scoped,
+            ChangeCursor {
+                scope: scope.clone(),
+                after: delivered_before_hidden,
+            },
+        )
+        .await
+        .unwrap();
+    let indexing_auth = notarium_core::auth::EngineAuthContext::for_search_indexing(
+        notarium_core::ids::PrincipalId::from_bytes(random_bytes()),
+        notarium_core::ids::GrantId::from_bytes(random_bytes()),
+        scope.space_id.clone(),
+        ProviderResourceId::from_bytes(random_bytes()),
+    );
+    let indexing_ctx = SpaceContext::new(indexing_auth, scope.clone(), budget()).unwrap();
+    let mut indexing_stream = bus
+        .subscribe(
+            indexing_ctx,
+            ChangeCursor {
+                scope: scope.clone(),
+                after: delivered_before_hidden,
+            },
+        )
+        .await
+        .unwrap();
+    // Advance global seq in hidden_project so head > delivered_before_hidden.
+    let _hidden_note = create_note(
+        store,
+        &owner,
+        Some(hidden_project_id),
+        "hidden-write-advances-seq",
+        "# Hidden\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let head_after_hidden = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    assert!(head_after_hidden > delivered_before_hidden);
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: scope.clone(),
+            seq: head_after_hidden,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: notarium_core::ids::JobId::from_bytes(random_bytes()),
+                kind: notarium_core::ports::ContentJobKind::Reindex,
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: None,
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: scope.clone(),
+            seq: head_after_hidden,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Closing),
+        },
+    )
+    .await
+    .unwrap();
+    // Project-scoped subscriber receives Lifecycle(Closing) with seq masked to delivered_before_hidden.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = scoped_stream.next().await.unwrap().unwrap();
+            if matches!(ev.kind, SpaceEventKind::Lifecycle(SpaceLifecycle::Closing)) {
+                assert_eq!(
+                    ev.seq, delivered_before_hidden,
+                    "project-scoped subscriber must observe masked seq on Lifecycle(Closing)"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("project-scoped subscriber must receive masked Lifecycle(Closing)");
+    // SearchIndexing subscriber receives Lifecycle(Closing) without ever receiving SpaceEventKind::Job(_).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = indexing_stream.next().await.unwrap().unwrap();
+            match ev.kind {
+                SpaceEventKind::Job(job) => {
+                    panic!(
+                        "SearchIndexing subscriber must not receive SpaceEventKind::Job: {job:?}"
+                    );
+                }
+                SpaceEventKind::Lifecycle(SpaceLifecycle::Closing) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("SearchIndexing subscriber must receive Lifecycle(Closing) without Job event");
 }
 
 pub(super) struct OverflowFixture {

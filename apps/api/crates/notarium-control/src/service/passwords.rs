@@ -162,7 +162,6 @@ impl ControlService {
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, std::slice::from_ref(&event))
             .await?;
-        self.flush_event(&budget, &event).await?;
         Ok(ControlCommit {
             revision: updated.revision,
             value: updated,

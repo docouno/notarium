@@ -10,6 +10,7 @@ pub(super) enum UserInputReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum StoredUserChatSubmissionV1 {
     Appended(StoredCommittedChatEntryV1),
     Queued(StoredQueuedChatMetadataV1),

@@ -711,6 +711,11 @@ pub(super) async fn edit(
             .catalog
             .ability_summary(call.account(), identity.clone())
             .await?;
+        if let Some(meta) = &summary.metadata {
+            call.record_external_note_metadata(meta.clone());
+        } else if let Some(note) = summary.reference.note_ref() {
+            call.record_external_space(note.space_id.clone());
+        }
         if let Some(expected) = &args.version_token
             && expected != &summary.reference.revision
         {
@@ -777,6 +782,7 @@ pub(super) async fn edit(
                         },
                     )
                     .await?;
+                call.record_external_note_metadata(snapshot.document.metadata());
                 let in_abilities_dir = snapshot
                     .provenance
                     .as_ref()
@@ -1095,12 +1101,17 @@ pub(super) async fn delete(
             let AbilityIdentity::Note { note } = &identity else {
                 return Err(DomainError::AbilityWriteForbidden.into());
             };
-            require_skill_write(&call.auth, &note.space_id)?;
             let summary = call
                 .registry
                 .catalog
                 .ability_summary(call.account(), identity.clone())
                 .await?;
+            if let Some(meta) = &summary.metadata {
+                call.record_external_note_metadata(meta.clone());
+            } else {
+                call.record_external_space(note.space_id.clone());
+            }
+            require_skill_write(&call.auth, &note.space_id)?;
             let prepared = DeleteAbilityPlan {
                 space_id: note.space_id.clone(),
                 note_id: note.note_id.clone(),

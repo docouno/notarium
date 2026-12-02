@@ -1136,7 +1136,12 @@ async fn space_delivery<'engine>(
                 let Some(grant) = ctx.auth().spaces().get(&event.scope.space_id) else {
                     return Ok(None);
                 };
-                if grant.project_root.is_some() {
+                if grant.project_root.is_some()
+                    || ctx
+                        .auth()
+                        .can_view_chat(permit.space(), None, false)
+                        .is_err()
+                {
                     return Ok(None);
                 }
                 if let ContentJobKind::Export { notes, .. } = &job.kind {
@@ -1162,8 +1167,15 @@ async fn space_delivery<'engine>(
         } else {
             authorize_entry(ctx, &permit)?;
         }
+        let seq = if matches!(kind, SpaceEventKind::Lifecycle(_) | SpaceEventKind::Job(_))
+            && !has_full_space_access(ctx)
+        {
+            delivered
+        } else {
+            event.seq
+        };
         return Ok(Some(EventDelivery {
-            seq: event.seq,
+            seq,
             floor: event.seq,
             kind,
             _permit: Some(permit),

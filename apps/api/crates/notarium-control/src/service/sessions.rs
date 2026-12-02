@@ -923,7 +923,10 @@ impl ControlService {
             }
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
-        self.flush_event(&budget, &event).await
+        if enqueued.is_empty() {
+            self.flush_event(&budget, &event).await?;
+        }
+        Ok(())
     }
 }
 pub(super) async fn pat(tx: &mut Transaction, id: &str) -> Result<PatsRow, PortError> {

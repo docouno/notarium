@@ -436,6 +436,28 @@ impl AgentRunSupervisor {
         let branch = self
             .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
             .await?;
+        let grant = ctx
+            .auth()
+            .spaces()
+            .get(&branch.thread.space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if grant.project_root.is_some() {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+        if ctx.auth().taint().is_tainted() {
+            if branch.thread.kind == ChatThreadKind::SpaceGroup {
+                return Err(DomainError::CrossSpaceTainted.into());
+            }
+            let space_record = self
+                .inner
+                .registry
+                .catalog()
+                .space(ctx.budget.clone(), branch.thread.space.clone())
+                .await?;
+            if space_record.space.kind == notarium_core::auth::SpaceKind::Shared {
+                return Err(DomainError::CrossSpaceTainted.into());
+            }
+        }
         let permit = ctx
             .canonical_effect()
             .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
@@ -447,17 +469,10 @@ impl AgentRunSupervisor {
             })
             .ok_or(DomainError::ResourceNotFound)?;
         if active.auth.principal() != ctx.auth().principal()
-            && !ctx
-                .auth()
-                .spaces()
-                .get(&branch.thread.space)
-                .is_some_and(|grant| {
-                    matches!(
-                        grant.role,
-                        notarium_core::auth::SpaceRole::Owner
-                            | notarium_core::auth::SpaceRole::Editor
-                    )
-                })
+            && !matches!(
+                grant.role,
+                notarium_core::auth::SpaceRole::Owner | notarium_core::auth::SpaceRole::Editor
+            )
         {
             return Err(DomainError::AccessDenied.into());
         }

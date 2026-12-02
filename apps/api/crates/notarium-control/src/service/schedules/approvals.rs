@@ -37,6 +37,7 @@ impl ScheduleScope<'_> {
             .get(self.space)
             .ok_or(DomainError::ResourceNotFound)?;
         let mut required = DocClass::all();
+        required.remove(&DocClass::EncryptedNote);
         if owner_personal_space != Some(self.space.as_str()) {
             required.remove(&DocClass::Profile);
         }

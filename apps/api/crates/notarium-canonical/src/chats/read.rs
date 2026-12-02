@@ -190,6 +190,7 @@ pub(super) fn decode_chat_entry(
         tainted: row.ext_space_tainted != 0,
         compacts_through,
         referenced_notes,
+        thread_revision: None,
     })
 }
 
