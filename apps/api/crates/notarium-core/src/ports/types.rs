@@ -738,6 +738,10 @@ pub struct BranchEgressScope {
     pub space_metadata: BTreeSet<SpaceId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub space_projects: BTreeSet<SpaceId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skill_spaces: BTreeSet<SpaceId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skill_projects: BTreeSet<FolderRef>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system_ability: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -762,6 +766,8 @@ impl BranchEgressScope {
             && self.folder_buckets.is_empty()
             && self.space_metadata.is_empty()
             && self.space_projects.is_empty()
+            && self.skill_spaces.is_empty()
+            && self.skill_projects.is_empty()
             && !self.system_ability
             && self.projects.is_empty()
     }
@@ -794,6 +800,12 @@ impl BranchEgressScope {
         for space in &self.space_projects {
             spaces.insert(space.clone());
         }
+        for space in &self.skill_spaces {
+            spaces.insert(space.clone());
+        }
+        for project in &self.skill_projects {
+            spaces.insert(project.space_id.clone());
+        }
         for project in &self.projects {
             spaces.insert(project.space_id.clone());
         }
@@ -803,6 +815,11 @@ impl BranchEgressScope {
     pub fn secondary_projects(&self, primary: &SpaceId) -> BTreeSet<FolderRef> {
         let mut out = BTreeSet::new();
         for project in &self.projects {
+            if &project.space_id != primary {
+                out.insert(project.clone());
+            }
+        }
+        for project in &self.skill_projects {
             if &project.space_id != primary {
                 out.insert(project.clone());
             }
@@ -1080,6 +1097,8 @@ impl BranchEgressScope {
                 .all(|f| self.folders.contains(f) || folder_keys.contains_key(&f.bucket_key()))
             && other.space_metadata.is_subset(&self.space_metadata)
             && other.space_projects.is_subset(&self.space_projects)
+            && other.skill_spaces.is_subset(&self.skill_spaces)
+            && other.skill_projects.is_subset(&self.skill_projects)
             && other.projects.is_subset(&self.projects)
     }
 
@@ -1100,6 +1119,9 @@ impl BranchEgressScope {
             .extend(other.space_metadata.iter().cloned());
         self.space_projects
             .extend(other.space_projects.iter().cloned());
+        self.skill_spaces.extend(other.skill_spaces.iter().cloned());
+        self.skill_projects
+            .extend(other.skill_projects.iter().cloned());
         self.system_ability |= other.system_ability;
         self.projects.extend(other.projects.iter().cloned());
     }
@@ -1132,6 +1154,7 @@ impl BranchEgressScope {
         }
         if self.witness_count() > max_witnesses
             || self.projects.len() > super::MAX_PROVIDER_SECONDARY_PROJECTS + 1
+            || self.skill_projects.len() > super::MAX_PROVIDER_SECONDARY_PROJECTS + 1
             || self.spaces().len() > super::MAX_PROVIDER_SOURCE_SPACES
         {
             return Err(DomainError::validation(ValidationReason::InvalidLimit));

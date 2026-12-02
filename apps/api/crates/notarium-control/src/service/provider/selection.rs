@@ -322,6 +322,9 @@ impl SearchDefaultWitness {
 }
 
 pub(super) const MAX_PROVIDER_PROJECT_ATTACHMENTS_PER_SPACE: i64 = 256;
+pub(crate) const SEARCH_DEFAULT_PROJECT_SQLITE_SQL: &str = "SELECT p.* FROM provider_preferences p JOIN provider_resources r ON r.id=p.resource_id JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND p.scope_id>=$1 AND p.scope_id<$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2";
+pub(crate) const SEARCH_DEFAULT_PROJECT_POSTGRES_SQL: &str = "SELECT p.* FROM v1_control.provider_preferences p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND p.scope_id>=$1 AND p.scope_id<$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM v1_control.provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2";
+
 pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL: &str = "SELECT target_project FROM provider_attachments INDEXED BY attachment_project WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
 pub(crate) const LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL: &str = "SELECT target_project FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project' AND target_project>$3 AND state='approved' AND resource_epoch=$5 AND (($6::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$6) AND (expires_at IS NULL OR expires_at>$4) ORDER BY target_project LIMIT $7";
 
@@ -381,10 +384,13 @@ pub(super) async fn search_default(
     }
 
     // Step 2: Unique active project preference within this Space.
-    let prefix = format!("{}:", space.id);
-    let prefix_len =
-        i32::try_from(prefix.len()).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let suffix_start = prefix_len + 1;
+    // Bytewise prefix range `[space_id:, space_id;)` (`b';' == b':' + 1`) is
+    // sargable on `preference_scope(scope_kind, scope_id, ...)` in both SQLite
+    // binary collation and PostgreSQL `COLLATE "C"`.
+    let lower = format!("{}:", space.id);
+    let upper = format!("{};", space.id);
+    let suffix_start =
+        i32::try_from(lower.len()).map_err(|_| invalid(ValidationReason::InvalidState))? + 1;
     let is_shared = if space.kind == SpaceKind::Shared {
         1_i64
     } else {
@@ -394,10 +400,10 @@ pub(super) async fn search_default(
         tx,
         ProviderPreferencesRow,
         fetch_all,
-        "SELECT p.* FROM provider_preferences p JOIN provider_resources r ON r.id=p.resource_id JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND substr(p.scope_id, 1, $1)=$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2",
-        "SELECT p.* FROM v1_control.provider_preferences p JOIN v1_control.provider_resources r ON r.id=p.resource_id JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id AND m.model_id=p.model_id WHERE p.scope_kind='project' AND substr(p.scope_id, 1, $1)=$2 AND p.model_kind='embedding' AND m.kind='embedding' AND m.dimension IS NOT NULL AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND (r.credential_id IS NULL OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL)) AND EXISTS (SELECT 1 FROM v1_control.provider_attachments a WHERE a.resource_id=r.id AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR a.credential_epoch=c.consent_epoch) AND (a.expires_at IS NULL OR a.expires_at>$4) AND (($5=0 AND a.target_kind='personal' AND a.target_owner=$6) OR ($5=1 AND (a.target_kind='space' OR (a.target_kind='project' AND a.target_project=substr(p.scope_id, $7)))))) ORDER BY p.scope_id, p.owner_id LIMIT 2";
-        prefix_len,
-        &prefix,
+        SEARCH_DEFAULT_PROJECT_SQLITE_SQL,
+        SEARCH_DEFAULT_PROJECT_POSTGRES_SQL;
+        &lower,
+        &upper,
         space.id.as_str(),
         now,
         is_shared,
@@ -411,7 +417,7 @@ pub(super) async fn search_default(
         .into_iter()
         .next()
         .expect("checked single project preference");
-    let Some(folder_raw) = pref.scope_id.strip_prefix(&prefix) else {
+    let Some(folder_raw) = pref.scope_id.strip_prefix(&lower) else {
         return Ok(None);
     };
     let project = FolderRef {

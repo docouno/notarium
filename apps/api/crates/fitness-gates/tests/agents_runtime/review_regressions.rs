@@ -2405,6 +2405,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
         self.inner.note(ctx, note)
     }
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> notarium_core::ports::PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
+        self.inner.visible_notes_batch(ctx, notes)
+    }
     fn locate_note(
         &self,
         ctx: AccountContext,
@@ -2418,6 +2425,25 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         folder: notarium_core::model::FolderRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogFolder> {
         self.inner.folder(ctx, folder)
+    }
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<notarium_core::model::FolderRef>,
+    ) -> notarium_core::ports::PortFuture<
+        '_,
+        std::collections::BTreeSet<notarium_core::model::FolderRef>,
+    > {
+        self.inner.visible_folders_batch(ctx, folders)
+    }
+    fn authorize_folder_subtree_write(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected: RevisionId,
+    ) -> notarium_core::ports::PortFuture<'_, ()> {
+        self.inner
+            .authorize_folder_subtree_write(ctx, folder, expected)
     }
     fn ensure_space(
         &self,
@@ -7335,9 +7361,65 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         .await
         .unwrap();
     assert_eq!(recent_res.structured_content["truncated"], json!(true));
+    let recent_items = recent_res.structured_content["items"].as_array().unwrap();
+    assert_eq!(
+        recent_items.len(),
+        1,
+        "pg={pg}: limit: 1 must return exactly one recent_activity item"
+    );
+    let returned_note_id = recent_items[0]["noteId"].as_str().unwrap();
     assert!(
-        !recent_res.egress.notes.is_empty(),
-        "pg={pg}: truncated project-confined recent_activity must witness overflowing candidate"
+        recent_res.egress.notes.len() >= 2
+            && recent_res
+                .egress
+                .notes
+                .iter()
+                .any(|witness| witness.reference.note_id.as_str() != returned_note_id),
+        "pg={pg}: truncated project-confined recent_activity must witness overflowing candidate distinct from returned note {returned_note_id}, got {:?}",
+        recent_res.egress.notes
+    );
+    // Negative control: when the single project target has only 1 active consented
+    // note (while sibling `sec-p2` has unconsented notes), `limit: 1` MUST report
+    // `truncated: false` and witness only that single returned note.
+    let single_proj_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xAF; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let single_proj_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(single_proj_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xAE, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({ "project": sec_handle, "since": "2020-01-01T00:00:00Z", "limit": 1 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        single_proj_res.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        single_proj_res.structured_content["truncated"],
+        json!(false),
+        "pg={pg}: project-confined recent_activity with no overflowing visible note must report truncated: false"
     );
 
     // 6. Muted-role replay on `use_role` and `start_session` MUST enforce personal mute
@@ -7792,5 +7874,1347 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
     );
 
     let _ = Lifecycle::Active;
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_provider_egress_visibility_and_replay_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_provider_egress_visibility_and_replay_hardening(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_provider_egress_visibility_and_replay_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_provider_egress_visibility_and_replay_hardening(true).await;
+}
+
+async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
+    use notarium_core::{
+        auth::{InAppProviderCeiling, InAppProviderScope, SpaceLifecycle, SpaceRole},
+        model::{FolderRef, Lifecycle},
+        ports::{
+            AbilityRef, BearerScope, ChangeRead, ChangeReadResult, ChatContentRead,
+            ControlPageRequest, CreatePat, EmbeddingProviderPort, EnsureFolderPath,
+            MembershipChange, NoteEgressWitness, ProviderEgressRequest,
+        },
+        receipt::ChangeCursor,
+    };
+    use std::collections::BTreeMap;
+
+    let fixture = RuntimeFixture::open_named(pg, "provider_egress_replay_hardening").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human_init = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 1).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xC1; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Hardening Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let sec_s = fixture
+        .control
+        .create_space(
+            human_init.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human_init, 2).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xC2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Hardening Secondary".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_space = fixture
+        .canonical
+        .space(
+            budget(),
+            fixture.personal_scope().await.scope().space_id.clone(),
+        )
+        .await
+        .unwrap();
+    let shared_ctx =
+        SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
+    let sec_ctx = SpaceContext::new(human.auth().clone(), sec_s.history.clone(), budget()).unwrap();
+
+    // Create projects p1, p2, p3 in shared_s and sp1 in sec_s.
+    let shared_epoch = fixture
+        .canonical
+        .read_space(&shared_s.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let p1_id = FolderId::from_bytes([0xD1; 16]);
+    let p2_id = FolderId::from_bytes([0xD2; 16]);
+    let p3_id = FolderId::from_bytes([0xD3; 16]);
+    for (fid, slug) in [(&p1_id, "p1"), (&p2_id, "p2"), (&p3_id, "p3")] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: shared_s.history.clone(),
+                active_epoch: shared_epoch,
+                folder_id: fid.clone(),
+                parent: None,
+                slug: slug.into(),
+                display_name: slug.to_uppercase(),
+                is_project: true,
+                project_slug: Some(slug.into()),
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let p1 = FolderRef {
+        space_id: shared_s.history.space_id.clone(),
+        folder_id: p1_id.clone(),
+    };
+    let p2 = FolderRef {
+        space_id: shared_s.history.space_id.clone(),
+        folder_id: p2_id.clone(),
+    };
+    let p3 = FolderRef {
+        space_id: shared_s.history.space_id.clone(),
+        folder_id: p3_id.clone(),
+    };
+
+    let sec_epoch = fixture
+        .canonical
+        .read_space(&sec_s.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let sp1_id = FolderId::from_bytes([0xD4; 16]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: sec_s.history.clone(),
+            active_epoch: sec_epoch,
+            folder_id: sp1_id.clone(),
+            parent: None,
+            slug: "sp1".into(),
+            display_name: "SP1".into(),
+            is_project: true,
+            project_slug: Some("sp1".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let sp1 = FolderRef {
+        space_id: sec_s.history.space_id.clone(),
+        folder_id: sp1_id.clone(),
+    };
+
+    // Provision local provider and attach:
+    // - personal_space: UserDoc ONLY (no Skill — verifies SystemAbility hiding)
+    // - shared_s: p1 (UserDoc, Skill), p2 (UserDoc, AgentMemory) — p3 unattached
+    // - sec_s: Space-wide (UserDoc) + sp1 (UserDoc, Skill) — coexisting ceiling
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut local = loopback_provider(&fixture, &human, &listener, 0x30, true).await;
+    let emb_model = ModelProfileId::from_bytes([0xE9; 16]);
+    local
+        .provider
+        .put_model(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0x35).await,
+                input: PutProviderModel {
+                    resource: local.resource.id.clone(),
+                    expected: local.resource.revision,
+                    default: false,
+                    model: ProviderModelSpec {
+                        id: emb_model.clone(),
+                        wire_name: "embed-test".into(),
+                        kind: ProviderModelKind::Embedding { dimension: 64 },
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 1024,
+                        max_output_tokens: 0,
+                        tools: false,
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    local.resource = local
+        .provider
+        .list_resources(human.clone(), ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == local.resource.id)
+        .unwrap();
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x40,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space.history.space_id.clone(),
+        },
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x48,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared_s.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x50,
+        ProviderAttachmentTarget::Project(p1.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x60,
+        ProviderAttachmentTarget::Project(p2.clone()),
+        [DocClass::UserDoc, DocClass::AgentMemory].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x68,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: sec_s.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x70,
+        ProviderAttachmentTarget::Space(sec_s.history.space_id.clone()),
+        [DocClass::UserDoc].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x80,
+        ProviderAttachmentTarget::Project(sp1.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+
+    // Seed Space-level `.abilities/` skill in `shared_s` and project abilities in `p2`.
+    let shared_ab_folder = fixture
+        .canonical
+        .ensure_folder_path(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xD5; 16]),
+                    hash: ContentDigest::from_bytes([0xD5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: EnsureFolderPath {
+                    base: None,
+                    path: ".abilities".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let space_skill_id = NoteId::from_bytes([0xD6; 16]);
+    fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xD6; 16]),
+                    hash: ContentDigest::from_bytes([0xD6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: space_skill_id.clone(),
+                    parent: Some(shared_ab_folder.folder.folder_id.clone()),
+                    class: DocClass::Skill,
+                    slug: "shared-space-skill".into(),
+                    carrier: "---\nclass: skill\nkind: skill\nname: shared-space-skill\n---\n# Shared Skill\n\nSpace skill body\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Create subfolder inside p1, p2, p3 plus notes to test read_changes, recent_activity, and get_my_projects.
+    let mut sub_notes = Vec::new();
+    for (idx, (proj_id, slug)) in [(&p1_id, "p1"), (&p2_id, "p2"), (&p3_id, "p3")]
+        .into_iter()
+        .enumerate()
+    {
+        let sub = fixture
+            .canonical
+            .ensure_folder_path(
+                shared_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: shared_s.history.clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xD7, idx as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xD7; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: EnsureFolderPath {
+                        base: Some(proj_id.clone()),
+                        path: "sub".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let nid = NoteId::from_bytes([0xD8, idx as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_note(
+                shared_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: shared_s.history.clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xD8, idx as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xD8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: nid.clone(),
+                        parent: Some(sub.folder.folder_id.clone()),
+                        class: DocClass::UserDoc,
+                        slug: format!("{slug}-sub-note"),
+                        carrier: format!("# {slug} Sub Note\n\nBody for {slug}\n"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        sub_notes.push((sub.folder.folder_id, nid));
+    }
+
+    // Create a project-scoped ability in p2 (to test ExternalMcp get_ability project filter).
+    let p2_ab_folder = fixture
+        .canonical
+        .ensure_folder_path(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xD9; 16]),
+                    hash: ContentDigest::from_bytes([0xD9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: EnsureFolderPath {
+                    base: Some(p2_id.clone()),
+                    path: ".abilities".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let p2_skill_id = NoteId::from_bytes([0xDA; 16]);
+    fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xDA; 16]),
+                    hash: ContentDigest::from_bytes([0xDA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: p2_skill_id.clone(),
+                    parent: Some(p2_ab_folder.folder.folder_id.clone()),
+                    class: DocClass::Skill,
+                    slug: "p2-only-skill".into(),
+                    carrier: "---\nclass: skill\nkind: skill\nname: p2-only-skill\n---\n# P2 Skill\n\nOnly inside p2\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Create an Instance-scoped ability to test bare NoteId resolution under explicit project.
+    let inst_space_id = human.auth().instance_space().unwrap().clone();
+    let inst_space = fixture
+        .canonical
+        .space(budget(), inst_space_id.clone())
+        .await
+        .unwrap();
+    let inst_ctx =
+        SpaceContext::new(human.auth().clone(), inst_space.history.clone(), budget()).unwrap();
+    let inst_ab_folder = fixture
+        .canonical
+        .ensure_folder_path(
+            inst_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: inst_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xDB; 16]),
+                    hash: ContentDigest::from_bytes([0xDB; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: EnsureFolderPath {
+                    base: None,
+                    path: ".abilities".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let inst_skill_id = NoteId::from_bytes([0xDC; 16]);
+    fixture
+        .canonical
+        .create_note(
+            inst_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: inst_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xDC; 16]),
+                    hash: ContentDigest::from_bytes([0xDC; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: inst_skill_id.clone(),
+                    parent: Some(inst_ab_folder.folder.folder_id),
+                    class: DocClass::Skill,
+                    slug: "inst-bare-skill".into(),
+                    carrier: "---\nclass: skill\nkind: skill\nname: inst-bare-skill\n---\n# Inst Skill\n\nInstance body\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. ExternalMcp `get_ability` with explicit `note:<space>:<id>` MUST enforce `project` filter,
+    //    and bare `NoteId` of an Instance ability MUST resolve inside any explicit `project`.
+    let p2_explicit_ref = format!("note:{}:{}", shared_s.history.space_id, p2_skill_id);
+    let wrong_proj = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xDD, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": p2_explicit_ref, "project": format!("{}/p1", shared_s.slug) }),
+        )
+        .await;
+    assert!(
+        matches!(
+            wrong_proj,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: ExternalMcp get_ability(note:<space>:<p2>, project: p1) must fail ResourceNotFound, got {:?}",
+        wrong_proj.err()
+    );
+    let right_proj = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xDD, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": p2_explicit_ref, "project": format!("{}/p2", shared_s.slug) }),
+        )
+        .await
+        .expect("pg: matching project for explicit note ref must succeed");
+    assert_eq!(
+        right_proj.structured_content["name"],
+        json!("p2-only-skill")
+    );
+
+    let bare_inst = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xDD, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": inst_skill_id, "project": format!("{}/p1", shared_s.slug) }),
+        )
+        .await
+        .expect("pg: bare NoteId for Instance ability must resolve inside explicit project");
+    assert_eq!(
+        bare_inst.structured_content["name"],
+        json!("inst-bare-skill")
+    );
+
+    // 2. Build multi-project InAppProvider context:
+    //    - primary = personal_space (UserDoc ONLY -> no Skill)
+    //    - shared_s = projects { p1: {UserDoc, Skill}, p2: {UserDoc, AgentMemory} }
+    //    - sec_s = space_wide {UserDoc} + projects { sp1: {UserDoc, Skill} }
+    let iap_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xDE; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(InAppProviderScope {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_space: personal_space.history.space_id.clone(),
+            primary_project: None,
+            primary_classes: [DocClass::UserDoc].into(),
+            spaces: BTreeMap::from([
+                (
+                    personal_space.history.space_id.clone(),
+                    InAppProviderCeiling {
+                        space_wide: Some([DocClass::UserDoc].into()),
+                        projects: BTreeMap::new(),
+                    },
+                ),
+                (
+                    shared_s.history.space_id.clone(),
+                    InAppProviderCeiling {
+                        space_wide: None,
+                        projects: BTreeMap::from([
+                            (p1_id.clone(), [DocClass::UserDoc, DocClass::Skill].into()),
+                            (
+                                p2_id.clone(),
+                                [DocClass::UserDoc, DocClass::AgentMemory].into(),
+                            ),
+                        ]),
+                    },
+                ),
+                (
+                    sec_s.history.space_id.clone(),
+                    InAppProviderCeiling {
+                        space_wide: Some([DocClass::UserDoc].into()),
+                        projects: BTreeMap::from([(
+                            sp1_id.clone(),
+                            [DocClass::UserDoc, DocClass::Skill].into(),
+                        )]),
+                    },
+                ),
+            ]),
+        })
+        .unwrap();
+    let iap_acc = AccountContext::new(iap_auth.clone(), budget());
+
+    // 3. System abilities & `list_ability_mutes` MUST hide built-ins when primary denies Skill
+    //    even though secondary Spaces grant Skill.
+    fixture
+        .control
+        .set_ability_mute(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 10).await,
+                input: SetAbilityMute {
+                    ability: AbilityIdentity::System {
+                        name: "research".into(),
+                    },
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let iap_mutes = fixture
+        .control
+        .list_ability_mutes(iap_acc.clone())
+        .await
+        .unwrap();
+    assert!(
+        !iap_mutes.contains(&AbilityIdentity::System {
+            name: "research".into()
+        }),
+        "pg={pg}: list_ability_mutes must hide muted System ability when primary_space denies Skill"
+    );
+    let iap_sys_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: iap_acc.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xDF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": "system:research" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            iap_sys_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ClassEgressForbidden
+        ),
+        "pg={pg}: InAppProvider without primary Skill consent must reject system:research, got {:?}",
+        iap_sys_err.err()
+    );
+    // Unmute research for subsequent tests.
+    fixture
+        .control
+        .set_ability_mute(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 11).await,
+                input: SetAbilityMute {
+                    ability: AbilityIdentity::System {
+                        name: "research".into(),
+                    },
+                    muted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. `admit_space_management` rejects `InAppProvider` callers (AccessDenied).
+    let mgmt_err = fixture
+        .control
+        .change_membership(
+            SpaceContext::new(iap_auth.clone(), shared_s.history.clone(), budget()).unwrap(),
+            MembershipChange {
+                command: CommandKey::from_bytes([
+                    0xDF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                expected: ControlRevision::ZERO,
+                member: PrincipalId::from_bytes([0xF9; 16]),
+                role: Some(SpaceRole::Viewer),
+            },
+        )
+        .await;
+    assert!(
+        matches!(mgmt_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "pg={pg}: InAppProvider must be rejected by space management admission, got {mgmt_err:?}"
+    );
+
+    // 5. Coalesced multi-project `get_my_projects` + `recent_activity` + `read_changes`
+    //    must expose p1 & p2 (including subfolder changes!) while hiding p3.
+    let proj_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: iap_acc.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xDF, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "get_my_projects",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    let proj_ids: BTreeSet<String> = proj_res.structured_content["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["projectId"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(proj_ids.contains(p1_id.as_str()) && proj_ids.contains(p2_id.as_str()));
+    assert!(!proj_ids.contains(p3_id.as_str()));
+
+    let recent_multi = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: iap_acc.clone(),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xDF, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({ "limit": 50 }),
+        )
+        .await
+        .unwrap();
+    let recent_note_ids: BTreeSet<String> = recent_multi.structured_content["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["noteId"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(recent_note_ids.contains(sub_notes[0].1.as_str()));
+    assert!(recent_note_ids.contains(sub_notes[1].1.as_str()));
+    assert!(!recent_note_ids.contains(sub_notes[2].1.as_str()));
+
+    let shared_head_seq = fixture
+        .canonical
+        .space(budget(), shared_s.history.space_id.clone())
+        .await
+        .unwrap()
+        .last_seq;
+    let ChangeReadResult::Log(page) = fixture
+        .canonical
+        .read_changes(
+            SpaceContext::new(iap_auth.clone(), shared_s.history.clone(), budget()).unwrap(),
+            ChangeRead::Log {
+                after: ChangeCursor {
+                    scope: shared_s.history.clone(),
+                    after: SpaceSeq::ZERO,
+                },
+                through: shared_head_seq,
+                limit: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected ChangeReadResult::Log");
+    };
+    let folder_change_ids: BTreeSet<FolderId> = page
+        .changes
+        .iter()
+        .filter_map(|c| match &c.entity {
+            notarium_core::ports::EntityId::Folder(fid) => Some(fid.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        folder_change_ids.contains(&sub_notes[0].0) && folder_change_ids.contains(&sub_notes[1].0),
+        "pg={pg}: multi-project InAppProvider read_changes must include subfolder changes in p1 and p2: {folder_change_ids:?}"
+    );
+    assert!(
+        !folder_change_ids.contains(&sub_notes[2].0),
+        "pg={pg}: multi-project InAppProvider read_changes must exclude subfolder changes in unconsented p3"
+    );
+
+    // 6. Multi-project schedules visibility (`list_schedules` / `get_schedule`) must show
+    //    p1 & p2 schedules while hiding Space-wide and sibling p3 schedules.
+    let sched_role_id = NoteId::from_bytes([0xE7; 16]);
+    let sched_role_created = fixture
+        .canonical
+        .create_note(
+            shared_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xE7; 16]),
+                    hash: ContentDigest::from_bytes([0xE7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: sched_role_id.clone(),
+                    parent: Some(shared_ab_folder.folder.folder_id.clone()),
+                    class: DocClass::Skill,
+                    slug: "sched-role".into(),
+                    carrier: "---\nclass: skill\nkind: role\nname: sched-role\n---\n# Sched Role\n\nSchedule role body\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let approved_role = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: shared_s.history.space_id.clone(),
+                note_id: sched_role_id,
+            },
+        },
+        scope: AbilityScope::Space(shared_s.history.space_id.clone()),
+        revision: sched_role_created.revision,
+    };
+    let due_ts = Timestamp::parse("2026-12-03T03:00:00Z").unwrap();
+    let sched_limits = RunLimits {
+        max_steps: 2,
+        max_tokens: 16_384,
+        timeout_ms: 20_000,
+    };
+    let sched_wide = fixture
+        .control
+        .create_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 20).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0xE4; 16]),
+                    definition: ScheduleDefinition {
+                        space: shared_s.history.space_id.clone(),
+                        project: None,
+                        title: "Wide Sched".into(),
+                        init_prompt: "wide".into(),
+                        cron: "0 0 3 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: approved_role.clone(),
+                        limits: sched_limits,
+                    },
+                    approved_skills: Vec::new(),
+                    next_slot: due_ts,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let sched_p1 = fixture
+        .control
+        .create_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 21).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0xE5; 16]),
+                    definition: ScheduleDefinition {
+                        space: shared_s.history.space_id.clone(),
+                        project: Some(p1.clone()),
+                        title: "P1 Sched".into(),
+                        init_prompt: "p1".into(),
+                        cron: "0 0 3 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: approved_role.clone(),
+                        limits: sched_limits,
+                    },
+                    approved_skills: Vec::new(),
+                    next_slot: due_ts,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let sched_p3 = fixture
+        .control
+        .create_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 22).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0xE6; 16]),
+                    definition: ScheduleDefinition {
+                        space: shared_s.history.space_id.clone(),
+                        project: Some(p3.clone()),
+                        title: "P3 Sched".into(),
+                        init_prompt: "p3".into(),
+                        cron: "0 0 3 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role,
+                        limits: sched_limits,
+                    },
+                    approved_skills: Vec::new(),
+                    next_slot: due_ts,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let human_iap_auth = human
+        .auth()
+        .for_in_app_provider(iap_auth.in_app_provider().unwrap().clone())
+        .unwrap();
+    let listed_scheds = fixture
+        .control
+        .list_schedules(
+            SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget()).unwrap(),
+            ControlPageRequest::new(20, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let sched_ids: BTreeSet<_> = listed_scheds.items.iter().map(|s| s.id.clone()).collect();
+    assert!(sched_ids.contains(&sched_p1.id));
+    assert!(!sched_ids.contains(&sched_wide.id));
+    assert!(!sched_ids.contains(&sched_p3.id));
+    for hidden_id in [&sched_wide.id, &sched_p3.id] {
+        let got = fixture
+            .control
+            .get_schedule(
+                SpaceContext::new(human_iap_auth.clone(), shared_s.history.clone(), budget())
+                    .unwrap(),
+                hidden_id.clone(),
+            )
+            .await;
+        assert!(matches!(
+            got,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+    }
+
+    // 7. `query_disclosure` under multi-project InAppProvider enforces per-project ceilings.
+    let shared_multi_iap = human
+        .auth()
+        .for_in_app_provider(InAppProviderScope {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_space: shared_s.history.space_id.clone(),
+            primary_project: None,
+            primary_classes: [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
+            spaces: BTreeMap::from([(
+                shared_s.history.space_id.clone(),
+                InAppProviderCeiling {
+                    space_wide: None,
+                    projects: BTreeMap::from([
+                        (p1_id.clone(), [DocClass::UserDoc, DocClass::Skill].into()),
+                        (
+                            p2_id.clone(),
+                            [DocClass::UserDoc, DocClass::AgentMemory].into(),
+                        ),
+                    ]),
+                },
+            )]),
+        })
+        .unwrap();
+    let iap_shared_sc =
+        SpaceContext::new(shared_multi_iap, shared_s.history.clone(), budget()).unwrap();
+    let wide_disclosed = EmbeddingProviderPort::query_disclosure(
+        &local.provider,
+        iap_shared_sc.clone(),
+        local.resource.id.clone(),
+        emb_model.clone(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        wide_disclosed.is_empty(),
+        "pg={pg}: multi-project InAppProvider without Space-wide ceiling must disclose empty for project=None, got {wide_disclosed:?}"
+    );
+    let p1_disclosed = EmbeddingProviderPort::query_disclosure(
+        &local.provider,
+        iap_shared_sc,
+        local.resource.id.clone(),
+        emb_model,
+        Some(p1.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        p1_disclosed.contains(&DocClass::UserDoc) && !p1_disclosed.contains(&DocClass::AgentMemory),
+        "pg={pg}: p1 query_disclosure must disclose UserDoc and never borrow p2's AgentMemory, got {p1_disclosed:?}"
+    );
+
+    // 8. Keeper calling `list_context_sets` succeeds cleanly (no AuthenticationFailed).
+    let keeper_auth = human
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([0xE0; 16]),
+            shared_s.history.space_id.clone(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let keeper_sets = fixture
+        .control
+        .list_context_sets(
+            AccountContext::new(keeper_auth, budget()),
+            shared_s.history.space_id.clone(),
+            ControlPageRequest::new(20, None).unwrap(),
+        )
+        .await;
+    assert!(
+        keeper_sets.is_ok(),
+        "pg={pg}: Keeper list_context_sets must succeed, got {:?}",
+        keeper_sets.err()
+    );
+
+    // 9. Coexisting `sec_s` Space-wide `{UserDoc}` + `sp1: {UserDoc, Skill}`:
+    //    `list_abilities(q: "definitely-missing-ability-xyz")` must record `sp1` in `skill_projects`
+    //    so revoking `sp1` Skill consent fails closed even while `sec_s` Space-wide UserDoc stays!
+    let miss_auth = iap_auth.clone();
+    let miss_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(miss_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xDF, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_abilities",
+            json!({ "q": "definitely-missing-ability-xyz" }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        miss_res.egress.skill_projects.contains(&sp1),
+        "pg={pg}: coexisting sec_s UserDoc + sp1 Skill must record sp1 in egress.skill_projects: {:?}",
+        miss_res.egress
+    );
+
+    // 10. Exact `.abilities/` NoteEgressWitness with `project_only = Some(p1_id)` MUST fail
+    //     `acquire_egress` once `p1` is trashed (while Space `.abilities/` itself remains active).
+    let mut exact_scope = notarium_core::ports::BranchEgressScope::default();
+    exact_scope.notes.insert(NoteEgressWitness {
+        reference: NoteRef {
+            space_id: shared_s.history.space_id.clone(),
+            note_id: space_skill_id,
+        },
+        class: DocClass::Skill,
+        project: None,
+        project_only: Some(p1_id.clone()),
+        in_space_abilities: true,
+    });
+    let anchor_thread = ChatThreadId::from_bytes([0xE1; 16]);
+    let personal_ctx = SpaceContext::new(
+        human.auth().clone(),
+        personal_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .create_chat(
+            personal_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xE1; 16]),
+                    hash: ContentDigest::from_bytes([0xE1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: anchor_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Exact Skill Witness".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let anchor_run_id = AgentRunId::from_bytes([0xE2; 16]);
+    let anchor_run_auth = human
+        .auth()
+        .for_agent_run(
+            anchor_run_id.clone(),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let anchor_run_ctx =
+        SpaceContext::new(anchor_run_auth, personal_space.history.clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            anchor_run_ctx.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: anchor_thread.clone(),
+                run: anchor_run_id,
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let appended = fixture
+        .canonical
+        .append_chat(
+            anchor_run_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_space.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xE2; 16]),
+                    hash: ContentDigest::from_bytes([0xE2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: anchor_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("used space skill via p1".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: Some(exact_scope),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let chat_origin = fixture
+        .canonical
+        .read_chat_contents(
+            personal_ctx,
+            ChatContentRead {
+                thread: anchor_thread,
+                leaf: appended.seq,
+                entries: vec![appended.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let mut lease_ok = fixture
+        .canonical
+        .acquire_egress(
+            iap_acc.clone(),
+            ProviderEgressRequest {
+                origins: vec![chat_origin.clone()],
+                primary: personal_space.history.clone(),
+                project: None,
+                secondary_projects: vec![p1.clone()],
+                extra_spaces: BTreeSet::from([shared_s.history.space_id.clone()]),
+                project_folders: BTreeSet::new(),
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await
+        .expect("pg: active p1 must pass acquire_egress for exact .abilities/ witness");
+    lease_ok.close().await.unwrap();
+    // Trash p1 (while Space root `.abilities/shared-space-skill` stays Active!).
+    let p1_head = fixture
+        .canonical
+        .resolve_folder_path(shared_ctx.clone(), Some(p1_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_lifecycle(
+            &shared_s.history,
+            shared_epoch,
+            &p1_id,
+            &p1_head.revision,
+            Lifecycle::Trashed,
+            &owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+    let lease_trashed = fixture
+        .canonical
+        .acquire_egress(
+            iap_acc.clone(),
+            ProviderEgressRequest {
+                origins: vec![chat_origin],
+                primary: personal_space.history.clone(),
+                project: None,
+                secondary_projects: vec![p1],
+                extra_spaces: BTreeSet::from([shared_s.history.space_id.clone()]),
+                project_folders: BTreeSet::new(),
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await;
+    assert!(
+        lease_trashed.is_err(),
+        "pg={pg}: trashing p1 must fail acquire_egress for exact .abilities/ witness carrying project_only=Some(p1)"
+    );
+
+    // 11. `BearerScope::Read` PAT `start_session(role)` replay after muting the role
+    //     MUST succeed with `activeRole` omitted (never looping on Unavailable/RetrySameCommand).
+    let pat_human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let acct_rev = fixture
+        .control
+        .account(pat_human.clone(), owner_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let read_pat_created = fixture
+        .control
+        .create_pat(
+            pat_human.clone(),
+            CreatePat {
+                name: "read-only-pat".into(),
+                scope: BearerScope::Read,
+                ability_write: false,
+                selected_spaces: None,
+                expires_at_ms: None,
+                expected: acct_rev,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let read_pat_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Pat,
+            read_pat_created.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let read_pat_acc = AccountContext::new(read_pat_auth, budget());
+    let ro_start_key = CommandKey::from_bytes([0xE3; 16]);
+    let ro_start_args = json!({
+        "session": { "name": "ro-pat-role-replay" },
+        "role": "system:research",
+    });
+    let ro_first = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: read_pat_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: ro_start_key.clone(),
+            },
+            "start_session",
+            ro_start_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ro_first.structured_content["activeRole"]["name"],
+        json!("research")
+    );
+    fixture
+        .control
+        .set_ability_mute(
+            pat_human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &pat_human, 31).await,
+                input: SetAbilityMute {
+                    ability: AbilityIdentity::System {
+                        name: "research".into(),
+                    },
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ro_replay = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: read_pat_acc,
+                target: EgressTarget::ExternalMcp,
+                request_key: ro_start_key,
+            },
+            "start_session",
+            ro_start_args,
+        )
+        .await
+        .expect("pg: BearerScope::Read start_session(role) replay after mute must succeed cleanly");
+    assert!(
+        ro_replay.structured_content.get("activeRole").is_none()
+            || ro_replay.structured_content["activeRole"].is_null(),
+        "pg={pg}: replayed start_session after role mute must omit activeRole: {}",
+        ro_replay.structured_content
+    );
+
+    let _ = (sec_ctx, SpaceLifecycle::Active);
     fixture.close().await;
 }

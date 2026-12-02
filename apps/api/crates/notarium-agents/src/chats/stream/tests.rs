@@ -642,8 +642,9 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     let after_older = snapshot(&mut stream.subscribe(None)).await;
     assert_eq!(after_older.revision, rev1);
 
-    // 2. Same `committed_leaf` with fresher revision MUST advance revision and wake watchers
-    //    via both `reconcile_committed` and `committed(step=None)`.
+    // 2. Same `committed_leaf` with fresher live revision MUST advance via `reconcile_committed`,
+    //    whereas historical `committed(step=None)` receipts MUST NOT overwrite same-leaf revision
+    //    or blacklist the reconciled post-redaction revision.
     let same_leaf_entry = entry(&stream, 0, 2, ChatEntryKind::Model);
     assert!(
         stream
@@ -657,12 +658,30 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
         ThreadEntrySeq::new(2).unwrap()
     );
     assert_eq!(same_leaf_snap.revision, rev2);
-    let rev3 = RevisionId::from_bytes([0x9A; 16]);
+    let stale_receipt_rev = RevisionId::from_bytes([0x9A; 16]);
+    let redacted_receipt = entry(&stream, 0, 2, ChatEntryKind::Redacted);
+    assert!(
+        !stream
+            .committed(&same_leaf_entry, None, Some(&stale_receipt_rev))
+            .unwrap(),
+        "redacted stream committed(step=None) must not overwrite same-leaf revision"
+    );
+    assert!(
+        !stream
+            .committed(&redacted_receipt, None, Some(&stale_receipt_rev))
+            .unwrap(),
+        "replayed sanitized Redacted receipt must not rewind reconciled post-redaction revision"
+    );
+    assert_eq!(snapshot(&mut stream.subscribe(None)).await.revision, rev2);
+    // Live post-redaction revision stays valid and can still advance on a subsequent redaction.
+    let rev3 = RevisionId::from_bytes([0x9B; 16]);
+    trigger_redaction(&redaction_tx, true);
+    let redaction_gen = redaction_tx.borrow().generation;
     assert!(
         stream
-            .committed(&same_leaf_entry, None, Some(&rev3))
+            .reconcile_peer_head(&redacted_receipt, Some(&rev3), redaction_gen)
             .unwrap(),
-        "redacted stream committed(step=None) must return Ok(true) when revision advances"
+        "subsequent live post-redaction reconcile_peer_head must still advance cleanly"
     );
     let same_leaf_snap2 = snapshot(&mut sub).await;
     assert_eq!(same_leaf_snap2.revision, rev3);

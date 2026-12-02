@@ -329,13 +329,13 @@ pub(super) async fn create(
         return Err(invalid(ValidationReason::InvalidState));
     }
 
-    let plan = match call
+    let (plan, plan_replayed) = match call
         .lookup_journal::<CreateAbilityPlan>("create-ability-plan")
         .await?
     {
         Some(saved) => {
             require_skill_write(&call.auth, &saved.space_id)?;
-            saved
+            (saved, true)
         }
         None => {
             let (space_ctx, scope, base_folder) = resolve_target_scope(call, &args.scope).await?;
@@ -371,17 +371,27 @@ pub(super) async fn create(
             }
             let prepared = CreateAbilityPlan {
                 space_id: space_ctx.scope().space_id.clone(),
-                scope,
-                base_folder,
-                note_id,
-                resolved_skills,
+                scope: scope.clone(),
+                base_folder: base_folder.clone(),
+                note_id: note_id.clone(),
+                resolved_skills: resolved_skills.clone(),
             };
-            call.journal("create-ability-plan", || async move { Ok(prepared) })
-                .await?
+            let saved = call
+                .journal("create-ability-plan", || async move { Ok(prepared) })
+                .await?;
+            let raced = saved.space_id != space_ctx.scope().space_id
+                || saved.scope != scope
+                || saved.base_folder != base_folder
+                || saved.note_id != note_id
+                || saved.resolved_skills != resolved_skills;
+            (saved, raced)
         }
     };
 
-    let space_ctx = session::space(call, &plan.space_id).await?;
+    const CREATE_ABILITY_LABEL: &str = "notarium.mcp.create-ability.v1";
+    let space_ctx = session::space(call, &plan.space_id).await.map_err(|err| {
+        super::super::note_tools::batch_operational_error(CREATE_ABILITY_LABEL, err, plan_replayed)
+    })?;
     let carrier = render_ability_markdown(
         kind,
         &name,
@@ -389,7 +399,9 @@ pub(super) async fn create(
         &plan.resolved_skills,
         instructions,
     );
-    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let write_ctx = writer(call, space_ctx.scope()).await.map_err(|err| {
+        super::super::note_tools::batch_operational_error(CREATE_ABILITY_LABEL, err, plan_replayed)
+    })?;
     let committed = call
         .registry
         .engine
@@ -411,7 +423,15 @@ pub(super) async fn create(
                 },
             },
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            super::super::note_tools::batch_operational_error(
+                CREATE_ABILITY_LABEL,
+                err,
+                plan_replayed,
+            )
+        })?;
+    call.mark_committed();
 
     let note_ref = notarium_core::model::NoteRef {
         space_id: space_ctx.scope().space_id.clone(),
@@ -685,9 +705,11 @@ pub(super) async fn edit(
         None => None,
     };
 
+    const EDIT_ABILITY_LABEL: &str = "notarium.mcp.edit-ability.v1";
     let existing_plan = call
         .lookup_journal::<EditAbilityPlan>("edit-ability-plan")
         .await?;
+    let mut plan_replayed = existing_plan.is_some();
     let identity = if let Some(saved) = &existing_plan {
         saved.identity.clone()
     } else {
@@ -752,7 +774,13 @@ pub(super) async fn edit(
             return Err(DomainError::AbilityWriteForbidden.into());
         };
         require_skill_write(&call.auth, &note.space_id)?;
-        let space_ctx = session::space(call, &note.space_id).await?;
+        let space_ctx = session::space(call, &note.space_id).await.map_err(|err| {
+            super::super::note_tools::batch_operational_error(
+                EDIT_ABILITY_LABEL,
+                err,
+                plan_replayed,
+            )
+        })?;
 
         let (base_rev, source, new_name, new_description, new_skills, rename_file) =
             if let Some(saved) = existing_plan {
@@ -764,7 +792,10 @@ pub(super) async fn edit(
                     validated_name.clone(),
                     validated_desc.clone(),
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    super::super::note_tools::batch_operational_error(EDIT_ABILITY_LABEL, err, true)
+                })?;
                 final_name = name;
                 final_description = desc;
                 final_skills = skills;
@@ -900,6 +931,7 @@ pub(super) async fn edit(
                     || saved.kind != kind
                     || saved.scope != scope
                 {
+                    plan_replayed = true;
                     kind = saved.kind;
                     scope = saved.scope.clone();
                     let (saved_source, name, desc, skills) = load_saved_edit_source(
@@ -910,7 +942,14 @@ pub(super) async fn edit(
                         new_name.clone(),
                         new_description.clone(),
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        super::super::note_tools::batch_operational_error(
+                            EDIT_ABILITY_LABEL,
+                            err,
+                            true,
+                        )
+                    })?;
                     final_name = name;
                     final_description = desc;
                     final_skills = skills;
@@ -941,7 +980,13 @@ pub(super) async fn edit(
             new_skills.as_deref(),
             validated_inst,
         )?;
-        let write_ctx = writer(call, space_ctx.scope()).await?;
+        let write_ctx = writer(call, space_ctx.scope()).await.map_err(|err| {
+            super::super::note_tools::batch_operational_error(
+                EDIT_ABILITY_LABEL,
+                err,
+                plan_replayed,
+            )
+        })?;
         let mut edit_base_rev = base_rev;
         let mut renamed_slug = false;
         if rename_file && let Some(rename_slug) = new_name.clone() {
@@ -967,7 +1012,15 @@ pub(super) async fn edit(
                         },
                     },
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    super::super::note_tools::batch_operational_error(
+                        EDIT_ABILITY_LABEL,
+                        err,
+                        plan_replayed,
+                    )
+                })?;
+            call.mark_committed();
             edit_base_rev = renamed.value.revision;
             renamed_slug = true;
         }
@@ -991,14 +1044,21 @@ pub(super) async fn edit(
             .await
             .map_err(|err| {
                 if renamed_slug {
-                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
+                    super::super::note_tools::post_commit_error(EDIT_ABILITY_LABEL, err)
                 } else {
-                    err
+                    super::super::note_tools::batch_operational_error(
+                        EDIT_ABILITY_LABEL,
+                        err,
+                        plan_replayed,
+                    )
                 }
             })?;
+        call.mark_committed();
         version_token = committed.value.revision;
     } else if let Some(saved) = existing_plan {
-        let (name, desc, skills) = load_mute_only_metadata(call, &saved).await?;
+        let (name, desc, skills) = load_mute_only_metadata(call, &saved).await.map_err(|err| {
+            super::super::note_tools::batch_operational_error(EDIT_ABILITY_LABEL, err, true)
+        })?;
         final_name = name;
         final_description = desc;
         final_skills = skills;
@@ -1015,10 +1075,14 @@ pub(super) async fn edit(
             .journal("edit-ability-plan", || async move { Ok(prepared) })
             .await?;
         if saved.base_revision != version_token || saved.kind != kind || saved.scope != scope {
+            plan_replayed = true;
             kind = saved.kind;
             scope = saved.scope.clone();
             version_token = saved.base_revision.clone();
-            let (name, desc, skills) = load_mute_only_metadata(call, &saved).await?;
+            let (name, desc, skills) =
+                load_mute_only_metadata(call, &saved).await.map_err(|err| {
+                    super::super::note_tools::batch_operational_error(EDIT_ABILITY_LABEL, err, true)
+                })?;
             final_name = name;
             final_description = desc;
             final_skills = skills;
@@ -1041,12 +1105,13 @@ pub(super) async fn edit(
             )
             .await
             .map_err(|err| {
-                if has_content_edit {
-                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
-                } else {
-                    err
-                }
+                super::super::note_tools::batch_operational_error(
+                    EDIT_ABILITY_LABEL,
+                    err,
+                    plan_replayed,
+                )
             })?;
+        call.mark_committed();
         res.value.muted
     } else {
         call.registry
@@ -1055,9 +1120,13 @@ pub(super) async fn edit(
             .await
             .map_err(|err| {
                 if has_content_edit {
-                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
+                    super::super::note_tools::post_commit_error(EDIT_ABILITY_LABEL, err)
                 } else {
-                    err
+                    super::super::note_tools::batch_operational_error(
+                        EDIT_ABILITY_LABEL,
+                        err,
+                        plan_replayed,
+                    )
                 }
             })?
             .contains(&identity)
@@ -1093,13 +1162,14 @@ pub(super) async fn delete(
     args: DeleteArgs,
 ) -> Result<Value, PortError> {
     call.auth.authorize_ability_mutation()?;
-    let plan = match call
+    const DELETE_ABILITY_LABEL: &str = "notarium.mcp.delete-ability.v1";
+    let (plan, plan_replayed) = match call
         .lookup_journal::<DeleteAbilityPlan>("delete-ability-plan")
         .await?
     {
         Some(saved) => {
             require_skill_write(&call.auth, &saved.space_id)?;
-            saved
+            (saved, true)
         }
         None => {
             let identity = parse_explicit_identity(call, &args.reference)
@@ -1122,14 +1192,23 @@ pub(super) async fn delete(
             let prepared = DeleteAbilityPlan {
                 space_id: note.space_id.clone(),
                 note_id: note.note_id.clone(),
-                revision: summary.reference.revision,
+                revision: summary.reference.revision.clone(),
             };
-            call.journal("delete-ability-plan", || async move { Ok(prepared) })
-                .await?
+            let saved = call
+                .journal("delete-ability-plan", || async move { Ok(prepared) })
+                .await?;
+            let raced = saved.space_id != note.space_id
+                || saved.note_id != note.note_id
+                || saved.revision != summary.reference.revision;
+            (saved, raced)
         }
     };
-    let space_ctx = session::space(call, &plan.space_id).await?;
-    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let space_ctx = session::space(call, &plan.space_id).await.map_err(|err| {
+        super::super::note_tools::batch_operational_error(DELETE_ABILITY_LABEL, err, plan_replayed)
+    })?;
+    let write_ctx = writer(call, space_ctx.scope()).await.map_err(|err| {
+        super::super::note_tools::batch_operational_error(DELETE_ABILITY_LABEL, err, plan_replayed)
+    })?;
     let identity = AbilityIdentity::Note {
         note: NoteRef {
             space_id: plan.space_id.clone(),
@@ -1153,7 +1232,15 @@ pub(super) async fn delete(
                 },
             },
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            super::super::note_tools::batch_operational_error(
+                DELETE_ABILITY_LABEL,
+                err,
+                plan_replayed,
+            )
+        })?;
+    call.mark_committed();
 
     Ok(json!({
         "ref": identity.mute_key(),

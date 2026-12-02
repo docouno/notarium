@@ -330,6 +330,58 @@ impl ControlService {
         ctx.auth().can_view_resource(&value.facts)?;
         Ok(value)
     }
+    pub(super) async fn catalog_visible_notes_batch(
+        &self,
+        ctx: &AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> Result<std::collections::BTreeSet<NoteRef>, PortError> {
+        let requested: std::collections::BTreeSet<NoteRef> = notes
+            .into_iter()
+            .filter(|note| {
+                ctx.auth()
+                    .spaces()
+                    .get(&note.space_id)
+                    .is_some_and(|grant| !grant.read_classes.is_empty())
+            })
+            .collect();
+        if requested.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let visible = self
+            .catalog
+            .visible_notes_batch(ctx.clone(), requested.iter().cloned().collect())
+            .await?;
+        if !visible.is_subset(&requested) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(visible)
+    }
+    pub(super) async fn catalog_visible_folders_batch(
+        &self,
+        ctx: &AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> Result<std::collections::BTreeSet<FolderRef>, PortError> {
+        let requested: std::collections::BTreeSet<FolderRef> = folders
+            .into_iter()
+            .filter(|folder| {
+                ctx.auth()
+                    .spaces()
+                    .get(&folder.space_id)
+                    .is_some_and(|grant| !grant.read_classes.is_empty())
+            })
+            .collect();
+        if requested.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let visible = self
+            .catalog
+            .visible_folders_batch(ctx.clone(), requested.iter().cloned().collect())
+            .await?;
+        if !visible.is_subset(&requested) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(visible)
+    }
     pub async fn list_projects(
         &self,
         ctx: AccountContext,

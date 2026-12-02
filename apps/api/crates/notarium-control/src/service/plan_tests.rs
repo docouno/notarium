@@ -7,7 +7,10 @@ use super::{
             BOOTSTRAP_SCOPE_PINS_POSTGRES_SQL, BOOTSTRAP_SCOPE_PINS_SQLITE_SQL,
             BOOTSTRAP_SCOPE_SETS_POSTGRES_SQL, BOOTSTRAP_SCOPE_SETS_SQLITE_SQL,
         },
-        sets::{LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL},
+        sets::{
+            LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL,
+            LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL, LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL,
+        },
     },
     episodes::{SESSION_BY_OWNER_NAME_POSTGRES_SQL, SESSION_BY_OWNER_NAME_SQLITE_SQL},
     provider::{
@@ -18,13 +21,15 @@ use super::{
         },
         selection::{
             LIST_PROVIDER_PROJECT_TARGETS_POSTGRES_SQL, LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL,
+            SEARCH_DEFAULT_PROJECT_POSTGRES_SQL, SEARCH_DEFAULT_PROJECT_SQLITE_SQL,
         },
     },
     schedules::queries::{
         DUE_SCHEDULES_POSTGRES_SQL, DUE_SCHEDULES_SQLITE_SQL, EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL,
         EXPIRED_SCHEDULE_RUNS_SQLITE_SQL, LIST_SCHEDULES_LIVE_POSTGRES_SQL,
         LIST_SCHEDULES_LIVE_SQLITE_SQL, LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL,
-        LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL,
+        LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL, LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL,
+        LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL,
     },
     spaces::{WHOAMI_PROVIDER_POSTGRES_SQL, WHOAMI_PROVIDER_SQLITE_SQL},
     telemetry::cleanup::{
@@ -181,6 +186,19 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .execute(&mut conn)
             .await
             .unwrap();
+            if a > 0 {
+                sqlx::query(
+                    "INSERT INTO provider_preferences(owner_id,scope_kind,scope_id,model_kind,resource_id,model_id,revision)
+                     VALUES (?1,'project',?2,'embedding',?3,?4,1)",
+                )
+                .bind(&uid)
+                .bind(format!("{space_id}:fld_{u:02x}_{a:02x}"))
+                .bind(&res_id)
+                .bind(format!("mod_{u:02x}_01"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
         }
         for e in 0..16u8 {
             let ep_id =
@@ -676,6 +694,84 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             &rows,
         );
 
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL}"
+        )))
+        .bind(&first_space)
+        .bind("")
+        .bind("[\"{\\\"space_id\\\":\\\"s\\\",\\\"folder_id\\\":\\\"f\\\"}\"]")
+        .bind(32i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let joined_multi: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_multi.contains("SEARCH a USING INDEX context_attachment_target"),
+            "{phase} list_context_sets_projects must use context_attachment_target, got:\n{joined_multi}"
+        );
+        assert!(
+            !joined_multi.contains("SCAN context_sets") && !joined_multi.contains("SCAN s"),
+            "{phase} list_context_sets_projects must not scan context_sets, got:\n{joined_multi}"
+        );
+
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL}"
+        )))
+        .bind(&first_uid)
+        .bind(&first_space)
+        .bind("[\"fld_a\",\"fld_b\"]")
+        .bind("")
+        .bind(32i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let joined_sched_multi: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_sched_multi.contains("USING INDEX schedule_owner_project_live"),
+            "{phase} list_schedules_projects_live must use schedule_owner_project_live, got:\n{joined_sched_multi}"
+        );
+        assert!(
+            !joined_sched_multi.contains("SCAN agent_schedules")
+                && !joined_sched_multi.contains("SCAN s"),
+            "{phase} list_schedules_projects_live must not scan agent_schedules, got:\n{joined_sched_multi}"
+        );
+
+        let lower_scope = format!("{first_space}:");
+        let upper_scope = format!("{first_space};");
+        let suffix_start = i32::try_from(lower_scope.len()).unwrap() + 1;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {SEARCH_DEFAULT_PROJECT_SQLITE_SQL}"
+        )))
+        .bind(&lower_scope)
+        .bind(&upper_scope)
+        .bind(&first_space)
+        .bind(1i64)
+        .bind(1i64)
+        .bind(&first_uid)
+        .bind(suffix_start)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let joined_pref: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_pref.contains(
+                "SEARCH p USING INDEX preference_scope (scope_kind=? AND scope_id>? AND scope_id<?)"
+            ),
+            "{phase} search_default_project must range-seek scope_id on preference_scope, got:\n{joined_pref}"
+        );
+
         let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {LIST_PROVIDER_PROJECT_TARGETS_SQLITE_SQL}"
@@ -828,6 +924,19 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
             .execute(&mut conn)
             .await
             .unwrap();
+            if a > 0 {
+                sqlx::query(
+                    "INSERT INTO v1_control.provider_preferences(owner_id,scope_kind,scope_id,model_kind,resource_id,model_id,revision)
+                     VALUES ($1,'project',$2,'embedding',$3,$4,1)",
+                )
+                .bind(&uid)
+                .bind(format!("{space_id}:fld_{u:02x}_{a:02x}"))
+                .bind(&res_id)
+                .bind(format!("mod_{u:02x}_01"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
         }
         for e in 0..16u8 {
             let ep_id =
@@ -1051,6 +1160,22 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     sqlx::query(
         "INSERT INTO v1_control.provider_models(resource_id,model_id,wire_model_name,kind,tokenizer_profile,max_input,max_output,dimension,capabilities,revision)
          SELECT 'res_bulk_' || g, 'mod_bulk_' || g, 'wire', 'completion', 'conservative_v1', 4096, 1024, NULL, '{}', 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.provider_models(resource_id,model_id,wire_model_name,kind,tokenizer_profile,max_input,max_output,dimension,capabilities,revision)
+         SELECT 'res_bulk_' || g, 'mod_emb_bulk_' || g, 'wire-emb', 'embedding', 'conservative_v1', 4096, 1024, 64, '{}', 1
+         FROM generate_series(1, 2500) AS g",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v1_control.provider_preferences(owner_id,scope_kind,scope_id,model_kind,resource_id,model_id,revision)
+         SELECT 'usr_bulk_' || g, 'project', 'sp_bulk_' || g || ':fld_bulk_' || g, 'embedding', 'res_bulk_' || g, 'mod_emb_bulk_' || g, 1
          FROM generate_series(1, 2500) AS g",
     )
     .execute(&mut conn)
@@ -1437,6 +1562,65 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .await
     .unwrap();
     check_pg_plan("list_provider_project_targets", "attachment_project", &rows);
+
+    // 20. list_context_sets_projects (multi-project)
+    let multi_targets = vec![
+        "{\"space_id\":\"s\",\"folder_id\":\"f1\"}".to_owned(),
+        "{\"space_id\":\"s\",\"folder_id\":\"f2\"}".to_owned(),
+    ];
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL}"
+    )))
+    .bind(&first_space)
+    .bind("")
+    .bind(&multi_targets)
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan(
+        "list_context_sets_projects",
+        "context_attachment_target",
+        &rows,
+    );
+
+    // 21. list_schedules_projects_live (multi-project)
+    let multi_sched_projects = vec!["fld_a".to_owned(), "fld_b".to_owned()];
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL}"
+    )))
+    .bind(&first_uid)
+    .bind(&first_space)
+    .bind(&multi_sched_projects)
+    .bind("")
+    .bind(32i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan(
+        "list_schedules_projects_live",
+        "schedule_owner_project_live",
+        &rows,
+    );
+
+    // 22. search_default_project (sargable scope_id range seek)
+    let lower_scope = format!("{first_space}:");
+    let upper_scope = format!("{first_space};");
+    let suffix_start = i32::try_from(lower_scope.len()).unwrap() + 1;
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {SEARCH_DEFAULT_PROJECT_POSTGRES_SQL}"
+    )))
+    .bind(&lower_scope)
+    .bind(&upper_scope)
+    .bind(&first_space)
+    .bind(1i64)
+    .bind(1i64)
+    .bind(&first_uid)
+    .bind(suffix_start)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    check_pg_plan("search_default_project", "preference_scope", &rows);
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

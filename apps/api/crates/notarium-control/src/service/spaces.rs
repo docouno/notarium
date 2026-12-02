@@ -121,6 +121,9 @@ impl ControlService {
         ctx: AccountContext,
         scope: notarium_core::model::HistoryScope,
     ) -> Result<SpaceContext, PortError> {
+        if ctx.auth().in_app_provider().is_some() {
+            return Err(access_denied());
+        }
         ctx.auth().authorize_human_management()?;
         if ctx.auth().taint().is_tainted() {
             return Err(DomainError::CrossSpaceTainted.into());

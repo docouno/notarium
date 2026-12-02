@@ -326,7 +326,7 @@ impl<'a> Reader<'a> {
             self.registry.catalog.as_ref(),
             || self.account(),
             self.primary.auth().instance_space(),
-            true,
+            self.primary.auth().can_view_any_system_ability(),
             |space_id| {
                 let space_id = space_id.clone();
                 async move { self.source(&space_id).await }

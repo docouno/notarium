@@ -419,6 +419,25 @@ impl ControlCatalogPort for Catalog {
             Ok(value)
         })
     }
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
+        Box::pin(async move {
+            let entries = self.note_entries.lock().unwrap();
+            let mut out = std::collections::BTreeSet::new();
+            for note in notes {
+                if let Some(value) = entries.get(&(note.space_id.clone(), note.note_id.clone()))
+                    && value.lifecycle == Lifecycle::Active
+                    && ctx.auth().can_view_resource(&value.facts).is_ok()
+                {
+                    out.insert(note);
+                }
+            }
+            Ok(out)
+        })
+    }
     fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
         Box::pin(async move {
             let entries = self.note_entries.lock().unwrap();
@@ -447,6 +466,84 @@ impl ControlCatalogPort for Catalog {
                 &value.ancestor_folders,
             )?;
             Ok(value)
+        })
+    }
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
+        Box::pin(async move {
+            let entries = self.folder_entries.lock().unwrap();
+            let mut out = std::collections::BTreeSet::new();
+            for folder in folders {
+                if let Some(value) =
+                    entries.get(&(folder.space_id.clone(), folder.folder_id.clone()))
+                    && value.lifecycle == Lifecycle::Active
+                    && ctx
+                        .auth()
+                        .can_view_folder(
+                            &value.space,
+                            &value.reference.folder_id,
+                            &value.ancestor_folders,
+                        )
+                        .is_ok()
+                {
+                    out.insert(folder);
+                }
+            }
+            Ok(out)
+        })
+    }
+    fn authorize_folder_subtree_write(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        _expected: RevisionId,
+    ) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            let reference = FolderRef {
+                space_id: ctx.scope().space_id.clone(),
+                folder_id: folder,
+            };
+            let value = self
+                .folder_entries
+                .lock()
+                .unwrap()
+                .get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                .cloned()
+                .ok_or(DomainError::ResourceNotFound)?;
+            if value.lifecycle != Lifecycle::Active {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let grant = ctx
+                .auth()
+                .spaces()
+                .get(&ctx.scope().space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let class = grant
+                .write_classes
+                .iter()
+                .copied()
+                .find(|class| {
+                    !matches!(
+                        class,
+                        notarium_core::classes::DocClass::AgentMemory
+                            | notarium_core::classes::DocClass::Skill
+                    ) && grant.read_classes.contains(class)
+                })
+                .ok_or(DomainError::SpaceReadOnly)?;
+            let resource = ResourceFacts {
+                space: value.space,
+                class,
+                project: None,
+                ancestor_folders: value.ancestor_folders,
+                folder_write_locked: value.write_locked,
+                note: None,
+                in_space_abilities: false,
+            };
+            ctx.auth().authorize_direct_write(&resource, &resource)?;
+            Ok(())
         })
     }
     fn change_lifecycle(

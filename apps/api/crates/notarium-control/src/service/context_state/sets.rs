@@ -3,8 +3,8 @@ use crate::store::statements::read_rows;
 
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL: &str = "SELECT s.* FROM context_set_attachments a INDEXED BY context_attachment_target CROSS JOIN context_sets s WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.set_id=a.set_id AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
-const LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL: &str = "SELECT s.* FROM context_sets s WHERE s.home_space=?1 AND s.set_id>?2 AND EXISTS (SELECT 1 FROM json_each(?3) j CROSS JOIN context_set_attachments a WHERE a.set_id=s.set_id AND a.target_kind='project' AND a.target_id=j.value AND a.target_space=?1) ORDER BY s.set_id LIMIT ?4";
-const LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_sets s WHERE s.home_space=$1 AND s.set_id>$2 AND EXISTS (SELECT 1 FROM v1_control.context_set_attachments a WHERE a.set_id=s.set_id AND a.target_kind='project' AND a.target_space=$1 AND a.target_id=ANY($3::text[])) ORDER BY s.set_id LIMIT $4";
+pub(crate) const LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL: &str = "WITH matched(set_id) AS MATERIALIZED (SELECT DISTINCT a.set_id FROM json_each(?3) j CROSS JOIN context_set_attachments a INDEXED BY context_attachment_target WHERE a.target_kind='project' AND a.target_id=j.value AND a.target_space=?1 AND a.set_id>?2) SELECT s.* FROM matched m CROSS JOIN context_sets s ON s.set_id=m.set_id WHERE s.home_space=?1 ORDER BY s.set_id LIMIT ?4";
+pub(crate) const LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL: &str = "SELECT s.* FROM (SELECT DISTINCT m.set_id FROM unnest($3::text[]) AS t(target_id) CROSS JOIN LATERAL (SELECT a.set_id FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s2 ON s2.set_id=a.set_id WHERE a.target_kind='project' AND a.target_id=t.target_id AND a.target_space=$1 AND a.set_id>$2 AND s2.home_space=$1 ORDER BY a.set_id LIMIT $4) m) picked JOIN v1_control.context_sets s ON s.set_id=picked.set_id ORDER BY s.set_id LIMIT $4";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,19 +175,26 @@ impl ControlService {
         }
         let mut visible = Vec::new();
         let mut unavailable = 0;
-        for note in notes(&row)? {
-            let key = (note.space_id.clone(), note.note_id.clone());
-            let is_visible = if let Some(&cached) = note_cache.get(&key) {
-                cached
-            } else {
-                let checked = match self.catalog_note(ctx, &note).await {
-                    Ok(_) => true,
-                    Err(error) if hidden(&error) => false,
-                    Err(error) => return Err(error),
-                };
-                note_cache.insert(key, checked);
-                checked
-            };
+        let bundle_notes = notes(&row)?;
+        let missing: Vec<NoteRef> = bundle_notes
+            .iter()
+            .filter(|note| !note_cache.contains_key(&(note.space_id.clone(), note.note_id.clone())))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let found = self
+                .catalog_visible_notes_batch(ctx, missing.clone())
+                .await?;
+            for note in missing {
+                let is_vis = found.contains(&note);
+                note_cache.insert((note.space_id, note.note_id), is_vis);
+            }
+        }
+        for note in bundle_notes {
+            let is_visible = note_cache
+                .get(&(note.space_id.clone(), note.note_id.clone()))
+                .copied()
+                .unwrap_or(false);
             if is_visible {
                 visible.push(note);
             } else {
@@ -333,7 +340,6 @@ impl ControlService {
         let target = usize::from(page.limit());
         let batch_limit = i64::from(page.limit()).saturating_add(1).max(16);
         let mut items = Vec::with_capacity(target);
-        let mut note_cache = BTreeMap::new();
         let mut has_more = false;
         let mut scanned = 0usize;
         loop {
@@ -342,11 +348,12 @@ impl ControlService {
                     .unwrap_or(1)
                     .max(1),
             );
-            let mut tx = self.store.read(budget.clone()).await?;
+            let (mut tx, batch_auth) = self
+                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .await?;
             let batch_result = budget
                 .run(
                     async {
-                        let batch_auth = self.revalidate_read(tx.inner_mut(), ctx.auth()).await?;
                         let batch_grant = batch_auth
                             .spaces()
                             .get(&home)
@@ -437,6 +444,30 @@ impl ControlService {
                 .await?;
             let (batch_len, next_after, allowed_rows, trailing_skipped) = batch_result?;
             after = next_after;
+            let batch_ctx =
+                AccountContext::new(batch_auth, budget.context(ctx.budget.request.clone()));
+            let mut note_cache = BTreeMap::new();
+            let mut batch_notes = Vec::new();
+            for (_, row) in &allowed_rows {
+                if home_space.space.kind == SpaceKind::Personal
+                    && row.owner_id != batch_ctx.auth().principal().as_str()
+                {
+                    continue;
+                }
+                batch_notes.extend(notes(row)?);
+            }
+            if !batch_notes.is_empty() {
+                let found = budget
+                    .run(
+                        self.catalog_visible_notes_batch(&batch_ctx, batch_notes.clone()),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?;
+                for note in batch_notes {
+                    let is_vis = found.contains(&note);
+                    note_cache.insert((note.space_id, note.note_id), is_vis);
+                }
+            }
             for (skipped_before, row) in allowed_rows {
                 scanned = scanned.saturating_add(skipped_before).saturating_add(1);
                 if scanned > MAX_SCAN {
@@ -447,7 +478,7 @@ impl ControlService {
                         async {
                             match self
                                 .context_bundle_info(
-                                    &current,
+                                    &batch_ctx,
                                     row,
                                     Some(&home_space),
                                     &mut note_cache,

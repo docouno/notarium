@@ -249,52 +249,79 @@ impl ControlCatalogPort for CanonicalStore {
                 Box::pin(async move {
                     let mut spaces =
                         std::collections::BTreeMap::<SpaceId, Option<SpaceRecord>>::new();
-                    let mut ancestry = crate::domain::common::FolderAncestryCache::default();
-                    let mut out = Vec::with_capacity(projects.len());
-                    for reference in projects {
+                    let mut by_space = std::collections::BTreeMap::<SpaceId, Vec<FolderId>>::new();
+                    for reference in &projects {
                         if ctx
                             .auth()
                             .spaces()
                             .get(&reference.space_id)
-                            .is_none_or(|grant| grant.read_classes.is_empty())
+                            .is_some_and(|grant| !grant.read_classes.is_empty())
                         {
+                            by_space
+                                .entry(reference.space_id.clone())
+                                .or_default()
+                                .push(reference.folder_id.clone());
+                        }
+                    }
+                    let mut ancestry = crate::domain::common::FolderAncestryCache::default();
+                    let mut preloaded = std::collections::BTreeMap::<
+                        (SpaceId, FolderId),
+                        crate::runtime::FolderHeadRow,
+                    >::new();
+                    for (space_id, mut folder_ids) in by_space {
+                        match load_space_record(tx, &space_id).await {
+                            Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
+                                spaces.insert(space_id.clone(), Some(record));
+                            }
+                            Ok(_)
+                            | Err(PortError::Domain(
+                                DomainError::ResourceNotFound | DomainError::AccessDenied,
+                            )) => {
+                                spaces.insert(space_id, None);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        folder_ids.sort();
+                        folder_ids.dedup();
+                        for chunk in folder_ids.chunks(200) {
+                            let rows = crate::domain::common::load_folder_heads_batch_tx(
+                                tx, &space_id, chunk,
+                            )
+                            .await?;
+                            for (fid, row) in rows {
+                                ancestry.insert_preloaded_row(space_id.clone(), row.clone());
+                                preloaded.insert((space_id.clone(), fid), row);
+                            }
+                        }
+                    }
+                    let mut out = Vec::with_capacity(projects.len());
+                    for reference in projects {
+                        let Some(Some(space)) = spaces.get(&reference.space_id) else {
+                            continue;
+                        };
+                        let Some(row) = preloaded
+                            .get(&(reference.space_id.clone(), reference.folder_id.clone()))
+                        else {
+                            continue;
+                        };
+                        if !row.is_project || row.project_slug.is_none() {
                             continue;
                         }
-                        let space = if let Some(cached) = spaces.get(&reference.space_id) {
-                            let Some(record) = cached else {
-                                continue;
-                            };
-                            record
-                        } else {
-                            match load_space_record(tx, &reference.space_id).await {
-                                Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
-                                    spaces.insert(reference.space_id.clone(), Some(record));
-                                    spaces
-                                        .get(&reference.space_id)
-                                        .and_then(Option::as_ref)
-                                        .expect("inserted space")
-                                }
-                                Ok(_)
-                                | Err(PortError::Domain(
-                                    DomainError::ResourceNotFound | DomainError::AccessDenied,
-                                )) => {
-                                    spaces.insert(reference.space_id.clone(), None);
-                                    continue;
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        };
-                        match folder_metadata_cached(
-                            tx,
-                            ctx.auth(),
-                            space,
-                            reference.clone(),
-                            &mut ancestry,
-                        )
-                        .await
+                        match ancestry
+                            .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, true)
+                            .await
                         {
-                            Ok((folder, row)) => {
-                                if project_info(folder, row).is_ok() {
+                            Ok(info) => {
+                                if ctx
+                                    .auth()
+                                    .can_view_folder(
+                                        &space.space,
+                                        &reference.folder_id,
+                                        &info.ancestors,
+                                    )
+                                    .is_ok()
+                                {
                                     out.push(reference);
                                 }
                             }
@@ -638,6 +665,98 @@ impl ControlCatalogPort for CanonicalStore {
             .await
         })
     }
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
+        Box::pin(async move {
+            let mut by_space: std::collections::BTreeMap<SpaceId, Vec<FolderId>> =
+                std::collections::BTreeMap::new();
+            for reference in folders {
+                if ctx
+                    .auth()
+                    .spaces()
+                    .get(&reference.space_id)
+                    .is_some_and(|grant| !grant.read_classes.is_empty())
+                {
+                    by_space
+                        .entry(reference.space_id)
+                        .or_default()
+                        .push(reference.folder_id);
+                }
+            }
+            let mut visible = std::collections::BTreeSet::new();
+            if by_space.is_empty() {
+                return Ok(visible);
+            }
+            let budget = ctx.budget.clone();
+            let auth = ctx.auth().clone();
+            for (space_id, mut folder_ids) in by_space {
+                folder_ids.sort();
+                folder_ids.dedup();
+                for chunk in folder_ids.chunks(200) {
+                    let space_id = space_id.clone();
+                    let chunk = chunk.to_vec();
+                    let auth = auth.clone();
+                    let chunk_visible = self
+                        .with_read_tx_budget(Some(&budget), move |tx| {
+                            Box::pin(async move {
+                                let rec = match load_space_record(tx, &space_id).await {
+                                    Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
+                                    Ok(_)
+                                    | Err(PortError::Domain(
+                                        DomainError::ResourceNotFound | DomainError::AccessDenied,
+                                    )) => return Ok(Vec::new()),
+                                    Err(error) => return Err(error),
+                                };
+                                let rows = crate::domain::common::load_folder_heads_batch_tx(
+                                    tx, &space_id, &chunk,
+                                )
+                                .await?;
+                                let mut ancestry =
+                                    crate::domain::common::FolderAncestryCache::default();
+                                let mut active_ids = Vec::with_capacity(rows.len());
+                                for (folder_id, row) in rows {
+                                    let is_active = row.lifecycle == Lifecycle::Active;
+                                    ancestry.insert_preloaded_row(space_id.clone(), row);
+                                    if is_active {
+                                        active_ids.push(folder_id);
+                                    }
+                                }
+                                let mut out = Vec::with_capacity(active_ids.len());
+                                for folder_id in active_ids {
+                                    let loaded = match ancestry
+                                        .load_ancestry_tx(tx, &space_id, &folder_id, true)
+                                        .await
+                                    {
+                                        Ok(loaded) => loaded,
+                                        Err(PortError::Domain(
+                                            DomainError::ResourceNotFound
+                                            | DomainError::AccessDenied,
+                                        )) => continue,
+                                        Err(error) => return Err(error),
+                                    };
+                                    if auth
+                                        .can_view_folder(&rec.space, &folder_id, &loaded.ancestors)
+                                        .is_ok()
+                                    {
+                                        out.push(FolderRef {
+                                            space_id: space_id.clone(),
+                                            folder_id,
+                                        });
+                                    }
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .await?;
+                    visible.extend(chunk_visible);
+                }
+            }
+            Ok(visible)
+        })
+    }
     fn trashed_folder_ancestry(
         &self,
         ctx: AccountContext,
@@ -760,6 +879,127 @@ impl ControlCatalogPort for CanonicalStore {
                 })
             })
             .await
+        })
+    }
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
+        Box::pin(async move {
+            let mut by_space: std::collections::BTreeMap<SpaceId, Vec<NoteId>> =
+                std::collections::BTreeMap::new();
+            for reference in notes {
+                if ctx
+                    .auth()
+                    .spaces()
+                    .get(&reference.space_id)
+                    .is_some_and(|grant| !grant.read_classes.is_empty())
+                {
+                    by_space
+                        .entry(reference.space_id)
+                        .or_default()
+                        .push(reference.note_id);
+                }
+            }
+            let mut visible = std::collections::BTreeSet::new();
+            if by_space.is_empty() {
+                return Ok(visible);
+            }
+            let budget = ctx.budget.clone();
+            let auth = ctx.auth().clone();
+            for (space_id, mut note_ids) in by_space {
+                note_ids.sort();
+                note_ids.dedup();
+                for chunk in note_ids.chunks(200) {
+                    let space_id = space_id.clone();
+                    let chunk = chunk.to_vec();
+                    let auth = auth.clone();
+                    let chunk_visible = self
+                        .with_read_tx_budget(Some(&budget), move |tx| {
+                            Box::pin(async move {
+                                let rec = match load_space_record(tx, &space_id).await {
+                                    Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
+                                    Ok(_)
+                                    | Err(PortError::Domain(
+                                        DomainError::ResourceNotFound | DomainError::AccessDenied,
+                                    )) => return Ok(Vec::new()),
+                                    Err(error) => return Err(error),
+                                };
+                                let fenced =
+                                    crate::domain::common::load_purge_fenced_notes_batch_tx(
+                                        tx, &space_id, &chunk,
+                                    )
+                                    .await?;
+                                let heads = crate::domain::common::load_note_heads_batch_tx(
+                                    tx, &space_id, &chunk,
+                                )
+                                .await?;
+                                let mut parent_ids: Vec<FolderId> = heads
+                                    .iter()
+                                    .filter(|(nid, head)| {
+                                        !fenced.contains(*nid)
+                                            && head.lifecycle == Lifecycle::Active
+                                    })
+                                    .map(|(_, head)| head.parent_folder_id.clone())
+                                    .collect();
+                                parent_ids.sort();
+                                parent_ids.dedup();
+                                let mut ancestry =
+                                    crate::domain::common::FolderAncestryCache::default();
+                                if !parent_ids.is_empty() {
+                                    let folder_rows =
+                                        crate::domain::common::load_folder_heads_batch_tx(
+                                            tx,
+                                            &space_id,
+                                            &parent_ids,
+                                        )
+                                        .await?;
+                                    for (_, row) in folder_rows {
+                                        ancestry.insert_preloaded_row(space_id.clone(), row);
+                                    }
+                                }
+                                let mut out = Vec::with_capacity(heads.len());
+                                for (note_id, head) in heads {
+                                    if fenced.contains(&note_id)
+                                        || head.lifecycle != Lifecycle::Active
+                                    {
+                                        continue;
+                                    }
+                                    let (facts, _) = match ancestry
+                                        .build_resource_facts_tx(
+                                            tx,
+                                            &rec.space,
+                                            &head.parent_folder_id,
+                                            head.doc_class,
+                                            Some(note_id.clone()),
+                                            true,
+                                            Some(&auth),
+                                        )
+                                        .await
+                                    {
+                                        Ok(built) => built,
+                                        Err(PortError::Domain(
+                                            DomainError::ResourceNotFound
+                                            | DomainError::AccessDenied,
+                                        )) => continue,
+                                        Err(error) => return Err(error),
+                                    };
+                                    if auth.can_view_resource(&facts).is_ok() {
+                                        out.push(NoteRef {
+                                            space_id: space_id.clone(),
+                                            note_id,
+                                        });
+                                    }
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .await?;
+                    visible.extend(chunk_visible);
+                }
+            }
+            Ok(visible)
         })
     }
     fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {

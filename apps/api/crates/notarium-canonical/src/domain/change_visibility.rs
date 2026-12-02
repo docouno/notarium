@@ -397,11 +397,16 @@ impl<'a> ChangeVisibility<'a> {
                     }
                 }
                 EntityId::Folder(folder)
-                    if self
-                        .auth
-                        .spaces()
-                        .get(&space.id)
-                        .is_some_and(|g| g.project_root.is_none()) =>
+                    if self.auth.spaces().get(&space.id).is_some_and(|g| {
+                        g.project_root.is_none()
+                            && self.auth.in_app_provider().is_none_or(|scope| {
+                                space.kind == notarium_core::auth::SpaceKind::Instance
+                                    || scope
+                                        .spaces
+                                        .get(&space.id)
+                                        .is_some_and(|c| c.has_space_wide_overlap(&g.read_classes))
+                            })
+                    }) =>
                 {
                     self.auth.authorize_folder_read(space, folder, &[])?;
                 }

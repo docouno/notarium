@@ -418,8 +418,10 @@ impl RunStream {
             };
         }
         if state.redacted {
-            let current_gen = self.redaction.borrow().generation;
-            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision, current_gen));
+            let base_gen = state.base_redaction_gen;
+            return Ok(
+                self.apply_redacted_commit(&mut state, entry, step, revision, base_gen, false)
+            );
         }
         state.require_open()?;
         let superseded = entry.seq <= state.committed_leaf;
@@ -494,7 +496,14 @@ impl RunStream {
         let observed_gen = expected_redaction_gen.unwrap_or(current.generation);
         self.sync_redaction(&mut state);
         if state.redacted {
-            return Ok(self.apply_redacted_commit(&mut state, entry, None, revision, observed_gen));
+            return Ok(self.apply_redacted_commit(
+                &mut state,
+                entry,
+                None,
+                revision,
+                observed_gen,
+                true,
+            ));
         }
         if state.terminal.is_some() || entry.seq < state.committed_leaf {
             return Ok(false);
@@ -525,6 +534,7 @@ impl RunStream {
         step: Option<u32>,
         revision: Option<&RevisionId>,
         redaction_gen: u64,
+        allow_same_leaf_revision: bool,
     ) -> bool {
         if state.terminal.is_some() {
             return false;
@@ -542,7 +552,8 @@ impl RunStream {
         if entry.seq > prev_leaf {
             state.advance_leaf(entry.seq, &entry.kind, revision, redaction_gen);
             changed = true;
-        } else if entry.seq == prev_leaf
+        } else if allow_same_leaf_revision
+            && entry.seq == prev_leaf
             && state.try_update_same_leaf_revision(&entry.kind, revision, redaction_gen)
         {
             changed = true;

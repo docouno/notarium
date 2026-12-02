@@ -514,45 +514,6 @@ impl InAppProviderScope {
         })
     }
 
-    pub fn allows_class(
-        &self,
-        space: &SpaceId,
-        is_instance: bool,
-        project: Option<&FolderId>,
-        class: DocClass,
-    ) -> bool {
-        if class == DocClass::EncryptedNote {
-            return false;
-        }
-        if is_instance {
-            return class == DocClass::Skill && self.primary_classes.contains(&DocClass::Skill);
-        }
-        let Some(ceiling) = self.spaces.get(space) else {
-            return false;
-        };
-        if ceiling
-            .space_wide
-            .as_ref()
-            .is_some_and(|classes| classes.contains(&class))
-        {
-            return true;
-        }
-        if let Some(project) = project
-            && ceiling
-                .projects
-                .get(project)
-                .is_some_and(|classes| classes.contains(&class))
-        {
-            return true;
-        }
-        class == DocClass::Skill
-            && project.is_none()
-            && ceiling
-                .projects
-                .values()
-                .any(|classes| classes.contains(&DocClass::Skill))
-    }
-
     /// Returns true if every class in `classes` is allowed across the entire
     /// `project` scope (or space-wide when `project` is `None`) in `space`.
     pub fn covers_source_classes<'a>(
@@ -581,6 +542,7 @@ pub struct EngineAuthContext {
     spaces: BTreeMap<SpaceId, SpaceGrant>,
     instance_space: Option<SpaceId>,
     spaces_narrowed: bool,
+    explicit_project_pinned: bool,
     human_management: bool,
     proposal_read: bool,
     ability_write: bool,
@@ -619,7 +581,24 @@ pub struct ResourceFacts {
 }
 
 impl EngineAuthContext {
+    fn has_explicit_project_pin(
+        spaces: &BTreeMap<SpaceId, SpaceGrant>,
+        instance_space: Option<&SpaceId>,
+        provider_derived_project_spaces: &BTreeSet<SpaceId>,
+    ) -> bool {
+        spaces.iter().any(|(id, grant)| {
+            instance_space != Some(id)
+                && grant.project_root.is_some()
+                && !provider_derived_project_spaces.contains(id)
+        })
+    }
+
     pub fn for_human(verified: VerifiedHuman) -> Self {
+        let explicit_project_pinned = Self::has_explicit_project_pin(
+            &verified.spaces,
+            verified.instance_space.as_ref(),
+            &BTreeSet::new(),
+        );
         Self {
             principal: verified.principal,
             grant: verified.grant,
@@ -627,6 +606,7 @@ impl EngineAuthContext {
             spaces: verified.spaces,
             instance_space: verified.instance_space,
             spaces_narrowed: false,
+            explicit_project_pinned,
             human_management: verified.human_management,
             proposal_read: false,
             ability_write: verified.human_management && verified.ability_write,
@@ -667,6 +647,11 @@ impl EngineAuthContext {
                 grant.write_classes.clear();
             }
         }
+        let explicit_project_pinned = Self::has_explicit_project_pin(
+            &spaces,
+            verified.instance_space.as_ref(),
+            &BTreeSet::new(),
+        );
         Self {
             principal: verified.principal,
             grant: verified.grant,
@@ -677,6 +662,7 @@ impl EngineAuthContext {
             spaces,
             instance_space: verified.instance_space,
             spaces_narrowed: false,
+            explicit_project_pinned,
             human_management: false,
             proposal_read: false,
             write_space: None,
@@ -737,6 +723,7 @@ impl EngineAuthContext {
             )]),
             instance_space: None,
             spaces_narrowed: true,
+            explicit_project_pinned: false,
             human_management: false,
             proposal_read: false,
             ability_write: false,
@@ -828,23 +815,45 @@ impl EngineAuthContext {
         } else {
             audience
         };
+        let inst_id = derived
+            .instance_space
+            .clone()
+            .filter(|inst| inst != &thread_space);
         if effective_audience == ChatAudience::Shared {
-            derived.spaces.retain(|space, _| space == &thread_space);
+            derived
+                .spaces
+                .retain(|space, _| space == &thread_space || inst_id.as_ref() == Some(space));
             derived.spaces_narrowed = true;
-            for grant in derived.spaces.values_mut() {
+            if let Some(grant) = derived.spaces.get_mut(&thread_space) {
                 grant.read_classes.remove(&DocClass::Profile);
                 grant.write_classes.remove(&DocClass::Profile);
             }
-            if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
-                && inst_id != thread_space
-            {
-                derived.spaces.insert(inst_id, inst_grant);
-            }
-        } else if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
-            && inst_id != thread_space
-        {
-            derived.spaces.entry(inst_id).or_insert(inst_grant);
         }
+        if let Some(inst) = &inst_id
+            && let Some(grant) = derived.spaces.get_mut(inst)
+        {
+            grant.role = SpaceRole::Viewer;
+            grant.read_classes.retain(|class| *class == DocClass::Skill);
+            grant.write_classes.clear();
+            if grant.read_classes.is_empty() {
+                derived.spaces.remove(inst);
+            }
+        }
+        // Re-reconcile any attached in-app provider scope and derived project
+        // markers after audience/Instance adjustments so dropped Spaces, stripped
+        // `Profile` classes, or `Instance` grants without `Skill` consent never
+        // survive post-`narrow` mutations.
+        derived
+            .provider_derived_project_spaces
+            .retain(|id| derived.spaces.contains_key(id));
+        derived.reconcile_in_app_provider_infallible(false, false);
+        derived.explicit_project_pinned = self.explicit_project_pinned
+            || derived.explicit_project_pinned
+            || Self::has_explicit_project_pin(
+                &derived.spaces,
+                derived.instance_space.as_ref(),
+                &derived.provider_derived_project_spaces,
+            );
         // A nested run cannot choose a new write Space outside its parent's pin.
         if self
             .write_space
@@ -1049,6 +1058,7 @@ impl EngineAuthContext {
         let mut narrowed = Self {
             spaces,
             spaces_narrowed,
+            explicit_project_pinned: true,
             ability_write,
             provider_derived_project_spaces: BTreeSet::new(),
             ..self.clone()
@@ -1245,11 +1255,19 @@ impl EngineAuthContext {
         }
         let before_len = self.spaces.len();
         let mut narrowed = Self {
+            human_management: false,
+            ability_write: false,
             in_app_provider: Some(Box::new(effective)),
             ..self.clone()
         };
         narrowed.reconcile_in_app_provider(true, true, true)?;
         narrowed.spaces_narrowed = self.spaces_narrowed || narrowed.spaces.len() < before_len;
+        narrowed.explicit_project_pinned = self.explicit_project_pinned
+            || Self::has_explicit_project_pin(
+                &narrowed.spaces,
+                narrowed.instance_space.as_ref(),
+                &narrowed.provider_derived_project_spaces,
+            );
         Ok(narrowed)
     }
     /// Monotonically mark this context as space-narrowed so downstream
@@ -1340,6 +1358,99 @@ impl EngineAuthContext {
         self.spaces_narrowed
     }
 
+    /// Monotonically true once this context (or an ancestor before narrowing)
+    /// carried an explicit non-provider-derived `project_root` on any
+    /// non-Instance Space.
+    pub fn is_explicitly_project_pinned(&self) -> bool {
+        self.explicit_project_pinned
+            || Self::has_explicit_project_pin(
+                &self.spaces,
+                self.instance_space.as_ref(),
+                &self.provider_derived_project_spaces,
+            )
+    }
+
+    /// Authoritative check for whether this caller may discover or read a
+    /// shipped system ability by name. Under `InAppProvider`, requires
+    /// `DocClass::Skill` in `primary_classes`; for a `Keeper`, requires the
+    /// ability to be pinned in `readonly_system_abilities`.
+    pub fn can_view_system_ability(&self, name: &str) -> bool {
+        if self.is_search_indexing() {
+            return false;
+        }
+        if let Some(iap) = self.in_app_provider.as_deref()
+            && !iap.primary_classes.contains(&DocClass::Skill)
+        {
+            return false;
+        }
+        match self.kind {
+            PrincipalKind::Keeper(_) => self.readonly_system_abilities().contains(name),
+            _ => self
+                .spaces
+                .values()
+                .any(|grant| grant.read_classes.contains(&DocClass::Skill)),
+        }
+    }
+
+    /// Whether this caller may discover any shipped system ability at all.
+    pub fn can_view_any_system_ability(&self) -> bool {
+        if self.is_search_indexing() {
+            return false;
+        }
+        if let Some(iap) = self.in_app_provider.as_deref()
+            && !iap.primary_classes.contains(&DocClass::Skill)
+        {
+            return false;
+        }
+        match self.kind {
+            PrincipalKind::Keeper(_) => !self.readonly_system_abilities().is_empty(),
+            _ => self
+                .spaces
+                .values()
+                .any(|grant| grant.read_classes.contains(&DocClass::Skill)),
+        }
+    }
+
+    /// Readable document classes in `space` at the exact requested scope
+    /// (`project = None` means Space-wide; `project = Some(p)` means inside `p`),
+    /// enforcing both `grant.project_root` and any per-project `InAppProviderCeiling`.
+    pub fn readable_classes_for_project(
+        &self,
+        space: &SpaceId,
+        project: Option<&FolderId>,
+    ) -> BTreeSet<DocClass> {
+        let Some(grant) = self.spaces.get(space) else {
+            return BTreeSet::new();
+        };
+        if let Some(root) = &grant.project_root
+            && project != Some(root)
+        {
+            return BTreeSet::new();
+        }
+        if let Some(iap) = self.in_app_provider.as_deref() {
+            if self.is_instance_space(space) {
+                return if iap.primary_classes.contains(&DocClass::Skill)
+                    && grant.read_classes.contains(&DocClass::Skill)
+                {
+                    BTreeSet::from([DocClass::Skill])
+                } else {
+                    BTreeSet::new()
+                };
+            }
+            let Some(ceiling) = iap.spaces.get(space) else {
+                return BTreeSet::new();
+            };
+            let allowed = ceiling.classes_for_project(project);
+            return grant
+                .read_classes
+                .iter()
+                .copied()
+                .filter(|c| *c != DocClass::EncryptedNote && allowed.contains(c))
+                .collect();
+        }
+        grant.read_classes.clone()
+    }
+
     fn narrow(&self, requested: BTreeMap<SpaceId, SpaceGrant>) -> DomainResult<Self> {
         if self.proposal_read {
             return Err(DomainError::AccessDenied);
@@ -1379,9 +1490,16 @@ impl EngineAuthContext {
         }
         provider_derived_project_spaces.retain(|id| spaces.contains_key(id));
         let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
+        let explicit_project_pinned = self.explicit_project_pinned
+            || Self::has_explicit_project_pin(
+                &spaces,
+                self.instance_space.as_ref(),
+                &provider_derived_project_spaces,
+            );
         let mut narrowed = Self {
             spaces,
             spaces_narrowed,
+            explicit_project_pinned,
             human_management: false,
             ability_write: false,
             bearer_scope: self.bearer_scope,
@@ -1614,11 +1732,19 @@ impl EngineAuthContext {
                         && !current.provider_derived_project_spaces.contains(space_id)
                 })
         });
+        if current.chat_audience == Some(ChatAudience::Shared) {
+            result.chat_audience = Some(ChatAudience::Shared);
+            for grant in result.spaces.values_mut() {
+                grant.read_classes.remove(&DocClass::Profile);
+                grant.write_classes.remove(&DocClass::Profile);
+            }
+        }
         if let Some(scope) = result.in_app_provider.as_deref_mut() {
             let had_primary = self.spaces.contains_key(&scope.primary_space);
             let cur_primary = current.spaces.get(&scope.primary_space).ok_or_else(|| {
                 DomainError::validation(ValidationReason::ProviderConsentRequired)
             })?;
+            let shared_audience = result.chat_audience == Some(ChatAudience::Shared);
             if let (Some(req_proj), Some(cur_root)) =
                 (&scope.primary_project, &cur_primary.project_root)
                 && &req_proj.folder_id != cur_root
@@ -1626,7 +1752,9 @@ impl EngineAuthContext {
                 scope.primary_classes.clear();
             } else {
                 scope.primary_classes.retain(|c| {
-                    *c != DocClass::EncryptedNote && cur_primary.read_classes.contains(c)
+                    *c != DocClass::EncryptedNote
+                        && (!shared_audience || *c != DocClass::Profile)
+                        && cur_primary.read_classes.contains(c)
                 });
             }
             if scope.primary_classes.is_empty() {
@@ -1638,6 +1766,13 @@ impl EngineAuthContext {
             result.spaces_narrowed =
                 result.spaces_narrowed || result.spaces.len() < self.spaces.len();
         }
+        result.explicit_project_pinned = self.explicit_project_pinned
+            || current.explicit_project_pinned
+            || Self::has_explicit_project_pin(
+                &result.spaces,
+                result.instance_space.as_ref(),
+                &result.provider_derived_project_spaces,
+            );
         if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
             result.keeper = Some(Box::new(KeeperAuthScope {
                 readonly_abilities: self
@@ -1658,7 +1793,9 @@ impl EngineAuthContext {
         result.spaces_narrowed = self.spaces_narrowed
             || current.spaces_narrowed
             || result.spaces.len() < current.spaces.len();
-        result.human_management = self.human_management() && current.human_management();
+        result.human_management = self.human_management()
+            && current.human_management()
+            && result.in_app_provider.is_none();
         result.bearer_scope = match (self.bearer_scope, current.bearer_scope) {
             (Some(BearerScope::Read), _) | (_, Some(BearerScope::Read)) => Some(BearerScope::Read),
             (Some(BearerScope::Write), Some(BearerScope::Write)) => Some(BearerScope::Write),
@@ -1668,16 +1805,10 @@ impl EngineAuthContext {
         };
         result.ability_write = self.has_cap(Cap::AbilityWrite)
             && current.has_cap(Cap::AbilityWrite)
+            && result.in_app_provider.is_none()
             && (result.human_management
                 || (result.bearer_scope == Some(BearerScope::Write)
                     && Self::has_writable_space(&result.spaces)));
-        if current.chat_audience == Some(ChatAudience::Shared) {
-            result.chat_audience = Some(ChatAudience::Shared);
-            for grant in result.spaces.values_mut() {
-                grant.read_classes.remove(&DocClass::Profile);
-                grant.write_classes.remove(&DocClass::Profile);
-            }
-        }
         result.observed_versions.principal = self
             .observed_versions
             .principal
@@ -1871,6 +2002,7 @@ impl EngineAuthContext {
     }
     pub fn human_management(&self) -> bool {
         !self.is_search_indexing()
+            && self.in_app_provider.is_none()
             && self.human_management
             && self.kind == PrincipalKind::DirectHuman
     }
@@ -1914,10 +2046,12 @@ impl EngineAuthContext {
         fresh.spaces = narrowed.spaces;
         fresh.instance_space = narrowed.instance_space;
         fresh.spaces_narrowed = narrowed.spaces_narrowed;
+        fresh.explicit_project_pinned = narrowed.explicit_project_pinned;
         fresh.write_space = narrowed.write_space;
         fresh.observed_versions = narrowed.observed_versions;
         fresh.ability_write = false;
-        fresh.in_app_provider = None;
+        fresh.in_app_provider = narrowed.in_app_provider;
+        fresh.provider_derived_project_spaces = narrowed.provider_derived_project_spaces;
         if access == ProposalHumanAccess::ReadOnly {
             fresh.human_management = false;
             fresh.proposal_read = true;
@@ -1941,6 +2075,7 @@ impl EngineAuthContext {
         match cap {
             Cap::AbilityWrite => {
                 !self.is_search_indexing()
+                    && self.in_app_provider.is_none()
                     && self.ability_write
                     && matches!(
                         self.kind,

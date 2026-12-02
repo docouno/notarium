@@ -393,9 +393,23 @@ pub trait ControlCatalogPort: Send + Sync {
         muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>>;
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote>;
+    /// Batch-check live visibility for a set of notes across one or more Spaces.
+    /// Hidden/purged/unauthorized notes are omitted from the returned set.
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>>;
     /// Locate a single note across the caller's authorized Spaces in one read.
     fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote>;
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder>;
+    /// Batch-check live visibility for a set of folders across one or more Spaces.
+    /// Hidden/purged/unauthorized folders are omitted from the returned set.
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>>;
     /// Live canonical ancestry for a trashed folder (or folder under a trashed
     /// ancestor) used exclusively to enforce live provider consent during
     /// idempotent folder-mutation replay without trusting stale journaled
@@ -415,47 +429,8 @@ pub trait ControlCatalogPort: Send + Sync {
         &self,
         ctx: SpaceContext,
         folder: FolderId,
-        _expected: RevisionId,
-    ) -> PortFuture<'_, ()> {
-        Box::pin(async move {
-            let reference = FolderRef {
-                space_id: ctx.scope().space_id.clone(),
-                folder_id: folder,
-            };
-            let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
-            let facts = self.folder(account, reference.clone()).await?;
-            if facts.reference != reference || facts.lifecycle != Lifecycle::Active {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let grant = ctx
-                .auth()
-                .spaces()
-                .get(&ctx.scope().space_id)
-                .ok_or(DomainError::ResourceNotFound)?;
-            let class = grant
-                .write_classes
-                .iter()
-                .copied()
-                .find(|class| {
-                    !matches!(
-                        class,
-                        crate::classes::DocClass::AgentMemory | crate::classes::DocClass::Skill
-                    ) && grant.read_classes.contains(class)
-                })
-                .ok_or(DomainError::SpaceReadOnly)?;
-            let resource = ResourceFacts {
-                space: facts.space,
-                class,
-                project: None,
-                ancestor_folders: facts.ancestor_folders,
-                folder_write_locked: facts.write_locked,
-                note: None,
-                in_space_abilities: false,
-            };
-            ctx.auth().authorize_direct_write(&resource, &resource)?;
-            Ok(())
-        })
-    }
+        expected: RevisionId,
+    ) -> PortFuture<'_, ()>;
     fn ensure_space(
         &self,
         budget: CallBudget,

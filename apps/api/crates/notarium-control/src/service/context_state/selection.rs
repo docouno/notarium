@@ -479,18 +479,28 @@ impl ControlService {
         budget
             .run(
                 async {
-                    for note in scope_notes.iter().skip(scope_skip) {
-                        if emitted == target {
-                            has_more = true;
-                            break;
-                        }
-                        match self.catalog_note(&current, note).await {
-                            Ok(_) => pinned.push(note.clone()),
-                            Err(error) if hidden(&error) => unavailable += 1,
-                            Err(error) => return Err(error),
+                    let window: Vec<&NoteRef> =
+                        scope_notes.iter().skip(scope_skip).take(target).collect();
+                    let visible_notes = if window.is_empty() {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        self.catalog_visible_notes_batch(
+                            &current,
+                            window.iter().copied().cloned().collect(),
+                        )
+                        .await?
+                    };
+                    for note in window {
+                        if visible_notes.contains(note) {
+                            pinned.push(note.clone());
+                        } else {
+                            unavailable += 1;
                         }
                         emitted += 1;
                         next_scope_after += 1;
+                    }
+                    if scope_notes.len() > scope_skip.saturating_add(emitted) {
+                        has_more = true;
                     }
                     Ok::<_, PortError>(())
                 },
@@ -615,58 +625,70 @@ impl ControlService {
             budget
                 .run(
                     async {
+                        let mut parsed = Vec::with_capacity(batch_len);
+                        let mut batch_notes = Vec::new();
                         for fav in favs {
+                            let fav_space = SpaceId::parse(&fav.space_id)?;
+                            let fav_note = NoteId::parse(&fav.entity_id)?;
+                            let readable = current
+                                .auth()
+                                .spaces()
+                                .get(&fav_space)
+                                .is_some_and(|grant| !grant.read_classes.is_empty());
+                            let is_dup =
+                                seen_scope.contains(&(fav_space.clone(), fav_note.clone()));
+                            let note_opt = if readable && !is_dup {
+                                let note = NoteRef {
+                                    space_id: fav_space.clone(),
+                                    note_id: fav_note.clone(),
+                                };
+                                batch_notes.push(note.clone());
+                                Some(note)
+                            } else {
+                                None
+                            };
+                            parsed.push((fav.rank, fav_space, fav_note, note_opt));
+                        }
+                        let visible_notes = if batch_notes.is_empty() {
+                            std::collections::BTreeSet::new()
+                        } else {
+                            self.catalog_visible_notes_batch(current, batch_notes)
+                                .await?
+                        };
+                        for (rank, fav_space, fav_note, note_opt) in parsed {
                             scanned = scanned.saturating_add(1);
                             if scanned > MAX_SCAN {
                                 return Err(invalid(ValidationReason::BudgetExceeded));
                             }
-                            let fav_space = SpaceId::parse(&fav.space_id)?;
-                            let fav_note = NoteId::parse(&fav.entity_id)?;
                             let fav_key = BootstrapFavCursor {
-                                rank: fav.rank,
-                                space: fav_space.clone(),
-                                note: fav_note.clone(),
+                                rank,
+                                space: fav_space,
+                                note: fav_note,
                             };
                             scan_cursor = Some(fav_key.clone());
-                            if current
-                                .auth()
-                                .spaces()
-                                .get(&fav_space)
-                                .is_none_or(|grant| grant.read_classes.is_empty())
-                            {
+                            let Some(note) = note_opt else {
                                 continue;
-                            }
-                            if seen_scope.contains(&(fav_space.clone(), fav_note.clone())) {
-                                continue;
-                            }
-                            let note = NoteRef {
-                                space_id: fav_space,
-                                note_id: fav_note,
                             };
-                            match self.catalog_note(current, &note).await {
-                                Ok(_) => {
+                            if visible_notes.contains(&note) {
+                                if emitted == remaining_slots {
+                                    has_more = true;
+                                    break;
+                                }
+                                favorites.push(note);
+                                emitted += 1;
+                                last_fav_cursor = Some(fav_key);
+                            } else {
+                                let out_of_project_fav =
+                                    !current.auth().can_access_space_wide(&note.space_id);
+                                if !out_of_project_fav {
                                     if emitted == remaining_slots {
                                         has_more = true;
                                         break;
                                     }
-                                    favorites.push(note);
+                                    unavailable += 1;
                                     emitted += 1;
                                     last_fav_cursor = Some(fav_key);
                                 }
-                                Err(error) if hidden(&error) => {
-                                    let out_of_project_fav =
-                                        !current.auth().can_access_space_wide(&note.space_id);
-                                    if !out_of_project_fav {
-                                        if emitted == remaining_slots {
-                                            has_more = true;
-                                            break;
-                                        }
-                                        unavailable += 1;
-                                        emitted += 1;
-                                        last_fav_cursor = Some(fav_key);
-                                    }
-                                }
-                                Err(error) => return Err(error),
                             }
                         }
                         Ok::<_, PortError>(())
@@ -917,6 +939,25 @@ impl ControlService {
                 .await?;
             let (batch_len, next_after, candidates, trailing_skipped) = batch_result?;
             after = next_after;
+            let mut batch_notes = Vec::new();
+            for (_, row, _) in &candidates {
+                if row.kind == "note" {
+                    batch_notes.push(NoteRef {
+                        space_id: SpaceId::parse(&row.space)?,
+                        note_id: NoteId::parse(&row.entity)?,
+                    });
+                }
+            }
+            let visible_notes = if batch_notes.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                budget
+                    .run(
+                        self.catalog_visible_notes_batch(&current, batch_notes),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?
+            };
             for (skipped_before, row, set_home) in candidates {
                 scanned = scanned.saturating_add(skipped_before).saturating_add(1);
                 if scanned > MAX_SCAN {
@@ -961,19 +1002,7 @@ impl ControlService {
                             space_id: SpaceId::parse(&row.space)?,
                             note_id: NoteId::parse(&row.entity)?,
                         };
-                        let visible = budget
-                            .run(
-                                async {
-                                    match self.catalog_note(&current, &note).await {
-                                        Ok(_) => Ok(true),
-                                        Err(error) if hidden(&error) => Ok(false),
-                                        Err(error) => Err(error),
-                                    }
-                                },
-                                CommitEffect::NotCommitted,
-                            )
-                            .await?;
-                        if !visible {
+                        if !visible_notes.contains(&note) {
                             continue;
                         }
                         ContextEntry::Note(note)

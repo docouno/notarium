@@ -128,21 +128,19 @@ impl ControlService {
             .await;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
         let mut mutes = result?;
-        let any_skill_read = auth
-            .spaces()
-            .values()
-            .any(|g| g.read_classes.contains(&DocClass::Skill));
         let is_keeper = matches!(auth.kind(), PrincipalKind::Keeper(_));
+        let provider_allows_instance_skill = auth
+            .in_app_provider()
+            .is_none_or(|iap| iap.primary_classes.contains(&DocClass::Skill));
         mutes.retain(|id| match id {
             AbilityIdentity::Note { note } => {
                 auth.spaces()
                     .get(&note.space_id)
                     .is_some_and(|g| g.read_classes.contains(&DocClass::Skill))
+                    && (!auth.is_instance_space(&note.space_id) || provider_allows_instance_skill)
                     && (!is_keeper || auth.readonly_abilities().contains(note))
             }
-            AbilityIdentity::System { name } => {
-                any_skill_read && (!is_keeper || auth.readonly_system_abilities().contains(name))
-            }
+            AbilityIdentity::System { name } => auth.can_view_system_ability(name),
         });
         Ok(mutes)
     }

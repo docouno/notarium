@@ -714,6 +714,24 @@ impl CanonicalStore {
     }
 }
 
+const SQLITE_READ_HEADS_BATCH: &str = "WITH picked(rev_id) AS MATERIALIZED (
+    SELECT (
+        SELECT r2.rev_id
+        FROM revisions r2
+        WHERE r2.space_id = ?1 AND r2.history_incarnation = ?2
+          AND r2.entity_type = 'thread' AND r2.entity_key = j.value
+          AND r2.visibility_seq <= ?3
+        ORDER BY r2.visibility_seq DESC, r2.space_seq DESC
+        LIMIT 1
+    )
+    FROM json_each(?4) j
+)
+SELECT r.entity_key, r.rev_id, r.metadata_msgpack
+FROM picked
+CROSS JOIN revisions r
+  ON r.space_id = ?1 AND r.rev_id = picked.rev_id
+WHERE picked.rev_id IS NOT NULL";
+
 pub(crate) async fn read_heads_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
@@ -730,11 +748,16 @@ pub(crate) async fn read_heads_batch(
         BackendConn::Postgres(conn) => {
             let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             sqlx::query_as(
-                "SELECT DISTINCT ON (entity_key) entity_key, rev_id, metadata_msgpack
-                 FROM revisions
-                 WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'thread'
-                   AND entity_key = ANY($3) AND visibility_seq <= $4
-                 ORDER BY entity_key, visibility_seq DESC, space_seq DESC",
+                "SELECT r.entity_key, r.rev_id, r.metadata_msgpack
+                 FROM unnest($3::text[]) AS k(entity_key)
+                 CROSS JOIN LATERAL (
+                     SELECT entity_key, rev_id, metadata_msgpack
+                     FROM revisions
+                     WHERE space_id = $1 AND history_incarnation = $2 AND entity_type = 'thread'
+                       AND entity_key = k.entity_key AND visibility_seq <= $4
+                     ORDER BY visibility_seq DESC, space_seq DESC
+                     LIMIT 1
+                 ) r",
             )
             .bind(space)
             .bind(incarnation)
@@ -747,25 +770,14 @@ pub(crate) async fn read_heads_batch(
         BackendConn::Sqlite(conn) => {
             let mut acc = Vec::with_capacity(keys.len());
             for chunk in keys.chunks(200) {
-                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT entity_key, rev_id, metadata_msgpack FROM (
-                        SELECT entity_key, rev_id, metadata_msgpack,
-                               ROW_NUMBER() OVER (PARTITION BY entity_key ORDER BY visibility_seq DESC, space_seq DESC) AS rn
-                        FROM revisions
-                        WHERE space_id = ",
-                );
-                qb.push_bind(space)
-                    .push(" AND history_incarnation = ")
-                    .push_bind(incarnation)
-                    .push(" AND entity_type = 'thread' AND entity_key IN (");
-                let mut sep = qb.separated(", ");
-                for key in chunk {
-                    sep.push_bind(key.as_str());
-                }
-                sep.push_unseparated(") AND visibility_seq <= ");
-                qb.push_bind(cut).push(") WHERE rn = 1");
-                let part: Vec<(String, String, Vec<u8>)> = qb
-                    .build_query_as()
+                let encoded = serde_json::to_string(chunk).map_err(|err| {
+                    internal_not_committed("encode_projection_chat_head_keys", err.to_string())
+                })?;
+                let part: Vec<(String, String, Vec<u8>)> = sqlx::query_as(SQLITE_READ_HEADS_BATCH)
+                    .bind(space)
+                    .bind(incarnation)
+                    .bind(cut)
+                    .bind(&encoded)
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(sqlite_read_error)?;
@@ -1680,6 +1692,42 @@ mod sqlite_access_tests {
             opened,
             [root],
             "the exact entry probe must never open the overflow-bearing table"
+        );
+    }
+
+    #[test]
+    fn read_heads_batch_seeks_one_revision_per_thread() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::SQLITE_READ_HEADS_BATCH
+            ))
+            .unwrap()
+            .query_map(
+                params!["s", &b"0123456789abcdef"[..], 10_i64, "[\"t1\"]"],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("idx_revisions_entity_vis_seq")),
+            "expected LIMIT 1 index seek on idx_revisions_entity_vis_seq, got {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("sqlite_autoindex_revisions_1")),
+            "expected PK seek on revisions for picked rev_id, got {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|s| s.contains("CO-ROUTINE") && s.contains("ranked")),
+            "must not use O(K*H) window coroutine: {plan:?}"
         );
     }
 }

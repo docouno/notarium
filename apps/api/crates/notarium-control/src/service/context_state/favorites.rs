@@ -188,12 +188,53 @@ impl ControlService {
                 .await?;
             let batch = batch_result?;
             let batch_len = batch.len();
+            let mut batch_notes = Vec::new();
+            let mut batch_folders = Vec::new();
+            let mut parsed = Vec::with_capacity(batch_len);
             for row in batch {
+                let space = SpaceId::parse(&row.space_id)?;
+                let readable = current
+                    .auth()
+                    .spaces()
+                    .get(&space)
+                    .is_some_and(|grant| !grant.read_classes.is_empty());
+                let parsed_ref = if readable {
+                    let r = reference(&row)?;
+                    match &r {
+                        FavoriteRef::Note(note) => batch_notes.push(note.clone()),
+                        FavoriteRef::Folder(folder) => batch_folders.push(folder.clone()),
+                    }
+                    Some(r)
+                } else {
+                    None
+                };
+                parsed.push((row, space, parsed_ref));
+            }
+            let visible_notes = if batch_notes.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                budget
+                    .run(
+                        self.catalog_visible_notes_batch(&current, batch_notes),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?
+            };
+            let visible_folders = if batch_folders.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                budget
+                    .run(
+                        self.catalog_visible_folders_batch(&current, batch_folders),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?
+            };
+            for (row, space, parsed_ref) in parsed {
                 scanned = scanned.saturating_add(1);
                 if scanned > MAX_SCAN {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
-                let space = SpaceId::parse(&row.space_id)?;
                 let row_cursor = Cursor {
                     version: 1,
                     scope,
@@ -217,27 +258,13 @@ impl ControlService {
                 )) {
                     continue;
                 }
-                if current
-                    .auth()
-                    .spaces()
-                    .get(&space)
-                    .is_none_or(|grant| grant.read_classes.is_empty())
-                {
+                let Some(reference) = parsed_ref else {
                     continue;
-                }
-                let reference = reference(&row)?;
-                let visible = budget
-                    .run(
-                        async {
-                            match self.favorite_visible(&current, &reference).await {
-                                Ok(()) => Ok(true),
-                                Err(error) if hidden(&error) => Ok(false),
-                                Err(error) => Err(error),
-                            }
-                        },
-                        CommitEffect::NotCommitted,
-                    )
-                    .await?;
+                };
+                let visible = match &reference {
+                    FavoriteRef::Note(note) => visible_notes.contains(note),
+                    FavoriteRef::Folder(folder) => visible_folders.contains(folder),
+                };
                 if !visible {
                     continue;
                 }

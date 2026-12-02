@@ -806,6 +806,8 @@ async fn verify_chat_branch_egress_scopes_tx(
     let mut folders = BTreeSet::<&FolderEgressWitness>::new();
     let mut folder_buckets = BTreeSet::<&FolderBucketEgressWitness>::new();
     let mut space_wide = BTreeSet::<&SpaceId>::new();
+    let mut skill_spaces = BTreeSet::<&SpaceId>::new();
+    let mut skill_projects = BTreeSet::<&FolderRef>::new();
     for item in current {
         let Some(scope_arc) = item.egress_scope_arc() else {
             continue;
@@ -831,11 +833,57 @@ async fn verify_chat_branch_egress_scopes_tx(
         folder_buckets.extend(scope.folder_buckets.iter());
         space_wide.extend(scope.space_metadata.iter());
         space_wide.extend(scope.space_projects.iter());
+        skill_spaces.extend(scope.skill_spaces.iter());
+        skill_projects.extend(scope.skill_projects.iter());
     }
 
     for space_id in space_wide {
         let record = records.get(space_id).ok_or_else(mismatch)?;
         auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
+    }
+    for space_id in skill_spaces {
+        let record = records.get(space_id).ok_or_else(mismatch)?;
+        auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
+        if !auth
+            .readable_classes_for_project(space_id, None)
+            .contains(&DocClass::Skill)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    if !skill_projects.is_empty() {
+        let mut skill_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
+        for proj in &skill_projects {
+            skill_folders_by_space
+                .entry(&proj.space_id)
+                .or_default()
+                .push(proj.folder_id.clone());
+        }
+        for (space_id, mut folder_ids) in skill_folders_by_space {
+            folder_ids.sort();
+            folder_ids.dedup();
+            let rows = crate::domain::common::load_folder_heads_batch_tx(tx, space_id, &folder_ids)
+                .await?;
+            for (_, row) in rows {
+                live_ancestry.insert_preloaded_row(space_id.clone(), row);
+            }
+        }
+        for proj in skill_projects {
+            let record = records.get(&proj.space_id).ok_or_else(mismatch)?;
+            let ancestry = live_ancestry
+                .load_ancestry_tx(tx, &proj.space_id, &proj.folder_id, true)
+                .await?;
+            if ancestry.project.as_ref() != Some(&proj.folder_id) {
+                return Err(mismatch());
+            }
+            auth.authorize_folder_read(&record.space, &proj.folder_id, &ancestry.ancestors)?;
+            if !auth
+                .readable_classes_for_project(&proj.space_id, Some(&proj.folder_id))
+                .contains(&DocClass::Skill)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
     }
 
     verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry).await?;
@@ -1065,6 +1113,14 @@ async fn verify_exact_witnesses_live_tx(
     let mut witness_heads: BTreeMap<(&SpaceId, NoteId), crate::domain::common::NoteHeadRow> =
         BTreeMap::new();
     let mut witness_folders_by_space: BTreeMap<&SpaceId, Vec<FolderId>> = BTreeMap::new();
+    for witness in notes {
+        if let Some(po) = &witness.project_only {
+            witness_folders_by_space
+                .entry(&witness.reference.space_id)
+                .or_default()
+                .push(po.clone());
+        }
+    }
     for (space_id, mut note_ids) in witness_notes_by_space {
         note_ids.sort();
         note_ids.dedup();
@@ -1151,7 +1207,12 @@ async fn verify_exact_witnesses_live_tx(
             let space_ability_in_proj = live_facts.class == DocClass::Skill
                 && live_facts.project.is_none()
                 && live_facts.in_space_abilities;
-            if !space_ability_in_proj && !live_facts.ancestor_folders.contains(po) {
+            if space_ability_in_proj {
+                let po_anc = live_ancestry
+                    .load_ancestry_tx(tx, &witness.reference.space_id, po, true)
+                    .await?;
+                auth.authorize_folder_read(&record.space, po, &po_anc.ancestors)?;
+            } else if !live_facts.ancestor_folders.contains(po) {
                 return Err(mismatch());
             }
         }
@@ -1546,15 +1607,14 @@ pub(super) async fn folder_disclosures(
                     }
                     folder_ids.sort();
                     folder_ids.dedup();
-                    let rows = crate::domain::common::load_folder_heads_batch_tx(
-                        tx,
-                        &space_id,
-                        &folder_ids,
-                    )
-                    .await?;
-                    for (fid, row) in rows {
-                        ancestry.insert_preloaded_row(space_id.clone(), row.clone());
-                        preloaded.insert((space_id.clone(), fid), row);
+                    for chunk in folder_ids.chunks(200) {
+                        let rows =
+                            crate::domain::common::load_folder_heads_batch_tx(tx, &space_id, chunk)
+                                .await?;
+                        for (fid, row) in rows {
+                            ancestry.insert_preloaded_row(space_id.clone(), row.clone());
+                            preloaded.insert((space_id.clone(), fid), row);
+                        }
                     }
                 }
                 let mut out = Vec::with_capacity(folders.len());

@@ -809,12 +809,13 @@ impl EmbeddingProviderPort for ProviderService {
                     return Err(DomainError::AccessDenied.into());
                 }
             }
-            let caller_classes = ctx
-                .auth()
-                .spaces()
-                .get(&ctx.scope().space_id)
-                .map(|grant| grant.read_classes.clone())
-                .unwrap_or_default();
+            let mut caller_classes = ctx.auth().readable_classes_for_project(
+                &ctx.scope().space_id,
+                project.as_ref().map(|p| &p.folder_id),
+            );
+            if caller_classes.is_empty() {
+                return Ok(BTreeSet::new());
+            }
             let mut selected = self
                 .select_provider(
                     ctx.clone(),
@@ -836,6 +837,15 @@ impl EmbeddingProviderPort for ProviderService {
                     .control
                     .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
                     .await?;
+                let live_caller_classes = auth.readable_classes_for_project(
+                    &ctx.scope().space_id,
+                    project.as_ref().map(|p| &p.folder_id),
+                );
+                caller_classes.retain(|class| live_caller_classes.contains(class));
+                if caller_classes.is_empty() {
+                    budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+                    return Ok(BTreeSet::new());
+                }
                 let required = budget
                     .run(
                         async {

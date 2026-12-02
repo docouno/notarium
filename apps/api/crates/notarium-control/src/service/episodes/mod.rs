@@ -98,11 +98,10 @@ pub(super) fn episode_project_admitted(
             {
                 return false;
             }
-            let explicit_pin = auth.spaces().iter().any(|(id, grant)| {
-                !auth.is_instance_space(id)
-                    && grant.project_root.is_some()
-                    && !auth.is_provider_derived_project_space(id)
-            });
+            let explicit_pin = auth.is_explicitly_project_pinned()
+                || auth
+                    .pinned_write_space()
+                    .is_some_and(|ws| !auth.can_access_space_wide(ws));
             let provider_pin = auth.in_app_provider().is_some_and(|iap| {
                 iap.primary_project.is_some() || !auth.can_access_space_wide(&iap.primary_space)
             });
@@ -140,6 +139,7 @@ pub(super) fn episode_visible_to_narrowed(
         return false;
     }
     if auth.is_space_narrowed()
+        || auth.is_explicitly_project_pinned()
         || auth.in_app_provider().is_some()
         || auth
             .spaces()

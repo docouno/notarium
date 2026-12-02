@@ -549,6 +549,8 @@ impl ToolRegistry {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
+            selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         };
         self.telemetry
@@ -713,7 +715,13 @@ impl ToolRegistry {
                                 )
                         )
                     {
-                        call.revalidate_external_reads().await?;
+                        call.revalidate_external_reads().await.map_err(|err| {
+                            if !tool.read_only_hint() && call.has_committed() {
+                                note_tools::batch_operational_error(tool.name(), err, true)
+                            } else {
+                                err
+                            }
+                        })?;
                     }
                     return Err(error);
                 }
@@ -841,6 +849,10 @@ struct ExternalMcpAudit {
         std::collections::BTreeMap<(SpaceId, bool), notarium_core::classes::ProviderCurrentContent>,
 }
 
+type SelectionCacheKey = (SpaceId, Option<FolderId>, Option<FolderId>);
+type SelectionCache =
+    std::sync::Mutex<std::collections::HashMap<SelectionCacheKey, ProviderSelection>>;
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -856,10 +868,20 @@ struct ToolCallContext<'a> {
     egress: std::sync::Mutex<BranchEgressScope>,
     external_audit: std::sync::Mutex<ExternalMcpAudit>,
     policies: corpus::CandidatePolicies,
+    selection_cache: SelectionCache,
+    committed: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
 }
 
 impl<'a> ToolCallContext<'a> {
+    pub(super) fn mark_committed(&self) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn has_committed(&self) -> bool {
+        self.committed.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn journal_actor(&self) -> &str {
         if self.confirmed_proposal {
             self.auth.principal().as_str()
@@ -1057,6 +1079,8 @@ impl<'a> ToolCallContext<'a> {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
+            selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         }
     }
@@ -1084,6 +1108,8 @@ impl<'a> ToolCallContext<'a> {
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
             external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             policies: corpus::CandidatePolicies::default(),
+            selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: true,
         })
     }
@@ -1252,6 +1278,20 @@ impl<'a> ToolCallContext<'a> {
             return Ok(None);
         };
         if self.auth.is_instance_space(&source.scope().space_id) {
+            let instance_key = (
+                source.scope().space_id.clone(),
+                primary_project.as_ref().map(|p| p.folder_id.clone()),
+                None,
+            );
+            if let Some(cached) = self
+                .selection_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&instance_key)
+                .cloned()
+            {
+                return Ok(Some(cached));
+            }
             let primary_space = self
                 .auth
                 .pinned_write_space()
@@ -1291,6 +1331,16 @@ impl<'a> ToolCallContext<'a> {
                 return Err(DomainError::ResourceNotFound.into());
             }
             selection.project_only = None;
+            {
+                let mut cache = self
+                    .selection_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(instance_key, selection.clone());
+            }
             return Ok(Some(selection));
         }
         let project = if self.auth.pinned_write_space() == Some(&source.scope().space_id) {
@@ -1298,6 +1348,25 @@ impl<'a> ToolCallContext<'a> {
         } else {
             project
         };
+        let grant_project_root = source
+            .auth()
+            .spaces()
+            .get(&source.scope().space_id)
+            .and_then(|grant| grant.project_root.clone());
+        let cache_key = (
+            source.scope().space_id.clone(),
+            project.as_ref().map(|p| p.folder_id.clone()),
+            grant_project_root,
+        );
+        if let Some(cached) = self
+            .selection_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
         let mut source = source.clone();
         source.budget = self.budget();
         let selection = self
@@ -1319,6 +1388,16 @@ impl<'a> ToolCallContext<'a> {
             || selection.project != project
         {
             return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        {
+            let mut cache = self
+                .selection_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(cache_key, selection.clone());
         }
         Ok(Some(selection))
     }
@@ -1428,6 +1507,25 @@ impl<'a> ToolCallContext<'a> {
         self.record_egress_with(space_id, project_only, |scope, po| {
             scope.record_current(current, po);
         })
+    }
+
+    fn record_skill_space_witness(&self, space_id: &SpaceId) -> Result<(), PortError> {
+        self.record_egress_with(Some(space_id), None, |scope, _| {
+            scope.skill_spaces.insert(space_id.clone());
+        })
+    }
+
+    fn record_skill_project_witness(&self, project: &FolderRef) -> Result<(), PortError> {
+        self.record_egress_with(
+            Some(&project.space_id),
+            Some(project.clone()),
+            |scope, po| {
+                if let Some(proj) = po {
+                    scope.skill_projects.insert(proj.clone());
+                    scope.projects.insert(proj);
+                }
+            },
+        )
     }
 
     fn record_system_ability(&self) -> Result<(), PortError> {

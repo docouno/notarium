@@ -610,7 +610,7 @@ impl SearchEngine {
                 .model_target(ctx.scope(), query.model.as_ref(), &resolve_budget)
                 .await?
                 .ok_or(EmbeddingError::ModelUnavailable)?;
-            let query_project =
+            let raw_query_project =
                 if matches!(requested.backend, EmbeddingBackendTarget::Remote { .. }) {
                     filter
                         .query_project(snapshot.as_ref(), query.folder.as_ref())
@@ -618,6 +618,14 @@ impl SearchEngine {
                 } else {
                     None
                 };
+            // An unconfined Space-wide model/caller (`source_project == Some(None)`)
+            // must never borrow a single project's narrower `project_only` remote
+            // embedding consent when searching inside that project folder.
+            let query_project = match &source_project {
+                None => raw_query_project,
+                Some(None) => None,
+                Some(Some(confined)) => raw_query_project.filter(|project| project == confined),
+            };
             if let EmbeddingBackendTarget::Remote {
                 project: Some(expected),
                 ..

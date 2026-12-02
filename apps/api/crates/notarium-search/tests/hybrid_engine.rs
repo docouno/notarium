@@ -3343,3 +3343,283 @@ async fn recall_widening_preserves_authorized_graph_neighbors() {
     engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
+    use notarium_core::{
+        classes::{ProviderAudience, ProviderPolicy},
+        ids::{ContentDigest, ModelProfileId, PrincipalId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            CallBudget, EmbeddingInput, EmbeddingProviderPort, EmbeddingRequest, EmbeddingResult,
+            PortFuture, ProviderRuntimeEpochs, ProviderUsage, SearchDegradation, SearchRecipient,
+            SpaceContext,
+        },
+    };
+    use notarium_search::ports::{
+        EmbeddingBackendTarget, RemoteIndexingGrant, ResolvedEmbeddingTarget,
+        SearchModelResolverPort,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct ProjectResolver {
+        model: ModelProfileId,
+        provider: ProviderResourceId,
+        project: FolderRef,
+    }
+    impl SearchModelResolverPort for ProjectResolver {
+        fn resolve_model<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: Option<&'a ModelProfileId>,
+            _: &'a CallBudget,
+        ) -> PortFuture<'a, Option<ResolvedEmbeddingTarget>> {
+            Box::pin(async move {
+                Ok(Some(ResolvedEmbeddingTarget {
+                    model: self.model.clone(),
+                    dimension: 64,
+                    max_input_tokens: 1024,
+                    backend: EmbeddingBackendTarget::Remote {
+                        provider: self.provider.clone(),
+                        runtime_epochs: ProviderRuntimeEpochs {
+                            resource: std::num::NonZeroU64::MIN,
+                            credential: None,
+                        },
+                        project: Some(self.project.clone()),
+                    },
+                }))
+            })
+        }
+        fn remote_indexing_revision<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: CallBudget,
+        ) -> PortFuture<'a, ContentDigest> {
+            Box::pin(async { Ok(ContentDigest::from_bytes([0x11; 32])) })
+        }
+        fn acquire_remote_indexing_grant<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            scope: &'a HistoryScope,
+            actor: &'a PrincipalId,
+            provider: &'a ProviderResourceId,
+            _: Option<&'a FolderRef>,
+            budget: CallBudget,
+        ) -> PortFuture<'a, Option<RemoteIndexingGrant>> {
+            let mut ctx = context(scope, actor);
+            ctx.budget = budget;
+            let provider = provider.clone();
+            let space = scope.space_id.clone();
+            Box::pin(async move {
+                Ok(Some(RemoteIndexingGrant {
+                    ctx,
+                    policy: ProviderPolicy {
+                        provider,
+                        audience: ProviderAudience::Shared {
+                            space,
+                            attached: true,
+                            space_consented: true,
+                            sender_consented: true,
+                        },
+                        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                }))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingProvider {
+        query_calls: AtomicUsize,
+        part_calls: AtomicUsize,
+    }
+    impl EmbeddingProviderPort for CountingProvider {
+        fn query_disclosure(
+            &self,
+            _: SpaceContext,
+            _: ProviderResourceId,
+            _: ModelProfileId,
+            _: Option<FolderRef>,
+            _: Option<FolderId>,
+        ) -> PortFuture<'_, BTreeSet<DocClass>> {
+            Box::pin(async { Ok(BTreeSet::from([DocClass::UserDoc])) })
+        }
+        fn embed(
+            &self,
+            _: SpaceContext,
+            request: EmbeddingRequest,
+        ) -> PortFuture<'_, EmbeddingResult> {
+            Box::pin(async move {
+                if matches!(&request.inputs[..], [EmbeddingInput::Query(_)]) {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.part_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut vec64 = vec![0.0_f32; 64];
+                vec64[0] = 1.0;
+                Ok(EmbeddingResult {
+                    model: request.model,
+                    dimension: 64,
+                    vectors: request.inputs.iter().map(|_| Ok(vec64.clone())).collect(),
+                    usage: ProviderUsage::Unknown,
+                })
+            })
+        }
+    }
+
+    struct SourceProjectRecipient {
+        source_project: Option<FolderRef>,
+    }
+    impl SearchRecipient for SourceProjectRecipient {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn query_source_project(&self) -> Option<Option<FolderRef>> {
+            Some(self.source_project.clone())
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("unconfined-project-embed");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(95),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(95);
+    let root = sample_folder_id(95);
+    let proj = sample_folder_id(96);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(95),
+            incarnation: sample_incarnation(95),
+            root_folder_id: root.clone(),
+            slug: "unconfined-proj-embed".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: proj.clone(),
+            parent: None,
+            slug: "p1".into(),
+            display_name: "P1".into(),
+            is_project: true,
+            project_slug: Some("p1".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nid = sample_note_id(95);
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![note(&nid, &proj, "Project Hit", "embedtargetmarker")],
+        )
+        .await
+        .unwrap();
+    let mut view = View::new(scope.clone(), root.clone());
+    view.project(proj.clone(), root);
+    view.index(nid.clone(), proj.clone());
+    view.advance(written.last_seq);
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(BTreeSet::from([nid])),
+    });
+    let proj_ref = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: proj.clone(),
+    };
+    let provider = Arc::new(CountingProvider::default());
+    let mut deps = SearchDependencies::new(store.clone(), projection);
+    deps.model_resolver = Some(Arc::new(ProjectResolver {
+        model: ModelProfileId::from_bytes([0x95; 16]),
+        provider: ProviderResourceId::from_bytes([0x96; 16]),
+        project: proj_ref.clone(),
+    }));
+    deps.providers = Some(provider.clone());
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::RemoteOnly),
+        deps,
+    );
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while provider.part_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Wait until vector snapshot is swapped in so `confined` actually queries vectors.
+    let ctx = context(&scope, &owner);
+    let mut req = query("embedtargetmarker");
+    req.folder = Some(proj);
+    req.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    let confined = SourceProjectRecipient {
+        source_project: Some(proj_ref),
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let probe = engine
+                .search_for(ctx.clone(), req.clone(), Some(&confined))
+                .await
+                .unwrap();
+            if probe.degraded.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_before_unconfined = provider.query_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_before_unconfined >= 1,
+        "project-confined caller must invoke remote query embedder"
+    );
+
+    // Unconfined Space-wide caller (`source_project = Some(None)`) searching inside `p1`
+    // MUST NOT borrow `p1`'s project-only remote embedder consent.
+    let unconfined = SourceProjectRecipient {
+        source_project: None,
+    };
+    let res = engine
+        .search_for(ctx, req, Some(&unconfined))
+        .await
+        .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    assert!(
+        matches!(res.degraded, Some(SearchDegradation::ProviderUnavailable)),
+        "unconfined caller must degrade with ProviderUnavailable, got {:?}",
+        res.degraded
+    );
+    assert_eq!(
+        provider.query_calls.load(Ordering::SeqCst),
+        calls_before_unconfined,
+        "unconfined caller must not invoke project-only remote embedder"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}

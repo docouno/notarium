@@ -8,6 +8,8 @@ pub(crate) const LIST_SCHEDULES_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_sch
 pub(crate) const LIST_SCHEDULES_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND schedule_id COLLATE \"C\">$3 ORDER BY schedule_id COLLATE \"C\" LIMIT $4";
 pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_SQLITE_SQL: &str = "SELECT * FROM agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id>$4 ORDER BY schedule_id LIMIT $5";
 pub(crate) const LIST_SCHEDULES_PROJECT_LIVE_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=$3 AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5";
+pub(crate) const LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL: &str = "WITH matched(schedule_id) AS MATERIALIZED (SELECT s.schedule_id FROM json_each(?3) j CROSS JOIN agent_schedules s INDEXED BY schedule_owner_project_live WHERE s.owner_id=?1 AND s.space_id=?2 AND s.deleted_at IS NULL AND s.project_folder_id=j.value AND s.schedule_id>?4) SELECT s.* FROM matched m CROSS JOIN agent_schedules s ON s.schedule_id=m.schedule_id ORDER BY s.schedule_id LIMIT ?5";
+pub(crate) const LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL: &str = "SELECT s.* FROM (SELECT DISTINCT m.schedule_id FROM unnest($3::text[]) AS p(folder_id) CROSS JOIN LATERAL (SELECT schedule_id FROM v1_control.agent_schedules WHERE owner_id=$1 AND space_id=$2 AND deleted_at IS NULL AND project_folder_id=p.folder_id AND schedule_id COLLATE \"C\">$4 ORDER BY schedule_id COLLATE \"C\" LIMIT $5) m) picked JOIN v1_control.agent_schedules s ON s.schedule_id=picked.schedule_id ORDER BY s.schedule_id COLLATE \"C\" LIMIT $5";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,16 +85,11 @@ impl ControlService {
             return Err(DomainError::ResourceNotFound.into());
         }
         let value = schedule_info(row)?;
-        let grant = ctx
-            .auth()
-            .spaces()
-            .get(&value.definition.space)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty()
-            || grant.project_root.as_ref().is_some_and(|root| {
-                value.definition.project.as_ref().map(|p| &p.folder_id) != Some(root)
-            })
-        {
+        if !schedule_scope_readable(
+            ctx.auth(),
+            &value.definition.space,
+            value.definition.project.as_ref().map(|p| &p.folder_id),
+        ) {
             return Err(DomainError::ResourceNotFound.into());
         }
         Ok(value)
@@ -173,10 +170,9 @@ impl ControlService {
                     let mut items = Vec::with_capacity(target);
                     let mut has_more = false;
                     let mut scanned = 0usize;
-                    let grant = current.auth().spaces().get(&ctx.scope().space_id);
-                    let space_readable =
-                        grant.is_some_and(|grant| !grant.read_classes.is_empty());
-                    let pinned_project = grant.and_then(|grant| grant.project_root.as_ref());
+                    let confined_projects = current
+                        .auth()
+                        .confined_projects_in_space(&ctx.scope().space_id);
                     let keeper_schedule_filter = match current.auth().kind() {
                         PrincipalKind::AgentRun(_) | PrincipalKind::SearchIndexing => {
                             return Ok((current, scope, items, has_more));
@@ -193,9 +189,29 @@ impl ControlService {
                         | PrincipalKind::Pat
                         | PrincipalKind::OAuth { .. } => None,
                     };
-                    if !space_readable {
+                    if matches!(confined_projects.as_deref(), Some([])) {
                         return Ok((current, scope, items, has_more));
                     }
+                    let multi_project_ids: Option<Vec<String>> = match &confined_projects {
+                        Some(projects) if projects.len() > 1 => Some(
+                            projects
+                                .iter()
+                                .map(|id| id.as_str().to_owned())
+                                .collect(),
+                        ),
+                        _ => None,
+                    };
+                    let multi_project_json = multi_project_ids
+                        .as_ref()
+                        .map(|ids| {
+                            serde_json::to_string(ids)
+                                .map_err(|_| invalid(ValidationReason::InvalidState))
+                        })
+                        .transpose()?;
+                    let single_project_root = match &confined_projects {
+                        Some(projects) if projects.len() == 1 => Some(&projects[0]),
+                        _ => None,
+                    };
                     loop {
                         let fetch_limit = batch_limit.min(
                             i64::try_from((MAX_SCAN + 1).saturating_sub(scanned))
@@ -217,7 +233,7 @@ impl ControlService {
                                     exact_schedule
                                 )?
                             }
-                        } else if let Some(project_root) = pinned_project {
+                        } else if let Some(project_root) = single_project_root {
                             rows!(
                                 tx.inner_mut(),
                                 AgentSchedulesRow,
@@ -230,6 +246,33 @@ impl ControlService {
                                 &after,
                                 fetch_limit
                             )?
+                        } else if let Some(project_ids) = multi_project_ids.as_deref() {
+                            match tx.inner_mut() {
+                                Transaction::Sqlite(conn) => sqlx::query_as::<_, AgentSchedulesRow>(
+                                    LIST_SCHEDULES_PROJECTS_LIVE_SQLITE_SQL,
+                                )
+                                .bind(current.auth().principal().as_str())
+                                .bind(ctx.scope().space_id.as_str())
+                                .bind(multi_project_json.as_deref().unwrap_or("[]"))
+                                .bind(&after)
+                                .bind(fetch_limit)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(crate::error::database_not_committed)?,
+                                Transaction::Postgres(conn) => {
+                                    sqlx::query_as::<_, AgentSchedulesRow>(
+                                        LIST_SCHEDULES_PROJECTS_LIVE_POSTGRES_SQL,
+                                    )
+                                    .bind(current.auth().principal().as_str())
+                                    .bind(ctx.scope().space_id.as_str())
+                                    .bind(project_ids)
+                                    .bind(&after)
+                                    .bind(fetch_limit)
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(crate::error::database_not_committed)?
+                                }
+                            }
                         } else {
                             rows!(
                                 tx.inner_mut(),
@@ -442,16 +485,7 @@ impl ControlService {
                                 .as_deref()
                                 .map(FolderId::parse)
                                 .transpose()?;
-                            let grant = auth
-                                .spaces()
-                                .get(&space)
-                                .ok_or(DomainError::ResourceNotFound)?;
-                            if grant.read_classes.is_empty()
-                                || grant
-                                    .project_root
-                                    .as_ref()
-                                    .is_some_and(|root| project.as_ref() != Some(root))
-                            {
+                            if !schedule_scope_readable(&auth, &space, project.as_ref()) {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             Ok::<_, PortError>(space)

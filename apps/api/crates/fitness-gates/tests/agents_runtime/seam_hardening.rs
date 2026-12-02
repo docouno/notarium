@@ -24839,7 +24839,7 @@ async fn verify_out_of_project_schedule_update_not_found(
 }
 
 async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
-    let fixture = RuntimeFixture::open_named(pg, "mcp_chat_replay_isolation").await;
+    let mut fixture = RuntimeFixture::open_named(pg, "mcp_chat_replay_isolation").await;
     let personal = fixture.personal_scope().await;
     let owner = fresh_owner(&fixture).await;
     let actor = owner.auth().principal().clone();
@@ -25499,8 +25499,10 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
         noop_2.get("path").is_none(),
         "replayed unchanged rename_folder must not leak later path B: {noop_2}"
     );
-    // Settled unchanged replay MUST still verify live write authority when the
-    // folder is trashed (e.g. a demoted Viewer must fail closed, never return unchanged).
+    // Settled unchanged replay MUST still succeed for the authorized owner after
+    // trashing (positive control, without leaking path B), and MUST fail closed
+    // with `SpaceReadOnly` for a real live-authenticated Shared-Space member demoted
+    // from Editor to Viewer (never failing prematurely on `AuthenticationFailed`).
     let renamed_b_id = FolderId::parse(noop_1["folderId"].as_str().unwrap()).unwrap();
     let renamed_b_rev = RevisionId::parse(renamed_b["versionToken"].as_str().unwrap()).unwrap();
     let space_epoch = fixture
@@ -25522,31 +25524,245 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
         )
         .await
         .expect("trashing stable-b must succeed");
-    let mut viewer_grants = owner.auth().spaces().clone();
-    if let Some(grant) = viewer_grants.get_mut(&scope.space_id) {
-        grant.role = SpaceRole::Viewer;
-        grant.write_classes.clear();
-    }
-    let viewer_auth = notarium_core::auth::EngineAuthContext::for_human(
-        notarium_core::auth::VerifiedHuman::attest(
-            owner.auth().principal().clone(),
-            owner.auth().grant().clone(),
-            viewer_grants,
-            false,
-        ),
-    );
-    let viewer_ctx = AccountContext::new(viewer_auth, budget());
-    let demoted_noop = call_mcp(
+    let owner_trashed_noop = call_mcp(
         &fixture.registry,
-        &viewer_ctx,
+        &owner,
         noop_key,
         "rename_folder",
         noop_args,
     )
+    .await
+    .expect(
+        "authorized owner replaying unchanged rename_folder on trashed folder must still succeed",
+    )
+    .structured_content;
+    assert_eq!(owner_trashed_noop["outcome"], "unchanged");
+    assert!(
+        owner_trashed_noop.get("path").is_none(),
+        "trashed unchanged replay must not leak path B: {owner_trashed_noop}"
+    );
+
+    let owner_fresh = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let demote_space = fixture
+        .control
+        .create_space(
+            owner_fresh.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &owner_fresh, 0xEE).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xEE; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Demote Replay Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let bob_user = fixture
+        .control
+        .create_account(
+            owner_fresh.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &owner_fresh, 0xEF).await,
+                input: NewAccount {
+                    username: "bob_demote_replay".into(),
+                    email: None,
+                    display_name: "Bob Demote".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let demote_sc = SpaceContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        demote_space.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let bob_added = fixture
+        .control
+        .change_membership(
+            demote_sc.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([
+                    0xEF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                expected: ControlRevision::ZERO,
+                member: bob_user.id.clone(),
+                role: Some(SpaceRole::Editor),
+            },
+        )
+        .await
+        .unwrap();
+    let bob_proj_id = FolderId::from_bytes([0xEF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    create_project_folder(
+        &fixture,
+        &demote_space.history,
+        &actor,
+        bob_proj_id.clone(),
+        "demote-proj",
+    )
+    .await;
+    fixture
+        .canonical
+        .ensure_folder_path(
+            demote_sc.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: demote_space.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEF, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEF; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: EnsureFolderPath {
+                    base: Some(bob_proj_id),
+                    path: "shared-stable-a".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bob_tok = mint(TokenKind::Session).unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_user.id,
+            &AuthSessionId::from_bytes([0xEF, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            &bob_tok,
+            fixture.storage.clock.0.load(Ordering::SeqCst),
+        )
+        .await;
+    let bob_editor = AccountContext::new(
+        fixture
+            .control
+            .resolve(support::evidence(
+                AuthEvidenceKind::Session,
+                bob_tok.secret.expose(),
+            ))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let bob_proj_handle = format!("{}/demote-proj", demote_space.slug);
+    let bob_noop_key = [0xEF, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let bob_noop_args = json!({
+        "project": bob_proj_handle,
+        "folder": "shared-stable-a",
+        "name": "shared-stable-a",
+    });
+    let bob_noop_1 = call_mcp(
+        &fixture.registry,
+        &bob_editor,
+        bob_noop_key,
+        "rename_folder",
+        bob_noop_args.clone(),
+    )
+    .await
+    .expect("Editor bob rename_folder(A, A) must succeed")
+    .structured_content;
+    assert_eq!(bob_noop_1["outcome"], "unchanged");
+    let bob_renamed_b = call_mcp(
+        &fixture.registry,
+        &bob_editor,
+        [0xEF, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "rename_folder",
+        json!({
+            "project": bob_proj_handle,
+            "folder": "shared-stable-a",
+            "name": "shared-stable-b",
+        }),
+    )
+    .await
+    .expect("Editor bob rename_folder(A, B) must succeed")
+    .structured_content;
+    let bob_b_id = FolderId::parse(bob_noop_1["folderId"].as_str().unwrap()).unwrap();
+    let bob_b_rev = RevisionId::parse(bob_renamed_b["versionToken"].as_str().unwrap()).unwrap();
+    let demote_epoch = fixture
+        .canonical
+        .read_space(&demote_space.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    fixture
+        .canonical
+        .set_folder_lifecycle(
+            &demote_space.history,
+            demote_epoch,
+            &bob_b_id,
+            &bob_b_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            &actor,
+            None,
+        )
+        .await
+        .unwrap();
+    fixture
+        .control
+        .change_membership(
+            demote_sc,
+            MembershipChange {
+                command: CommandKey::from_bytes([
+                    0xEF, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                expected: bob_added.revision,
+                member: bob_user.id.clone(),
+                role: Some(SpaceRole::Viewer),
+            },
+        )
+        .await
+        .unwrap();
+    let bob_viewer = AccountContext::new(
+        fixture
+            .control
+            .resolve(support::evidence(
+                AuthEvidenceKind::Session,
+                bob_tok.secret.expose(),
+            ))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let demoted_noop = call_mcp(
+        &fixture.registry,
+        &bob_viewer,
+        bob_noop_key,
+        "rename_folder",
+        bob_noop_args,
+    )
     .await;
     assert!(
-        demoted_noop.is_err(),
-        "demoted Viewer replaying settled unchanged rename_folder on trashed folder must fail closed, got {:?}",
+        matches!(
+            demoted_noop,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "live-authenticated demoted Viewer replaying settled unchanged rename_folder on trashed folder must fail SpaceReadOnly, got {:?}",
         demoted_noop.map(|r| r.structured_content)
     );
 

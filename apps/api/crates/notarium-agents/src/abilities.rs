@@ -3,7 +3,7 @@ mod builtins;
 
 use notarium_core::{
     DomainError,
-    auth::{PrincipalKind, SpaceLifecycle},
+    auth::SpaceLifecycle,
     classes::{
         CanonicalMetadataContent, ProviderCurrentContent, ProviderOrigin, SystemAbilityContent,
     },
@@ -95,17 +95,7 @@ fn get_builtin(ctx: &AccountContext, name: &str) -> Result<&'static Builtin, Por
 }
 
 fn visible(ctx: &AccountContext, builtin: &Builtin) -> bool {
-    match ctx.auth().kind() {
-        PrincipalKind::Keeper(_) => ctx
-            .auth()
-            .readonly_system_abilities()
-            .contains(builtin.name),
-        _ => ctx.auth().spaces().values().any(|grant| {
-            grant
-                .read_classes
-                .contains(&notarium_core::classes::DocClass::Skill)
-        }),
-    }
+    ctx.auth().can_view_system_ability(builtin.name)
 }
 
 fn invalid(reason: ValidationReason) -> PortError {
@@ -225,12 +215,28 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         self.owned.note(ctx, note)
     }
 
+    fn visible_notes_batch(
+        &self,
+        ctx: AccountContext,
+        notes: Vec<NoteRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
+        self.owned.visible_notes_batch(ctx, notes)
+    }
+
     fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
         self.owned.locate_note(ctx, note)
     }
 
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
         self.owned.folder(ctx, folder)
+    }
+
+    fn visible_folders_batch(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<FolderRef>,
+    ) -> PortFuture<'_, std::collections::BTreeSet<FolderRef>> {
+        self.owned.visible_folders_batch(ctx, folders)
     }
 
     fn disclosure(

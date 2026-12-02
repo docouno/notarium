@@ -1,8 +1,8 @@
-use super::super::{ProviderSelection, ToolCallContext, invalid, session};
+use super::super::{ToolCallContext, invalid, session};
 use notarium_core::{
     auth::SpaceKind,
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, SpaceId, SpaceSeq},
+    ids::{EpisodeId, FolderId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
     receipt::{AwaitWatermarks, CausalBasis},
 };
@@ -12,7 +12,11 @@ pub(super) struct ReadTarget {
     pub slug: String,
     pub project: Option<FolderRef>,
     pub last_seq: SpaceSeq,
-    pub provider_selection: Option<ProviderSelection>,
+    /// True when an `InAppProvider` Space has multiple consented projects or
+    /// coexisting Space-wide + wider project consents coalesced into one Space
+    /// scan whose per-note ceilings are enforced by `EngineAuthContext` and
+    /// `corpus::note_policy`.
+    pub multi_project_ceiling: bool,
 }
 
 impl ReadTarget {
@@ -78,7 +82,7 @@ pub(super) fn targets<'a>(
                                 slug: space.slug,
                                 project: Some(project),
                                 last_seq: space.last_seq,
-                                provider_selection: None,
+                                multi_project_ceiling: false,
                             },
                         )?;
                     } else {
@@ -86,35 +90,41 @@ pub(super) fn targets<'a>(
                             .space_wide
                             .as_ref()
                             .filter(|classes| !classes.is_empty());
-                        if space_wide.is_some() {
-                            push_target(
-                                &mut out,
-                                ReadTarget {
-                                    scope: space.history.clone(),
-                                    slug: space.slug.clone(),
-                                    project: None,
-                                    last_seq: space.last_seq,
-                                    provider_selection: None,
-                                },
-                            )?;
+                        let extra_projects: Vec<&FolderId> = ceiling
+                            .projects
+                            .iter()
+                            .filter(|(_, classes)| {
+                                !classes.is_empty()
+                                    && space_wide.is_none_or(|wide| !classes.is_subset(wide))
+                            })
+                            .map(|(folder_id, _)| folder_id)
+                            .collect();
+                        if space_wide.is_none() && extra_projects.is_empty() {
+                            continue;
                         }
-                        for (folder_id, classes) in &ceiling.projects {
-                            if classes.is_empty()
-                                || space_wide.is_some_and(|wide| classes.is_subset(wide))
-                            {
-                                continue;
-                            }
+                        if space_wide.is_none() && extra_projects.len() == 1 {
                             push_target(
                                 &mut out,
                                 ReadTarget {
-                                    scope: space.history.clone(),
-                                    slug: space.slug.clone(),
+                                    scope: space.history,
+                                    slug: space.slug,
                                     project: Some(FolderRef {
                                         space_id: space.space.id.clone(),
-                                        folder_id: folder_id.clone(),
+                                        folder_id: extra_projects[0].clone(),
                                     }),
                                     last_seq: space.last_seq,
-                                    provider_selection: None,
+                                    multi_project_ceiling: false,
+                                },
+                            )?;
+                        } else {
+                            push_target(
+                                &mut out,
+                                ReadTarget {
+                                    scope: space.history,
+                                    slug: space.slug,
+                                    project: None,
+                                    last_seq: space.last_seq,
+                                    multi_project_ceiling: !extra_projects.is_empty(),
                                 },
                             )?;
                         }
@@ -128,7 +138,7 @@ pub(super) fn targets<'a>(
                         slug: space.slug,
                         project: grant_project,
                         last_seq: space.last_seq,
-                        provider_selection: None,
+                        multi_project_ceiling: false,
                     },
                 )?;
             }
@@ -180,6 +190,6 @@ async fn one(
         slug: space.slug,
         project,
         last_seq: space.last_seq,
-        provider_selection: None,
+        multi_project_ceiling: false,
     })
 }

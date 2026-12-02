@@ -213,7 +213,12 @@ pub(super) async fn recent(
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), true).await?;
     let targets = resolved.targets;
     let targeted_project = resolved.targeted_project;
-    if !external && cursor_mode && targets.iter().any(|target| target.project.is_some()) {
+    if !external
+        && cursor_mode
+        && targets
+            .iter()
+            .any(|target| target.project.is_some() || target.multi_project_ceiling)
+    {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
     let mut candidates = Vec::new();
@@ -237,25 +242,19 @@ pub(super) async fn recent(
                 allowed_classes: None,
             };
             let mut recorded_folder_origin = false;
-            if !external {
+            if !external && !target.multi_project_ceiling {
                 let selection_project = corpus::provider_selection_project(
                     call,
                     &target.scope.space_id,
                     target.project.clone(),
                 );
-                let selection = if let Some(cached) = &target.provider_selection
-                    && selection_project == target.project
+                let selection = match call
+                    .provider_selection(&read_scope, selection_project)
+                    .await
                 {
-                    Some(cached.clone())
-                } else {
-                    match call
-                        .provider_selection(&read_scope, selection_project)
-                        .await
-                    {
-                        Ok(selection) => selection,
-                        Err(error) if corpus::hidden(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
+                    Ok(selection) => selection,
+                    Err(error) if corpus::hidden(&error) => continue,
+                    Err(error) => return Err(error),
                 };
                 if let Some(sel) = selection {
                     if let Some(required) = sel.project_only {
@@ -560,7 +559,9 @@ pub(super) async fn recent(
             candidates.sort_by(rank);
         }
         let any_project_confined = !external
-            && (targets.iter().any(|target| target.project.is_some())
+            && (targets
+                .iter()
+                .any(|target| target.project.is_some() || target.multi_project_ceiling)
                 || prepared_targets
                     .iter()
                     .flatten()
@@ -638,20 +639,32 @@ pub(super) async fn recent(
                 }
                 Ok(cache.contains_key(&idx))
             };
-            let class_admitted = |scope: &SpaceContext, idx: usize, class: Option<DocClass>| {
-                class.is_none_or(|c| {
-                    scope
-                        .auth()
-                        .spaces()
-                        .get(&targets[idx].scope.space_id)
-                        .is_some_and(|grant| grant.read_classes.contains(&c))
+            let class_admitted = |scope: &SpaceContext, idx: usize, chg: &Change| {
+                chg.class.is_none_or(|c| {
+                    let space_id = &targets[idx].scope.space_id;
+                    let project = chg
+                        .provenance
+                        .as_ref()
+                        .and_then(|facts| facts.project.as_ref());
+                    if c == DocClass::Skill && project.is_none() {
+                        scope
+                            .auth()
+                            .spaces()
+                            .get(space_id)
+                            .is_some_and(|grant| grant.read_classes.contains(&c))
+                    } else {
+                        scope
+                            .auth()
+                            .readable_classes_for_project(space_id, project)
+                            .contains(&c)
+                    }
                 })
             };
             if !ensure_cached_scope(&mut scope_cache, index)? {
                 advance_cursor(&mut space_progress);
                 continue;
             }
-            if !class_admitted(&scope_cache[&index], index, change.class) {
+            if !class_admitted(&scope_cache[&index], index, change) {
                 advance_cursor(&mut space_progress);
                 continue;
             }
@@ -696,7 +709,7 @@ pub(super) async fn recent(
                     if !ensure_cached_scope(&mut scope_cache, widx)? {
                         continue;
                     }
-                    if !class_admitted(&scope_cache[&widx], widx, wchg.class) {
+                    if !class_admitted(&scope_cache[&widx], widx, wchg) {
                         continue;
                     }
                     by_space.entry(widx).or_default().push((

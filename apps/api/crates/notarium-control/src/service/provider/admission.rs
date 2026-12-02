@@ -541,6 +541,10 @@ impl ProviderService {
                     cached_query_disclosure.insert(loaded)
                 }
             };
+            let caller_query_classes = auth.readable_classes_for_project(
+                &primary.space.id,
+                query.project_scope.as_ref().map(|p| &p.folder_id),
+            );
             let mut any_project_allowed = false;
             let mut admitted_query = false;
             for admitted in query_candidates {
@@ -554,7 +558,7 @@ impl ProviderService {
                 any_project_allowed = true;
                 if query.classes.iter().all(|class| {
                     admitted.policy.allowed_classes.contains(class)
-                        && grant.read_classes.contains(class)
+                        && caller_query_classes.contains(class)
                 }) && source_disclosure.allows_embedder(
                     &admitted.policy.allowed_classes,
                     admitted.project_only.as_ref(),
@@ -777,6 +781,8 @@ impl ProviderService {
             let mut union_folders = BTreeSet::new();
             let mut union_folder_buckets = BTreeSet::new();
             let mut union_space_wide = BTreeSet::new();
+            let mut union_skill_spaces = BTreeSet::new();
+            let mut union_skill_projects = BTreeSet::new();
             for scope in chat_scopes {
                 any_system_ability |= scope.system_ability;
                 union_secondary_projects.extend(scope.secondary_projects(&primary_space.id));
@@ -786,6 +792,8 @@ impl ProviderService {
                 union_folder_buckets.extend(scope.folder_buckets.iter());
                 union_space_wide.extend(scope.space_metadata.iter());
                 union_space_wide.extend(scope.space_projects.iter());
+                union_skill_spaces.extend(scope.skill_spaces.iter());
+                union_skill_projects.extend(scope.skill_projects.iter());
             }
             for witnessed in union_secondary_projects {
                 if !secondary_projects.contains(&witnessed) && Some(&witnessed) != project {
@@ -870,6 +878,18 @@ impl ProviderService {
                 let space = lookup_space(space_id)?;
                 check_scope_policies(space, false, &|_| false, &|admitted| {
                     ClassEgressFence::validate_scope_metadata(space, &admitted.policy)
+                })?;
+            }
+            for space_id in union_skill_spaces {
+                let space = lookup_space(space_id)?;
+                check_scope_policies(space, false, &|_| false, &|admitted| {
+                    ClassEgressFence::validate_scope_class(space, DocClass::Skill, &admitted.policy)
+                })?;
+            }
+            for skill_project in union_skill_projects {
+                let space = lookup_space(&skill_project.space_id)?;
+                check_scope_policies(space, true, &|proj| proj == skill_project, &|admitted| {
+                    ClassEgressFence::validate_scope_class(space, DocClass::Skill, &admitted.policy)
                 })?;
             }
         }

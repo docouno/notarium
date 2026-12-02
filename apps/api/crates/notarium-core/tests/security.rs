@@ -2529,3 +2529,337 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         Err(DomainError::ResourceNotFound)
     );
 }
+
+#[test]
+fn in_app_provider_revokes_management_and_preserves_ceiling_across_proposal_and_narrowing() {
+    let primary_id = SpaceId::from_bytes([0x81; 16]);
+    let secondary_id = SpaceId::from_bytes([0x82; 16]);
+    let inst_id = SpaceId::from_bytes([0x83; 16]);
+    let root = FolderId::from_bytes([0x84; 16]);
+    let proj_a = FolderId::from_bytes([0x85; 16]);
+    let proj_b = FolderId::from_bytes([0x86; 16]);
+    let proj_c = FolderId::from_bytes([0x87; 16]);
+    let primary_space = Space {
+        id: primary_id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let secondary_space = Space {
+        id: secondary_id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+
+    let full_grants = BTreeMap::from([
+        (
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: BTreeSet::from([
+                    DocClass::UserDoc,
+                    DocClass::AgentMemory,
+                    DocClass::Profile,
+                ]),
+                write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                project_root: None,
+            },
+        ),
+        (
+            secondary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([
+                    DocClass::UserDoc,
+                    DocClass::AgentMemory,
+                    DocClass::Skill,
+                ]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        ),
+        (
+            inst_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Viewer,
+                read_classes: BTreeSet::from([DocClass::Skill]),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let human = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x88; 16]),
+            GrantId::from_bytes([0x89; 16]),
+            full_grants.clone(),
+            true,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x8A; 16],
+        )))
+        .with_human_management(true)
+        .with_instance_space(Some(inst_id.clone())),
+    );
+    assert!(human.human_management());
+    assert!(human.authorize_ability_mutation().is_ok());
+
+    // 1. `for_in_app_provider` strips `human_management` and `ability_write`, and
+    //    `for_proposal_human` preserves multi-project / mixed `InAppProviderCeiling`.
+    let scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: primary_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+        spaces: BTreeMap::from([
+            (
+                primary_id.clone(),
+                InAppProviderCeiling {
+                    space_wide: Some(BTreeSet::from([DocClass::Profile])),
+                    projects: BTreeMap::from([(
+                        proj_a.clone(),
+                        BTreeSet::from([DocClass::UserDoc]),
+                    )]),
+                },
+            ),
+            (
+                secondary_id.clone(),
+                InAppProviderCeiling {
+                    space_wide: None,
+                    projects: BTreeMap::from([
+                        (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
+                        (proj_b.clone(), BTreeSet::from([DocClass::Skill])),
+                    ]),
+                },
+            ),
+        ]),
+    };
+    let iap = human.for_in_app_provider(scope).unwrap();
+    assert!(!iap.human_management());
+    assert_eq!(
+        iap.authorize_human_management(),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        iap.authorize_ability_mutation(),
+        Err(DomainError::AbilityWriteForbidden)
+    );
+    // System abilities depend strictly on `primary_classes`, never secondary Space Skill grants.
+    assert!(!iap.can_view_any_system_ability());
+    assert!(!iap.can_view_system_ability("research"));
+    assert!(human.can_view_any_system_ability());
+    assert!(human.can_view_system_ability("research"));
+    // `readable_classes_for_project` respects per-project and Space-wide ceilings strictly.
+    assert_eq!(
+        iap.readable_classes_for_project(&secondary_id, None),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        iap.readable_classes_for_project(&secondary_id, Some(&proj_a)),
+        BTreeSet::from([DocClass::UserDoc])
+    );
+    assert_eq!(
+        iap.readable_classes_for_project(&secondary_id, Some(&proj_b)),
+        BTreeSet::from([DocClass::Skill])
+    );
+    assert_eq!(
+        iap.readable_classes_for_project(&secondary_id, Some(&proj_c)),
+        BTreeSet::new()
+    );
+    // `for_proposal_human` MUST reject an `InAppProvider` prior context (AccessDenied).
+    let live_human = VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x88; 16]),
+        GrantId::from_bytes([0x89; 16]),
+        full_grants.clone(),
+        true,
+    )
+    .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+        [0x8A; 16],
+    )))
+    .with_human_management(true)
+    .with_instance_space(Some(inst_id.clone()));
+    assert_eq!(
+        EngineAuthContext::for_proposal_human(
+            &iap,
+            live_human,
+            notarium_core::auth::ProposalHumanAccess::ReadOnly,
+        )
+        .unwrap_err(),
+        DomainError::AccessDenied
+    );
+    assert_eq!(
+        iap.can_view_folder(&secondary_space, &proj_c, &[proj_c.clone(), root.clone()]),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert!(
+        iap.can_view_folder(&secondary_space, &proj_a, &[proj_a.clone(), root.clone()])
+            .is_ok()
+    );
+    assert_eq!(
+        iap.can_view_folder(&secondary_space, &root, std::slice::from_ref(&root)),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    // 2. `for_agent_run` respects explicit `Instance` narrowing under `ChatAudience::Shared`
+    //    and reconciles `in_app_provider` after audience/Instance adjustments.
+    let mut shared_req = BTreeMap::from([(
+        primary_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    )]);
+    // Explicitly omit `inst_id` from `requested`: Shared agent run must NOT re-insert it.
+    let shared_run = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0x8B; 16]),
+            primary_id.clone(),
+            ChatAudience::Shared,
+            shared_req.clone(),
+        )
+        .unwrap();
+    assert!(
+        !shared_run.spaces().contains_key(&inst_id),
+        "for_agent_run(Shared) must honor explicit omission of Instance Space"
+    );
+    // Explicitly narrowing `inst_id` to empty read_classes must also stay dropped.
+    shared_req.insert(
+        inst_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::new(),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let shared_run_empty_inst = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0x8C; 16]),
+            primary_id.clone(),
+            ChatAudience::Shared,
+            shared_req,
+        )
+        .unwrap();
+    assert!(
+        !shared_run_empty_inst.spaces().contains_key(&inst_id),
+        "for_agent_run(Shared) must not widen an empty Instance Space grant"
+    );
+
+    // 3. `intersect_current` strips `DocClass::Profile` on `ChatAudience::Shared` BEFORE
+    //    `reconcile_in_app_provider`, so a Profile-only primary Space ceiling fails closed.
+    let profile_only_shared = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x8D; 16]),
+            GrantId::from_bytes([0x8E; 16]),
+            BTreeMap::from([(
+                primary_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+                    write_classes: BTreeSet::new(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x8F; 16],
+        ))),
+    );
+    let shared_agent = profile_only_shared
+        .for_agent_run(
+            AgentRunId::from_bytes([0x90; 16]),
+            primary_id.clone(),
+            ChatAudience::Shared,
+            profile_only_shared.spaces().clone(),
+        )
+        .unwrap();
+    let shared_iap = shared_agent
+        .for_in_app_provider(InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([1; 16]),
+            model: ModelProfileId::from_bytes([2; 16]),
+            primary_space: primary_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            spaces: BTreeMap::from([(
+                primary_id.clone(),
+                InAppProviderCeiling {
+                    space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
+                    projects: BTreeMap::new(),
+                },
+            )]),
+        })
+        .unwrap();
+    // Live authority now only grants `Profile` in primary_space (which Shared strips).
+    let live_profile_only = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x8D; 16]),
+            GrantId::from_bytes([0x8E; 16]),
+            BTreeMap::from([(
+                primary_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: BTreeSet::from([DocClass::Profile]),
+                    write_classes: BTreeSet::new(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x8F; 16],
+        ))),
+    );
+    assert_eq!(
+        shared_iap
+            .intersect_current(&live_profile_only)
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired),
+        "Shared chat intersect_current must strip Profile before reconciling InAppProvider ceiling"
+    );
+
+    // 4. `is_explicitly_project_pinned()` is monotonic when narrowing drops the pinned Space.
+    let pinned_grants = BTreeMap::from([
+        (
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: Some(proj_a.clone()),
+            },
+        ),
+        (
+            secondary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let pinned_ctx = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x91; 16]),
+        GrantId::from_bytes([0x92; 16]),
+        pinned_grants,
+        false,
+    ));
+    assert!(pinned_ctx.is_explicitly_project_pinned());
+    let narrowed_without_pinned_space =
+        pinned_ctx.restrict_to_spaces(&BTreeSet::from([secondary_id]));
+    assert!(
+        narrowed_without_pinned_space.is_explicitly_project_pinned(),
+        "narrowing away the pinned Space must preserve explicit project-pin monotonicity"
+    );
+    assert_eq!(
+        narrowed_without_pinned_space.can_view_folder(
+            &primary_space,
+            &proj_a,
+            &[proj_a.clone(), root]
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+}

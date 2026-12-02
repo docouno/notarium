@@ -144,18 +144,29 @@ fn receipt(row: &AgentScheduleRunsRow) -> Result<ScheduleRunReceipt, PortError> 
         },
     })
 }
+pub(super) fn schedule_scope_readable(
+    auth: &EngineAuthContext,
+    space: &SpaceId,
+    project: Option<&FolderId>,
+) -> bool {
+    match project {
+        Some(project_id) => auth.can_access_project(space, project_id),
+        None => auth.can_access_space_wide(space),
+    }
+}
+
 fn scoped_receipt(
     row: &AgentScheduleRunsRow,
     auth: &EngineAuthContext,
     space: &SpaceId,
 ) -> Result<ScheduleRunReceipt, PortError> {
     let mut value = receipt(row)?;
-    if auth
-        .spaces()
-        .get(space)
-        .and_then(|grant| grant.project_root.as_ref())
-        .is_some_and(|project| row.keeper_project_folder_id.as_deref() != Some(project.as_str()))
-    {
+    let keeper_project = row
+        .keeper_project_folder_id
+        .as_deref()
+        .map(FolderId::parse)
+        .transpose()?;
+    if !schedule_scope_readable(auth, space, keeper_project.as_ref()) {
         value.keeper_log = None;
     }
     Ok(value)

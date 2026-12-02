@@ -2918,11 +2918,16 @@ async fn has_active_root_project_at_cut_tx(
             .collect()
         }
         BackendConn::Postgres(conn) => sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT DISTINCT ON (entity_key) metadata_msgpack
-             FROM revisions
-             WHERE space_id = $1 AND entity_type = 'folder'
-               AND entity_key = ANY($2::text[]) AND visibility_seq <= $3
-             ORDER BY entity_key, visibility_seq DESC, space_seq DESC",
+            "SELECT r.metadata_msgpack
+             FROM unnest($2::text[]) AS k(entity_key)
+             CROSS JOIN LATERAL (
+                 SELECT metadata_msgpack
+                 FROM revisions
+                 WHERE space_id = $1 AND entity_type = 'folder'
+                   AND entity_key = k.entity_key AND visibility_seq <= $3
+                 ORDER BY visibility_seq DESC, space_seq DESC
+                 LIMIT 1
+             ) r",
         )
         .bind(scope.space_id.as_str())
         .bind(&ids)
