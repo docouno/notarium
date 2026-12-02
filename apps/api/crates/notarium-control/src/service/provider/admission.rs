@@ -422,31 +422,22 @@ impl ProviderService {
             }
         }
         let mut space_policies: BTreeMap<SpaceId, PolicyAdmission> = BTreeMap::new();
-        let mut secondary_project_policies: BTreeMap<(SpaceId, FolderId), PolicyAdmission> =
-            BTreeMap::new();
+        let mut project_policies: BTreeMap<(SpaceId, FolderId), PolicyAdmission> = BTreeMap::new();
         let now = self.control.clock.now_ms()?;
         for space in spaces.values() {
-            if primary.is_some_and(|p| p.space.id == space.id) {
-                space_policies.insert(
-                    space.id.clone(),
-                    selection::policy(
-                        tx,
-                        &auth,
-                        &resource,
-                        credential_epoch,
-                        space,
-                        project,
-                        now,
-                        true,
-                    )
-                    .await?,
-                );
-                continue;
+            let mut space_projects: Vec<&FolderRef> = Vec::new();
+            if primary.is_some_and(|p| p.space.id == space.id)
+                && let Some(prim_project) = project.filter(|p| p.space_id == space.id)
+            {
+                space_projects.push(prim_project);
             }
-            let sec_projects = secondary_projects_by_space
-                .get(&space.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            if let Some(sec_projects) = secondary_projects_by_space.get(&space.id) {
+                for &sec_project in sec_projects {
+                    if !space_projects.contains(&sec_project) {
+                        space_projects.push(sec_project);
+                    }
+                }
+            }
             match selection::policy(
                 tx,
                 &auth,
@@ -463,7 +454,7 @@ impl ProviderService {
                     space_policies.insert(space.id.clone(), wide);
                 }
                 Err(error)
-                    if !sec_projects.is_empty()
+                    if !space_projects.is_empty()
                         && matches!(
                             error,
                             PortError::Domain(
@@ -476,24 +467,45 @@ impl ProviderService {
                         ) => {}
                 Err(error) => return Err(error),
             }
-            for &sec_project in sec_projects {
-                let admitted = selection::policy(
-                    tx,
-                    &auth,
-                    &resource,
-                    credential_epoch,
-                    space,
-                    Some(sec_project),
-                    now,
-                    true,
-                )
-                .await?;
-                secondary_project_policies.insert(
-                    (sec_project.space_id.clone(), sec_project.folder_id.clone()),
-                    admitted,
-                );
+            if space.kind != notarium_core::auth::SpaceKind::Personal {
+                for &target_project in &space_projects {
+                    let admitted = selection::policy(
+                        tx,
+                        &auth,
+                        &resource,
+                        credential_epoch,
+                        space,
+                        Some(target_project),
+                        now,
+                        true,
+                    )
+                    .await?;
+                    project_policies.insert(
+                        (
+                            target_project.space_id.clone(),
+                            target_project.folder_id.clone(),
+                        ),
+                        admitted,
+                    );
+                }
             }
         }
+        let primary_policies =
+            |primary_id: &SpaceId| -> Vec<(&PolicyAdmission, Option<&FolderRef>)> {
+                let mut list = Vec::new();
+                if let Some(prim_project) = project.filter(|p| &p.space_id == primary_id)
+                    && let Some(admitted) = project_policies.get(&(
+                        prim_project.space_id.clone(),
+                        prim_project.folder_id.clone(),
+                    ))
+                {
+                    list.push((admitted, Some(prim_project)));
+                }
+                if let Some(wide) = space_policies.get(primary_id) {
+                    list.push((wide, None));
+                }
+                list
+            };
         let mut cached_query_disclosure: Option<RunQuerySourceDisclosure> = None;
         for input in embedding_inputs {
             let EmbeddingInput::Query(query) = input else {
@@ -501,19 +513,26 @@ impl ProviderService {
             };
             let primary = primary.ok_or_else(selection::unavailable)?;
             auth.authorize_remote_embedding_query(&primary.space.id)?;
-            let admitted = space_policies
-                .get(&primary.space.id)
-                .ok_or_else(selection::unavailable)?;
             let grant = auth
                 .spaces()
                 .get(&primary.space.id)
                 .ok_or_else(selection::unavailable)?;
-            if admitted
-                .project_only
-                .as_ref()
-                .is_some_and(|required| query.project_scope.as_ref() != Some(required))
+            let mut query_candidates: Vec<&PolicyAdmission> = Vec::new();
+            if let Some(req_proj) = &query.project_scope
+                && req_proj.space_id == primary.space.id
+                && let Some(admitted) =
+                    project_policies.get(&(req_proj.space_id.clone(), req_proj.folder_id.clone()))
             {
-                return Err(DomainError::AccessDenied.into());
+                query_candidates.push(admitted);
+            }
+            if let Some(wide) = space_policies.get(&primary.space.id) {
+                query_candidates.push(wide);
+            }
+            if query_candidates.is_empty() {
+                if !primary_policies(&primary.space.id).is_empty() {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                return Err(selection::unavailable());
             }
             let source_disclosure = match &cached_query_disclosure {
                 Some(cached) => cached,
@@ -522,13 +541,32 @@ impl ProviderService {
                     cached_query_disclosure.insert(loaded)
                 }
             };
-            if !query.classes.iter().all(|class| {
-                admitted.policy.allowed_classes.contains(class)
-                    && grant.read_classes.contains(class)
-            }) || !source_disclosure.allows_embedder(
-                &admitted.policy.allowed_classes,
-                admitted.project_only.as_ref(),
-            ) {
+            let mut any_project_allowed = false;
+            let mut admitted_query = false;
+            for admitted in query_candidates {
+                if admitted
+                    .project_only
+                    .as_ref()
+                    .is_some_and(|required| query.project_scope.as_ref() != Some(required))
+                {
+                    continue;
+                }
+                any_project_allowed = true;
+                if query.classes.iter().all(|class| {
+                    admitted.policy.allowed_classes.contains(class)
+                        && grant.read_classes.contains(class)
+                }) && source_disclosure.allows_embedder(
+                    &admitted.policy.allowed_classes,
+                    admitted.project_only.as_ref(),
+                ) {
+                    admitted_query = true;
+                    break;
+                }
+            }
+            if !any_project_allowed {
+                return Err(DomainError::AccessDenied.into());
+            }
+            if !admitted_query {
                 return Err(invalid(ValidationReason::ClassEgressForbidden));
             }
         }
@@ -536,41 +574,68 @@ impl ProviderService {
             |source: &ProviderCurrentContent,
              part_opt: Option<&ProviderMessage>|
              -> Result<Vec<(&PolicyAdmission, Option<&FolderRef>)>, PortError> {
-                let space = match source.space() {
-                    Some(space) if space.kind != notarium_core::auth::SpaceKind::Instance => space,
-                    _ => &primary.ok_or_else(selection::unavailable)?.space,
+                let is_instance_or_system = match source.space() {
+                    Some(space) => space.kind == notarium_core::auth::SpaceKind::Instance,
+                    None => true,
                 };
-                if primary.is_some_and(|p| p.space.id == space.id) {
-                    return Ok(vec![(
-                        space_policies
-                            .get(&space.id)
-                            .ok_or_else(selection::unavailable)?,
-                        project,
-                    )]);
+                if is_instance_or_system {
+                    let primary_space = &primary.ok_or_else(selection::unavailable)?.space;
+                    let candidates = primary_policies(&primary_space.id);
+                    if candidates.is_empty() {
+                        return Err(selection::unavailable());
+                    }
+                    return Ok(candidates);
                 }
+                let space = source.space().expect("non-system space");
                 let mut candidates = Vec::new();
+                let mut had_project_policy = false;
                 if !matches!(
                     source,
                     ProviderCurrentContent::Space { .. }
                         | ProviderCurrentContent::SpaceProjects { .. }
-                ) && let Some(sec_projects) = secondary_projects_by_space.get(&space.id)
-                {
-                    for &proj in sec_projects {
-                        if let Some(admitted) = secondary_project_policies
-                            .get(&(proj.space_id.clone(), proj.folder_id.clone()))
-                            && (admitted.project_only.is_none()
-                                || (source.in_project(proj)
-                                    && part_opt.is_none_or(|part| part.in_project(proj))))
+                ) {
+                    if primary.is_some_and(|p| p.space.id == space.id)
+                        && let Some(prim_proj) = project.filter(|p| p.space_id == space.id)
+                        && let Some(admitted) = project_policies
+                            .get(&(prim_proj.space_id.clone(), prim_proj.folder_id.clone()))
+                    {
+                        had_project_policy = true;
+                        if admitted.project_only.is_none()
+                            || (source.in_project(prim_proj)
+                                && part_opt.is_none_or(|part| part.in_project(prim_proj)))
                         {
-                            candidates.push((admitted, Some(proj)));
+                            candidates.push((admitted, Some(prim_proj)));
                         }
                     }
+                    if let Some(sec_projects) = secondary_projects_by_space.get(&space.id) {
+                        for &proj in sec_projects {
+                            if let Some(admitted) = project_policies
+                                .get(&(proj.space_id.clone(), proj.folder_id.clone()))
+                            {
+                                had_project_policy = true;
+                                if admitted.project_only.is_none()
+                                    || (source.in_project(proj)
+                                        && part_opt.is_none_or(|part| part.in_project(proj)))
+                                {
+                                    candidates.push((admitted, Some(proj)));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    had_project_policy = (primary.is_some_and(|p| p.space.id == space.id)
+                        && project.is_some_and(|p| {
+                            p.space_id == space.id
+                                && project_policies
+                                    .contains_key(&(p.space_id.clone(), p.folder_id.clone()))
+                        }))
+                        || secondary_projects_by_space.contains_key(&space.id);
                 }
                 if let Some(wide) = space_policies.get(&space.id) {
                     candidates.push((wide, None));
                 }
                 if candidates.is_empty() {
-                    if secondary_projects_by_space.contains_key(&space.id) {
+                    if had_project_policy || secondary_projects_by_space.contains_key(&space.id) {
                         return Err(DomainError::AccessDenied.into());
                     }
                     return Err(selection::unavailable());
@@ -629,9 +694,10 @@ impl ProviderService {
         }
         if !chat_scopes.is_empty() {
             let primary_space = &primary.ok_or_else(selection::unavailable)?.space;
-            let primary_policy = space_policies
-                .get(&primary_space.id)
-                .ok_or_else(selection::unavailable)?;
+            let primary_candidates = primary_policies(&primary_space.id);
+            if primary_candidates.is_empty() {
+                return Err(selection::unavailable());
+            }
             let lookup_space = |space_id: &SpaceId| -> Result<&Space, PortError> {
                 if let Some(inst) = &instance_space
                     && &inst.id == space_id
@@ -642,56 +708,64 @@ impl ProviderService {
                     .get(space_id)
                     .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
             };
-            let check_scope_policies =
-                |space: &Space,
-                 allow_project_only: bool,
-                 matches_project: &dyn Fn(&FolderRef) -> bool,
-                 validate: &dyn Fn(&PolicyAdmission) -> notarium_core::DomainResult<()>|
-                 -> Result<(), PortError> {
-                    if space.kind == notarium_core::auth::SpaceKind::Instance {
-                        return validate(primary_policy).map_err(PortError::from);
-                    }
-                    if space.id == primary_space.id {
-                        if primary_policy
-                            .project_only
-                            .as_ref()
-                            .is_some_and(|req| !allow_project_only || !matches_project(req))
-                        {
-                            return Err(DomainError::AccessDenied.into());
-                        }
-                        return validate(primary_policy).map_err(PortError::from);
-                    }
-                    let mut candidates: Vec<&PolicyAdmission> = Vec::new();
-                    if allow_project_only
-                        && let Some(sec_projects) = secondary_projects_by_space.get(&space.id)
+            let check_scope_policies = |space: &Space,
+                                        allow_project_only: bool,
+                                        matches_project: &dyn Fn(&FolderRef) -> bool,
+                                        validate: &dyn Fn(
+                &PolicyAdmission,
+            )
+                -> notarium_core::DomainResult<()>|
+             -> Result<(), PortError> {
+                let mut candidates: Vec<&PolicyAdmission> = Vec::new();
+                let mut had_project_policy = false;
+                if space.kind == notarium_core::auth::SpaceKind::Instance {
+                    candidates.extend(primary_candidates.iter().map(|(admitted, _)| *admitted));
+                } else {
+                    if space.id == primary_space.id
+                        && let Some(prim_proj) = project.filter(|p| p.space_id == space.id)
+                        && let Some(admitted) = project_policies
+                            .get(&(prim_proj.space_id.clone(), prim_proj.folder_id.clone()))
                     {
+                        had_project_policy = true;
+                        if allow_project_only
+                            && (admitted.project_only.is_none() || matches_project(prim_proj))
+                        {
+                            candidates.push(admitted);
+                        }
+                    }
+                    if let Some(sec_projects) = secondary_projects_by_space.get(&space.id) {
                         for &proj in sec_projects {
-                            if let Some(admitted) = secondary_project_policies
+                            if let Some(admitted) = project_policies
                                 .get(&(proj.space_id.clone(), proj.folder_id.clone()))
-                                && (admitted.project_only.is_none() || matches_project(proj))
                             {
-                                candidates.push(admitted);
+                                had_project_policy = true;
+                                if allow_project_only
+                                    && (admitted.project_only.is_none() || matches_project(proj))
+                                {
+                                    candidates.push(admitted);
+                                }
                             }
                         }
                     }
                     if let Some(wide) = space_policies.get(&space.id) {
                         candidates.push(wide);
                     }
-                    if candidates.is_empty() {
-                        if secondary_projects_by_space.contains_key(&space.id) {
-                            return Err(DomainError::AccessDenied.into());
-                        }
-                        return Err(selection::unavailable());
+                }
+                if candidates.is_empty() {
+                    if had_project_policy || secondary_projects_by_space.contains_key(&space.id) {
+                        return Err(DomainError::AccessDenied.into());
                     }
-                    let mut last_error: Option<PortError> = None;
-                    for admitted in candidates {
-                        match validate(admitted) {
-                            Ok(()) => return Ok(()),
-                            Err(err) => last_error = Some(err.into()),
-                        }
+                    return Err(selection::unavailable());
+                }
+                let mut last_error: Option<PortError> = None;
+                for admitted in candidates {
+                    match validate(admitted) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => last_error = Some(err.into()),
                     }
-                    Err(last_error.unwrap_or_else(selection::unavailable))
-                };
+                }
+                Err(last_error.unwrap_or_else(selection::unavailable))
+            };
 
             // Union witnesses across all distinct chat branch anchors so each
             // unique witness is policy-checked once (`O(W_unique)`) under the
@@ -719,7 +793,20 @@ impl ProviderService {
                 }
             }
             if any_system_ability {
-                ClassEgressFence::validate_system_ability(&primary_policy.policy)?;
+                let mut last_error: Option<PortError> = None;
+                let mut ok = false;
+                for (admitted, _) in &primary_candidates {
+                    match ClassEgressFence::validate_system_ability(&admitted.policy) {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(err) => last_error = Some(err.into()),
+                    }
+                }
+                if !ok {
+                    return Err(last_error.unwrap_or_else(selection::unavailable));
+                }
             }
             for witness in union_notes {
                 let space = lookup_space(&witness.reference.space_id)?;
@@ -865,11 +952,7 @@ impl ProviderService {
             auth.credential().ok_or(DomainError::AuthenticationFailed)?,
         )
         .await?;
-        let all_policies = || {
-            space_policies
-                .values()
-                .chain(secondary_project_policies.values())
-        };
+        let all_policies = || space_policies.values().chain(project_policies.values());
         let (disclosed_classes, disclosed_project_only) = if query_only {
             (BTreeSet::new(), None)
         } else {

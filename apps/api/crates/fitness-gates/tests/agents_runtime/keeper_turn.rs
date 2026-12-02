@@ -266,7 +266,7 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         .unwrap()
         .value;
     let scheduler = KeeperScheduler::new_local(
-        local.registry,
+        local.registry.clone(),
         fixture.revocations.clone(),
         ExclusiveDataRoot::attest_open_writer(),
     );
@@ -550,14 +550,20 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         &rollback_key,
     ))
     .await;
-    for (id, digest) in original_memories {
+    for (id, digest) in &original_memories {
         assert_eq!(
-            get_note(fixture, &scope, id).await.document.digest(),
-            digest
+            get_note(fixture, &scope, id.clone())
+                .await
+                .document
+                .digest(),
+            *digest
         );
     }
     assert_eq!(
-        get_note(fixture, &scope, inbox).await.document.revision(),
+        get_note(fixture, &scope, inbox.clone())
+            .await
+            .document
+            .revision(),
         &inbox_created.value.revision
     );
 
@@ -588,7 +594,7 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
 
     let approved = fixture
         .control
-        .schedule_ability_candidate(human.clone(), approval)
+        .schedule_ability_candidate(human.clone(), approval.clone())
         .await
         .unwrap();
     assert_ne!(approved.approved_skills, first_approval.approved_skills);
@@ -638,6 +644,186 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
             .entries
             .len(),
         15
+    );
+
+    // Space-scoped Keeper (`project: None`) must succeed on project-filtered corpus reads
+    // (`list_notes`, `search`, `recall`, `recent_activity`) without `AuthenticationFailed`.
+    let mut keeper_projected_notes = vec![inbox.clone()];
+    keeper_projected_notes.extend(original_memories.iter().map(|(id, _)| id.clone()));
+    fixture
+        .projections
+        .install(super::engine::ProjectionFixture {
+            view_owner: notarium_core::model::NoteRef {
+                space_id: shared.history.space_id.clone(),
+                note_id: inbox.clone(),
+            },
+            notes: keeper_projected_notes,
+        });
+    let latest_first = fixture
+        .control
+        .get_schedule(scope.clone(), schedule.id.clone())
+        .await
+        .unwrap();
+    fixture
+        .control
+        .update_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(fixture, &human, 215).await,
+                input: UpdateSchedule {
+                    schedule: latest_first.id.clone(),
+                    expected: latest_first.revision,
+                    definition: latest_first.definition,
+                    approved_skills: None,
+                    next_slot: latest_first.next_slot,
+                    paused: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    approve_disclosure(
+        fixture,
+        &human,
+        &local,
+        220,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::Skill, DocClass::AgentMemory, DocClass::UserDoc].into(),
+    )
+    .await;
+    local
+        .provider
+        .set_preference(
+            human.clone(),
+            AccountMutation {
+                identity: identity(fixture, &human, 230).await,
+                input: SetProviderPreference {
+                    scope: ProviderPreferenceScope::Space(shared.history.space_id.clone()),
+                    kind: PreferenceModelKind::Completion,
+                    resource: local.resource.id.clone(),
+                    model: local.model.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let space_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            human.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: approval.role.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let space_due = Timestamp::parse("2023-12-10T03:00:00Z").unwrap();
+    let space_tick = Timestamp::parse("2023-12-10T03:05:00Z").unwrap();
+    clock
+        .0
+        .store(space_due.unix_seconds() * 1000, Ordering::SeqCst);
+    fixture
+        .control
+        .create_schedule(
+            human.clone(),
+            AccountMutation {
+                identity: identity(fixture, &human, 231).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([231; 16]),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: None,
+                        title: "Space-scoped Keeper fixture".into(),
+                        init_prompt: format!("Inspect project {project_name} across read tools."),
+                        cron: "0 0 3 * * Sun *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: space_approval.approved_role,
+                        limits: RunLimits {
+                            max_steps: 4,
+                            max_tokens: 100_000,
+                            timeout_ms: 20_000,
+                        },
+                    },
+                    approved_skills: space_approval.approved_skills,
+                    next_slot: space_due,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    clock
+        .0
+        .store(space_tick.unix_seconds() * 1000, Ordering::SeqCst);
+    let space_worker = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick(space_tick).await.unwrap() }
+    });
+    let (mut wire, first_req) = timeout(Duration::from_secs(15), read_request(&listener))
+        .await
+        .unwrap();
+    assert!(
+        first_req["messages"]
+            .to_string()
+            .contains("Inspect project"),
+        "expected Space-scoped Keeper initial request, got {first_req}"
+    );
+    let project_read_calls = vec![
+        json!({"function":{"index":0,"name":"list_notes","arguments":{"project":project_name}}}),
+        json!({"function":{"index":1,"name":"search","arguments":{"query":"Inbox","project":project_name}}}),
+        json!({"function":{"index":2,"name":"recall","arguments":{"query":"observation","project":project_name}}}),
+        json!({"function":{"index":3,"name":"recent_activity","arguments":{"project":project_name}}}),
+    ];
+    send_ollama(
+        &mut wire,
+        json!({"role":"assistant","tool_calls":project_read_calls}),
+        "tool_calls",
+    )
+    .await;
+    drop(wire);
+    let (mut wire, follow_req) = timeout(Duration::from_secs(20), read_request(&listener))
+        .await
+        .unwrap();
+    let tool_outputs: Vec<&str> = follow_req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_outputs.len(),
+        4,
+        "expected 4 tool responses from Space-scoped Keeper, got {tool_outputs:?}"
+    );
+    for (idx, payload) in tool_outputs.iter().enumerate() {
+        assert!(
+            !payload.contains("\"error\"")
+                && !payload.contains("AuthenticationFailed")
+                && !payload.contains("AccessDenied")
+                && !payload.contains("ResourceNotFound"),
+            "Space-scoped Keeper project-filtered read tool[{idx}] must not fail, got {payload:?}; all={tool_outputs:#?}"
+        );
+    }
+    assert!(
+        tool_outputs[0].contains("Inbox") || tool_outputs[0].contains("inbox"),
+        "list_notes must return project note metadata, got {}",
+        tool_outputs[0]
+    );
+    send_ollama(
+        &mut wire,
+        json!({"role":"assistant","content":"Space-scoped keeper completed."}),
+        "stop",
+    )
+    .await;
+    drop(wire);
+    let space_summary = space_worker.await.unwrap();
+    assert_eq!(
+        (space_summary.claimed, space_summary.succeeded),
+        (1, 1),
+        "{space_summary:?}"
     );
     clock.0.store(original_clock, Ordering::SeqCst);
 }

@@ -928,16 +928,26 @@ pub(super) async fn clear_chat_proposals_for_redaction_tx(
         BackendConn::Sqlite(conn) => {
             sqlx::query(
                 "DELETE FROM chat_proposals
-                 WHERE space_id = ? AND thread_id = ?
-                   AND (entry_seq = ? OR model_entry_seq = ?)",
+                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
             )
             .bind(space.as_str())
             .bind(thread.as_str())
             .bind(redacted_seq)
-            .bind(redacted_seq)
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_delete_proposals", err.to_string()))?;
+            sqlx::query(
+                "DELETE FROM chat_proposals
+                 WHERE space_id = ? AND thread_id = ? AND model_entry_seq = ?",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(redacted_seq)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_delete_model_proposals", err.to_string())
+            })?;
             if redacted_kind == "tool" {
                 sqlx::query(
                     "WITH RECURSIVE desc_tools(entry_seq, depth) AS (
@@ -947,7 +957,7 @@ pub(super) async fn clear_chat_proposals_for_redaction_tx(
                          UNION ALL
                          SELECT e.entry_seq, d.depth + 1
                          FROM desc_tools d
-                         JOIN chat_entries e
+                         CROSS JOIN chat_entries e
                            ON e.space_id = ? AND e.thread_id = ? AND e.parent_seq = d.entry_seq
                          WHERE e.kind = 'tool' AND d.depth < 64
                      )
@@ -974,8 +984,7 @@ pub(super) async fn clear_chat_proposals_for_redaction_tx(
         BackendConn::Postgres(conn) => {
             sqlx::query(
                 "DELETE FROM chat_proposals
-                 WHERE space_id = $1 AND thread_id = $2
-                   AND (entry_seq = $3 OR model_entry_seq = $3)",
+                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
             )
             .bind(space.as_str())
             .bind(thread.as_str())
@@ -983,6 +992,16 @@ pub(super) async fn clear_chat_proposals_for_redaction_tx(
             .execute(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("pg_delete_proposals", err.to_string()))?;
+            sqlx::query(
+                "DELETE FROM chat_proposals
+                 WHERE space_id = $1 AND thread_id = $2 AND model_entry_seq = $3",
+            )
+            .bind(space.as_str())
+            .bind(thread.as_str())
+            .bind(redacted_seq)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_delete_model_proposals", err.to_string()))?;
             if redacted_kind == "tool" {
                 sqlx::query(
                     "WITH RECURSIVE desc_tools(entry_seq, depth) AS (

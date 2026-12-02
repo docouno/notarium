@@ -239,6 +239,7 @@ async fn collect_candidates(
         Option<FolderRef>,
         Option<SpaceId>,
         std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+        bool,
     ),
     PortError,
 > {
@@ -289,7 +290,7 @@ async fn collect_candidates(
         } else {
             Vec::new()
         };
-        return Ok((items, project, explicit_resolved_space, space_cache));
+        return Ok((items, project, explicit_resolved_space, space_cache, false));
     }
 
     let mut scanned_foreign = project
@@ -298,6 +299,7 @@ async fn collect_candidates(
         || explicit_resolved_space
             .as_ref()
             .is_some_and(|s| is_foreign_non_instance(call, s));
+    let mut scanned_foreign_skills = false;
 
     let scan_result: Result<Vec<AbilitySummary>, PortError> = async {
         const MAX_ABILITY_SPACES_SCANNED: usize = 128;
@@ -380,6 +382,14 @@ async fn collect_candidates(
         for (space_id, known_history, proj_folder) in target_spaces {
             if is_foreign_non_instance(call, &space_id) {
                 scanned_foreign = true;
+                if call
+                    .auth
+                    .spaces()
+                    .get(&space_id)
+                    .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
+                {
+                    scanned_foreign_skills = true;
+                }
             }
             let ctx = if let Some(cached) = space_cache.get(&space_id) {
                 match cached {
@@ -538,7 +548,13 @@ async fn collect_candidates(
         }
     };
 
-    Ok((out, project, explicit_resolved_space, space_cache))
+    Ok((
+        out,
+        project,
+        explicit_resolved_space,
+        space_cache,
+        scanned_foreign_skills,
+    ))
 }
 
 async fn list(call: &mut ToolCallContext<'_>, args: ListArgs) -> Result<Value, PortError> {
@@ -563,24 +579,34 @@ async fn list_with_project(
         .control
         .list_ability_mutes(call.account())
         .await?;
-    let (candidates, resolved_project, explicit_resolved_space, mut space_cache) =
-        collect_candidates(
-            call,
-            args.space.as_deref(),
-            args.project.as_deref(),
-            project_ref,
-            args.session.as_ref(),
-            system_only,
-            view == View::Authoring && args.project.is_none() && project_ref.is_none(),
-        )
-        .await?;
+    let (
+        candidates,
+        resolved_project,
+        explicit_resolved_space,
+        mut space_cache,
+        scanned_foreign_skills,
+    ) = collect_candidates(
+        call,
+        args.space.as_deref(),
+        args.project.as_deref(),
+        project_ref,
+        args.session.as_ref(),
+        system_only,
+        view == View::Authoring && args.project.is_none() && project_ref.is_none(),
+    )
+    .await?;
 
     let mut foreign_observed = resolved_project
         .as_ref()
         .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
         || explicit_resolved_space
             .as_ref()
-            .is_some_and(|s| is_foreign_non_instance(call, s));
+            .is_some_and(|s| is_foreign_non_instance(call, s))
+        || (scanned_foreign_skills
+            && !matches!(
+                args.scope,
+                Some(ScopeFilter::System | ScopeFilter::Instance)
+            ));
 
     let mut best_prec: BTreeMap<(u8, String), (u8, bool)> = BTreeMap::new();
     let eligible: Vec<(AbilitySummary, bool)> = candidates
@@ -699,6 +725,59 @@ async fn list_with_project(
     items.truncate(limit);
 
     let outcome: Result<Value, PortError> = async {
+        if !external {
+            if let Some(proj) = &resolved_project
+                && is_foreign_non_instance(call, &proj.space_id)
+            {
+                let scope = match space_cache.get(&proj.space_id) {
+                    Some(Some(cached)) => cached.clone(),
+                    _ => {
+                        let fetched = session::space(call, &proj.space_id).await?;
+                        space_cache.insert(proj.space_id.clone(), Some(fetched.clone()));
+                        fetched
+                    }
+                };
+                corpus::record_folder_origin(call, &scope, proj, Some(proj.clone())).await?;
+            } else if let Some(space_id) = &explicit_resolved_space
+                && is_foreign_non_instance(call, space_id)
+            {
+                let scope = match space_cache.get(space_id) {
+                    Some(Some(cached)) => cached.clone(),
+                    _ => {
+                        let fetched = session::space(call, space_id).await?;
+                        space_cache.insert(space_id.clone(), Some(fetched.clone()));
+                        fetched
+                    }
+                };
+                if let Some(projects) = call.auth.confined_projects_in_space(space_id) {
+                    for folder_id in projects {
+                        let folder = FolderRef {
+                            space_id: space_id.clone(),
+                            folder_id,
+                        };
+                        let proj_scope = scope.clone().restrict_to_project(&folder)?;
+                        match corpus::record_folder_origin(
+                            call,
+                            &proj_scope,
+                            &folder,
+                            Some(folder.clone()),
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                } else {
+                    match corpus::record_space_origin(call, &scope).await {
+                        Ok(()) => {}
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
         let mut rendered = Vec::with_capacity(items.len());
         for (item, muted) in items {
             if let Some(meta) = &item.metadata {
@@ -921,16 +1000,17 @@ async fn resolve_ability(
     }
 
     let wanted = normalize_ability_name(selector)?;
-    let (candidates, project, explicit_resolved_space, _) = collect_candidates(
-        call,
-        explicit_space,
-        explicit_project,
-        project.as_ref(),
-        episode,
-        false,
-        false,
-    )
-    .await?;
+    let (candidates, project, explicit_resolved_space, _, scanned_foreign_skills) =
+        collect_candidates(
+            call,
+            explicit_space,
+            explicit_project,
+            project.as_ref(),
+            episode,
+            false,
+            false,
+        )
+        .await?;
     let target_foreign = project
         .as_ref()
         .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
@@ -970,7 +1050,7 @@ async fn resolve_ability(
         .map(|item| item.reference.scope.precedence())
         .min()
     else {
-        if target_foreign || inspected_foreign {
+        if target_foreign || inspected_foreign || scanned_foreign_skills {
             call.commit_external_read();
         }
         return Err(DomainError::ResourceNotFound.into());

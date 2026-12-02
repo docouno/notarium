@@ -279,6 +279,18 @@ pub struct InAppProviderCeiling {
     pub space_wide: Option<BTreeSet<DocClass>>,
     pub projects: BTreeMap<FolderId, BTreeSet<DocClass>>,
 }
+/// Pure decision describing whether Space-level `.abilities/` `Skill` notes are
+/// eligible for the current caller before canonical/projection active-project lookup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProviderSpaceAbilitiesGate {
+    /// Non-provider caller, Space-wide `Skill` consent, or `Instance` Space with `Skill` consent.
+    Allowed,
+    /// Provider caller without Space-wide `Skill` consent and without any `Skill`-consenting project.
+    Denied,
+    /// Provider caller without Space-wide `Skill` consent: allowed iff at least one listed
+    /// folder is an active root project (`lifecycle == Active && is_project && parent == root`).
+    NeedsActiveRootProject(Vec<FolderId>),
+}
 impl InAppProviderCeiling {
     pub fn union_classes(&self) -> BTreeSet<DocClass> {
         let mut out = self.space_wide.clone().unwrap_or_default();
@@ -354,22 +366,6 @@ impl InAppProviderCeiling {
         self.classes_for_project(project)
             .iter()
             .any(|c| *c != DocClass::EncryptedNote && read_classes.contains(c))
-    }
-
-    pub fn allows_folder(&self, folder: &FolderId, ancestors: &[FolderId]) -> bool {
-        if self
-            .space_wide
-            .as_ref()
-            .is_some_and(|c| c.iter().any(|class| *class != DocClass::EncryptedNote))
-        {
-            return true;
-        }
-        self.projects.iter().any(|(project, classes)| {
-            classes
-                .iter()
-                .any(|class| *class != DocClass::EncryptedNote)
-                && (project == folder || ancestors.contains(project))
-        })
     }
 
     pub fn allows_folder_for_classes(
@@ -1050,14 +1046,188 @@ impl EngineAuthContext {
         }
         let spaces_narrowed = true;
         let ability_write = self.ability_write && Self::has_writable_space(&spaces);
-        Ok(Self {
+        let mut narrowed = Self {
             spaces,
             spaces_narrowed,
             ability_write,
             provider_derived_project_spaces: BTreeSet::new(),
             ..self.clone()
-        })
+        };
+        narrowed.reconcile_in_app_provider_infallible(false, false);
+        Ok(narrowed)
     }
+
+    fn reconcile_in_app_provider_infallible(
+        &mut self,
+        drop_empty_spaces: bool,
+        pin_single_project: bool,
+    ) {
+        let Some(mut effective) = self.in_app_provider.take() else {
+            return;
+        };
+        effective.sanitize();
+        let can_derive_space_skills = !matches!(self.kind, PrincipalKind::Keeper(_))
+            && !self.readonly_abilities_in_project_only();
+        let mut next_spaces = BTreeMap::new();
+        let mut pruned_ceilings = BTreeMap::new();
+        let mut instance_entry: Option<(SpaceId, SpaceGrant)> = None;
+        for (space_id, grant) in std::mem::take(&mut self.spaces) {
+            if self.is_instance_space(&space_id) {
+                instance_entry = Some((space_id, grant));
+                continue;
+            }
+            let Some(raw_ceiling) = effective.spaces.get(&space_id) else {
+                if !drop_empty_spaces {
+                    let mut narrowed = grant;
+                    narrowed.read_classes.clear();
+                    next_spaces.insert(space_id, narrowed);
+                }
+                continue;
+            };
+            let mut narrowed = grant;
+            narrowed.read_classes.remove(&DocClass::EncryptedNote);
+            let ceiling = raw_ceiling.intersect_classes(&narrowed.read_classes);
+            let effective_ceiling = if let Some(root) = &narrowed.project_root {
+                let allowed = ceiling.classes_for_project(Some(root));
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+                let mut proj_map = BTreeMap::new();
+                if let Some(classes) = ceiling.projects.get(root)
+                    && !classes.is_empty()
+                {
+                    proj_map.insert(root.clone(), classes.clone());
+                }
+                InAppProviderCeiling {
+                    space_wide: ceiling.space_wide.clone(),
+                    projects: proj_map,
+                }
+            } else if space_id == effective.primary_space
+                && ceiling.space_wide.is_none()
+                && let Some(primary_proj) = effective
+                    .primary_project
+                    .as_ref()
+                    .filter(|p| p.space_id == space_id)
+            {
+                let allowed = ceiling.classes_for_project(Some(&primary_proj.folder_id));
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+                let mut proj_map = BTreeMap::new();
+                if !allowed.is_empty() {
+                    narrowed.project_root = Some(primary_proj.folder_id.clone());
+                    if can_derive_space_skills {
+                        self.provider_derived_project_spaces
+                            .insert(space_id.clone());
+                    }
+                    proj_map.insert(primary_proj.folder_id.clone(), allowed);
+                }
+                InAppProviderCeiling {
+                    space_wide: None,
+                    projects: proj_map,
+                }
+            } else if pin_single_project
+                && ceiling.space_wide.is_none()
+                && ceiling.projects.len() == 1
+            {
+                let (only_project, allowed) = ceiling.projects.iter().next().expect("single");
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+                if !allowed.is_empty() {
+                    narrowed.project_root = Some(only_project.clone());
+                    if can_derive_space_skills {
+                        self.provider_derived_project_spaces
+                            .insert(space_id.clone());
+                    }
+                }
+                ceiling
+            } else {
+                let allowed = ceiling.union_classes();
+                narrowed.read_classes.retain(|c| allowed.contains(c));
+                ceiling
+            };
+            narrowed.read_classes.remove(&DocClass::EncryptedNote);
+            let ceiling_empty = effective_ceiling.is_empty();
+            if drop_empty_spaces
+                && (ceiling_empty
+                    || (narrowed.read_classes.is_empty() && narrowed.write_classes.is_empty()))
+            {
+                continue;
+            }
+            if !ceiling_empty {
+                pruned_ceilings.insert(space_id.clone(), effective_ceiling);
+            }
+            next_spaces.insert(space_id, narrowed);
+        }
+        effective.spaces = pruned_ceilings;
+        if let Some(primary_grant) = next_spaces.get(&effective.primary_space) {
+            let derived_primary = match effective.spaces.get(&effective.primary_space) {
+                None => BTreeSet::new(),
+                Some(primary_ceiling) => {
+                    let effective_proj = effective
+                        .primary_project
+                        .as_ref()
+                        .filter(|p| p.space_id == effective.primary_space)
+                        .map(|p| &p.folder_id)
+                        .or(primary_grant.project_root.as_ref());
+                    let mut classes = if let Some(proj) = effective_proj {
+                        primary_ceiling.classes_for_project(Some(proj))
+                    } else if let Some(wide) = &primary_ceiling.space_wide {
+                        wide.clone()
+                    } else {
+                        primary_ceiling.union_classes()
+                    };
+                    classes.retain(|c| {
+                        *c != DocClass::EncryptedNote && primary_grant.read_classes.contains(c)
+                    });
+                    classes
+                }
+            };
+            effective
+                .primary_classes
+                .retain(|c| derived_primary.contains(c));
+        }
+        if let Some((inst_id, mut inst_grant)) = instance_entry
+            && effective.primary_classes.contains(&DocClass::Skill)
+            && inst_grant.read_classes.contains(&DocClass::Skill)
+        {
+            inst_grant.read_classes.retain(|c| *c == DocClass::Skill);
+            inst_grant.write_classes.retain(|c| *c == DocClass::Skill);
+            next_spaces.insert(inst_id, inst_grant);
+        }
+        self.spaces = next_spaces;
+        self.provider_derived_project_spaces
+            .retain(|space_id| self.spaces.contains_key(space_id));
+        self.ability_write = self.ability_write && Self::has_writable_space(&self.spaces);
+        self.in_app_provider = Some(effective);
+    }
+
+    fn reconcile_in_app_provider(
+        &mut self,
+        drop_empty_spaces: bool,
+        pin_single_project: bool,
+        require_primary_space: bool,
+    ) -> DomainResult<()> {
+        if let Some(scope) = self.in_app_provider.as_deref()
+            && require_primary_space
+            && scope
+                .primary_project
+                .as_ref()
+                .is_some_and(|p| p.space_id != scope.primary_space)
+        {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
+        }
+        self.reconcile_in_app_provider_infallible(drop_empty_spaces, pin_single_project);
+        if require_primary_space
+            && let Some(scope) = self.in_app_provider.as_deref()
+            && (!self.spaces.contains_key(&scope.primary_space)
+                || !scope.spaces.contains_key(&scope.primary_space)
+                || scope.primary_classes.is_empty())
+        {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
+        }
+        Ok(())
+    }
+
     /// Monotonically narrow this context for an active in-app model provider
     /// using consent ceilings computed by Control in one read transaction.
     pub fn for_in_app_provider(&self, scope: InAppProviderScope) -> DomainResult<Self> {
@@ -1073,86 +1243,14 @@ impl EngineAuthContext {
                 ValidationReason::ProviderConsentRequired,
             ));
         }
-        let mut spaces = BTreeMap::new();
-        let mut pruned_ceilings = BTreeMap::new();
-        let mut provider_derived_project_spaces = self.provider_derived_project_spaces.clone();
-        let can_derive_space_skills = !matches!(self.kind, PrincipalKind::Keeper(_))
-            && !self.readonly_abilities_in_project_only();
-        for (space_id, grant) in &self.spaces {
-            if self.is_instance_space(space_id) {
-                if effective.primary_classes.contains(&DocClass::Skill)
-                    && grant.read_classes.contains(&DocClass::Skill)
-                {
-                    let mut narrowed = grant.clone();
-                    narrowed.read_classes.retain(|c| *c == DocClass::Skill);
-                    narrowed.write_classes.retain(|c| *c == DocClass::Skill);
-                    spaces.insert(space_id.clone(), narrowed);
-                }
-                continue;
-            }
-            let Some(raw_ceiling) = effective.spaces.get(space_id) else {
-                continue;
-            };
-            let mut narrowed = grant.clone();
-            let ceiling = raw_ceiling.intersect_classes(&narrowed.read_classes);
-            let effective_ceiling = if let Some(root) = &narrowed.project_root {
-                let allowed = ceiling.classes_for_project(Some(root));
-                if allowed.is_empty() {
-                    continue;
-                }
-                narrowed.read_classes.retain(|c| allowed.contains(c));
-                InAppProviderCeiling {
-                    space_wide: ceiling.space_wide.clone(),
-                    projects: ceiling
-                        .projects
-                        .get(root)
-                        .filter(|c| !c.is_empty())
-                        .map(|c| BTreeMap::from([(root.clone(), c.clone())]))
-                        .unwrap_or_default(),
-                }
-            } else if ceiling.space_wide.is_none() && ceiling.projects.len() == 1 {
-                let (only_project, allowed) = ceiling.projects.iter().next().expect("single");
-                if allowed.is_empty() {
-                    continue;
-                }
-                narrowed.project_root = Some(only_project.clone());
-                narrowed.read_classes.retain(|c| allowed.contains(c));
-                if can_derive_space_skills {
-                    provider_derived_project_spaces.insert(space_id.clone());
-                }
-                ceiling
-            } else {
-                let allowed = ceiling.union_classes();
-                if allowed.is_empty() {
-                    continue;
-                }
-                narrowed.read_classes.retain(|c| allowed.contains(c));
-                ceiling
-            };
-            narrowed.read_classes.remove(&DocClass::EncryptedNote);
-            if narrowed.read_classes.is_empty() && narrowed.write_classes.is_empty() {
-                continue;
-            }
-            pruned_ceilings.insert(space_id.clone(), effective_ceiling);
-            spaces.insert(space_id.clone(), narrowed);
-        }
-        effective.spaces = pruned_ceilings;
-        provider_derived_project_spaces.retain(|space_id| spaces.contains_key(space_id));
-        if !spaces.contains_key(&effective.primary_space) {
-            return Err(DomainError::validation(
-                ValidationReason::ProviderConsentRequired,
-            ));
-        }
-        let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
-        let ability_write = self.ability_write && Self::has_writable_space(&spaces);
-        Ok(Self {
-            spaces,
-            spaces_narrowed,
-            ability_write,
+        let before_len = self.spaces.len();
+        let mut narrowed = Self {
             in_app_provider: Some(Box::new(effective)),
-            provider_derived_project_spaces,
             ..self.clone()
-        })
+        };
+        narrowed.reconcile_in_app_provider(true, true, true)?;
+        narrowed.spaces_narrowed = self.spaces_narrowed || narrowed.spaces.len() < before_len;
+        Ok(narrowed)
     }
     /// Monotonically mark this context as space-narrowed so downstream
     /// account-wide management endpoints cannot widen its Space set.
@@ -1174,10 +1272,12 @@ impl EngineAuthContext {
         grant.read_classes.retain(|class| allowed.contains(class));
         let mut spaces = self.spaces.clone();
         spaces.insert(space.clone(), grant);
-        Ok(Self {
+        let mut narrowed = Self {
             spaces,
             ..self.clone()
-        })
+        };
+        narrowed.reconcile_in_app_provider_infallible(false, false);
+        Ok(narrowed)
     }
 
     /// Derive a read-only preflight context with a detached `BranchTaint`
@@ -1226,12 +1326,14 @@ impl EngineAuthContext {
         let mut spaces = self.spaces.clone();
         spaces.retain(|space_id, _| allowed.contains(space_id));
         let ability_write = self.ability_write && Self::has_writable_space(&spaces);
-        Self {
+        let mut narrowed = Self {
             spaces,
             spaces_narrowed: true,
             ability_write,
             ..self.clone()
-        }
+        };
+        narrowed.reconcile_in_app_provider_infallible(false, false);
+        narrowed
     }
 
     pub fn is_space_narrowed(&self) -> bool {
@@ -1277,7 +1379,7 @@ impl EngineAuthContext {
         }
         provider_derived_project_spaces.retain(|id| spaces.contains_key(id));
         let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
-        Ok(Self {
+        let mut narrowed = Self {
             spaces,
             spaces_narrowed,
             human_management: false,
@@ -1285,13 +1387,163 @@ impl EngineAuthContext {
             bearer_scope: self.bearer_scope,
             provider_derived_project_spaces,
             ..self.clone()
-        })
+        };
+        narrowed.reconcile_in_app_provider_infallible(false, false);
+        Ok(narrowed)
     }
     pub fn principal(&self) -> &PrincipalId {
         &self.principal
     }
     pub fn is_provider_derived_project_space(&self, space: &SpaceId) -> bool {
         self.in_app_provider.is_some() && self.provider_derived_project_spaces.contains(space)
+    }
+    /// Pure Space-level `.abilities/` `Skill` gate shared across canonical reads,
+    /// SQLite fast paths, and projection live/historical cuts.
+    pub fn provider_space_abilities_gate(&self, space: &Space) -> ProviderSpaceAbilitiesGate {
+        let Some(scope) = self.in_app_provider.as_deref() else {
+            return ProviderSpaceAbilitiesGate::Allowed;
+        };
+        let Some(grant) = self.spaces.get(&space.id) else {
+            return ProviderSpaceAbilitiesGate::Denied;
+        };
+        if !grant.read_classes.contains(&DocClass::Skill) {
+            return ProviderSpaceAbilitiesGate::Denied;
+        }
+        if space.kind == SpaceKind::Instance {
+            return if scope.primary_classes.contains(&DocClass::Skill) {
+                ProviderSpaceAbilitiesGate::Allowed
+            } else {
+                ProviderSpaceAbilitiesGate::Denied
+            };
+        }
+        let Some(ceiling) = scope.spaces.get(&space.id) else {
+            return ProviderSpaceAbilitiesGate::Denied;
+        };
+        if ceiling
+            .space_wide
+            .as_ref()
+            .is_some_and(|classes| classes.contains(&DocClass::Skill))
+        {
+            return ProviderSpaceAbilitiesGate::Allowed;
+        }
+        let candidates: Vec<FolderId> = if let Some(root) = &grant.project_root {
+            ceiling
+                .projects
+                .get(root)
+                .filter(|classes| classes.contains(&DocClass::Skill))
+                .map(|_| vec![root.clone()])
+                .unwrap_or_default()
+        } else {
+            ceiling
+                .projects
+                .iter()
+                .filter(|(_, classes)| classes.contains(&DocClass::Skill))
+                .map(|(project, _)| project.clone())
+                .collect()
+        };
+        if candidates.is_empty() {
+            ProviderSpaceAbilitiesGate::Denied
+        } else {
+            ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates)
+        }
+    }
+    /// Returns true when the caller holds non-empty readable access across the
+    /// whole Space (not pinned to a single project and, under `InAppProvider`,
+    /// holding Space-wide class overlap with `grant.read_classes`).
+    pub fn can_access_space_wide(&self, space: &SpaceId) -> bool {
+        let Some(grant) = self.spaces.get(space) else {
+            return false;
+        };
+        if grant.read_classes.is_empty() || grant.project_root.is_some() {
+            return false;
+        }
+        match self.in_app_provider.as_deref() {
+            None => true,
+            Some(iap) => {
+                if self.is_instance_space(space) {
+                    iap.primary_classes.contains(&DocClass::Skill)
+                        && grant.read_classes.contains(&DocClass::Skill)
+                } else {
+                    iap.spaces
+                        .get(space)
+                        .is_some_and(|c| c.has_space_wide_overlap(&grant.read_classes))
+                }
+            }
+        }
+    }
+    /// Returns true when the caller holds non-empty readable access to `project`
+    /// in `space` (honoring `grant.project_root` and `InAppProviderCeiling`
+    /// overlap with `grant.read_classes`).
+    pub fn can_access_project(&self, space: &SpaceId, project: &FolderId) -> bool {
+        if self.is_instance_space(space) {
+            return false;
+        }
+        let Some(grant) = self.spaces.get(space) else {
+            return false;
+        };
+        if grant.read_classes.is_empty()
+            || grant
+                .project_root
+                .as_ref()
+                .is_some_and(|root| root != project)
+        {
+            return false;
+        }
+        match self.in_app_provider.as_deref() {
+            None => true,
+            Some(iap) => iap
+                .spaces
+                .get(space)
+                .is_some_and(|c| c.has_project_overlap(Some(project), &grant.read_classes)),
+        }
+    }
+    /// Returns the list of allowed project IDs when `space` is confined to a
+    /// project subset (via `grant.project_root` or a project-only
+    /// `InAppProviderCeiling`), or `None` when Space-wide read access holds.
+    /// Returns `Some(vec![])` when the caller has no readable access to `space`.
+    pub fn confined_projects_in_space(&self, space: &SpaceId) -> Option<Vec<FolderId>> {
+        let Some(grant) = self.spaces.get(space) else {
+            return Some(Vec::new());
+        };
+        if grant.read_classes.is_empty() {
+            return Some(Vec::new());
+        }
+        if let Some(root) = &grant.project_root {
+            return if self.can_access_project(space, root) {
+                Some(vec![root.clone()])
+            } else {
+                Some(Vec::new())
+            };
+        }
+        if let Some(iap) = self.in_app_provider.as_deref() {
+            if self.is_instance_space(space) {
+                return if iap.primary_classes.contains(&DocClass::Skill)
+                    && grant.read_classes.contains(&DocClass::Skill)
+                {
+                    None
+                } else {
+                    Some(Vec::new())
+                };
+            }
+            let Some(ceiling) = iap.spaces.get(space) else {
+                return Some(Vec::new());
+            };
+            if ceiling.has_space_wide_overlap(&grant.read_classes) {
+                return None;
+            }
+            let allowed = ceiling
+                .projects
+                .iter()
+                .filter(|(_, classes)| {
+                    classes
+                        .iter()
+                        .any(|c| *c != DocClass::EncryptedNote && grant.read_classes.contains(c))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            return Some(allowed);
+        }
+        None
     }
     /// Retain the credential and its existing ceilings in one admitted Space.
     pub fn restrict_to_space(&self, space: &SpaceId) -> DomainResult<Self> {
@@ -1312,6 +1564,7 @@ impl EngineAuthContext {
             .retain(|id| scoped.spaces.contains_key(id));
         scoped.spaces_narrowed = true;
         scoped.ability_write &= Self::has_writable_space(&scoped.spaces);
+        scoped.reconcile_in_app_provider_infallible(false, false);
         Ok(scoped)
     }
     /// The authentication owner supplies freshly verified durable authority.
@@ -1361,6 +1614,35 @@ impl EngineAuthContext {
                         && !current.provider_derived_project_spaces.contains(space_id)
                 })
         });
+        if let Some(scope) = result.in_app_provider.as_deref_mut() {
+            let had_primary = self.spaces.contains_key(&scope.primary_space);
+            if let Some(cur_primary) = current.spaces.get(&scope.primary_space) {
+                if let (Some(req_proj), Some(cur_root)) =
+                    (&scope.primary_project, &cur_primary.project_root)
+                    && &req_proj.folder_id != cur_root
+                {
+                    scope.primary_classes.clear();
+                } else {
+                    scope.primary_classes.retain(|c| {
+                        *c != DocClass::EncryptedNote && cur_primary.read_classes.contains(c)
+                    });
+                }
+                if (had_primary || !current.spaces_narrowed) && scope.primary_classes.is_empty() {
+                    return Err(DomainError::validation(
+                        ValidationReason::ProviderConsentRequired,
+                    ));
+                }
+            } else if had_primary || !current.spaces_narrowed {
+                return Err(DomainError::validation(
+                    ValidationReason::ProviderConsentRequired,
+                ));
+            } else {
+                scope.primary_classes.clear();
+            }
+            result.reconcile_in_app_provider(true, false, had_primary)?;
+            result.spaces_narrowed =
+                result.spaces_narrowed || result.spaces.len() < self.spaces.len();
+        }
         if matches!(self.kind, PrincipalKind::Keeper(_)) || self.keeper_log().is_some() {
             result.keeper = Some(Box::new(KeeperAuthScope {
                 readonly_abilities: self

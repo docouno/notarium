@@ -5,7 +5,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space, SpaceKind},
+    auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -2037,6 +2037,7 @@ pub(crate) struct FolderAncestryFacts {
 impl FolderAncestryFacts {
     pub(crate) fn is_space_abilities(&self, class: DocClass) -> bool {
         class == DocClass::Skill
+            && self.folder_lifecycle == Lifecycle::Active
             && self.project.is_none()
             && self.ancestors.len() == 2
             && crate::codec::normalize_slug_key(&self.folder_path)
@@ -2075,6 +2076,7 @@ pub(crate) struct FolderAncestryCache {
     rows: HashMap<(SpaceId, FolderId), AncestryRow>,
     snapshot: Option<(HistoryScope, SpaceSeq)>,
     resolved: HashMap<(SpaceId, FolderId, bool), FolderAncestryFacts>,
+    provider_space_abilities: HashMap<(SpaceId, Vec<FolderId>), bool>,
 }
 
 #[derive(Clone)]
@@ -2117,31 +2119,32 @@ type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, AncestryRow);
 #[derive(Default)]
 pub(crate) struct HistoricalFolderCache {
     intervals: HashMap<(SpaceId, FolderId), Vec<HistoricalFolderInterval>>,
+    provider_space_abilities: HashMap<(SpaceId, SpaceSeq, Vec<FolderId>), bool>,
 }
 
 impl HistoricalFolderCache {
-    async fn load_row_at_cut(
+    async fn load_row_at_cut_opt(
         &mut self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
         live: &FolderAncestryCache,
         folder: &FolderId,
-    ) -> Result<AncestryRow, PortError> {
+    ) -> Result<Option<AncestryRow>, PortError> {
         let key = (scope.space_id.clone(), folder.clone());
         if let Some(row) = live.rows.get(&key)
             && row.updated_seq.is_some_and(|seq| seq <= cutoff)
         {
-            return Ok(row.clone());
+            return Ok(Some(row.clone()));
         }
         if let Some(entries) = self.intervals.get(&key)
             && let Some((_, _, row)) = entries
                 .iter()
                 .find(|(lo, hi, _)| *lo <= cutoff && hi.is_none_or(|next| cutoff < next))
         {
-            return Ok(row.clone());
+            return Ok(Some(row.clone()));
         }
-        let rev = crate::runtime::read_immutable_revision_tx(
+        let Some(rev) = crate::runtime::read_immutable_revision_tx(
             tx,
             scope,
             "folder",
@@ -2149,7 +2152,9 @@ impl HistoricalFolderCache {
             cutoff,
         )
         .await?
-        .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+        else {
+            return Ok(None);
+        };
         let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
             return Err(internal_not_committed(
                 "corrupt_folder_revision",
@@ -2174,7 +2179,71 @@ impl HistoricalFolderCache {
             next_seq,
             anc_row.clone(),
         ));
-        Ok(anc_row)
+        Ok(Some(anc_row))
+    }
+
+    async fn load_row_at_cut(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        live: &FolderAncestryCache,
+        folder: &FolderId,
+    ) -> Result<AncestryRow, PortError> {
+        self.load_row_at_cut_opt(tx, scope, cutoff, live, folder)
+            .await?
+            .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale).into())
+    }
+
+    pub(crate) async fn gate_provider_space_abilities_at_cut_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        live: &FolderAncestryCache,
+        auth: &EngineAuthContext,
+        facts: &mut ResourceFacts,
+    ) -> Result<(), PortError> {
+        if !facts.in_space_abilities {
+            return Ok(());
+        }
+        match auth.provider_space_abilities_gate(&facts.space) {
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => Ok(()),
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
+                facts.in_space_abilities = false;
+                Ok(())
+            }
+            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+                let Some(root_folder_id) = facts.ancestor_folders.last().cloned() else {
+                    facts.in_space_abilities = false;
+                    return Ok(());
+                };
+                let key = (facts.space.id.clone(), cutoff, candidates.clone());
+                let allowed = if let Some(&cached) = self.provider_space_abilities.get(&key) {
+                    cached
+                } else {
+                    let mut any_active = false;
+                    for project in &candidates {
+                        if let Some(row) = self
+                            .load_row_at_cut_opt(tx, scope, cutoff, live, project)
+                            .await?
+                            && row.lifecycle == Lifecycle::Active
+                            && row.is_project
+                            && row.parent_folder_id.as_ref() == Some(&root_folder_id)
+                        {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    self.provider_space_abilities.insert(key, any_active);
+                    any_active
+                };
+                if !allowed {
+                    facts.in_space_abilities = false;
+                }
+                Ok(())
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2553,6 +2622,59 @@ impl FolderAncestryCache {
         Ok(Some((facts, effective)))
     }
 
+    pub(crate) async fn gate_provider_space_abilities_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        auth: &EngineAuthContext,
+        facts: &mut ResourceFacts,
+    ) -> Result<(), PortError> {
+        if !facts.in_space_abilities {
+            return Ok(());
+        }
+        match auth.provider_space_abilities_gate(&facts.space) {
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => Ok(()),
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
+                facts.in_space_abilities = false;
+                Ok(())
+            }
+            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+                let Some(root_folder_id) = facts.ancestor_folders.last().cloned() else {
+                    facts.in_space_abilities = false;
+                    return Ok(());
+                };
+                let key = (facts.space.id.clone(), candidates.clone());
+                let allowed = if let Some(&cached) = self.provider_space_abilities.get(&key) {
+                    cached
+                } else {
+                    let any_active = if let Some((scope, cutoff)) = self.snapshot.clone() {
+                        has_active_root_project_at_cut_tx(
+                            tx,
+                            &scope,
+                            cutoff,
+                            &root_folder_id,
+                            &candidates,
+                        )
+                        .await?
+                    } else {
+                        has_active_root_project_live_tx(
+                            tx,
+                            &facts.space.id,
+                            &root_folder_id,
+                            &candidates,
+                        )
+                        .await?
+                    };
+                    self.provider_space_abilities.insert(key, any_active);
+                    any_active
+                };
+                if !allowed {
+                    facts.in_space_abilities = false;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn build_resource_facts_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -2684,70 +2806,125 @@ pub(crate) async fn load_folder_ancestry_tx(
     ))
 }
 
+async fn has_active_root_project_live_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    root_folder_id: &FolderId,
+    candidates: &[FolderId],
+) -> Result<bool, PortError> {
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let ids: Vec<&str> = candidates.iter().map(FolderId::as_str).collect();
+    let hit = match tx {
+        BackendConn::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&ids).map_err(|err| {
+                internal_not_committed("encode_provider_skill_projects", err.to_string())
+            })?;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1
+                 FROM json_each(?2) AS j
+                 CROSS JOIN folder_heads fh
+                 WHERE fh.space_id = ?1
+                   AND fh.folder_id = j.value
+                   AND fh.parent_folder_id = ?3
+                   AND fh.lifecycle_state = 'active'
+                   AND fh.is_project = 1
+                 LIMIT 1",
+            )
+            .bind(space_id.as_str())
+            .bind(encoded)
+            .bind(root_folder_id.as_str())
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_provider_skill_projects", err.to_string())
+            })?
+            .is_some()
+        }
+        BackendConn::Postgres(conn) => sqlx::query_scalar::<_, i32>(
+            "SELECT 1
+             FROM folder_heads
+             WHERE space_id = $1
+               AND folder_id = ANY($2::text[])
+               AND parent_folder_id = $3
+               AND lifecycle_state = 'active'
+               AND is_project = 1
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(&ids)
+        .bind(root_folder_id.as_str())
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_provider_skill_projects", err))?
+        .is_some(),
+    };
+    Ok(hit)
+}
+
+async fn has_active_root_project_at_cut_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    cutoff: SpaceSeq,
+    root_folder_id: &FolderId,
+    candidates: &[FolderId],
+) -> Result<bool, PortError> {
+    for project in candidates {
+        let Some(rev) = crate::runtime::read_immutable_revision_tx(
+            tx,
+            scope,
+            "folder",
+            project.as_str(),
+            cutoff,
+        )
+        .await?
+        else {
+            continue;
+        };
+        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
+            return Err(internal_not_committed(
+                "corrupt_folder_revision",
+                "expected folder metadata",
+            ));
+        };
+        if row.lifecycle == Lifecycle::Active
+            && row.is_project
+            && row.parent_folder_id.as_ref() == Some(root_folder_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) async fn gate_provider_space_abilities_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
-    root_folder_id: &FolderId,
     facts: &mut ResourceFacts,
 ) -> Result<(), PortError> {
-    if !facts.in_space_abilities || facts.space.kind == SpaceKind::Instance {
+    if !facts.in_space_abilities {
         return Ok(());
     }
-    let Some(scope) = auth.in_app_provider() else {
-        return Ok(());
-    };
-    let Some(grant) = auth.spaces().get(&facts.space.id) else {
-        facts.in_space_abilities = false;
-        return Ok(());
-    };
-    if !grant.read_classes.contains(&DocClass::Skill) {
-        facts.in_space_abilities = false;
-        return Ok(());
-    }
-    let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
-        facts.in_space_abilities = false;
-        return Ok(());
-    };
-    if ceiling
-        .space_wide
-        .as_ref()
-        .is_some_and(|classes| classes.contains(&DocClass::Skill))
-    {
-        return Ok(());
-    }
-    let candidates: Vec<FolderId> = if let Some(root) = &grant.project_root {
-        if ceiling
-            .classes_for_project(Some(root))
-            .contains(&DocClass::Skill)
-        {
-            vec![root.clone()]
-        } else {
-            Vec::new()
+    match auth.provider_space_abilities_gate(&facts.space) {
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => Ok(()),
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
+            facts.in_space_abilities = false;
+            Ok(())
         }
-    } else {
-        ceiling
-            .projects
-            .iter()
-            .filter(|(_, classes)| classes.contains(&DocClass::Skill))
-            .map(|(project, _)| project.clone())
-            .collect()
-    };
-    if candidates.is_empty() {
-        facts.in_space_abilities = false;
-        return Ok(());
+        notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+            let Some(root_folder_id) = facts.ancestor_folders.last().cloned() else {
+                facts.in_space_abilities = false;
+                return Ok(());
+            };
+            if !has_active_root_project_live_tx(tx, &facts.space.id, &root_folder_id, &candidates)
+                .await?
+            {
+                facts.in_space_abilities = false;
+            }
+            Ok(())
+        }
     }
-    let rows = load_folder_heads_batch_tx(tx, &facts.space.id, &candidates).await?;
-    let any_active = candidates.iter().any(|project| {
-        rows.get(project).is_some_and(|row| {
-            row.lifecycle == Lifecycle::Active
-                && row.is_project
-                && row.parent_folder_id.as_ref() == Some(root_folder_id)
-        })
-    });
-    if !any_active {
-        facts.in_space_abilities = false;
-    }
-    Ok(())
 }
 
 pub(crate) async fn build_resource_facts_tx(

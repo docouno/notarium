@@ -191,28 +191,16 @@ impl ControlService {
         scope: &ContextScope,
         key: &ScopeKey,
     ) -> Result<(), PortError> {
-        let grant = auth
-            .spaces()
-            .get(&key.space)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        match scope {
+        let allowed = match scope {
             ContextScope::Personal | ContextScope::Space(_) => {
-                if grant.project_root.is_some() {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                auth.can_access_space_wide(&key.space)
             }
             ContextScope::Project(project) => {
-                if grant
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| root != &project.folder_id)
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                auth.can_access_project(&key.space, &project.folder_id)
             }
+        };
+        if !allowed {
+            return Err(DomainError::ResourceNotFound.into());
         }
         Ok(())
     }

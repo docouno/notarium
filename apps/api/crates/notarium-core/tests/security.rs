@@ -2226,12 +2226,221 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
     );
     assert!(
         restricted
-            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root])
+            .can_view_folder(&space, &proj_a, &[proj_a.clone(), root.clone()])
             .is_ok()
     );
     assert!(
         restricted
             .can_view_chat(&space, Some(&proj_a), false)
             .is_ok()
+    );
+    assert!(!restricted.can_access_space_wide(&space_id));
+    assert!(restricted.can_access_project(&space_id, &proj_a));
+    assert!(!restricted.can_access_project(&space_id, &proj_c));
+    assert_eq!(
+        restricted.confined_projects_in_space(&space_id),
+        Some(vec![proj_a.clone()])
+    );
+    assert!(
+        restricted
+            .in_app_provider()
+            .unwrap()
+            .spaces
+            .get(&space_id)
+            .unwrap()
+            .space_wide
+            .is_none(),
+        "restrict_read_classes must prune disjoint space_wide from ceiling"
+    );
+
+    // 4. `for_in_app_provider` must derive `primary_classes` AFTER intersecting
+    //    `primary_space` ceiling with `grant.read_classes`, dropping `instance_space`
+    //    when `Skill` is not permitted in `primary_space`; and `primary_project` must
+    //    confine sibling projects when `space_wide` is absent.
+    let inst_id = SpaceId::from_bytes([0x7A; 16]);
+    let inst_space = Space {
+        id: inst_id.clone(),
+        kind: SpaceKind::Instance,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let with_instance = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            BTreeMap::from([
+                (
+                    space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Editor,
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        write_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    inst_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Viewer,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::new(),
+                        project_root: None,
+                    },
+                ),
+            ]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x7D; 16],
+        )))
+        .with_instance_space(Some(inst_id.clone())),
+    );
+    let no_skill_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: space_id.clone(),
+        primary_project: Some(FolderRef {
+            space_id: space_id.clone(),
+            folder_id: proj_a.clone(),
+        }),
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        spaces: BTreeMap::from([(
+            space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: Some(BTreeSet::from([DocClass::Skill])),
+                projects: BTreeMap::from([
+                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
+                    (proj_b.clone(), BTreeSet::from([DocClass::UserDoc])),
+                ]),
+            },
+        )]),
+    };
+    let no_skill_ctx = with_instance.for_in_app_provider(no_skill_scope).unwrap();
+    assert!(
+        !no_skill_ctx
+            .in_app_provider()
+            .unwrap()
+            .primary_classes
+            .contains(&DocClass::Skill),
+        "primary_classes must drop Skill absent from primary_space grant"
+    );
+    assert!(
+        !no_skill_ctx.spaces().contains_key(&inst_id),
+        "instance_space must be dropped when primary_classes lacks Skill"
+    );
+    assert_eq!(
+        no_skill_ctx.spaces().get(&space_id).unwrap().project_root,
+        Some(proj_a.clone()),
+        "primary_project must pin grant.project_root when space_wide is pruned"
+    );
+    assert_eq!(
+        no_skill_ctx.can_view_folder(&space, &proj_b, &[proj_b.clone(), root.clone()]),
+        Err(DomainError::ResourceNotFound),
+        "sibling project proj_b must be denied when primary_project is pinned to proj_a"
+    );
+
+    // 5. `restrict_to_project` must prune sibling project ceilings and drop `instance_space`
+    //    when the narrowed project does not consent Skill; `intersect_current` must reject
+    //    when `primary_space` membership is revoked (never retaining `instance_space`).
+    let skill_with_instance = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            BTreeMap::from([
+                (
+                    space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Editor,
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        write_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    inst_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Viewer,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::new(),
+                        project_root: None,
+                    },
+                ),
+            ]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x7D; 16],
+        )))
+        .with_instance_space(Some(inst_id.clone())),
+    );
+    let two_proj_skill_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        spaces: BTreeMap::from([(
+            space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: None,
+                projects: BTreeMap::from([
+                    (proj_a.clone(), BTreeSet::from([DocClass::UserDoc])),
+                    (proj_b.clone(), BTreeSet::from([DocClass::Skill])),
+                ]),
+            },
+        )]),
+    };
+    let active_iap = skill_with_instance
+        .for_in_app_provider(two_proj_skill_scope)
+        .unwrap();
+    assert!(active_iap.spaces().contains_key(&inst_id));
+    let pinned_a = active_iap
+        .restrict_to_project(&FolderRef {
+            space_id: space_id.clone(),
+            folder_id: proj_a.clone(),
+        })
+        .unwrap();
+    assert!(
+        !pinned_a
+            .in_app_provider()
+            .unwrap()
+            .spaces
+            .get(&space_id)
+            .unwrap()
+            .projects
+            .contains_key(&proj_b),
+        "restrict_to_project must prune sibling project proj_b from ceiling"
+    );
+    assert!(
+        !pinned_a.spaces().contains_key(&inst_id),
+        "restrict_to_project to non-Skill proj_a must drop instance_space"
+    );
+    let revoked_primary = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            BTreeMap::from([(
+                inst_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Viewer,
+                    read_classes: BTreeSet::from([DocClass::Skill]),
+                    write_classes: BTreeSet::new(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x7D; 16],
+        )))
+        .with_instance_space(Some(inst_id.clone())),
+    );
+    assert_eq!(
+        active_iap.intersect_current(&revoked_primary).unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired),
+        "intersect_current must fail ProviderConsentRequired when primary_space is revoked"
+    );
+    assert_eq!(
+        pinned_a.can_view_folder(&inst_space, &root, std::slice::from_ref(&root)),
+        Err(DomainError::ResourceNotFound)
     );
 }

@@ -879,9 +879,6 @@ async fn plan_memory(
             )
             .await
             .map_err(collapse)?;
-            corpus::record_folder_origin(provider, &scope, folder, Some(folder.clone()))
-                .await
-                .map_err(collapse)?;
             Some(scope)
         }
         MemoryTarget::User { .. } => None,

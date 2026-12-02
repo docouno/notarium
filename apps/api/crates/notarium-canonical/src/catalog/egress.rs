@@ -891,7 +891,7 @@ async fn verify_chat_branch_egress_scopes_tx(
         if ancestry.project != bucket.project {
             return Err(mismatch());
         }
-        let facts = notarium_core::auth::ResourceFacts {
+        let mut facts = notarium_core::auth::ResourceFacts {
             space: record.space.clone(),
             note: None,
             class: bucket.class,
@@ -900,12 +900,15 @@ async fn verify_chat_branch_egress_scopes_tx(
             folder_write_locked: ancestry.write_locked,
             in_space_abilities: bucket.in_space_abilities,
         };
+        live_ancestry
+            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+            .await?;
         auth.can_view_resource(&facts)?;
         auth.authorize_read(&facts)?;
         if let Some(po) = &bucket.project_only {
             let space_ability_in_proj = bucket.class == DocClass::Skill
                 && bucket.project.is_none()
-                && bucket.in_space_abilities;
+                && facts.in_space_abilities;
             if space_ability_in_proj {
                 let po_anc = live_ancestry
                     .load_ancestry_tx(tx, &bucket.space_id, po, true)
@@ -1100,13 +1103,9 @@ async fn verify_exact_witnesses_live_tx(
                     true,
                 )
                 .await?;
-            crate::domain::common::gate_provider_space_abilities_tx(
-                tx,
-                auth,
-                &record.root_folder_id,
-                &mut facts,
-            )
-            .await?;
+            live_ancestry
+                .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+                .await?;
             auth.can_view_resource(&facts)?;
             auth.authorize_read(&facts)?;
             note_facts_cache.insert(&witness.reference, facts);
@@ -1401,13 +1400,9 @@ async fn note_current_batched(
             true,
         )
         .await?;
-    crate::domain::common::gate_provider_space_abilities_tx(
-        tx,
-        auth,
-        &space.root_folder_id,
-        &mut live_facts,
-    )
-    .await?;
+    live_ancestry
+        .gate_provider_space_abilities_tx(tx, auth, &mut live_facts)
+        .await?;
     auth.can_view_resource(&live_facts)?;
     let rev_row = revs
         .and_then(|map| map.get(revision))
@@ -1427,7 +1422,7 @@ async fn note_current_batched(
         .content_digest
         .ok_or(DomainError::ResourceNotFound)?;
     let visibility = i64_to_space_seq(*visible)?;
-    let (recorded, _) = historical_ancestry
+    let (mut recorded, _) = historical_ancestry
         .build_resource_facts_at_cut_tx(
             tx,
             &space.scope,
@@ -1438,6 +1433,16 @@ async fn note_current_batched(
             snapshot.doc_class,
             Some(reference.note_id.clone()),
             true,
+        )
+        .await?;
+    historical_ancestry
+        .gate_provider_space_abilities_at_cut_tx(
+            tx,
+            &space.scope,
+            visibility,
+            live_ancestry,
+            auth,
+            &mut recorded,
         )
         .await?;
     let mut metadata = ClassifiedMetadata::from_canonical(

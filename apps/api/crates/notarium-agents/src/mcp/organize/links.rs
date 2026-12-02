@@ -500,9 +500,10 @@ async fn authorize_trashed_replay_source(
         return Err(DomainError::ResourceNotFound.into());
     }
     observed.metadata.listing(scope.auth())?;
-    call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
+    call.record_external_trashed_replay_read_note_metadata(observed.metadata.clone());
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     super::super::note_tools::authorize_metadata_note_write(scope, &observed.metadata)?;
+    call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
     Ok(observed.metadata.class())
 }
 
@@ -773,8 +774,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 })
                 .await?;
             replayed = !invoked_fresh;
-            call.record_external_space(journaled.scope.space_id.clone());
             let scope = call.space(journaled.scope.clone())?;
+            call.record_external_space(journaled.scope.space_id.clone());
             let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
             authorize(call, &scope, &plan, replayed).await?;
             Ok::<_, PortError>(plan)

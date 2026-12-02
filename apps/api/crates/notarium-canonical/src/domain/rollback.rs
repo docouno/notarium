@@ -510,7 +510,7 @@ async fn discover_room_plan_tx(
     // unauthorized/purged notes always fail with ResourceNotFound first.
     for nid in &touched {
         let head = heads_map.get(nid).ok_or(DomainError::ResourceNotFound)?;
-        let (rfacts, anc) = folder_cache
+        let (mut rfacts, anc) = folder_cache
             .build_resource_facts_tx(
                 tx,
                 &srec.space,
@@ -523,6 +523,9 @@ async fn discover_room_plan_tx(
         if anc.folder_lifecycle == Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
         }
+        folder_cache
+            .gate_provider_space_abilities_tx(tx, auth, &mut rfacts)
+            .await?;
         auth.can_view_resource(&rfacts)?;
         auth.authorize_direct_write(&rfacts, &rfacts)?;
         expected_heads.insert(nid.clone(), head.head_rev_id.clone());
@@ -697,7 +700,7 @@ async fn execute_unified_rollback_tx(
 
     for nid in &touched {
         let head = heads_map.get(nid).ok_or(DomainError::ResourceNotFound)?;
-        let (rfacts, anc) = folder_cache
+        let (mut rfacts, anc) = folder_cache
             .build_resource_facts_tx(
                 tx,
                 &item_ctx.space,
@@ -710,6 +713,9 @@ async fn execute_unified_rollback_tx(
         if anc.folder_lifecycle == Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
         }
+        folder_cache
+            .gate_provider_space_abilities_tx(tx, &auth, &mut rfacts)
+            .await?;
         auth.can_view_resource(&rfacts)?;
         auth.authorize_direct_write(&rfacts, &rfacts)?;
     }
@@ -1549,7 +1555,7 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
         let parent = FolderId::parse(&parent).map_err(|_| {
             internal_not_committed("corrupt_note_parent", "invalid parent_folder_id")
         })?;
-        let (facts, anc) = folders
+        let (mut facts, anc) = folders
             .build_resource_facts_tx(
                 tx,
                 &record.space,
@@ -1562,6 +1568,9 @@ pub(crate) async fn authorize_rollback_run_replay_tx(
         if anc.folder_lifecycle == Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
         }
+        folders
+            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+            .await?;
         auth.can_view_resource(&facts)?;
         auth.authorize_direct_write(&facts, &facts)?;
     }
@@ -1769,7 +1778,7 @@ async fn ensure_chat_run_not_active_tx(
                         authorized = false;
                         break;
                     };
-                    let (rfacts, anc) = folder_cache
+                    let (mut rfacts, anc) = folder_cache
                         .build_resource_facts_tx(
                             tx,
                             space,
@@ -1778,6 +1787,9 @@ async fn ensure_chat_run_not_active_tx(
                             Some(head.note_id.clone()),
                             false,
                         )
+                        .await?;
+                    folder_cache
+                        .gate_provider_space_abilities_tx(tx, auth, &mut rfacts)
                         .await?;
                     if anc.folder_lifecycle == Lifecycle::Purged
                         || auth.can_view_resource(&rfacts).is_err()

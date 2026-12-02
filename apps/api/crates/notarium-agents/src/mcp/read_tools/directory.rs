@@ -160,6 +160,22 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         // Targeting a consented foreign project (explicitly or via episode
         // project_hint) observes that Space even when the resulting listing is empty.
         call.auth.taint().mark_external_read();
+        if !external && let Some(project) = &target.project {
+            match corpus::record_folder_origin(call, &scope, project, Some(project.clone())).await {
+                Ok(()) => {}
+                Err(error) if corpus::hidden(&error) => {
+                    if previous.is_some() {
+                        call.commit_external_read();
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
+                    return Ok(empty(external));
+                }
+                Err(error) => {
+                    call.commit_external_read();
+                    return Err(error);
+                }
+            }
+        }
     }
     let has_previous = previous.is_some();
     let folder = match directory(

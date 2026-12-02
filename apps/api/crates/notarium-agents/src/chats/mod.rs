@@ -878,6 +878,9 @@ impl AgentRunSupervisor {
         if run.kind != ChatThreadKind::SpaceGroup || head == ThreadEntrySeq::ZERO {
             return Ok(());
         }
+        let Some(redaction_gen) = run.stream.redaction_generation_if_idle() else {
+            return Ok(());
+        };
         let branch = self.thread_at(ctx, &run.thread, head).await?;
         if branch.thread.head == head
             && let Some(entry) = branch.entries.iter().find(|entry| {
@@ -886,7 +889,7 @@ impl AgentRunSupervisor {
             })
         {
             run.stream
-                .reconcile_committed(entry, Some(&branch.thread.revision))?;
+                .reconcile_peer_head(entry, Some(&branch.thread.revision), redaction_gen)?;
         }
         Ok(())
     }

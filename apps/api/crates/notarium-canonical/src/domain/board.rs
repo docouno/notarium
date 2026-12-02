@@ -1726,7 +1726,7 @@ pub(crate) async fn verified_board_row_tx(
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (facts, _) = folders
+    let (mut facts, _) = folders
         .build_resource_facts_tx(
             tx,
             space,
@@ -1735,6 +1735,9 @@ pub(crate) async fn verified_board_row_tx(
             Some(head.note_id.clone()),
             true,
         )
+        .await?;
+    folders
+        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
         .await?;
     auth.authorize_read(&facts)?;
     if head.head_rev_id != row.expected_note {
@@ -1759,7 +1762,7 @@ pub(crate) async fn authorized_view_head(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (facts, _) = build_resource_facts_tx(
+    let (mut facts, _) = build_resource_facts_tx(
         tx,
         space,
         &head.parent_folder_id,
@@ -1768,6 +1771,7 @@ pub(crate) async fn authorized_view_head(
         true,
     )
     .await?;
+    super::common::gate_provider_space_abilities_tx(tx, auth, &mut facts).await?;
     auth.authorize_read(&facts)?;
     Ok(head)
 }

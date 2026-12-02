@@ -275,11 +275,30 @@ impl ProjectionEngine {
         let mut add = |scope: &HistoryScope, required: SpaceSeq| -> Result<(), PortError> {
             if scope.space_id == target.space_id {
                 target.check(scope)?;
-            }
-            if ctx.auth().spaces().contains_key(&scope.space_id) {
                 let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
                 *slot = (*slot).max(required);
+                return Ok(());
             }
+            if matches!(
+                ctx.auth().kind(),
+                notarium_core::auth::PrincipalKind::SearchIndexing
+            ) || ctx.auth().is_instance_space(&scope.space_id)
+            {
+                return Ok(());
+            }
+            let Some(grant) = ctx.auth().spaces().get(&scope.space_id) else {
+                return Ok(());
+            };
+            if grant.read_classes.is_empty()
+                || ctx
+                    .auth()
+                    .in_app_provider()
+                    .is_some_and(|iap| !iap.spaces.contains_key(&scope.space_id))
+            {
+                return Ok(());
+            }
+            let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
+            *slot = (*slot).max(required);
             Ok(())
         };
         match causal {

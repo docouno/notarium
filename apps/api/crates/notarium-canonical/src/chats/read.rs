@@ -374,12 +374,9 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                         )
                         .await,
                 )? {
-                    if let Some(root_id) = facts.ancestor_folders.last().cloned() {
-                        crate::domain::common::gate_provider_space_abilities_tx(
-                            tx, auth, &root_id, &mut facts,
-                        )
+                    folder_cache
+                        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
                         .await?;
-                    }
                     if auth.can_view_resource(&facts).is_ok() {
                         readable.insert((target_space.id.clone(), note_id));
                     }

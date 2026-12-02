@@ -41,6 +41,8 @@ struct SpaceProgress {
     last_seq: SpaceSeq,
     stopped_early: bool,
     foreign: bool,
+    truncated: bool,
+    resync_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -218,8 +220,8 @@ pub(super) async fn recent(
     let mut prepared_targets: Vec<Option<PreparedTarget>> =
         (0..targets.len()).map(|_| None).collect();
     let mut space_progress = BTreeMap::<SpaceId, SpaceProgress>::new();
-    let mut truncated = false;
-    let mut resync_required = false;
+    let mut visible_limit_truncated = false;
+    let mut candidate_cap_truncated = false;
     let mut observed_foreign = false;
     let outcome: Result<Value, PortError> = async {
         for (index, target) in targets.iter().enumerate() {
@@ -234,6 +236,7 @@ pub(super) async fn recent(
                 project_only: target.project.clone(),
                 allowed_classes: None,
             };
+            let mut recorded_folder_origin = false;
             if !external {
                 let selection = if let Some(cached) = &target.provider_selection {
                     Some(cached.clone())
@@ -260,6 +263,28 @@ pub(super) async fn recent(
                         // when allowed classes leave no readable classes.
                         call.auth.taint().mark_external_read();
                         observed_foreign = true;
+                        if let Some(project) = &target.project {
+                            let origin_scope = match read_scope.clone().restrict_to_project(project)
+                            {
+                                Ok(narrowed) => narrowed,
+                                Err(_) => continue,
+                            };
+                            match corpus::record_folder_origin(
+                                call,
+                                &origin_scope,
+                                project,
+                                prepared
+                                    .project_only
+                                    .clone()
+                                    .or_else(|| Some(project.clone())),
+                            )
+                            .await
+                            {
+                                Ok(()) => recorded_folder_origin = true,
+                                Err(error) if corpus::hidden(&error) => continue,
+                                Err(error) => return Err(error),
+                            }
+                        }
                     }
                     read_scope = read_scope.restrict_read_classes(&sel.policy.allowed_classes)?;
                     if read_scope
@@ -285,7 +310,10 @@ pub(super) async fn recent(
                 // project_hint) observes that Space even when its recent activity list is empty.
                 call.auth.taint().mark_external_read();
                 observed_foreign = true;
-                if !external && let Some(project) = &target.project {
+                if !external
+                    && !recorded_folder_origin
+                    && let Some(project) = &target.project
+                {
                     corpus::record_folder_origin(
                         call,
                         &read_scope,
@@ -306,10 +334,14 @@ pub(super) async fn recent(
                     if let Some(existing) = space_progress.get(&target.scope.space_id) {
                         existing.start_after
                     } else {
+                        if external && space_progress.len() >= MAX_CURSOR_SPACES {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        let mut space_resync = false;
                         let start = match map.get(&target.scope.space_id) {
                             Some((inc, seq)) => {
                                 if inc != &target.scope.incarnation || *seq > target.last_seq {
-                                    resync_required = true;
+                                    space_resync = true;
                                     default_window_after
                                 } else {
                                     *seq
@@ -327,12 +359,20 @@ pub(super) async fn recent(
                                 last_seq: target.last_seq,
                                 stopped_early: false,
                                 foreign: foreign_space,
+                                truncated: false,
+                                resync_required: space_resync,
                             },
                         );
                         start
                     }
                 }
                 Since::Timestamp(_) => {
+                    if external
+                        && !space_progress.contains_key(&target.scope.space_id)
+                        && space_progress.len() >= MAX_CURSOR_SPACES
+                    {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
                     space_progress
                         .entry(target.scope.space_id.clone())
                         .or_insert(SpaceProgress {
@@ -343,10 +383,18 @@ pub(super) async fn recent(
                             last_seq: target.last_seq,
                             stopped_early: false,
                             foreign: foreign_space,
+                            truncated: false,
+                            resync_required: false,
                         });
                     default_window_after
                 }
                 Since::None => {
+                    if external
+                        && !space_progress.contains_key(&target.scope.space_id)
+                        && space_progress.len() >= MAX_CURSOR_SPACES
+                    {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
                     space_progress
                         .entry(target.scope.space_id.clone())
                         .or_insert(SpaceProgress {
@@ -357,6 +405,8 @@ pub(super) async fn recent(
                             last_seq: target.last_seq,
                             stopped_early: false,
                             foreign: foreign_space,
+                            truncated: false,
+                            resync_required: false,
                         });
                     default_window_after
                 }
@@ -372,15 +422,15 @@ pub(super) async fn recent(
             if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.stopped_early = true;
+                    prog.truncated = true;
                 }
-                truncated = true;
                 continue;
             }
             if drain_mode && !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.stopped_early = true;
+                    prog.truncated = true;
                 }
-                truncated = true;
                 continue;
             }
             prepared_targets[index] = Some(prepared);
@@ -409,9 +459,9 @@ pub(super) async fn recent(
                 && (matches!(page_result, Ok(ChangeReadResult::Seed(_)))
                     || page_result.as_ref().is_err_and(is_resync_error))
             {
-                resync_required = true;
                 effective_after = default_window_after;
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                    prog.resync_required = true;
                     prog.start_after = effective_after;
                     prog.emitted_through = effective_after;
                 }
@@ -445,10 +495,11 @@ pub(super) async fn recent(
                         Some(prev) => prev.min(page.next.after),
                         None => page.next.after,
                     });
+                    prog.truncated |=
+                        !page.complete || (!cursor_mode && effective_after > SpaceSeq::ZERO);
                 }
-                truncated |= !page.complete || (!cursor_mode && effective_after > SpaceSeq::ZERO);
-            } else {
-                truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
+            } else if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                prog.truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
             }
             for change in page.changes {
                 let EntityId::Note(_) = &change.entity else {
@@ -482,8 +533,8 @@ pub(super) async fn recent(
                     if drain_mode {
                         if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                             prog.stopped_early = true;
+                            prog.truncated = true;
                         }
-                        truncated = true;
                         break;
                     }
                     return Err(invalid(ValidationReason::BudgetExceeded));
@@ -493,7 +544,7 @@ pub(super) async fn recent(
             if !drain_mode && external && candidates.len() > MAX_CANDIDATES {
                 candidates.sort_by(rank);
                 candidates.truncate(MAX_CANDIDATES);
-                truncated = true;
+                candidate_cap_truncated = true;
             }
         }
         if drain_mode {
@@ -513,7 +564,7 @@ pub(super) async fn recent(
         const METADATA_BATCH_WINDOW: usize = 64;
         for (pos, Candidate { index, change }) in candidates.iter().enumerate() {
             if items.len() == limit {
-                truncated = true;
+                visible_limit_truncated = true;
                 stopped_at = Some(pos);
                 break;
             }
@@ -576,7 +627,9 @@ pub(super) async fn recent(
                 metadata_probes += 1;
                 if metadata_probes > MAX_METADATA_PROBES {
                     if drain_mode {
-                        truncated = true;
+                        if let Some(prog) = space_progress.get_mut(&change.cursor.scope.space_id) {
+                            prog.truncated = true;
+                        }
                         stopped_at = Some(pos);
                         break;
                     }
@@ -766,7 +819,7 @@ pub(super) async fn recent(
                     prog.emitted_through = prog.emitted_through.max(end);
                 }
                 if prog.emitted_through < prog.last_seq {
-                    truncated = true;
+                    prog.truncated = true;
                 }
             }
         }
@@ -781,15 +834,20 @@ pub(super) async fn recent(
                     .auth
                     .spaces()
                     .values()
-                    .any(|grant| grant.project_root.is_some()));
+                    .any(|grant| grant.project_root.is_some())
+                || space_progress
+                    .keys()
+                    .any(|space_id| !call.auth.can_access_space_wide(space_id)));
         if external || has_since {
             if !external && space_progress.values().any(|prog| prog.foreign) {
                 call.commit_external_read();
             }
-            result["truncated"] = json!(truncated);
             if external || !any_project_confined {
+                let cursor_checkpoint = call.egress_checkpoint();
                 let mut cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> =
                     Vec::with_capacity(space_progress.len());
+                let mut effective_truncated = visible_limit_truncated || candidate_cap_truncated;
+                let mut effective_resync = false;
                 for (space_id, prog) in &space_progress {
                     if !external {
                         let history = notarium_core::model::HistoryScope {
@@ -799,14 +857,22 @@ pub(super) async fn recent(
                         let space_ctx = match call.space(history) {
                             Ok(ctx) => ctx,
                             Err(err) if corpus::hidden(&err) => continue,
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                call.rollback_egress(cursor_checkpoint);
+                                return Err(err);
+                            }
                         };
                         match corpus::record_space_origin(call, &space_ctx).await {
                             Ok(()) => {}
                             Err(err) if corpus::hidden(&err) => continue,
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                call.rollback_egress(cursor_checkpoint);
+                                return Err(err);
+                            }
                         }
                     }
+                    effective_truncated |= prog.truncated;
+                    effective_resync |= prog.resync_required;
                     let seq = if drain_mode {
                         prog.emitted_through
                     } else {
@@ -814,8 +880,20 @@ pub(super) async fn recent(
                     };
                     cursor_entries.push((space_id.clone(), prog.incarnation, seq));
                 }
-                result["cursor"] = json!(encode_cursor(&cursor_entries, since.after_timestamp())?);
-                result["resyncRequired"] = json!(resync_required);
+                let encoded = match encode_cursor(&cursor_entries, since.after_timestamp()) {
+                    Ok(cursor) => cursor,
+                    Err(err) => {
+                        call.rollback_egress(cursor_checkpoint);
+                        return Err(err);
+                    }
+                };
+                result["truncated"] = json!(effective_truncated);
+                result["cursor"] = json!(encoded);
+                result["resyncRequired"] = json!(effective_resync);
+            } else {
+                // Under project-confined InAppProvider reads, never disclose Space-wide
+                // sequence volume from unconsented projects or hidden Spaces.
+                result["truncated"] = json!(visible_limit_truncated);
             }
         }
         Ok(result)

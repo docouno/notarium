@@ -1229,52 +1229,19 @@ pub(crate) fn gate_provider_space_abilities_rusqlite(
     root_folder_id: &FolderId,
     facts: &mut ResourceFacts,
 ) -> Result<(), PortError> {
-    if !facts.in_space_abilities || facts.space.kind == notarium_core::auth::SpaceKind::Instance {
+    if !facts.in_space_abilities {
         return Ok(());
     }
-    let Some(scope) = auth.in_app_provider() else {
-        return Ok(());
-    };
-    let Some(grant) = auth.spaces().get(&facts.space.id) else {
-        facts.in_space_abilities = false;
-        return Ok(());
-    };
-    if !grant.read_classes.contains(&DocClass::Skill) {
-        facts.in_space_abilities = false;
-        return Ok(());
-    }
-    let Some(ceiling) = scope.spaces.get(&facts.space.id) else {
-        facts.in_space_abilities = false;
-        return Ok(());
-    };
-    if ceiling
-        .space_wide
-        .as_ref()
-        .is_some_and(|classes| classes.contains(&DocClass::Skill))
-    {
-        return Ok(());
-    }
-    let candidates: Vec<&FolderId> = if let Some(root) = &grant.project_root {
-        if ceiling
-            .classes_for_project(Some(root))
-            .contains(&DocClass::Skill)
-        {
-            vec![root]
-        } else {
-            Vec::new()
+    let candidates = match auth.provider_space_abilities_gate(&facts.space) {
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => return Ok(()),
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
+            facts.in_space_abilities = false;
+            return Ok(());
         }
-    } else {
-        ceiling
-            .projects
-            .iter()
-            .filter(|(_, classes)| classes.contains(&DocClass::Skill))
-            .map(|(project, _)| project)
-            .collect()
+        notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+            candidates
+        }
     };
-    if candidates.is_empty() {
-        facts.in_space_abilities = false;
-        return Ok(());
-    }
     let mut stmt = conn
         .prepare_cached(
             "SELECT 1 FROM folder_heads
@@ -1284,7 +1251,7 @@ pub(crate) fn gate_provider_space_abilities_rusqlite(
         )
         .map_err(|err| internal_not_committed("sqlite_provider_skill_project", err.to_string()))?;
     let mut any_active = false;
-    for project in candidates {
+    for project in &candidates {
         let hit: Option<i64> = stmt
             .query_row(
                 params![

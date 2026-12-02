@@ -1490,7 +1490,44 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     // 5. Space-level `.abilities` Skill fallback must close as soon as the only
     //    Skill-consenting project is trashed (even while another UserDoc project
     //    stays active), and `query_graph` / `can_view_lifecycle_entry` must fail closed.
-    let (ab_scope, ab_owner) = open_space(store).await;
+    let ab_owner_id = notarium_core::ids::PrincipalId::from_bytes(random_bytes());
+    let ab_record = store
+        .create_space(notarium_canonical::CreateSpaceSpec {
+            space_id: notarium_core::ids::SpaceId::from_bytes(random_bytes()),
+            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(random_bytes()),
+            root_folder_id: FolderId::from_bytes(random_bytes()),
+            slug: format!("board-ab-{}", hex::encode(random_bytes())),
+            kind: notarium_core::auth::SpaceKind::Shared,
+            owner: ab_owner_id.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: notarium_core::ids::SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ab_scope = ab_record.scope.clone();
+    let ab_owner = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner_id,
+                notarium_core::ids::GrantId::from_bytes(random_bytes()),
+                BTreeMap::from([(
+                    ab_scope.space_id.clone(),
+                    notarium_core::auth::SpaceGrant {
+                        role: notarium_core::auth::SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )
+            .with_human_management(true),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
     let skill_proj = FolderId::from_bytes(random_bytes());
     let ab_epoch = store
         .read_space(&ab_scope.space_id)
@@ -1639,7 +1676,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
 
     // Trash `skill_proj` while `doc_proj` stays active.
     let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
-    store
+    let (trashed_proj_rev, _) = store
         .set_folder_lifecycle(
             &ab_scope,
             space_meta.active_epoch,
@@ -1653,13 +1690,33 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .unwrap();
     sync(store, runtime, &ab_scope).await;
 
-    // Now space-level `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
+    // Drain the `Changed` event emitted by trashing `skill_proj` so the later
+    // `Lifecycle(Closing)` event tests `can_view_lifecycle_entry` directly.
+    let drained_changed =
+        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
+    assert!(
+        matches!(
+            drained_changed,
+            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
+        ),
+        "trashed-project Changed event must fail closed with ResourceNotFound, got {drained_changed:?}"
+    );
+
+    // Now space-level `.abilities/space-skill.md` MUST be hidden from projections AND canonical
+    // (including `CanonicalStore::is_live_visible` and `CanonicalStore::hydrate_cards`).
     assert!(
         !engine
             .is_live_visible(&ab_ctx, &space_skill_id)
             .await
             .unwrap(),
         "space-level .abilities Skill must be hidden once its only Skill-consenting project is trashed"
+    );
+    assert!(
+        !store
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "canonical is_live_visible must hide space-level Skill once skill_proj is trashed"
     );
     let snap_after = engine
         .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
@@ -1668,6 +1725,23 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     assert!(
         snap_after.lookup(&space_skill_id).unwrap().is_none(),
         "snapshot must exclude space-level Skill once skill_proj is trashed"
+    );
+    let hydrated_canonical = store
+        .hydrate_cards(
+            ab_ctx.clone(),
+            snap_after.cut().clone(),
+            vec![space_skill_id.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hydrated_canonical.len(),
+        1,
+        "canonical hydrate_cards must preserve slot count"
+    );
+    assert!(
+        hydrated_canonical[0].is_none(),
+        "canonical hydrate_cards must exclude space-level Skill once skill_proj is trashed"
     );
     let get_err = store
         .get_note(
@@ -1687,12 +1761,135 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         "canonical get_note must hide space-level Skill once skill_proj is trashed, got {get_err:?}"
     );
     let live_ab_list_after =
-        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx, None)
+        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx.clone(), None)
             .await
             .unwrap();
     assert!(
         live_ab_list_after.is_empty(),
         "list_space_abilities must hide space-skill once skill_proj is trashed"
+    );
+
+    // Lagging-cut historical disclosure check: restore `skill_proj` WITHOUT projecting
+    // so `cut.projected_seq` still reflects trashed `skill_proj` while live head is restored.
+    // Reading at the lagging cut MUST still exclude `space_skill_id` (no pre-scrub disclosure).
+    let (restored_proj_rev, _) = store
+        .set_folder_lifecycle(
+            &ab_scope,
+            space_meta.active_epoch,
+            &skill_proj,
+            &trashed_proj_rev,
+            notarium_core::model::Lifecycle::Active,
+            ab_owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    let lagging_snap = engine
+        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        lagging_snap.cut().projected_seq < lagging_snap.cut().canonical_seq,
+        "expected lagging projection cut before sync"
+    );
+    assert!(
+        lagging_snap.lookup(&space_skill_id).unwrap().is_none(),
+        "lagging cut must NOT disclose Space .abilities Skill when Skill project was trashed at cut"
+    );
+    // Re-trash `skill_proj` and sync before testing graph fast-fail and Closing lifecycle.
+    store
+        .set_folder_lifecycle(
+            &ab_scope,
+            space_meta.active_epoch,
+            &skill_proj,
+            &restored_proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            ab_owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &ab_scope).await;
+    // Drain the re-trash Changed event on `skill_only_stream` (now that skill_proj was toggled).
+    while let Ok(Ok(Some(_)) | Err(_)) =
+        tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
+    {}
+
+    // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for a
+    // Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`.
+    let provider_wide_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: ab_scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+        spaces: BTreeMap::from([(
+            ab_scope.space_id.clone(),
+            InAppProviderCeiling {
+                space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
+                projects: BTreeMap::new(),
+            },
+        )]),
+    };
+    let wide_provider_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            ab_owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(provider_wide_scope)
+        .unwrap();
+    let wide_provider_ctx =
+        SpaceContext::new(wide_provider_auth, ab_scope.clone(), budget()).unwrap();
+    let mut wide_job_stream = bus
+        .subscribe(
+            wide_provider_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .unwrap();
+    let job_seq = notarium_core::ids::SpaceSeq::new(
+        store
+            .read_space(&ab_scope.space_id)
+            .await
+            .unwrap()
+            .last_seq
+            .get()
+            + 1,
+    )
+    .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: notarium_core::ids::JobId::from_bytes(random_bytes()),
+                kind: notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: true,
+                },
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: Some(1),
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let encrypted_job_delivery =
+        tokio::time::timeout(Duration::from_millis(200), wide_job_stream.next()).await;
+    assert!(
+        encrypted_job_delivery.is_err(),
+        "InAppProvider subscriber must not receive Export {{ encrypted: true }} job event, got {encrypted_job_delivery:?}"
     );
 
     // `query_graph` with future `CausalBasis::Exact` on `skill_only_ctx` (whose only
@@ -1744,24 +1941,46 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         "query_graph must fail closed before wait_for_cut on trashed-project caller, got {graph_err:?}"
     );
 
-    // `can_view_lifecycle_entry` must fail closed (never deliver Closing) once skill_proj
-    // is trashed and active doc_proj has no overlap with `skill_only_ctx`'s `{Skill}` grant.
-    let closing_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    // Transition `ab_scope` to `SpaceLifecycle::Archived` BEFORE publishing `Archived`
+    // so `events.rs` exercises `can_view_lifecycle_entry` directly (unmasked by `authorize_entry`),
+    // and explicitly assert `Ok(Err(DomainError::ResourceNotFound))`.
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: ab_owner.auth().principal().clone(),
+            actor: ab_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        ab_scope.clone(),
+        SpaceLifecycle::Archived,
+    )
+    .await
+    .unwrap();
+    let archived_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
     bus.publish(
         event_publication(),
         SpaceEvent {
             scope: ab_scope,
-            seq: closing_seq,
-            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Closing),
+            seq: archived_seq,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Archived),
         },
     )
     .await
     .unwrap();
     let lifecycle_res =
-        tokio::time::timeout(Duration::from_millis(250), skill_only_stream.next()).await;
-    if let Ok(Ok(Some(ev))) = lifecycle_res {
-        panic!("trashed-project disjoint provider must not receive Lifecycle event: {ev:?}");
-    }
+        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
+    assert!(
+        matches!(
+            lifecycle_res,
+            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
+        ),
+        "can_view_lifecycle_entry must explicitly reject Archived with ResourceNotFound, got {lifecycle_res:?}"
+    );
 }
 
 pub(super) struct OverflowFixture {

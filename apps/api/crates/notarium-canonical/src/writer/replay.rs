@@ -459,9 +459,10 @@ async fn authorize_resource(
         ReplayResource::ReadLinkFolder(folder, source) => {
             let head =
                 crate::domain::common::load_note_head_row_tx(tx, &srec.space.id, source).await?;
-            let (facts, ancestry) =
+            let (mut facts, ancestry) =
                 build_resource_facts_tx(tx, &srec.space, folder, head.doc_class, None, false)
                     .await?;
+            facts.in_space_abilities = false;
             if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -504,7 +505,7 @@ async fn authorize_resource(
         auth.authorize_direct_write(&facts, &facts)?;
     }
     if let Some(head) = head {
-        let (facts, ancestry) = build_resource_facts_tx(
+        let (mut facts, ancestry) = build_resource_facts_tx(
             tx,
             &srec.space,
             &head.parent_folder_id,
@@ -515,6 +516,9 @@ async fn authorize_resource(
         .await?;
         if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
             return Err(DomainError::ResourceNotFound.into());
+        }
+        if matches!(target, ReplayResource::Read(_) | ReplayResource::View(_)) {
+            crate::domain::common::gate_provider_space_abilities_tx(tx, auth, &mut facts).await?;
         }
         if let ReplayResource::CreateAt(_, orig_class) = target
             && *orig_class != head.doc_class

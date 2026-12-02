@@ -161,6 +161,7 @@ impl ProjectionEngine {
             self.published_cut(ctx.scope())?
         };
         let index = self.open_index_async(&cut).await?;
+        let cut_abilities = super::read::cut_space_abilities(&cut, ctx).await?;
         let (head, authorized, lens, lens_tags_need_exact) = {
             let permit = cut.live.try_read()?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
@@ -183,7 +184,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.effective_space_abilities_folder(ctx.auth()),
+                cut_abilities.effective_folder(&permit, ctx.auth()),
             )?;
             let (authorized, permit) = current_bitmap(
                 &index,
@@ -315,6 +316,7 @@ impl ProjectionEngine {
     ) -> Result<NoteLinkPage, PortError> {
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
+        let cut_abilities = super::read::cut_space_abilities(&cut, ctx).await?;
         // Authorize Space entry BEFORE looking up dense_id so cross-space
         // probing triggers BranchTaint even when the note ID is absent.
         let (head, dense, recorded_visible) = {
@@ -328,7 +330,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.effective_space_abilities_folder(ctx.auth()),
+                cut_abilities.effective_folder(&permit, ctx.auth()),
             )?;
             if !recorded_visible.contains(dense) {
                 return Err(DomainError::ResourceNotFound.into());

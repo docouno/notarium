@@ -264,7 +264,9 @@ impl ControlService {
                         if grant.read_classes.is_empty() {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        if grant.project_root.is_some() && episode.project_hint.is_none() {
+                        if episode.project_hint.is_none()
+                            && !current.auth().can_access_space_wide(&space)
+                        {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         if !matches!(space_cache.get(&space), Some(Some(_))) {
@@ -287,11 +289,7 @@ impl ControlService {
                             .as_deref()
                             .map(SpaceId::parse)
                             .transpose()?
-                            .filter(|space| {
-                                current.auth().spaces().get(space).is_some_and(|grant| {
-                                    !grant.read_classes.is_empty() && grant.project_root.is_none()
-                                })
-                            })
+                            .filter(|space| current.auth().can_access_space_wide(space))
                     } else {
                         None
                     };
@@ -303,9 +301,7 @@ impl ControlService {
                     }
                     let personal = if let Some(value) = &owner.personal_space_id {
                         let space = SpaceId::parse(value)?;
-                        if current.auth().spaces().get(&space).is_some_and(|grant| {
-                            !grant.read_classes.is_empty() && grant.project_root.is_none()
-                        }) {
+                        if current.auth().can_access_space_wide(&space) {
                             match space_cache.get(&space) {
                                 Some(Some(_)) => owner.user_id.clone(),
                                 Some(None) => String::new(),
@@ -352,13 +348,9 @@ impl ControlService {
                     } else {
                         None
                     };
-                    let space_scope = selected.as_ref().filter(|space| {
-                        current
-                            .auth()
-                            .spaces()
-                            .get(*space)
-                            .is_some_and(|grant| grant.project_root.is_none())
-                    });
+                    let space_scope = selected
+                        .as_ref()
+                        .filter(|space| current.auth().can_access_space_wide(space));
                     let scope = self
                         .context_digest(
                             rtx.inner_mut(),
@@ -660,11 +652,8 @@ impl ControlService {
                                     last_fav_cursor = Some(fav_key);
                                 }
                                 Err(error) if hidden(&error) => {
-                                    let out_of_project_fav = current
-                                        .auth()
-                                        .spaces()
-                                        .get(&note.space_id)
-                                        .is_some_and(|grant| grant.project_root.is_some());
+                                    let out_of_project_fav =
+                                        !current.auth().can_access_space_wide(&note.space_id);
                                     if !out_of_project_fav {
                                         if emitted == remaining_slots {
                                             has_more = true;

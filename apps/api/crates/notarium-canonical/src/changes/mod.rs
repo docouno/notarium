@@ -1700,20 +1700,12 @@ impl CanonicalStore {
                                 }
 
                                 if let Some(auth) = &auth_in {
-                                    crate::domain::common::gate_provider_space_abilities_tx(
-                                        tx,
-                                        auth,
-                                        &space_rec.root_folder_id,
-                                        &mut live_facts,
-                                    )
-                                    .await?;
-                                    crate::domain::common::gate_provider_space_abilities_tx(
-                                        tx,
-                                        auth,
-                                        &space_rec.root_folder_id,
-                                        &mut snap_facts,
-                                    )
-                                    .await?;
+                                    folder_cache
+                                        .gate_provider_space_abilities_tx(tx, auth, &mut live_facts)
+                                        .await?;
+                                    historical
+                                        .gate_provider_space_abilities_tx(tx, auth, &mut snap_facts)
+                                        .await?;
                                     if auth.can_view_resource(&live_facts).is_err()
                                         || auth.can_view_resource(&snap_facts).is_err()
                                     {
@@ -1941,7 +1933,7 @@ impl CanonicalStore {
                 }
                 let mut current = crate::domain::common::FolderAncestryCache::default();
                 for note in &mut hydrated_notes {
-                    let (facts, lifecycle) = current
+                    let (mut facts, lifecycle) = current
                         .live_note_facts(
                             tx,
                             &space.space,
@@ -1951,6 +1943,9 @@ impl CanonicalStore {
                         .await?
                         .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
                     if let Some(auth) = &space_auth {
+                        current
+                            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+                            .await?;
                         auth.authorize_read(&facts)?;
                     }
                     note.document.bind_current(facts, lifecycle)?;

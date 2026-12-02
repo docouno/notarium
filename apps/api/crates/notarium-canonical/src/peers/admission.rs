@@ -866,7 +866,10 @@ async fn read_note_collab_admission_meta(
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                let (head, facts) = load_room_note_facts_tx(tx, &srec.space, &note, true).await?;
+                let (head, mut facts) =
+                    load_room_note_facts_tx(tx, &srec.space, &note, true).await?;
+                crate::domain::common::gate_provider_space_abilities_tx(tx, &auth, &mut facts)
+                    .await?;
                 auth.authorize_read(&facts)?;
                 if head.doc_class != DocClass::UserDoc {
                     return Err(DomainError::validation(ValidationReason::ClassMismatch).into());

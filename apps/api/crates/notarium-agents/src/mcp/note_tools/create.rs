@@ -603,10 +603,16 @@ async fn prepare_links_journaled(
                             if created_meta.metadata.lifecycle() == Lifecycle::Purged {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            created_meta.metadata.listing(scope.auth())?;
+                            call.record_external_trashed_replay_read_note_metadata(
+                                created_meta.metadata.clone(),
+                            );
+                            corpus::admit_note_metadata_write(call, scope, &created_meta.metadata)
+                                .await?;
+                            super::authorize_metadata_note_write(scope, &created_meta.metadata)?;
                             call.record_external_trashed_replay_write_note_metadata(
                                 created_meta.metadata.clone(),
                             );
-                            created_meta.metadata.listing(scope.auth())?;
                             let observed = super::metadata_snapshot(
                                 call,
                                 scope,
@@ -618,10 +624,10 @@ async fn prepare_links_journaled(
                             if observed.metadata.lifecycle() != Lifecycle::Trashed {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
+                            observed.metadata.listing(scope.auth())?;
                             call.record_external_trashed_replay_read_note_metadata(
                                 observed.metadata.clone(),
                             );
-                            observed.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, scope, &observed.metadata)
                                 .await?;
                             LinkTarget::Note(note)

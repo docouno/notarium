@@ -1075,7 +1075,7 @@ async fn authorize_export_notes_tx(
         if head.lifecycle != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let (facts, _) = folders
+        let (mut facts, _) = folders
             .build_resource_facts_tx(
                 tx,
                 space,
@@ -1084,6 +1084,9 @@ async fn authorize_export_notes_tx(
                 Some(head.note_id.clone()),
                 true,
             )
+            .await?;
+        folders
+            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
             .await?;
         auth.authorize_read(&facts)?;
     }

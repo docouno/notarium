@@ -1678,7 +1678,7 @@ pub(crate) async fn is_note_live_readable_tx(
     if head.lifecycle != Lifecycle::Active {
         return Ok(false);
     }
-    let Some((facts, _)) = super::common::optional_read(
+    let Some((mut facts, _)) = super::common::optional_read(
         build_resource_facts_tx(
             tx,
             space,
@@ -1692,6 +1692,7 @@ pub(crate) async fn is_note_live_readable_tx(
     else {
         return Ok(false);
     };
+    super::common::gate_provider_space_abilities_tx(tx, auth, &mut facts).await?;
     Ok(auth.authorize_read(&facts).is_ok())
 }
 

@@ -1155,19 +1155,25 @@ async fn space_delivery<'engine>(
                 {
                     return Ok(None);
                 }
+                if let ContentJobKind::Export { notes, encrypted } = &job.kind {
+                    if *encrypted
+                        && (!grant.read_classes.contains(&DocClass::EncryptedNote)
+                            || ctx.auth().in_app_provider().is_some())
+                    {
+                        return Ok(None);
+                    }
+                    for note in notes {
+                        if !can_view_note(ctx, &permit, note)? {
+                            return Ok(None);
+                        }
+                    }
+                }
                 let floor = engine.erasure_floor(&event.scope);
                 if event.seq <= floor {
                     drop(permit);
                     let target = floor.max(event.seq);
                     return transport_refresh(engine, ctx, generation, delivered, Some(target))
                         .await;
-                }
-                if let ContentJobKind::Export { notes, .. } = &job.kind {
-                    for note in notes {
-                        if !can_view_note(ctx, &permit, note)? {
-                            return Ok(None);
-                        }
-                    }
                 }
             }
             event.kind.clone()

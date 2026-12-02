@@ -211,7 +211,7 @@ impl CanonicalStore {
             Box::pin(async move {
                 let space = active_space(tx, &scope).await?;
                 validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
-                let mut live = live_search_batch(tx, &space, &notes).await?;
+                let mut live = live_search_batch(tx, &space, &notes, Some(&auth)).await?;
                 live.retain(|_, (facts, active, _)| {
                     *active && auth.can_view_resource(facts).is_ok()
                 });
@@ -317,7 +317,8 @@ impl CanonicalStore {
                             unique_ids.push(target.note_id.clone());
                         }
                     }
-                    let live_map = live_search_batch(tx, &space, &unique_ids).await?;
+                    let live_map =
+                        live_search_batch(tx, &space, &unique_ids, Some(&auth_for_tx)).await?;
                     let live_visible: std::collections::BTreeSet<NoteId> = live_map
                         .into_iter()
                         .filter_map(|(id, (facts, active_ancestry, _))| {
@@ -449,7 +450,7 @@ impl CanonicalStore {
                         ids.push(key.clone());
                     }
                 }
-                let live = live_search_batch(tx, &space, &ids).await?;
+                let live = live_search_batch(tx, &space, &ids, Some(&auth)).await?;
                 for (key, row) in &mut rows {
                     let Some(SearchTargetNote { note, .. }) = row else {
                         continue;
@@ -649,7 +650,7 @@ impl CanonicalStore {
                         }
                         Notes::Selected(keys) => (keys, None),
                     };
-                    let live = live_search_batch(tx, &space, &keys).await?;
+                    let live = live_search_batch(tx, &space, &keys, None).await?;
                     let visible = live.into_keys().collect::<Vec<_>>();
                     let revisions = notes_at_batch(tx, &scope_for_tx, cutoff, &visible).await?;
                     let mut historical = FolderAncestryCache::at_cut(&scope_for_tx, cutoff);
@@ -726,7 +727,7 @@ impl CanonicalStore {
                     if seed {
                         check_seed(tx, &space, cutoff).await?;
                     }
-                    let live = live_search_batch(tx, &space, &ids).await?;
+                    let live = live_search_batch(tx, &space, &ids, None).await?;
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
                             if let Some((facts, active_ancestry, live_project)) = live.get(key) {
@@ -868,13 +869,9 @@ async fn load_exact_note(
             false,
         )
         .await?;
-    crate::domain::common::gate_provider_space_abilities_tx(
-        tx,
-        auth,
-        &space.root_folder_id,
-        &mut facts,
-    )
-    .await?;
+    history
+        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+        .await?;
     if !history.all_active(&space.space.id, &ancestry.ancestors)
         || auth.can_view_resource(&facts).is_err()
     {
@@ -928,13 +925,9 @@ async fn load_projected_search_rows(
                 false,
             )
             .await?;
-        crate::domain::common::gate_provider_space_abilities_tx(
-            tx,
-            auth,
-            &space.root_folder_id,
-            &mut facts,
-        )
-        .await?;
+        historical
+            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+            .await?;
         if !historical.all_active(&space.space.id, &ancestry.ancestors)
             || auth.can_view_resource(&facts).is_err()
         {
@@ -986,6 +979,7 @@ async fn live_search_batch(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     notes: &[NoteId],
+    auth: Option<&EngineAuthContext>,
 ) -> Result<BTreeMap<NoteId, (ResourceFacts, bool, Option<FolderId>)>, PortError> {
     if notes.is_empty() {
         return Ok(BTreeMap::new());
@@ -1003,7 +997,7 @@ async fn live_search_batch(
         if head.lifecycle != Lifecycle::Active || head.doc_class == DocClass::EncryptedNote {
             continue;
         }
-        let (facts, ancestry) = folders
+        let (mut facts, ancestry) = folders
             .build_resource_facts_tx(
                 tx,
                 &space.space,
@@ -1013,6 +1007,11 @@ async fn live_search_batch(
                 false,
             )
             .await?;
+        if let Some(auth) = auth {
+            folders
+                .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+                .await?;
+        }
         live.insert(
             id,
             (

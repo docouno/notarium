@@ -70,52 +70,26 @@ pub(super) fn episode_project_admitted(
             && auth.chat_episode() == shared_chat_episode
             && match project {
                 Some(reference) => {
-                    !auth.is_instance_space(&reference.space_id)
-                        && auth.spaces().get(&reference.space_id).is_some_and(|grant| {
-                            !grant.read_classes.is_empty()
-                                && grant
-                                    .project_root
-                                    .as_ref()
-                                    .is_none_or(|root| root == &reference.folder_id)
-                        })
-                        && auth.in_app_provider().is_none_or(|iap| {
-                            iap.spaces.get(&reference.space_id).is_some_and(|ceiling| {
-                                !ceiling
-                                    .classes_for_project(Some(&reference.folder_id))
-                                    .is_empty()
-                            })
-                        })
+                    auth.can_access_project(&reference.space_id, &reference.folder_id)
                 }
                 None => {
-                    !auth.spaces().iter().any(|(id, grant)| {
-                        !auth.is_instance_space(id) && grant.project_root.is_some()
-                    }) && auth.spaces().iter().any(|(id, grant)| {
-                        !auth.is_instance_space(id) && !grant.read_classes.is_empty()
-                    }) && auth
-                        .in_app_provider()
-                        .is_none_or(|iap| iap.primary_project.is_none())
+                    auth.spaces()
+                        .keys()
+                        .all(|id| auth.is_instance_space(id) || auth.can_access_space_wide(id))
+                        && auth
+                            .spaces()
+                            .keys()
+                            .any(|id| !auth.is_instance_space(id) && auth.can_access_space_wide(id))
+                        && auth.in_app_provider().is_none_or(|iap| {
+                            iap.primary_project.is_none()
+                                && auth.can_access_space_wide(&iap.primary_space)
+                        })
                         && episode_name.is_none()
                 }
             };
     }
     match project {
-        Some(reference) => {
-            !auth.is_instance_space(&reference.space_id)
-                && auth.spaces().get(&reference.space_id).is_some_and(|grant| {
-                    !grant.read_classes.is_empty()
-                        && grant
-                            .project_root
-                            .as_ref()
-                            .is_none_or(|root| root == &reference.folder_id)
-                })
-                && auth.in_app_provider().is_none_or(|iap| {
-                    iap.spaces.get(&reference.space_id).is_some_and(|ceiling| {
-                        !ceiling
-                            .classes_for_project(Some(&reference.folder_id))
-                            .is_empty()
-                    })
-                })
-        }
+        Some(reference) => auth.can_access_project(&reference.space_id, &reference.folder_id),
         None => {
             if !auth
                 .spaces()
@@ -125,11 +99,7 @@ pub(super) fn episode_project_admitted(
                 return false;
             }
             let project_restricted = if let Some(iap) = auth.in_app_provider() {
-                iap.primary_project.is_some()
-                    || auth
-                        .spaces()
-                        .get(&iap.primary_space)
-                        .is_none_or(|g| g.read_classes.is_empty() || g.project_root.is_some())
+                iap.primary_project.is_some() || !auth.can_access_space_wide(&iap.primary_space)
             } else {
                 auth.spaces()
                     .iter()
@@ -143,9 +113,7 @@ pub(super) fn episode_project_admitted(
             }
             if let Some(ps) = personal_space
                 && let Ok(ps_id) = SpaceId::parse(ps)
-                && auth.spaces().get(&ps_id).is_some_and(|grant| {
-                    !grant.read_classes.is_empty() && grant.project_root.is_none()
-                })
+                && auth.can_access_space_wide(&ps_id)
             {
                 return true;
             }

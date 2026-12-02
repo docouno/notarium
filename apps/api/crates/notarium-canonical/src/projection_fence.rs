@@ -19,7 +19,7 @@ use std::{
 
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, ResourceFacts, Space, SpaceKind, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, Space, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
@@ -488,6 +488,7 @@ impl LiveState {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
                     let in_space_abilities = class == DocClass::Skill
+                        && !trashed
                         && project.is_none()
                         && first_is_abilities_dir
                         && ancestors.len() == 2;
@@ -1060,38 +1061,30 @@ impl LiveReadPermit {
     /// for this caller (for `InAppProviderScope` without Space-wide `Skill`
     /// consent, requires at least one active `Skill`-consenting project).
     pub fn allows_provider_space_abilities(&self, auth: &EngineAuthContext) -> bool {
-        let Some(scope) = auth.in_app_provider() else {
-            return true;
-        };
-        let space = self.space();
-        if space.kind == SpaceKind::Instance {
-            return scope.primary_classes.contains(&DocClass::Skill);
+        match auth.provider_space_abilities_gate(self.space()) {
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => true,
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => false,
+            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+                let state = self.state();
+                if state.record.space.lifecycle != SpaceLifecycle::Active {
+                    return false;
+                }
+                let Some(&root_slot) = state.folder_slots.get(&state.record.root_folder_id) else {
+                    return false;
+                };
+                candidates.iter().any(|project| {
+                    state
+                        .folder_slots
+                        .get(project)
+                        .and_then(|&slot| state.folders.get(slot as usize))
+                        .is_some_and(|node| {
+                            node.lifecycle == Lifecycle::Active
+                                && node.is_project
+                                && node.parent == Some(root_slot)
+                        })
+                })
+            }
         }
-        let Some(grant) = auth.spaces().get(&space.id) else {
-            return false;
-        };
-        if !grant.read_classes.contains(&DocClass::Skill) {
-            return false;
-        }
-        let Some(ceiling) = scope.spaces.get(&space.id) else {
-            return false;
-        };
-        if ceiling
-            .space_wide
-            .as_ref()
-            .is_some_and(|classes| classes.contains(&DocClass::Skill))
-        {
-            return true;
-        }
-        if let Some(root) = &grant.project_root {
-            return ceiling
-                .classes_for_project(Some(root))
-                .contains(&DocClass::Skill)
-                && self.active_folder_facts(root, true).is_some();
-        }
-        ceiling.projects.iter().any(|(project, classes)| {
-            classes.contains(&DocClass::Skill) && self.active_folder_facts(project, true).is_some()
-        })
     }
 
     pub fn effective_space_abilities_folder(&self, auth: &EngineAuthContext) -> Option<&FolderId> {

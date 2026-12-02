@@ -216,13 +216,9 @@ async fn summary_from_note_tx(
         Err(err) => return Err(err),
     };
     facts.note = Some(note_id.clone());
-    crate::domain::common::gate_provider_space_abilities_tx(
-        tx,
-        auth,
-        &space.root_folder_id,
-        &mut facts,
-    )
-    .await?;
+    ancestry_cache
+        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+        .await?;
     let visible = if ignore_keeper_pin_mask {
         can_view_for_slug_shadowing(auth, &facts)
     } else {

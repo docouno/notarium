@@ -456,7 +456,7 @@ async fn batch_readable_cover_notes_tx(
             internal_not_committed("corrupt_cover_parent", "invalid cover parent_folder_id")
         })?;
         let doc_class = doc_class_from_db(&class_raw)?;
-        let Some((facts, _)) = super::common::optional_read(
+        let Some((mut facts, _)) = super::common::optional_read(
             folders
                 .build_resource_facts_tx(
                     tx,
@@ -471,6 +471,9 @@ async fn batch_readable_cover_notes_tx(
         else {
             continue;
         };
+        folders
+            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
+            .await?;
         if auth.authorize_read(&facts).is_ok() {
             readable.insert(note_id);
         }

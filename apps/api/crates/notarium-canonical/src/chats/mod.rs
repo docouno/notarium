@@ -2044,6 +2044,9 @@ async fn append_chat_impl(
         deadline.submit(store, &ctx.budget, intent).await;
     settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     let stored = result?;
+    if stored.value.tainted {
+        ctx.auth().taint().mark_external_read();
+    }
     Ok(stored.into_committed())
 }
 
@@ -2435,7 +2438,7 @@ async fn append_chat_tx(
             if nhead.lifecycle == Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (facts, _) = folder_cache
+            let (mut facts, _) = folder_cache
                 .build_resource_facts_tx(
                     tx,
                     &live_space.space,
@@ -2444,6 +2447,9 @@ async fn append_chat_tx(
                     Some(nhead.note_id.clone()),
                     false,
                 )
+                .await?;
+            folder_cache
+                .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
                 .await?;
             auth.authorize_read(&facts)?;
             owner_notes.push(nref.note_id.clone());
@@ -2466,7 +2472,7 @@ async fn append_chat_tx(
             if nhead.lifecycle == Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (facts, _) = folder_cache
+            let (mut facts, _) = folder_cache
                 .build_resource_facts_tx(
                     tx,
                     &target_space.space,
@@ -2475,6 +2481,9 @@ async fn append_chat_tx(
                     Some(nhead.note_id.clone()),
                     false,
                 )
+                .await?;
+            folder_cache
+                .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
                 .await?;
             auth.authorize_read(&facts)?;
             if target_space.space.kind != SpaceKind::Instance {
@@ -3738,7 +3747,11 @@ async fn consume_chat_input_impl(
 
     let stored: StoredCommittedConsumedPendingV1 =
         deadline.submit(store, &ctx.budget, intent).await?;
-    Ok(stored.into_committed())
+    let committed = stored.into_committed();
+    if matches!(&committed.value, ConsumedPending::Appended { entry, .. } if entry.tainted) {
+        ctx.auth().taint().mark_external_read();
+    }
+    Ok(committed)
 }
 
 /// Give a healthy store a short opportunity to reclaim bytes inline. Once the

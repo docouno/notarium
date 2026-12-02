@@ -500,8 +500,10 @@ pub(super) async fn record_space_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) =
-        source_policy(call, scope, None, Some(&call.policies), |_| true).await?
+    if let Some(selection) = source_policy(call, scope, None, Some(&call.policies), |project| {
+        proof.current().in_project(project)
+    })
+    .await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
         call.record_current(proof.current(), None)?;

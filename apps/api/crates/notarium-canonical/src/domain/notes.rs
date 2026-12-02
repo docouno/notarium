@@ -4791,7 +4791,7 @@ async fn authorize_link_target_tx(
             if target_head.lifecycle != Lifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (tfacts, _) = build_resource_facts_tx(
+            let (mut tfacts, _) = build_resource_facts_tx(
                 tx,
                 &space.space,
                 &target_head.parent_folder_id,
@@ -4800,6 +4800,7 @@ async fn authorize_link_target_tx(
                 true,
             )
             .await?;
+            super::common::gate_provider_space_abilities_tx(tx, auth, &mut tfacts).await?;
             auth.authorize_read(&tfacts)?;
             if has_target_title {
                 if target_head.doc_class != source_class {
@@ -7189,13 +7190,8 @@ pub(super) async fn get_note_impl(
                     false,
                 )
                 .await?;
-                super::common::gate_provider_space_abilities_tx(
-                    tx,
-                    &auth,
-                    &space_rec.root_folder_id,
-                    &mut live_facts,
-                )
-                .await?;
+                super::common::gate_provider_space_abilities_tx(tx, &auth, &mut live_facts)
+                    .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
                     live_head.lifecycle,
                     live_ancestry.folder_lifecycle,
@@ -7250,16 +7246,20 @@ pub(super) async fn get_note_impl(
                 })?;
                 let (facts, ancestry) = if historical {
                     let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                    let (mut facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
-                        .build_resource_facts_tx(tx, &space_rec.space, &nm.parent_folder_id,
-                            nm.doc_class, Some(req_note.clone()), false).await?;
-                    super::common::gate_provider_space_abilities_tx(
-                        tx,
-                        &auth,
-                        &space_rec.root_folder_id,
-                        &mut facts,
-                    )
-                    .await?;
+                    let mut hist_cache = FolderAncestryCache::at_cut(&scope, cutoff);
+                    let (mut facts, ancestry) = hist_cache
+                        .build_resource_facts_tx(
+                            tx,
+                            &space_rec.space,
+                            &nm.parent_folder_id,
+                            nm.doc_class,
+                            Some(req_note.clone()),
+                            false,
+                        )
+                        .await?;
+                    hist_cache
+                        .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
+                        .await?;
                     auth.authorize_read(&facts)?;
                     (facts, ancestry)
                 } else {
@@ -7454,13 +7454,8 @@ pub(super) async fn get_note_metadata_impl(
                     false,
                 )
                 .await?;
-                super::common::gate_provider_space_abilities_tx(
-                    tx,
-                    &auth,
-                    &space_rec.root_folder_id,
-                    &mut live_facts,
-                )
-                .await?;
+                super::common::gate_provider_space_abilities_tx(tx, &auth, &mut live_facts)
+                    .await?;
                 let live_effective_lc = super::common::combine_lifecycle(
                     live_head.lifecycle,
                     live_ancestry.folder_lifecycle,
@@ -7515,7 +7510,8 @@ pub(super) async fn get_note_metadata_impl(
                 })?;
                 let (recorded_facts, ancestry) = if historical {
                     let cutoff = crate::codec::i64_to_space_seq(visibility_seq)?;
-                    let (mut facts, ancestry) = FolderAncestryCache::at_cut(&scope, cutoff)
+                    let mut hist_cache = FolderAncestryCache::at_cut(&scope, cutoff);
+                    let (mut facts, ancestry) = hist_cache
                         .build_resource_facts_tx(
                             tx,
                             &space_rec.space,
@@ -7525,13 +7521,9 @@ pub(super) async fn get_note_metadata_impl(
                             false,
                         )
                         .await?;
-                    super::common::gate_provider_space_abilities_tx(
-                        tx,
-                        &auth,
-                        &space_rec.root_folder_id,
-                        &mut facts,
-                    )
-                    .await?;
+                    hist_cache
+                        .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
+                        .await?;
                     auth.authorize_read(&facts)?;
                     (facts, ancestry)
                 } else {
@@ -7746,13 +7738,9 @@ pub(super) async fn get_note_metadata_batch_impl(
                         }
                         Err(err) => return Err(err),
                     };
-                    super::common::gate_provider_space_abilities_tx(
-                        tx,
-                        &auth,
-                        &space_rec.root_folder_id,
-                        &mut live_facts,
-                    )
-                    .await?;
+                    live_cache
+                        .gate_provider_space_abilities_tx(tx, &auth, &mut live_facts)
+                        .await?;
                     let live_effective_lc = super::common::combine_lifecycle(
                         live_head.lifecycle,
                         live_ancestry.folder_lifecycle,
@@ -7796,7 +7784,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                     })?;
                     let (recorded_facts, ancestry) = if historical {
                         let cutoff = crate::codec::i64_to_space_seq(rev_row.visibility_seq)?;
-                        let (facts, ancestry) = match historical_cache
+                        let (mut facts, ancestry) = match historical_cache
                             .build_resource_facts_at_cut_tx(
                                 tx,
                                 &scope,
@@ -7819,6 +7807,16 @@ pub(super) async fn get_note_metadata_batch_impl(
                             }
                             Err(err) => return Err(err),
                         };
+                        historical_cache
+                            .gate_provider_space_abilities_at_cut_tx(
+                                tx,
+                                &scope,
+                                cutoff,
+                                &live_cache,
+                                &auth,
+                                &mut facts,
+                            )
+                            .await?;
                         if auth.authorize_read(&facts).is_err() {
                             out.push(None);
                             continue;
@@ -7925,10 +7923,14 @@ pub(crate) async fn recheck_note_read(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (facts, lifecycle) = FolderAncestryCache::default()
+                let mut cache = FolderAncestryCache::default();
+                let (mut facts, lifecycle) = cache
                     .live_note_facts(tx, &space.space, &note, active_only)
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;
+                cache
+                    .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
+                    .await?;
                 auth.authorize_read(&facts)?;
                 Ok((facts, lifecycle))
             })
@@ -8034,7 +8036,7 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(None);
                         continue;
                     }
-                    let (live_facts, _) = match folder_cache
+                    let (mut live_facts, _) = match folder_cache
                         .build_resource_facts_tx(
                             tx,
                             &space_rec.space,
@@ -8054,6 +8056,9 @@ pub(crate) async fn hydrate_cards_impl(
                         }
                         Err(err) => return Err(err),
                     };
+                    folder_cache
+                        .gate_provider_space_abilities_tx(tx, &auth, &mut live_facts)
+                        .await?;
 
                     let Some(historical_note) = historical_notes.get(&nid) else {
                         out.push(None);
@@ -8074,7 +8079,7 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(None);
                         continue;
                     }
-                    let (snap_facts, ancestors) = match historical
+                    let (mut snap_facts, ancestors) = match historical
                         .build_resource_facts_tx(
                             tx,
                             &space_rec.space,
@@ -8094,6 +8099,9 @@ pub(crate) async fn hydrate_cards_impl(
                         }
                         Err(err) => return Err(err),
                     };
+                    historical
+                        .gate_provider_space_abilities_tx(tx, &auth, &mut snap_facts)
+                        .await?;
                     if auth.authorize_read(&snap_facts).is_err() {
                         out.push(None);
                         continue;
@@ -8225,7 +8233,7 @@ pub(crate) async fn hydrate_cards_impl(
                             if head.lifecycle != Lifecycle::Active {
                                 continue;
                             }
-                            let (facts, _) = match cache
+                            let (mut facts, _) = match cache
                                 .build_resource_facts_tx(
                                     tx,
                                     &space.space,
@@ -8240,6 +8248,9 @@ pub(crate) async fn hydrate_cards_impl(
                                 Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                                 Err(err) => return Err(err),
                             };
+                            cache
+                                .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
+                                .await?;
                             if auth.authorize_read(&facts).is_ok() {
                                 ok_map.insert(nid, (facts, head.lifecycle));
                             }

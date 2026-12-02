@@ -259,21 +259,27 @@ impl ControlService {
             target = Some((id, grant));
         }
         let (space, grant) = target.ok_or_else(denied)?;
-        let expected_log = schedule_log_id(
-            schedule,
-            auth.principal().as_str(),
-            space,
-            grant.project_root.as_ref(),
-        );
-        if auth.keeper_log() != Some(&expected_log) {
+        if auth.keeper_log().is_none() {
             return Err(denied());
         }
-        let observed = self.observe_schedule(budget, schedule).await?;
+        let observed = self
+            .observe_schedule(budget, schedule)
+            .await
+            .map_err(|err| match err {
+                PortError::Domain(DomainError::ResourceNotFound) => denied(),
+                other => other,
+            })?;
         let info = schedule_info(&observed)?;
         let scope = ScheduleScope::from(&info.definition);
+        let schedule_project = scope.project.map(|p| &p.folder_id);
         if scope.space != space
-            || scope.project.map(|p| &p.folder_id) != grant.project_root.as_ref()
+            || schedule_project.is_some_and(|p| grant.project_root.as_ref() != Some(p))
         {
+            return Err(denied());
+        }
+        let expected_log =
+            schedule_log_id(schedule, auth.principal().as_str(), space, schedule_project);
+        if auth.keeper_log() != Some(&expected_log) {
             return Err(denied());
         }
         budget
@@ -309,7 +315,7 @@ impl ControlService {
                     Ok(Some(PrecheckedKeeper {
                         space: space.clone(),
                         history,
-                        project: grant.project_root.clone(),
+                        project: schedule_project.cloned(),
                         config_revision: observed.config_revision,
                         budget: ctx.budget,
                         summaries,

@@ -86,16 +86,64 @@ impl ControlService {
         if grant.read_classes.is_empty() {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if let Some(root) = &grant.project_root {
+        let Some(projects) = ctx.auth().confined_projects_in_space(&home) else {
+            return Ok(());
+        };
+        if projects.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if projects.len() == 1 {
             let target = serde_json::to_string(&FolderRef {
                 space_id: home.clone(),
-                folder_id: root.clone(),
+                folder_id: projects[0].clone(),
             })
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
             let allowed = rows!(tx,ContextSetAttachmentsRow,fetch_optional,"SELECT * FROM context_set_attachments WHERE set_id=$1 AND target_kind='project' AND target_id=$2 AND target_space=$3","SELECT * FROM v1_control.context_set_attachments WHERE set_id=$1 AND target_kind='project' AND target_id=$2 AND target_space=$3";&row.set_id,&target,home.as_str())?;
             if allowed.is_none() {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            return Ok(());
+        }
+        let targets: Vec<String> = projects
+            .iter()
+            .map(|folder_id| {
+                serde_json::to_string(&FolderRef {
+                    space_id: home.clone(),
+                    folder_id: folder_id.clone(),
+                })
+                .map_err(|_| invalid(ValidationReason::InvalidState))
+            })
+            .collect::<Result<_, _>>()?;
+        let allowed = match tx {
+            Transaction::Sqlite(tx) => {
+                let targets_json = serde_json::to_string(&targets)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT 1 FROM context_set_attachments a JOIN json_each(?3) j ON a.target_id = j.value WHERE a.set_id = ?1 AND a.target_kind = 'project' AND a.target_space = ?2 LIMIT 1",
+                )
+                .bind(&row.set_id)
+                .bind(home.as_str())
+                .bind(&targets_json)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(crate::error::database_not_committed)?
+                .is_some()
+            }
+            Transaction::Postgres(tx) => {
+                sqlx::query_scalar::<_, i32>(
+                    "SELECT 1 FROM v1_control.context_set_attachments WHERE set_id = $1 AND target_kind = 'project' AND target_space = $2 AND target_id = ANY($3::text[]) LIMIT 1",
+                )
+                .bind(&row.set_id)
+                .bind(home.as_str())
+                .bind(&targets)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(crate::error::database_not_committed)?
+                .is_some()
+            }
+        };
+        if !allowed {
+            return Err(DomainError::ResourceNotFound.into());
         }
         Ok(())
     }
@@ -215,8 +263,31 @@ impl ControlService {
                     if grant.read_classes.is_empty() {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    let confined_targets = current
+                        .auth()
+                        .confined_projects_in_space(&home)
+                        .map(|projects| {
+                            projects
+                                .into_iter()
+                                .map(|folder_id| {
+                                    serde_json::to_string(&FolderRef {
+                                        space_id: home.clone(),
+                                        folder_id,
+                                    })
+                                    .map_err(|_| invalid(ValidationReason::InvalidState))
+                                })
+                                .collect::<Result<Vec<String>, _>>()
+                        })
+                        .transpose()?;
+                    if confined_targets.as_ref().is_some_and(Vec::is_empty) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     let scope = self
-                        .context_digest(tx.inner_mut(), &current, ("context-sets", &home))
+                        .context_digest(
+                            tx.inner_mut(),
+                            &current,
+                            ("context-sets", &home, &confined_targets),
+                        )
                         .await?;
                     let cursor: Option<Cursor> = page
                         .continuation()
@@ -232,18 +303,7 @@ impl ControlService {
                         return Err(invalid(ValidationReason::CursorStale));
                     }
                     let after = cursor.map_or_else(String::new, |cursor| cursor.last.to_string());
-                    let project_target = grant
-                        .project_root
-                        .as_ref()
-                        .map(|root| {
-                            serde_json::to_string(&FolderRef {
-                                space_id: home.clone(),
-                                folder_id: root.clone(),
-                            })
-                            .map_err(|_| invalid(ValidationReason::InvalidState))
-                        })
-                        .transpose()?;
-                    Ok::<_, PortError>((scope, after, project_target))
+                    Ok::<_, PortError>((scope, after, confined_targets))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -251,7 +311,10 @@ impl ControlService {
         budget
             .run(tx.rollback(), CommitEffect::NotCommitted)
             .await?;
-        let (scope, mut after, project_target) = init_result?;
+        let (scope, mut after, confined_targets) = init_result?;
+        let single_project_target = confined_targets
+            .as_deref()
+            .and_then(|targets| (targets.len() == 1).then(|| targets[0].as_str()));
         let home_space = budget
             .run(
                 self.catalog_space(&current, &home),
@@ -282,21 +345,29 @@ impl ControlService {
                         if batch_grant.read_classes.is_empty() {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        let batch_project_target = batch_grant
-                            .project_root
-                            .as_ref()
-                            .map(|root| {
-                                serde_json::to_string(&FolderRef {
-                                    space_id: home.clone(),
-                                    folder_id: root.clone(),
-                                })
-                                .map_err(|_| invalid(ValidationReason::InvalidState))
+                        let batch_confined_targets = batch_auth
+                            .confined_projects_in_space(&home)
+                            .map(|projects| {
+                                projects
+                                    .into_iter()
+                                    .map(|folder_id| {
+                                        serde_json::to_string(&FolderRef {
+                                            space_id: home.clone(),
+                                            folder_id,
+                                        })
+                                        .map_err(|_| invalid(ValidationReason::InvalidState))
+                                    })
+                                    .collect::<Result<Vec<String>, _>>()
                             })
                             .transpose()?;
-                        if batch_project_target != project_target {
+                        if batch_confined_targets != confined_targets {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        let values = if let Some(target_proj) = &project_target {
+                        let batch_ctx = AccountContext::new(
+                            batch_auth,
+                            budget.context(ctx.budget.request.clone()),
+                        );
+                        let values = if let Some(target_proj) = single_project_target {
                             rows!(
                                 tx.inner_mut(),
                                 ContextSetsRow,
@@ -326,13 +397,13 @@ impl ControlService {
                         let mut skipped_since_last = 0usize;
                         for row in values {
                             next_after = row.set_id.clone();
-                            if project_target.is_some() {
+                            if single_project_target.is_some() {
                                 // SQL already enforced `home_space = $1` and matching project attachment.
                                 allowed_rows.push((skipped_since_last, row));
                                 skipped_since_last = 0;
                             } else {
                                 match self
-                                    .check_bundle_attachment_db(tx.inner_mut(), &current, &row)
+                                    .check_bundle_attachment_db(tx.inner_mut(), &batch_ctx, &row)
                                     .await
                                 {
                                     Ok(()) => {

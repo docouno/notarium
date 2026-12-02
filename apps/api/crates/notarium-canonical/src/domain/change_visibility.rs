@@ -138,13 +138,9 @@ impl<'a> ChangeVisibility<'a> {
                             false,
                         )
                         .await?;
-                    super::common::gate_provider_space_abilities_tx(
-                        tx,
-                        self.auth,
-                        &self.space.root_folder_id,
-                        &mut facts,
-                    )
-                    .await?;
+                    self.live
+                        .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
+                        .await?;
                     let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
                     effective != Lifecycle::Purged && self.auth.can_view_resource(&facts).is_ok()
                 }
@@ -156,13 +152,9 @@ impl<'a> ChangeVisibility<'a> {
             .live_note_facts(tx, &self.space.space, note, false)
             .await?
         {
-            super::common::gate_provider_space_abilities_tx(
-                tx,
-                self.auth,
-                &self.space.root_folder_id,
-                &mut facts,
-            )
-            .await?;
+            self.live
+                .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
+                .await?;
             self.auth.can_view_resource(&facts).is_ok()
         } else {
             false
@@ -220,13 +212,9 @@ impl<'a> ChangeVisibility<'a> {
                     false,
                 )
                 .await?;
-            super::common::gate_provider_space_abilities_tx(
-                tx,
-                self.auth,
-                &self.space.root_folder_id,
-                &mut facts,
-            )
-            .await?;
+            self.historical
+                .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
+                .await?;
             self.auth.authorize_read(&facts)?;
             let provenance = want_provenance.then(|| {
                 ancestry.note_provenance(

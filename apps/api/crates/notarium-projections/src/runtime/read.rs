@@ -702,7 +702,17 @@ impl ProjectionEngine {
             .try_location(cut, &row.parent_folder_id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        if location.trashed || !recorded_visible(&cut.live.try_read()?, ctx, row, &location) {
+        let cut_abilities = cut_space_abilities(cut, ctx).await?;
+        let permit = cut.live.try_read()?;
+        if location.trashed
+            || !recorded_visible(
+                &permit,
+                ctx,
+                row,
+                &location,
+                cut_abilities.allows(&permit, ctx.auth()),
+            )
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         Ok(())
@@ -769,6 +779,7 @@ impl ProjectionEngine {
             .open_index_async(cut)
             .await
             .map_err(|error| if after.is_some() { stale() } else { error })?;
+        let cut_abilities = cut_space_abilities(cut, ctx).await?;
         let (mut candidates, head) = {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
@@ -777,7 +788,7 @@ impl ProjectionEngine {
                 &index,
                 permit.space(),
                 ctx.auth(),
-                permit.effective_space_abilities_folder(ctx.auth()),
+                cut_abilities.effective_folder(&permit, ctx.auth()),
             )?;
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
@@ -819,7 +830,13 @@ impl ProjectionEngine {
                 && live
                 && row.note.lifecycle == Lifecycle::Active
                 && !location.trashed
-                && recorded_visible(&permit, ctx, &row.note, location)
+                && recorded_visible(
+                    &permit,
+                    ctx,
+                    &row.note,
+                    location,
+                    cut_abilities.allows(&permit, ctx.auth()),
+                )
             {
                 candidates.add(*id);
             }
@@ -1108,6 +1125,7 @@ impl ProjectionEngine {
             .open_index_async(cut)
             .await
             .map_err(|error| if after.is_some() { stale() } else { error })?;
+        let cut_abilities = cut_space_abilities(cut, ctx).await?;
         let (mut candidates, head, entry) = {
             let permit = cut.live.try_read()?;
             let entry = authorize_notes(&permit, ctx, &cut.root_folder_id, query)?;
@@ -1116,7 +1134,7 @@ impl ProjectionEngine {
                 permit.space(),
                 ctx.auth(),
                 query.lifecycle,
-                permit.effective_space_abilities_folder(ctx.auth()),
+                cut_abilities.effective_folder(&permit, ctx.auth()),
             )?;
             let candidates = query::note_source_candidates(&index, query, &entry, universe)?;
             let (candidates, permit) =
@@ -1153,7 +1171,13 @@ impl ProjectionEngine {
                 None => query.recursive || entry == row.note.parent_folder_id,
             };
             if live
-                && recorded_visible(&permit, ctx, &row.note, location)
+                && recorded_visible(
+                    &permit,
+                    ctx,
+                    &row.note,
+                    location,
+                    cut_abilities.allows(&permit, ctx.auth()),
+                )
                 && query.lifecycle.includes(effective)
                 && query.classes.contains(&row.note.doc_class)
                 && folder_match
@@ -1241,10 +1265,11 @@ impl ProjectionEngine {
         }
         let permit = cut.live.try_read()?;
         ensure_active_head(&permit, head)?;
+        let cut_abilities_allowed = cut_abilities.allows(&permit, ctx.auth());
         let mut rows = Vec::new();
         for planned in planned.into_iter().flatten() {
             if let Some((metadata, path, row)) =
-                planned.admit(&permit, ctx, query.lifecycle, false)?
+                planned.admit(&permit, ctx, query.lifecycle, false, cut_abilities_allowed)?
                 && let Ok(document) = metadata.listing(ctx.auth())
             {
                 rows.push(NoteListCard {
@@ -1450,20 +1475,27 @@ impl ProjectionEngine {
             }
         }
         let planned = self.hydration_plan(ctx, cut, ids, overlay).await?;
+        let cut_abilities = cut_space_abilities(cut, ctx).await?;
         let permit = cut.live.read(&ctx.budget).await?;
         if let Some(expected_head) = require_head {
             ensure_active_head(&permit, expected_head)?;
         } else if permit.space().lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let cut_abilities_allowed = cut_abilities.allows(&permit, ctx.auth());
         planned
             .into_iter()
             .map(|plan| {
                 let Some(plan) = plan else {
                     return Ok(None);
                 };
-                let Some((metadata, path, row)) =
-                    plan.admit(&permit, ctx, LifecycleMask::Active, true)?
+                let Some((metadata, path, row)) = plan.admit(
+                    &permit,
+                    ctx,
+                    LifecycleMask::Active,
+                    true,
+                    cut_abilities_allowed,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -1492,6 +1524,7 @@ impl ListCardPlan {
         ctx: &SpaceContext,
         mask: LifecycleMask,
         plain: bool,
+        cut_space_abilities_allowed: bool,
     ) -> Result<Option<(ClassifiedMetadata, String, ListCardRow)>, PortError> {
         let Some((current, live_cycle)) =
             current_facts(permit, ctx, &self.row.note_id, mask, plain)?
@@ -1502,9 +1535,10 @@ impl ListCardPlan {
             return Ok(None);
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
+            && !self.location.trashed
             && self.location.project.is_none()
             && self.location.norm_path == ".abilities"
-            && permit.allows_provider_space_abilities(ctx.auth());
+            && cut_space_abilities_allowed;
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1569,6 +1603,7 @@ impl CardPlan {
         ctx: &SpaceContext,
         mask: LifecycleMask,
         plain: bool,
+        cut_space_abilities_allowed: bool,
     ) -> Result<Option<(ClassifiedMetadata, String, ProjectedNote)>, PortError> {
         let Some((current, live_cycle)) =
             current_facts(permit, ctx, &self.row.note_id, mask, plain)?
@@ -1579,9 +1614,10 @@ impl CardPlan {
             return Ok(None);
         };
         let in_space_abilities = self.row.doc_class == DocClass::Skill
+            && !self.location.trashed
             && self.location.project.is_none()
             && self.location.norm_path == ".abilities"
-            && permit.allows_provider_space_abilities(ctx.auth());
+            && cut_space_abilities_allowed;
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
@@ -1653,11 +1689,117 @@ fn row_tags(row: &ProjectedNote) -> Result<Vec<String>, PortError> {
     Ok(records::effective_tags(&inline, raw.as_ref()))
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CutSpaceAbilities {
+    pub(super) allowed: bool,
+    pub(super) folder: Option<FolderId>,
+}
+
+impl CutSpaceAbilities {
+    pub(super) fn effective_folder<'a>(
+        &'a self,
+        permit: &'a LiveReadPermit,
+        auth: &notarium_core::auth::EngineAuthContext,
+    ) -> Option<&'a FolderId> {
+        if !self.allowed {
+            return None;
+        }
+        let live_id = permit.effective_space_abilities_folder(auth)?;
+        match &self.folder {
+            Some(cut_id) if cut_id == live_id => Some(live_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn allows(
+        &self,
+        permit: &LiveReadPermit,
+        auth: &notarium_core::auth::EngineAuthContext,
+    ) -> bool {
+        self.allowed && permit.allows_provider_space_abilities(auth)
+    }
+}
+
+/// Evaluates Space-level `.abilities/` `Skill` eligibility at `cut.cut.projected_seq`
+/// without holding `LiveReadPermit` across `.await`. Fast-paths to `permit` with zero
+/// derived DB queries when `permit.head() == cut.cut.projected_seq`.
+pub(super) async fn cut_space_abilities(
+    cut: &PublishedCut,
+    ctx: &SpaceContext,
+) -> Result<CutSpaceAbilities, PortError> {
+    let auth = ctx.auth();
+    let (lagging, space, live_allowed, live_folder) = {
+        let permit = cut.live.read(&ctx.budget).await?;
+        let live_allowed = permit.allows_provider_space_abilities(auth);
+        let live_folder = live_allowed
+            .then(|| permit.space_abilities_folder_id().cloned())
+            .flatten();
+        let lagging = permit.head() != cut.cut.projected_seq;
+        (lagging, permit.space().clone(), live_allowed, live_folder)
+    };
+    if !live_allowed || !lagging {
+        return Ok(CutSpaceAbilities {
+            allowed: live_allowed,
+            folder: live_folder,
+        });
+    }
+    let cut_allowed = match auth.provider_space_abilities_gate(&space) {
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => true,
+        notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => false,
+        notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+            let mut any_active = false;
+            for project in candidates {
+                if let Some(folder) = cut
+                    .store
+                    .folder_by_id(&cut.cut.scope, cut.cut.projected_seq, &project)
+                    .await?
+                    && folder.lifecycle == Lifecycle::Active
+                    && folder.is_project
+                    && folder.parent_folder_id.as_ref() == Some(&cut.root_folder_id)
+                {
+                    any_active = true;
+                    break;
+                }
+            }
+            any_active
+        }
+    };
+    if !cut_allowed {
+        return Ok(CutSpaceAbilities {
+            allowed: false,
+            folder: None,
+        });
+    }
+    let cut_folder = match live_folder {
+        Some(live_id) => match cut
+            .store
+            .folder_by_path(&cut.cut.scope, cut.cut.projected_seq, ".abilities")
+            .await?
+        {
+            Some(row)
+                if row.folder_id == live_id
+                    && row.lifecycle == Lifecycle::Active
+                    && !row.is_project
+                    && row.parent_folder_id.as_ref() == Some(&cut.root_folder_id) =>
+            {
+                Some(live_id)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    Ok(CutSpaceAbilities {
+        allowed: true,
+        folder: cut_folder,
+    })
+}
+
 fn recorded_visible(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
     note: &ProjectedNote,
     location: &records::FolderLocation,
+    cut_space_abilities_allowed: bool,
 ) -> bool {
     ctx.auth()
         .can_view_resource(&ResourceFacts {
@@ -1668,9 +1810,10 @@ fn recorded_visible(
             folder_write_locked: location.write_locked,
             note: Some(note.note_id.clone()),
             in_space_abilities: note.doc_class == DocClass::Skill
+                && !location.trashed
                 && location.project.is_none()
                 && location.norm_path == ".abilities"
-                && permit.allows_provider_space_abilities(ctx.auth()),
+                && cut_space_abilities_allowed,
         })
         .is_ok()
 }
@@ -2915,6 +3058,7 @@ impl ProjectionEngine {
                     .await?
                     .cut;
                 let index = self.open_index_async(&cut).await?;
+                let cut_abilities = cut_space_abilities(&cut, &ctx).await?;
                 let permit = cut.live.read(&ctx.budget).await?;
                 if mark_taint {
                     authorize_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
@@ -2925,7 +3069,7 @@ impl ProjectionEngine {
                     &index,
                     permit.space(),
                     ctx.auth(),
-                    permit.effective_space_abilities_folder(ctx.auth()),
+                    cut_abilities.effective_folder(&permit, ctx.auth()),
                 )?;
                 let (visible, permit) = current_bitmap(
                     &index,

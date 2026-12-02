@@ -149,11 +149,11 @@ async fn resolve_search_candidate(
     let ProviderModelKind::Embedding { dimension } = loaded.model.kind else {
         return Ok(None);
     };
-    let attachment = if space.kind == SpaceKind::Personal {
+    let mut disclosure_classes: BTreeSet<DocClass> = if space.kind == SpaceKind::Personal {
         let Some(owner) = personal_owner else {
             return Ok(None);
         };
-        rows!(
+        let Some(attachment) = rows!(
             tx,
             ProviderAttachmentsRow,
             fetch_optional,
@@ -163,9 +163,13 @@ async fn resolve_search_candidate(
             owner,
             space.id.as_str()
         )?
-        .filter(|row| active(row, &resource, credential_epoch, now))
+        .filter(|row| active(row, &resource, credential_epoch, now)) else {
+            return Ok(None);
+        };
+        let disclosure: ProviderDisclosure = parse(&attachment.disclosure)?;
+        disclosure.classes
     } else {
-        match shared_attachment(
+        let (space_row, project_row) = match shared_attachments(
             tx,
             &resource,
             credential_epoch,
@@ -176,26 +180,24 @@ async fn resolve_search_candidate(
         )
         .await
         {
-            Ok(attachment) => Some(attachment),
+            Ok(pair) => pair,
             Err(PortError::Domain(DomainError::Provider {
                 error: ProviderErrorCode::Unavailable,
-            })) => None,
+            })) => return Ok(None),
             Err(error) => return Err(error),
+        };
+        let mut classes = BTreeSet::new();
+        for row in space_row.into_iter().chain(project_row) {
+            let disclosure: ProviderDisclosure = parse(&row.disclosure)?;
+            classes.extend(disclosure.classes);
         }
+        classes
     };
-    let Some(attachment) = attachment else {
-        return Ok(None);
-    };
-    let mut disclosure: ProviderDisclosure = parse(&attachment.disclosure)?;
-    disclosure
-        .classes
-        .remove(&notarium_core::classes::DocClass::EncryptedNote);
+    disclosure_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
     if space.kind == SpaceKind::Shared {
-        disclosure
-            .classes
-            .remove(&notarium_core::classes::DocClass::Profile);
+        disclosure_classes.remove(&notarium_core::classes::DocClass::Profile);
     }
-    if disclosure.classes.is_empty() {
+    if disclosure_classes.is_empty() {
         return Ok(None);
     }
     Ok(Some(ResolvedSearchEmbeddingModel {
@@ -463,13 +465,20 @@ pub(super) async fn policy(
     }
     .filter(|row| active(row, resource, credential_epoch, now))
     .ok_or_else(unavailable)?;
-    let mut disclosure: ProviderDisclosure = parse(&personal.disclosure)?;
+    let mut personal_classes = parse::<ProviderDisclosure>(&personal.disclosure)?.classes;
+    personal_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
+    if space.kind == SpaceKind::Shared {
+        personal_classes.remove(&notarium_core::classes::DocClass::Profile);
+    }
     let mut project_only = None;
     let mut expires_at_ms = personal.expires_at;
-    let audience = if space.kind == SpaceKind::Personal {
-        ProviderAudience::Personal { consented: true }
+    let (allowed_classes, audience) = if space.kind == SpaceKind::Personal {
+        (
+            personal_classes,
+            ProviderAudience::Personal { consented: true },
+        )
     } else {
-        let shared = shared_attachment(
+        let (space_row, project_row) = shared_attachments(
             tx,
             resource,
             credential_epoch,
@@ -479,48 +488,84 @@ pub(super) async fn policy(
             lock,
         )
         .await?;
-        expires_at_ms = [expires_at_ms, shared.expires_at]
-            .into_iter()
-            .flatten()
-            .min();
-        if shared.target_kind == "project" {
-            project_only = project.cloned();
-        }
-        let allowed: ProviderDisclosure = parse(&shared.disclosure)?;
-        disclosure.classes = disclosure
-            .classes
-            .intersection(&allowed.classes)
-            .copied()
-            .collect();
-        ProviderAudience::Shared {
-            space: space.id.clone(),
-            attached: true,
-            space_consented: true,
-            sender_consented: true,
-        }
+        let intersect_row =
+            |row: &ProviderAttachmentsRow| -> Result<(BTreeSet<DocClass>, Option<i64>), PortError> {
+                let allowed: ProviderDisclosure = parse(&row.disclosure)?;
+                let classes: BTreeSet<DocClass> = personal_classes
+                    .intersection(&allowed.classes)
+                    .copied()
+                    .collect();
+                Ok((classes, row.expires_at))
+            };
+        let space_part = match &space_row {
+            Some(row) => {
+                let (classes, exp) = intersect_row(row)?;
+                (!classes.is_empty()).then_some((classes, exp))
+            }
+            None => None,
+        };
+        let project_part = match &project_row {
+            Some(row) => {
+                let (classes, exp) = intersect_row(row)?;
+                (!classes.is_empty()).then_some((classes, exp))
+            }
+            None => None,
+        };
+        let combined = match (space_part, project_part) {
+            (Some((mut space_classes, space_exp)), Some((proj_classes, proj_exp))) => {
+                if proj_classes.is_subset(&space_classes) {
+                    expires_at_ms = [expires_at_ms, space_exp].into_iter().flatten().min();
+                    space_classes
+                } else {
+                    let space_contributes = !space_classes.is_subset(&proj_classes);
+                    space_classes.extend(proj_classes);
+                    project_only = project.cloned();
+                    expires_at_ms = [
+                        expires_at_ms,
+                        proj_exp,
+                        space_contributes.then_some(space_exp).flatten(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    space_classes
+                }
+            }
+            (Some((space_classes, space_exp)), None) => {
+                expires_at_ms = [expires_at_ms, space_exp].into_iter().flatten().min();
+                space_classes
+            }
+            (None, Some((proj_classes, proj_exp))) => {
+                project_only = project.cloned();
+                expires_at_ms = [expires_at_ms, proj_exp].into_iter().flatten().min();
+                proj_classes
+            }
+            (None, None) => return Err(unavailable()),
+        };
+        (
+            combined,
+            ProviderAudience::Shared {
+                space: space.id.clone(),
+                attached: true,
+                space_consented: true,
+                sender_consented: true,
+            },
+        )
     };
-    disclosure
-        .classes
-        .remove(&notarium_core::classes::DocClass::EncryptedNote);
-    if space.kind == SpaceKind::Shared {
-        disclosure
-            .classes
-            .remove(&notarium_core::classes::DocClass::Profile);
-    }
-    if disclosure.classes.is_empty() {
+    if allowed_classes.is_empty() {
         return Err(unavailable());
     }
     Ok(PolicyAdmission {
         policy: ProviderPolicy {
             provider: ProviderResourceId::parse(&resource.id)?,
             audience,
-            allowed_classes: disclosure.classes,
+            allowed_classes,
         },
         project_only,
         expires_at_ms,
     })
 }
-async fn shared_attachment(
+async fn shared_attachments(
     tx: &mut Transaction,
     resource: &ProviderResourcesRow,
     credential_epoch: Option<i64>,
@@ -528,26 +573,33 @@ async fn shared_attachment(
     project: Option<&FolderRef>,
     now: i64,
     lock: bool,
-) -> Result<ProviderAttachmentsRow, PortError> {
+) -> Result<
+    (
+        Option<ProviderAttachmentsRow>,
+        Option<ProviderAttachmentsRow>,
+    ),
+    PortError,
+> {
     let global = if lock {
         rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2 FOR SHARE";&resource.id,space.as_str())?
     } else {
         rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='space' AND target_space=$2";&resource.id,space.as_str())?
-    };
-    if let Some(row) = global.filter(|row| active(row, resource, credential_epoch, now)) {
-        return Ok(row);
     }
-    let project = project
-        .filter(|project| project.space_id == *space)
-        .ok_or_else(unavailable)?;
-    let scoped = if lock {
-        rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3 FOR SHARE";&resource.id,space.as_str(),project.folder_id.as_str())?
-    } else {
-        rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3";&resource.id,space.as_str(),project.folder_id.as_str())?
-    };
-    scoped
+    .filter(|row| active(row, resource, credential_epoch, now));
+    let scoped = if let Some(project) = project.filter(|project| project.space_id == *space) {
+        if lock {
+            rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3 FOR SHARE";&resource.id,space.as_str(),project.folder_id.as_str())?
+        } else {
+            rows!(tx,ProviderAttachmentsRow,fetch_optional,"SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3","SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='project' AND target_space=$2 AND target_project=$3";&resource.id,space.as_str(),project.folder_id.as_str())?
+        }
         .filter(|row| active(row, resource, credential_epoch, now))
-        .ok_or_else(unavailable)
+    } else {
+        None
+    };
+    if global.is_none() && scoped.is_none() {
+        return Err(unavailable());
+    }
+    Ok((global, scoped))
 }
 impl ProviderService {
     /// Scope-wide change witness for background search repair. Membership and Space
@@ -1327,9 +1379,12 @@ impl ProviderService {
                             }
                         }
                     }
-                    let primary_ceiling = ceilings.get(&request.primary_space).ok_or_else(|| {
-                        DomainError::validation(ValidationReason::ProviderConsentRequired)
-                    })?;
+                    let primary_ceiling = ceilings
+                        .get(&request.primary_space)
+                        .ok_or_else(|| {
+                            DomainError::validation(ValidationReason::ProviderConsentRequired)
+                        })?
+                        .intersect_classes(&primary_grant.read_classes);
                     let effective_primary_project = request
                         .primary_project
                         .as_ref()
@@ -1471,7 +1526,7 @@ impl ProviderService {
             let loaded=model_info(&model(tx,&resource.id,input.model.as_str()).await?)?;
             if let Some(catalog)=&catalog {
                 let project=match &input.scope{ProviderPreferenceScope::Project(project)=>Some(project),_=>None};
-                shared_attachment(tx,&resource,credential_epoch,&catalog.space.id,project,now,true).await?;
+                shared_attachments(tx,&resource,credential_epoch,&catalog.space.id,project,now,true).await?;
             }
             if !matches_preference_kind(&loaded.model.kind, input.kind) {
                 return Err(invalid(ValidationReason::InvalidQuery));

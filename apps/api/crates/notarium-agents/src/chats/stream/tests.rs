@@ -702,3 +702,46 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     assert_eq!(final_snap.revision, rev3);
     assert_eq!(final_snap.incomplete_step, None);
 }
+
+#[tokio::test]
+async fn reconcile_peer_head_and_reconcile_committed_never_rewind_revision() {
+    let (stream, redaction) = stream_with_redaction();
+    let rev1 = RevisionId::from_bytes([0xA1; 16]);
+    let rev2 = RevisionId::from_bytes([0xA2; 16]);
+    let human_entry = entry(&stream, 0, 1, ChatEntryKind::Human);
+    assert!(
+        stream
+            .reconcile_committed(&human_entry, Some(&rev1))
+            .unwrap()
+    );
+    let gen_before = stream.redaction_generation_if_idle().unwrap();
+
+    // Redaction advances generation and reconciles leaf 1 to `Redacted` @ `rev2`.
+    trigger_redaction(&redaction, true);
+    let redacted_entry = entry(&stream, 0, 1, ChatEntryKind::Redacted);
+    assert!(
+        stream
+            .reconcile_committed(&redacted_entry, Some(&rev2))
+            .unwrap()
+    );
+
+    // Delayed concurrent `subscribe()` -> `refresh_peer_head` captured `rev1` before
+    // redaction; BOTH `reconcile_peer_head(..., gen_before)` and direct
+    // `reconcile_committed(&human_entry, Some(&rev1))` MUST be ignored without rewinding.
+    assert!(
+        !stream
+            .reconcile_peer_head(&human_entry, Some(&rev1), gen_before)
+            .unwrap(),
+        "stale reconcile_peer_head must be rejected when redaction generation advanced"
+    );
+    assert!(
+        !stream
+            .reconcile_committed(&human_entry, Some(&rev1))
+            .unwrap(),
+        "stale reconcile_committed must never rewind revision back to superseded rev1"
+    );
+    let snap = snapshot(&mut stream.subscribe(None)).await;
+    assert_eq!(snap.committed_leaf, seq(1));
+    assert_eq!(snap.revision, rev2);
+    assert!(snap.redacted);
+}
