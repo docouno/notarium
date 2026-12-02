@@ -5175,6 +5175,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         space_id: scope.space_id.clone(),
         class: DocClass::UserDoc,
         project: None,
+        verified_incarnation: scope.incarnation,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     let forged_res = store
@@ -5206,6 +5207,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
     forged_folder_bucket.insert_folder_bucket(FolderBucketEgressWitness {
         space_id: scope.space_id.clone(),
         project: None,
+        verified_incarnation: scope.incarnation,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     let forged_folder_res = store
@@ -5773,6 +5775,278 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             ChatRunRequest {
                 thread: egress_thread,
                 expected_run: run_egress,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. Foreign-Space collapsed bucket binds `verified_incarnation`: restoring the
+    //    foreign Space to a new incarnation (even at the same `SpaceSeq` with zero
+    //    post-watermark structural ops) MUST invalidate both `acquire_egress` and
+    //    subsequent `contains_all` bucket-covered appends (`SourceMismatch`).
+    use notarium_core::ports::BackupParticipantPort;
+    let foreign_scope = HistoryScope {
+        space_id: sample_space_id(0x75),
+        incarnation: sample_incarnation(0x75),
+    };
+    let foreign_root = sample_folder_id(0x75);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: foreign_scope.space_id.clone(),
+            incarnation: foreign_scope.incarnation,
+            root_folder_id: foreign_root.clone(),
+            slug: "foreign-bucket".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let both_auth = {
+        let mut grants = BTreeMap::new();
+        for sp in [&scope.space_id, &foreign_scope.space_id] {
+            grants.insert(
+                sp.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            );
+        }
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x75; 16]),
+            grants,
+            true,
+        ))
+    };
+    let foreign_ctx =
+        SpaceContext::new(both_auth.clone(), foreign_scope.clone(), make_budget()).unwrap();
+    let mut foreign_notes = Vec::new();
+    for idx in 0..(BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 1) {
+        let mut b = [0u8; 16];
+        b[0] = 0x95;
+        b[14..16].copy_from_slice(&(idx as u16).to_be_bytes());
+        let note_id = NoteId::from_bytes(b);
+        store
+            .create_note(
+                foreign_ctx.clone(),
+                next_mutation(
+                    &foreign_scope,
+                    &owner,
+                    CreateNote {
+                        note: note_id.clone(),
+                        class: DocClass::UserDoc,
+                        parent: Some(foreign_root.clone()),
+                        slug: format!("f-note-{idx:03}"),
+                        carrier: format!("# Foreign {idx}\n\nbody\n"),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        foreign_notes.push(note_id);
+    }
+    let inc_thread = sample_thread_id(0x76);
+    let both_primary_ctx =
+        SpaceContext::new(both_auth.clone(), scope.clone(), make_budget()).unwrap();
+    store
+        .create_chat(
+            both_primary_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: inc_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Bucket Incarnation".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let ih0 = store
+        .append_chat(
+            both_primary_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: inc_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Read foreign notes".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let run_inc = sample_run_id(0x76);
+    let agent_inc = claim_run(
+        store,
+        both_primary_ctx.clone(),
+        ChatAudience::Personal,
+        &inc_thread,
+        &run_inc,
+        ih0.seq,
+    )
+    .await;
+    let mut foreign_delta = BranchEgressScope::default();
+    for nid in &foreign_notes {
+        foreign_delta.insert_note_witness(NoteEgressWitness {
+            reference: NoteRef {
+                space_id: foreign_scope.space_id.clone(),
+                note_id: nid.clone(),
+            },
+            class: DocClass::UserDoc,
+            project: None,
+        });
+    }
+    let collapsed_foreign = store
+        .append_chat(
+            agent_inc.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: inc_thread.clone(),
+                    parent: ih0.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Collapsed foreign bucket".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(foreign_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let foreign_origin = store
+        .read_chat_contents(
+            both_primary_ctx.clone(),
+            notarium_core::ports::ChatContentRead {
+                thread: inc_thread.clone(),
+                leaf: collapsed_foreign.seq,
+                entries: vec![collapsed_foreign.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let check_foreign_egress = |origin: ProviderOrigin| {
+        let account = AccountContext::new(both_auth.clone(), make_budget());
+        let req = ProviderEgressRequest {
+            origins: vec![origin],
+            primary: scope.clone(),
+            project: None,
+            extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
+            project_folders: BTreeSet::new(),
+        };
+        store.acquire_egress(account, req, Cancellation::default())
+    };
+    let mut lease_ok = check_foreign_egress(foreign_origin.clone())
+        .await
+        .expect("foreign collapsed bucket must pass before restore");
+    let foreign_bucket = lease_ok.current()[0]
+        .egress_scope_arc()
+        .unwrap()
+        .note_buckets
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        foreign_bucket.verified_incarnation,
+        foreign_scope.incarnation
+    );
+    lease_ok.close().await.unwrap();
+
+    // Restore foreign Space with a new HistoryIncarnation at the exact same SpaceSeq.
+    let foreign_head = store
+        .read_space(&foreign_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    store
+        .restore_cursors(
+            support::maintenance_ctx(ServicePurpose::Restore),
+            vec![ChangeCursor {
+                scope: HistoryScope {
+                    space_id: foreign_scope.space_id.clone(),
+                    incarnation: sample_incarnation(0x77),
+                },
+                after: foreign_head,
+            }],
+        )
+        .await
+        .unwrap();
+    let after_restore = check_foreign_egress(foreign_origin).await;
+    assert_source_mismatch(after_restore, "after foreign Space incarnation restore");
+
+    // Even a subsequent bucket-covered append (`contains_all` fast path) MUST fail closed.
+    let mut covered_delta = BranchEgressScope::default();
+    covered_delta.insert_note_witness(NoteEgressWitness {
+        reference: NoteRef {
+            space_id: foreign_scope.space_id.clone(),
+            note_id: foreign_notes[0].clone(),
+        },
+        class: DocClass::UserDoc,
+        project: None,
+    });
+    let append_after_restore = store
+        .append_chat(
+            agent_inc.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: inc_thread.clone(),
+                    parent: collapsed_foreign.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Covered append after restore".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(covered_delta),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            ),
+        )
+        .await;
+    assert_validation_err(&append_after_restore, ValidationReason::SourceMismatch);
+
+    store
+        .finish_run_if_queue_empty(
+            agent_inc,
+            ChatRunRequest {
+                thread: inc_thread,
+                expected_run: run_inc,
             },
         )
         .await

@@ -25,7 +25,8 @@ pub(super) fn access_denied() -> PortError {
     DomainError::AccessDenied.into()
 }
 pub(super) fn require_unpinned_project(auth: &EngineAuthContext) -> Result<(), PortError> {
-    if auth.pinned_write_space().is_some()
+    if auth.is_explicitly_project_pinned()
+        || auth.pinned_write_space().is_some()
         || auth
             .spaces()
             .values()
@@ -250,7 +251,11 @@ impl ControlService {
         target: &PrincipalId,
         scope: ManagerScope,
     ) -> Result<(UsersRow, UsersRow), PortError> {
-        if auth.kind() != &PrincipalKind::DirectHuman {
+        if auth.kind() != &PrincipalKind::DirectHuman
+            || auth.in_app_provider().is_some()
+            || auth.authorize_proposal_read().is_ok()
+            || auth.taint().is_tainted()
+        {
             return Err(access_denied());
         }
         match scope {

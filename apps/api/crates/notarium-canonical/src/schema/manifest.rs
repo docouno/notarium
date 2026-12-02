@@ -593,6 +593,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_chat_entries_projection",
             "idx_chat_entries_created_change",
             "idx_chat_entries_redacted_change",
+            "idx_chat_entries_thread_redacted",
+            "idx_chat_entries_thread_compaction_created",
         ],
     },
     TableSpec {

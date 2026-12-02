@@ -1490,7 +1490,7 @@ impl<'a> ToolCallContext<'a> {
         *guard = checkpoint;
     }
 
-    fn clone_egress(&self) -> BranchEgressScope {
+    pub(super) fn clone_egress(&self) -> BranchEgressScope {
         self.egress
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1545,6 +1545,15 @@ impl<'a> ToolCallContext<'a> {
         let space_id = current.space().map(|space| &space.id);
         self.record_egress_with(space_id, |scope| {
             scope.record_current(current);
+        })
+    }
+
+    pub(super) fn record_space_projects_witness(
+        &self,
+        space_id: &SpaceId,
+    ) -> Result<(), PortError> {
+        self.record_egress_with(Some(space_id), |scope| {
+            scope.space_projects.insert(space_id.clone());
         })
     }
 

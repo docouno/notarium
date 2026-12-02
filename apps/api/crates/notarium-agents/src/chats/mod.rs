@@ -738,6 +738,7 @@ impl AgentRunSupervisor {
                     if let Ok(committed) = &result {
                         active.stream.reconcile_redaction(
                             committed.receipt.seq(),
+                            Some(current.thread.head),
                             &committed.value.thread_revision,
                         );
                     }
@@ -911,8 +912,8 @@ impl AgentRunSupervisor {
             }
         };
         let tail = self.thread_at(ctx, &run.thread, head).await?;
-        if tail.thread.head == head
-            && let Some(entry) = tail.entries.iter().find(|entry| {
+        if tail.thread.head == head {
+            if let Some(entry) = tail.entries.iter().find(|entry| {
                 entry.seq == head
                     && ((run.kind == ChatThreadKind::SpaceGroup
                         && matches!(entry.kind, ChatEntryKind::Human | ChatEntryKind::Redacted))
@@ -925,13 +926,19 @@ impl AgentRunSupervisor {
                                     | ChatEntryKind::Compaction
                                     | ChatEntryKind::Redacted
                             )))
-            })
-        {
-            run.stream.reconcile_committed(
-                entry,
-                Some(&tail.thread.revision),
-                tail.thread.updated_seq,
-            )?;
+            }) {
+                run.stream.reconcile_committed(
+                    entry,
+                    Some(&tail.thread.revision),
+                    tail.thread.updated_seq,
+                )?;
+            } else if include_own {
+                run.stream.reconcile_redaction(
+                    tail.thread.updated_seq,
+                    Some(tail.thread.head),
+                    &tail.thread.revision,
+                );
+            }
         }
         Ok(())
     }

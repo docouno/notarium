@@ -7259,8 +7259,28 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         )
         .await
         .unwrap();
+    // Positive baseline: Space-root `.abilities/` skill is resolvable for direct Space access.
+    let space_skill_ok = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xA6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ]),
+            },
+            "get_ability",
+            json!({ "ref": "shared-root-only-skill", "space": shared_s.slug }),
+        )
+        .await
+        .expect("direct Space-wide caller must resolve shared-root-only-skill");
+    assert_eq!(
+        space_skill_ok.structured_content["name"],
+        json!("shared-root-only-skill")
+    );
     // Negative check: project-confined run in shared_s / p1 MUST NOT see shared-root-only-skill.
-    let cut1_auth = human
+    let proj_only_auth = human
         .auth()
         .for_agent_run(
             AgentRunId::from_bytes([0xA6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
@@ -7269,11 +7289,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
             human.auth().spaces().clone(),
         )
         .unwrap();
-    let cut1_err = local
+    let proj_only_err = local
         .registry
         .call_tool(
             McpInvocationContext {
-                account: AccountContext::new(cut1_auth, budget()),
+                account: AccountContext::new(proj_only_auth, budget()),
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
@@ -7289,11 +7309,11 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         .await;
     assert!(
         matches!(
-            cut1_err,
+            proj_only_err,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
         "pg={pg}: project-confined provider must NOT access Space-root .abilities/ skill, got {:?}",
-        cut1_err.err()
+        proj_only_err.err()
     );
     let _ = shared_space_skill_id;
 
@@ -7711,6 +7731,265 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
         replayed_start.structured_content
     );
     let _ = role_ep_id;
+
+    // 6a. `list_notes(limit: 1)` under `InAppProvider` must witness the overflowing 2nd note
+    //     before emitting `nextCursor`.
+    let sec_note_2_id = NoteId::from_bytes([0xB2; 16]);
+    fixture
+        .canonical
+        .create_note(
+            SpaceContext::new(human.auth().clone(), sec_s.history.clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: sec_s.history.clone(),
+                    actor: human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([0xB2; 16]),
+                    hash: ContentDigest::from_bytes([0xB2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: sec_note_2_id.clone(),
+                    class: DocClass::UserDoc,
+                    parent: Some(sec_p1.folder_id.clone()),
+                    slug: "sec-p1-doc-2".into(),
+                    carrier: "# Sec P1 Doc 2\n\nsecond note in sec-p1\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .projections
+        .install(super::engine::ProjectionFixture {
+            view_owner: NoteRef {
+                space_id: sec_s.history.space_id.clone(),
+                note_id: sec_user_id.clone(),
+            },
+            notes: vec![sec_user_id.clone(), sec_note_2_id.clone()],
+        });
+    let list_ovf_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xB2; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let list_ovf = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(list_ovf_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xB2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "list_notes",
+            json!({ "project": sec_handle, "limit": 1 }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        list_ovf.structured_content["nextCursor"].is_string(),
+        "pg={pg}: list_notes(limit: 1) with 2 visible notes must emit nextCursor: {:?}",
+        list_ovf.structured_content
+    );
+    let returned_ln_id = list_ovf.structured_content["items"][0]["noteId"]
+        .as_str()
+        .unwrap();
+    assert!(
+        list_ovf.egress.notes.len() >= 2
+            && list_ovf
+                .egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id.as_str() != returned_ln_id),
+        "pg={pg}: list_notes emitting nextCursor under InAppProvider must witness overflowing note, got {:?}",
+        list_ovf.egress.notes
+    );
+    let _ = sec_note_2_id;
+
+    // 6b. Missing foreign project slug under `InAppProvider` commits taint BEFORE probing
+    //     `catalog.project_by_slug`, both for `list_notes` and `list_abilities`.
+    let missing_proj_handle = format!("{}/no-such-project-slug", sec_s.slug);
+    for (tag, tool, payload) in [
+        (
+            0xB3u8,
+            "list_notes",
+            json!({ "project": missing_proj_handle }),
+        ),
+        (
+            0xB4u8,
+            "list_abilities",
+            json!({ "view": "runtime", "project": missing_proj_handle }),
+        ),
+    ] {
+        let miss_auth = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([tag; 16]),
+                personal_space.history.space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let miss_res = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(miss_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([tag; 16]),
+                },
+                tool,
+                payload,
+            )
+            .await;
+        assert!(
+            matches!(
+                miss_res,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: {tool}(missing foreign project) must return ResourceNotFound, got {:?}",
+            miss_res.err()
+        );
+        assert!(
+            miss_auth.taint().is_tainted(),
+            "pg={pg}: {tool}(missing consented foreign project) must commit taint before probing project_by_slug"
+        );
+    }
+
+    // 6c. `list_abilities(view: "runtime", scope: "system", project: sec_handle)` under
+    //     `InAppProvider` omits shadowed `research-evidence` and witnesses the shadowing note.
+    let shadow_witness_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xB5; 16]),
+            personal_space.history.space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let shadow_sys_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(shadow_witness_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([0xB5; 16]),
+            },
+            "list_abilities",
+            json!({ "view": "runtime", "scope": "system", "project": sec_handle }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        shadow_sys_res.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != "research-evidence"),
+        "pg={pg}: shadowed System ability must be omitted from runtime scope=system listing"
+    );
+    assert!(
+        shadow_sys_res
+            .egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == shadow_skill_id),
+        "pg={pg}: shadowing note must be witnessed in egress.notes when hiding a System ability, got {:?}",
+        shadow_sys_res.egress.notes
+    );
+
+    // 6d. Replaying `start_session` after the foreign Space of its pinned role is removed from
+    //     the caller's grants degrades `activeRole` to absent instead of failing external audit.
+    let foreign_role_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xB6; 16]),
+            },
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "degrade-replay-foreign-role",
+                "scope": { "kind": "space", "space": sec_s.slug },
+                "instructions": "Foreign role instructions",
+            }),
+        )
+        .await
+        .unwrap();
+    let foreign_role_ref = foreign_role_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let degrade_start_key = CommandKey::from_bytes([0xB7; 16]);
+    let degrade_start_args = json!({
+        "session": { "name": "degrade-foreign-role-session" },
+        "role": foreign_role_ref,
+    });
+    let degrade_started = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: degrade_start_key.clone(),
+            },
+            "start_session",
+            degrade_start_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        degrade_started.structured_content["activeRole"]["name"],
+        json!("degrade-replay-foreign-role")
+    );
+    let mut allowed_without_sec: BTreeSet<SpaceId> =
+        human.auth().spaces().keys().cloned().collect();
+    allowed_without_sec.remove(&sec_s.history.space_id);
+    let narrowed_human = AccountContext::new(
+        human.auth().restrict_to_spaces(&allowed_without_sec),
+        budget(),
+    );
+    let degraded_replay = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: narrowed_human,
+                target: EgressTarget::ExternalMcp,
+                request_key: degrade_start_key,
+            },
+            "start_session",
+            degrade_start_args,
+        )
+        .await
+        .expect("pg: start_session replay after foreign Space removal must degrade cleanly instead of failing external revalidation");
+    assert!(
+        degraded_replay
+            .structured_content
+            .get("activeRole")
+            .is_none(),
+        "pg={pg}: degraded start_session replay must omit inaccessible foreign activeRole: {:?}",
+        degraded_replay.structured_content
+    );
 
     // 7. Replaying `set_context_attachment` on a Space after Space membership is revoked
     //    MUST fail ResourceNotFound rather than returning stale `Ok(replay)`.
@@ -9650,7 +9929,6 @@ async fn postgres_provider_scope_overflow_and_ability_atomicity_regressions() {
 async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: bool) {
     use notarium_agents::keepers::KeeperScheduler;
     use notarium_core::{
-        error::CommitEffect,
         model::FolderRef,
         ports::{
             AcceptBatch, BatchItem, ControlPageRequest, DeleteDisposition, DeleteNote,
@@ -10244,10 +10522,9 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
             pure_after_mute,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: pure-read use_role must stay read-only (NotCommitted) and never upgrade errors: {:?}",
+        "pg={pg}: pure-read use_role must stay read-only and never upgrade errors: {:?}",
         pure_after_mute.err()
     );
-    let _ = CommitEffect::NotCommitted;
 
     // 4. Atomic `edit_ability` combined rename + content edit:
     //    stale `versionToken` must fail `RevisionConflict` without half-renaming the note;

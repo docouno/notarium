@@ -209,8 +209,14 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
     // attachment in `shared` is refused fail-closed when primary is `personal`.
     let project_only_denied = interactive(&local.registry, &primary, &selection, &episode).await;
     assert!(
-        project_only_denied.is_err(),
-        "project-only secondary Shared Space consent must fail closed"
+        matches!(
+            project_only_denied,
+            Err(PortError::Domain(DomainError::Provider {
+                error: ProviderErrorCode::Unavailable
+            })) | Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-only secondary Shared Space consent must fail closed with Provider::Unavailable or ResourceNotFound, got {:?}",
+        project_only_denied.err()
     );
 
     // Switch `shared` from project-only to Space-wide consent (revoke -> request -> approve).

@@ -1825,6 +1825,113 @@ async fn interactive_management_and_account_guards(pg: bool) {
         ));
     }
 
+    // Project-pinned caller narrowed away from its pinned Space (`restrict_to_project` ->
+    // `restrict_to_spaces({Instance})`) still stays explicitly project-pinned and fails `create_pat`.
+    let pinned_then_instance_only = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_to_project(&project_ok)
+            .unwrap()
+            .restrict_to_spaces(&std::collections::BTreeSet::from([inst_id.clone()])),
+        budget(),
+    );
+    assert!(
+        pinned_then_instance_only
+            .auth()
+            .is_explicitly_project_pinned()
+    );
+    assert!(matches!(
+        control
+            .create_pat(
+                pinned_then_instance_only,
+                CreatePat {
+                    ability_write: false,
+                    name: "laundered-pin".into(),
+                    scope: BearerScope::Read,
+                    selected_spaces: None,
+                    expires_at_ms: None,
+                    expected: rev_pat,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    // Read-only management surfaces (`list_pats`, `account`) reject
+    // `InAppProvider`, `for_proposal_human(ReadOnly)`, and tainted `DirectHuman`.
+    let in_app_auth = mgmt_ctx
+        .auth()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x51; 16]),
+                model: ModelProfileId::from_bytes([0x52; 16]),
+                primary_space: personal_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([(
+                personal_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let mut live_human = notarium_core::auth::VerifiedHuman::attest(
+        owner.clone(),
+        mgmt_ctx.auth().grant().clone(),
+        mgmt_ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(true)
+    .with_instance_space(mgmt_ctx.auth().instance_space().cloned());
+    if let Some(cred) = mgmt_ctx.auth().credential().cloned() {
+        live_human = live_human.with_credential(cred);
+    }
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        mgmt_ctx.auth(),
+        live_human,
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let tainted_human_auth = mgmt_ctx.auth().with_staged_taint();
+    tainted_human_auth.taint().mark_external_read();
+    for restricted in [in_app_auth, proposal_ro_auth, tainted_human_auth] {
+        let rctx = AccountContext::new(restricted, budget());
+        assert!(matches!(
+            control
+                .list_pats(
+                    rctx.clone(),
+                    owner.clone(),
+                    ControlPageRequest::new(10, None).unwrap(),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            control.account(rctx, owner.clone()).await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ));
+    }
+
+    // `list_spaces` omits any Space whose `read_classes` grant was narrowed to empty.
+    let empty_read_ctx = AccountContext::new(
+        mgmt_ctx
+            .auth()
+            .restrict_read_classes(&personal_id, &std::collections::BTreeSet::new())
+            .unwrap(),
+        budget(),
+    );
+    let listed = control
+        .list_spaces(empty_read_ctx, ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        listed.items.iter().all(|s| s.space.id != personal_id),
+        "list_spaces must omit Spaces whose narrowed read_classes are empty"
+    );
+
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))
         .await

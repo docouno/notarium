@@ -2333,6 +2333,97 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         ),
         "update_schedule whose observed (revision, config_revision) changed before write lock must fail ControlRevisionConflict, got {race_a_res:?}"
     );
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(false, Ordering::SeqCst);
+
+    // 6. Non-concurrent failing `update_schedule` must return its exact validation / scope error
+    //    rather than a spurious `ControlRevisionConflict` when no concurrent writer raced.
+    let mut bad_cron_def = winner_b.definition.clone();
+    bad_cron_def.cron = "not-a-valid-cron".into();
+    let bad_cron_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 213).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: bad_cron_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_cron_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "non-concurrent invalid cron update_schedule must return InvalidQuery (not ControlRevisionConflict), got {bad_cron_res:?}"
+    );
+    let mut wrong_space_def = winner_b.definition.clone();
+    wrong_space_def.space = SpaceId::from_bytes([0xFE; 16]);
+    let wrong_space_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 214).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: wrong_space_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            wrong_space_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "non-concurrent inaccessible-space update_schedule must return ResourceNotFound (not ControlRevisionConflict), got {wrong_space_res:?}"
+    );
+    let mut role_changed_def = winner_b.definition.clone();
+    role_changed_def.approved_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "different-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x53; 16]),
+    };
+    let role_change_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 215).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: role_changed_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            role_change_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "non-concurrent role change with approved_skills=None must return InvalidState (not ControlRevisionConflict), got {role_change_res:?}"
+    );
 
     drop(service);
     fixture.close().await;

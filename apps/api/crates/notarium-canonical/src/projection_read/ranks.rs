@@ -245,8 +245,8 @@ pub const PROJECTION_RANKS_BATCH_SQLITE_SQL: &str = "WITH picked(rev_id) AS MATE
  )
  SELECT r.entity_key, r.rev_id, r.visibility_seq, r.metadata_msgpack
  FROM picked p
- JOIN revisions r ON r.space_id = ?1 AND r.rev_id = p.rev_id
- WHERE p.rev_id IS NOT NULL";
+ CROSS JOIN revisions r
+ WHERE p.rev_id IS NOT NULL AND r.space_id = ?1 AND r.rev_id = p.rev_id";
 
 async fn ranks_at_batch(
     tx: &mut BackendConn<'_>,

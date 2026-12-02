@@ -34,8 +34,8 @@ before shutting down canonical storage.
   Personal chat hits enter the ranking only for an authorized personal
   audience. Final delivery verifies note visibility and chat branch access at
   a consistent canonical head and applies the current taint of returned chats. A
-  project-scoped Keeper can search its explicitly pinned skills outside the
-  project when no folder is requested.
+  project-scoped Keeper running under a Space-wide provider can search its
+  explicitly pinned skills outside the project when no folder is requested.
 - For provider-recipient search and recall, the output limit counts notes
   admitted for that recipient. A single lexical and vector collection can
   inspect up to 800 distinct ranked notes per branch before graph expansion.

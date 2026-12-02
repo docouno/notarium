@@ -829,18 +829,31 @@ async fn verify_chat_branch_egress_scopes_tx(
     verify_exact_witnesses_live_tx(tx, auth, records, &notes, &folders, live_ancestry).await?;
 
     if !note_buckets.is_empty() || !folder_buckets.is_empty() {
-        // Conservative fail-closed watermark check: any structural note/folder
-        // mutation after `verified_at_seq` in a bucket's Space invalidates that
-        // collapsed bucket (`SourceMismatch`) so moved/trashed/purged/re-minted
+        // Conservative fail-closed watermark check: any incarnation change,
+        // sequence rewind, or structural note/folder mutation after
+        // `verified_at_seq` in a bucket's Space invalidates that collapsed
+        // bucket (`SourceMismatch`) so restored/moved/trashed/purged/re-minted
         // items can never slip through a collapsed bucket.
         let mut min_verified_by_space: BTreeMap<&SpaceId, SpaceSeq> = BTreeMap::new();
         for bucket in &note_buckets {
+            let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+            if bucket.verified_incarnation != record.scope.incarnation
+                || record.last_seq < bucket.verified_at_seq
+            {
+                return Err(mismatch());
+            }
             min_verified_by_space
                 .entry(&bucket.space_id)
                 .and_modify(|seq| *seq = (*seq).min(bucket.verified_at_seq))
                 .or_insert(bucket.verified_at_seq);
         }
         for bucket in &folder_buckets {
+            let record = records.get(&bucket.space_id).ok_or_else(mismatch)?;
+            if bucket.verified_incarnation != record.scope.incarnation
+                || record.last_seq < bucket.verified_at_seq
+            {
+                return Err(mismatch());
+            }
             min_verified_by_space
                 .entry(&bucket.space_id)
                 .and_modify(|seq| *seq = (*seq).min(bucket.verified_at_seq))
@@ -924,7 +937,7 @@ async fn verify_chat_branch_egress_scopes_tx(
 
 /// Live-verify exact note and folder witnesses before collapsing or absorbing
 /// them into a conservative bucket during `append_chat_tx`, returning the
-/// pre-read `SpaceSeq` watermark for every involved Space.
+/// pre-read `(HistoryIncarnation, SpaceSeq)` watermark for every involved Space.
 pub(crate) async fn verify_witnesses_for_collapse_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -932,7 +945,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
     chat_space_seq: SpaceSeq,
     notes: &[notarium_core::ports::NoteEgressWitness],
     folders: &[notarium_core::ports::FolderEgressWitness],
-) -> Result<BTreeMap<SpaceId, SpaceSeq>, PortError> {
+) -> Result<BTreeMap<SpaceId, (notarium_core::ids::HistoryIncarnation, SpaceSeq)>, PortError> {
     let mut all_spaces = BTreeSet::new();
     for note in notes {
         all_spaces.insert(note.reference.space_id.clone());
@@ -976,7 +989,7 @@ pub(crate) async fn verify_witnesses_for_collapse_tx(
             }
             seq
         };
-        watermarks.insert(space_id.clone(), seq);
+        watermarks.insert(space_id.clone(), (record.scope.incarnation, seq));
         records.insert(space_id, record);
     }
 
@@ -1186,6 +1199,7 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             .or_default()
             .push(entry);
     }
+    const REDACTED_PAGE_LIMIT: i64 = 256;
     for ((space_id, thread_id), entries) in by_thread {
         let min_created = entries
             .iter()
@@ -1198,129 +1212,216 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             .max()
             .unwrap_or(0);
         let max_branch_depth = entries.iter().map(|e| e.branch_depth).max().unwrap_or(0);
-        // Uses idx_chat_entries_redacted_change: returns 0 rows on the common non-redacted path.
-        let redacted: Vec<(i64, i32, i64)> = match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_as(
-                "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
-                 FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND redacted_at_seq > ?
-                   AND entry_seq < ? AND branch_depth < ?",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(min_created)
-            .bind(max_entry_seq)
-            .bind(max_branch_depth)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| {
-                crate::codec::internal_not_committed("sqlite_egress_redacted", err.to_string())
-            })?,
-            BackendConn::Postgres(conn) => sqlx::query_as(
-                "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
-                 FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND redacted_at_seq > $3
-                   AND entry_seq < $4 AND branch_depth < $5",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(min_created)
-            .bind(max_entry_seq)
-            .bind(max_branch_depth)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|err| pg_read_error("pg_egress_redacted", err))?,
-        };
-        if redacted.is_empty() {
-            continue;
-        }
-        // Check in one batched CTE whether all derived entries share a single
-        // ancestor chain terminating at the deepest entry. On a single prompt
-        // branch, this collapses O(|redacted| * |derived|) jumps to O(|redacted|)
-        // in one batched CTE query with identical tree-ancestry semantics.
         let tip = entries
             .iter()
             .copied()
             .max_by_key(|e| (e.branch_depth, e.entry_seq))
             .expect("non-empty derived entries");
-        let chain_reqs: Vec<(
-            notarium_core::ids::ChatThreadId,
-            notarium_core::ids::ThreadEntrySeq,
-            u32,
-        )> = entries
-            .iter()
-            .filter(|e| e.entry_seq != tip.entry_seq && e.branch_depth >= 0)
-            .map(|e| (thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
-            .collect();
-        let single_chain = if chain_reqs.is_empty() {
-            true
-        } else {
-            let resolved =
-                crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &chain_reqs)
-                    .await?;
-            entries.iter().all(|e| {
-                e.entry_seq == tip.entry_seq
-                    || (e.branch_depth >= 0
-                        && resolved.get(&(thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
-                            == Some(&e.entry_seq))
-            })
-        };
+        let mut single_chain: Option<bool> = None;
+        let mut cursor: Option<(i64, i64)> = None;
 
-        let mut checks: BTreeSet<(
-            notarium_core::ids::ChatThreadId,
-            notarium_core::ids::ThreadEntrySeq,
-            u32,
-        )> = BTreeSet::new();
-        let mut expected_by_depth_and_start: BTreeMap<
-            (notarium_core::ids::ThreadEntrySeq, u32),
-            BTreeSet<notarium_core::ids::ThreadEntrySeq>,
-        > = BTreeMap::new();
-        for (r_seq_raw, r_depth, r_redacted_at) in redacted {
-            if r_depth < 0 || r_seq_raw <= 0 {
-                continue;
-            }
-            let r_seq = notarium_core::ids::ThreadEntrySeq::new(r_seq_raw as u64)?;
-            let depth_u32 = r_depth as u32;
-            if single_chain {
-                let any_affected = entries.iter().any(|derived| {
-                    r_seq < derived.entry_seq
-                        && r_redacted_at > derived.created_space_seq
-                        && r_depth < derived.branch_depth
-                });
-                if any_affected {
-                    checks.insert((thread_id.clone(), tip.entry_seq, depth_u32));
-                    expected_by_depth_and_start
-                        .entry((tip.entry_seq, depth_u32))
-                        .or_default()
-                        .insert(r_seq);
+        loop {
+            // Uses thread-leading partial index `idx_chat_entries_thread_redacted`
+            // `(space_id, thread_id, redacted_at_seq, entry_seq) WHERE redacted_at_seq IS NOT NULL`
+            // with bounded keyset pagination so worst-case memory and batched jump
+            // CTE input stay bounded per chunk and return immediately on first hit.
+            let redacted: Vec<(i64, i32, i64)> = match (&mut *tx, cursor) {
+                (BackendConn::Sqlite(conn), None) => sqlx::query_as(
+                    "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                     FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND redacted_at_seq IS NOT NULL AND redacted_at_seq > ?3
+                       AND entry_seq < ?4 AND branch_depth < ?5
+                     ORDER BY redacted_at_seq ASC, entry_seq ASC
+                     LIMIT ?6",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(min_created)
+                .bind(max_entry_seq)
+                .bind(max_branch_depth)
+                .bind(REDACTED_PAGE_LIMIT)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| {
+                    crate::codec::internal_not_committed("sqlite_egress_redacted", err.to_string())
+                })?,
+                (BackendConn::Sqlite(conn), Some((after_redacted_at, after_entry_seq))) => {
+                    sqlx::query_as(
+                        "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                         FROM chat_entries
+                         WHERE space_id = ?1 AND thread_id = ?2
+                           AND redacted_at_seq IS NOT NULL
+                           AND redacted_at_seq >= ?3
+                           AND (redacted_at_seq > ?3 OR entry_seq > ?4)
+                           AND entry_seq < ?5 AND branch_depth < ?6
+                         ORDER BY redacted_at_seq ASC, entry_seq ASC
+                         LIMIT ?7",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(thread_id.as_str())
+                    .bind(after_redacted_at)
+                    .bind(after_entry_seq)
+                    .bind(max_entry_seq)
+                    .bind(max_branch_depth)
+                    .bind(REDACTED_PAGE_LIMIT)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        crate::codec::internal_not_committed(
+                            "sqlite_egress_redacted_page",
+                            err.to_string(),
+                        )
+                    })?
                 }
-            } else {
-                for derived in &entries {
-                    if r_seq < derived.entry_seq
-                        && r_redacted_at > derived.created_space_seq
-                        && r_depth < derived.branch_depth
-                    {
-                        checks.insert((thread_id.clone(), derived.entry_seq, depth_u32));
+                (BackendConn::Postgres(conn), None) => sqlx::query_as(
+                    "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                     FROM chat_entries
+                     WHERE space_id = $1 AND thread_id = $2
+                       AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $3
+                       AND entry_seq < $4 AND branch_depth < $5
+                     ORDER BY redacted_at_seq ASC, entry_seq ASC
+                     LIMIT $6",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(min_created)
+                .bind(max_entry_seq)
+                .bind(max_branch_depth)
+                .bind(REDACTED_PAGE_LIMIT)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| pg_read_error("pg_egress_redacted", err))?,
+                (BackendConn::Postgres(conn), Some((after_redacted_at, after_entry_seq))) => {
+                    sqlx::query_as(
+                        "SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                         FROM chat_entries
+                         WHERE space_id = $1 AND thread_id = $2
+                           AND redacted_at_seq IS NOT NULL
+                           AND redacted_at_seq >= $3
+                           AND (redacted_at_seq > $3 OR entry_seq > $4)
+                           AND entry_seq < $5 AND branch_depth < $6
+                         ORDER BY redacted_at_seq ASC, entry_seq ASC
+                         LIMIT $7",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(thread_id.as_str())
+                    .bind(after_redacted_at)
+                    .bind(after_entry_seq)
+                    .bind(max_entry_seq)
+                    .bind(max_branch_depth)
+                    .bind(REDACTED_PAGE_LIMIT)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| pg_read_error("pg_egress_redacted_page", err))?
+                }
+            };
+            if redacted.is_empty() {
+                break;
+            }
+            let full_page = redacted.len() == REDACTED_PAGE_LIMIT as usize;
+            let last_key = redacted
+                .last()
+                .map(|(entry_seq, _, redacted_at)| (*redacted_at, *entry_seq));
+
+            let is_single_chain = match single_chain {
+                Some(v) => v,
+                None => {
+                    let chain_reqs: Vec<(
+                        notarium_core::ids::ChatThreadId,
+                        notarium_core::ids::ThreadEntrySeq,
+                        u32,
+                    )> = entries
+                        .iter()
+                        .filter(|e| e.entry_seq != tip.entry_seq && e.branch_depth >= 0)
+                        .map(|e| (thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
+                        .collect();
+                    let v = if chain_reqs.is_empty() {
+                        true
+                    } else {
+                        let resolved = crate::chats::jump_to_ancestors_at_depth_batch_tx(
+                            tx,
+                            space_id,
+                            &chain_reqs,
+                        )
+                        .await?;
+                        entries.iter().all(|e| {
+                            e.entry_seq == tip.entry_seq
+                                || (e.branch_depth >= 0
+                                    && resolved.get(&(
+                                        thread_id.clone(),
+                                        tip.entry_seq,
+                                        e.branch_depth as u32,
+                                    )) == Some(&e.entry_seq))
+                        })
+                    };
+                    single_chain = Some(v);
+                    v
+                }
+            };
+
+            let mut checks: BTreeSet<(
+                notarium_core::ids::ChatThreadId,
+                notarium_core::ids::ThreadEntrySeq,
+                u32,
+            )> = BTreeSet::new();
+            let mut expected_by_depth_and_start: BTreeMap<
+                (notarium_core::ids::ThreadEntrySeq, u32),
+                BTreeSet<notarium_core::ids::ThreadEntrySeq>,
+            > = BTreeMap::new();
+            for (r_seq_raw, r_depth, r_redacted_at) in redacted {
+                if r_depth < 0 || r_seq_raw <= 0 {
+                    continue;
+                }
+                let r_seq = notarium_core::ids::ThreadEntrySeq::new(r_seq_raw as u64)?;
+                let depth_u32 = r_depth as u32;
+                if is_single_chain {
+                    let any_affected = entries.iter().any(|derived| {
+                        r_seq < derived.entry_seq
+                            && r_redacted_at > derived.created_space_seq
+                            && r_depth < derived.branch_depth
+                    });
+                    if any_affected {
+                        checks.insert((thread_id.clone(), tip.entry_seq, depth_u32));
                         expected_by_depth_and_start
-                            .entry((derived.entry_seq, depth_u32))
+                            .entry((tip.entry_seq, depth_u32))
                             .or_default()
                             .insert(r_seq);
                     }
+                } else {
+                    for derived in &entries {
+                        if r_seq < derived.entry_seq
+                            && r_redacted_at > derived.created_space_seq
+                            && r_depth < derived.branch_depth
+                        {
+                            checks.insert((thread_id.clone(), derived.entry_seq, depth_u32));
+                            expected_by_depth_and_start
+                                .entry((derived.entry_seq, depth_u32))
+                                .or_default()
+                                .insert(r_seq);
+                        }
+                    }
                 }
             }
-        }
-        if checks.is_empty() {
-            continue;
-        }
-        let check_vec: Vec<_> = checks.into_iter().collect();
-        let jumped =
-            crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &check_vec).await?;
-        for ((start_seq, depth_u32), forbidden_seqs) in expected_by_depth_and_start {
-            if let Some(landed) = jumped.get(&(thread_id.clone(), start_seq, depth_u32))
-                && forbidden_seqs.contains(landed)
-            {
-                return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+            if !checks.is_empty() {
+                let check_vec: Vec<_> = checks.into_iter().collect();
+                let jumped =
+                    crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &check_vec)
+                        .await?;
+                for ((start_seq, depth_u32), forbidden_seqs) in expected_by_depth_and_start {
+                    if let Some(landed) = jumped.get(&(thread_id.clone(), start_seq, depth_u32))
+                        && forbidden_seqs.contains(landed)
+                    {
+                        return Err(
+                            DomainError::validation(ValidationReason::SourceMismatch).into()
+                        );
+                    }
+                }
             }
+            if !full_page {
+                break;
+            }
+            cursor = last_key;
         }
     }
     Ok(())

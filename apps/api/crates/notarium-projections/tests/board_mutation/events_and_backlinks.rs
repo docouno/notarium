@@ -613,8 +613,12 @@ pub(super) async fn exercise_restored_target(
         )
         .await;
     assert!(
-        active_ahead.is_err(),
-        "once active, ahead watermark on foreign Space must be checked and rejected, got {active_ahead:?}"
+        matches!(
+            active_ahead,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "once active, ahead watermark on foreign Space must be checked and rejected with InvalidCutoff, got {active_ahead:?}"
     );
 
     assert!(

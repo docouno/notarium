@@ -387,6 +387,101 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
             }
         }
+        if !external && let Some(mut peek_cursor) = next_notes.clone() {
+            const MAX_OVERFLOW_PEEK_PAGES: usize = 16;
+            let mut admitted_next = None;
+            let mut reached_end = false;
+            for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
+                let peek = match call
+                    .registry
+                    .engine
+                    .list_notes(
+                        preflight_scope.clone(),
+                        ReadRequest::Continue {
+                            cursor: peek_cursor.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        commit_post_target_err(
+                            call,
+                            foreign_space,
+                            targeted_project,
+                            has_previous,
+                            &error,
+                        );
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = scope.scope().check(&peek.children.scope) {
+                    let error: PortError = error.into();
+                    commit_post_target_err(
+                        call,
+                        foreign_space,
+                        targeted_project,
+                        has_previous,
+                        &error,
+                    );
+                    return Err(error);
+                }
+                if peek.folder != folder.reference
+                    || peek.children.items.len() > usize::from(limit.get())
+                {
+                    let error = invalid(ValidationReason::InvalidState);
+                    commit_post_target_err(
+                        call,
+                        foreign_space,
+                        targeted_project,
+                        has_previous,
+                        &error,
+                    );
+                    return Err(error);
+                }
+                let mut found_visible = false;
+                for card in peek.children.items {
+                    let metadata = card.document.provenance();
+                    if metadata.class() != DocClass::UserDoc
+                        || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                    {
+                        continue;
+                    }
+                    match corpus::note_metadata(call, &scope, metadata).await {
+                        Ok(()) => {
+                            found_visible = true;
+                            break;
+                        }
+                        Err(error) if corpus::hidden(&error) => (),
+                        Err(error) => {
+                            commit_post_target_err(
+                                call,
+                                foreign_space,
+                                targeted_project,
+                                has_previous,
+                                &error,
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                if found_visible {
+                    admitted_next = Some(peek_cursor);
+                    break;
+                }
+                let Some(next) = peek.children.next else {
+                    reached_end = true;
+                    break;
+                };
+                peek_cursor = next;
+            }
+            if admitted_next.is_none() && !reached_end {
+                let error = invalid(ValidationReason::BudgetExceeded);
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+            next_notes = admitted_next;
+        }
     }
 
     let mut folders = Vec::new();
@@ -446,6 +541,100 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 return Err(error);
             }
         };
+        if !external && let Some(mut peek_after) = next_folders.clone() {
+            const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
+            let one = PageLimit::new(1)?;
+            let mut admitted_after = None;
+            let mut reached_end = false;
+            for _ in 0..MAX_OVERFLOW_PEEK_FOLDERS {
+                let peek = match call
+                    .registry
+                    .engine
+                    .list_child_folders(
+                        preflight_scope.clone(),
+                        Some(folder.reference.folder_id.clone()),
+                        Some(peek_after.clone()),
+                        folders_cut,
+                        one,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        commit_post_target_err(
+                            call,
+                            foreign_space,
+                            targeted_project,
+                            has_previous,
+                            &error,
+                        );
+                        return Err(error);
+                    }
+                };
+                if peek.items.len() > 1
+                    || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
+                {
+                    let error = invalid(ValidationReason::InvalidState);
+                    commit_post_target_err(
+                        call,
+                        foreign_space,
+                        targeted_project,
+                        has_previous,
+                        &error,
+                    );
+                    return Err(error);
+                }
+                let Some(child) = peek.items.first() else {
+                    reached_end = true;
+                    break;
+                };
+                if child.history != folder.history
+                    || child.parent.as_ref() != Some(&folder.reference.folder_id)
+                {
+                    let error = invalid(ValidationReason::InvalidState);
+                    commit_post_target_err(
+                        call,
+                        foreign_space,
+                        targeted_project,
+                        has_previous,
+                        &error,
+                    );
+                    return Err(error);
+                }
+                match corpus::folder_metadata(call, &scope, child).await {
+                    Ok(_) => {
+                        admitted_after = Some(peek_after);
+                        break;
+                    }
+                    Err(error) if corpus::hidden(&error) => match peek.next {
+                        Some(next) => peek_after = next,
+                        None => {
+                            reached_end = true;
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        commit_post_target_err(
+                            call,
+                            foreign_space,
+                            targeted_project,
+                            has_previous,
+                            &error,
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            if admitted_after.is_none() && !reached_end {
+                let error = invalid(ValidationReason::BudgetExceeded);
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+            next_folders = admitted_after;
+            if next_folders.is_none() {
+                folders_cut = None;
+            }
+        }
     }
     let mut output = json!({ "items": items, "folders": folders });
     if incomplete {

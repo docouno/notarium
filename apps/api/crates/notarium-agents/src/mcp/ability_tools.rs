@@ -270,6 +270,32 @@ async fn admit_and_witness_foreign_ability_target(
     Ok(scope)
 }
 
+/// Pre-admits and witnesses an explicit foreign project handle's Space for
+/// ability operations (`DocClass::Skill` Space-wide consent) BEFORE resolving
+/// the project slug, so `UserDoc`-only foreign Spaces cannot be probed via
+/// ability tools and valid foreign misses still carry taint + witnesses.
+async fn precheck_explicit_project_ability_space(
+    call: &ToolCallContext<'_>,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    explicit_project: Option<&str>,
+) -> Result<(), PortError> {
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let Some(handle) = explicit_project else {
+        return Ok(());
+    };
+    let (space_slug, _) = session::project_handle(handle)?;
+    let scope = session::space_by_slug(call, space_slug).await?;
+    let space_id = scope.scope().space_id.clone();
+    space_cache.insert(space_id.clone(), Some(scope));
+    if is_foreign_non_instance(call, &space_id) {
+        let _ =
+            admit_and_witness_foreign_ability_target(call, space_cache, &space_id, None).await?;
+    }
+    Ok(())
+}
+
 /// Collects active ability summaries across System, Instance, and the target
 /// Space(s)/Project. Under `InAppProvider`, unscoped calls scan only
 /// `primary_space (+ primary_project)`, `Instance`, and `System`; explicit
@@ -292,14 +318,17 @@ async fn collect_candidates(
     PortError,
 > {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
+    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
+    if project_ref.is_none() {
+        precheck_explicit_project_ability_space(call, &mut space_cache, explicit_project).await?;
+    }
     let project = match project_ref {
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
     let mut explicit_resolved_space = None;
     let mut target_spaces: Vec<(SpaceId, Option<HistoryScope>, Option<FolderId>)> = Vec::new();
-    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
-        std::collections::HashMap::new();
     if let Some(proj) = &project {
         if !external && is_foreign_non_instance(call, &proj.space_id) {
             let _ = admit_and_witness_foreign_ability_target(
@@ -637,6 +666,27 @@ async fn list_with_project(
         })
         .collect();
 
+    let mut shadowed_keys: BTreeSet<(u8, String)> = BTreeSet::new();
+    let mut winners_by_key: BTreeMap<(u8, String), Vec<AbilitySummary>> = BTreeMap::new();
+    if !external && view == View::Runtime && args.scope.is_some() {
+        for (item, muted) in &eligible {
+            if !*muted {
+                let key = (
+                    match item.kind {
+                        AbilityKind::Role => 0_u8,
+                        AbilityKind::Skill => 1_u8,
+                    },
+                    item.name.clone(),
+                );
+                if best_prec.get(&key) == Some(&item.reference.scope.precedence())
+                    && item.metadata.is_some()
+                {
+                    winners_by_key.entry(key).or_default().push(item.clone());
+                }
+            }
+        }
+    }
+
     let mut seen = BTreeSet::new();
     let mut items: Vec<(AbilitySummary, bool)> = Vec::new();
     for (item, muted) in eligible {
@@ -651,6 +701,13 @@ async fn list_with_project(
             if let Some(&best) = best_prec.get(&key)
                 && best != item.reference.scope.precedence()
             {
+                if !external
+                    && args.scope.is_some_and(|scope_filter| {
+                        scope_matches_filter(&item.reference.scope, scope_filter)
+                    })
+                {
+                    shadowed_keys.insert(key);
+                }
                 continue;
             }
         }
@@ -682,6 +739,31 @@ async fn list_with_project(
         )
     });
     items.truncate(limit);
+
+    // Witness every higher-precedence note ability that shadowed a filtered-in
+    // candidate (e.g., an Instance/Space/Project note shadowing a System
+    // ability during `list_abilities(view: "runtime", scope: "system")`) so the
+    // observable absence is backed by live egress witnesses.
+    if !external && !shadowed_keys.is_empty() {
+        for key in shadowed_keys {
+            if let Some(winners) = winners_by_key.remove(&key) {
+                for winner in winners {
+                    if let Some(meta) = &winner.metadata {
+                        let space_id = &meta.reference().space_id;
+                        let scope = match space_cache.get(space_id) {
+                            Some(Some(cached)) => cached.clone(),
+                            _ => {
+                                let fetched = session::space(call, space_id).await?;
+                                space_cache.insert(space_id.clone(), Some(fetched.clone()));
+                                fetched
+                            }
+                        };
+                        corpus::note_metadata(call, &scope, meta).await?;
+                    }
+                }
+            }
+        }
+    }
 
     let mut rendered = Vec::with_capacity(items.len());
     for (item, muted) in items {
@@ -845,12 +927,15 @@ async fn resolve_ability(
         .control
         .list_ability_mutes(call.account())
         .await?;
+    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
+    if project_ref.is_none() {
+        precheck_explicit_project_ability_space(call, &mut space_cache, explicit_project).await?;
+    }
     let project = match project_ref {
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
-    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
-        std::collections::HashMap::new();
     if !external
         && let Some(proj) = &project
         && is_foreign_non_instance(call, &proj.space_id)
@@ -1750,20 +1835,23 @@ async fn replay_pinned_role_payload(
     budget_override: Option<usize>,
     allow_degrade_none: bool,
 ) -> Result<Option<Value>, PortError> {
-    if let Some(note) = saved.role.note_ref() {
-        call.record_external_space(note.space_id.clone());
+    if !allow_degrade_none {
+        if let Some(note) = saved.role.note_ref() {
+            call.record_external_space(note.space_id.clone());
+        }
+        if let Some(project) = &saved.project_hint {
+            call.record_external_space(project.space_id.clone());
+        }
     }
-    if let Some(project) = &saved.project_hint {
-        call.record_external_space(project.space_id.clone());
-    }
-    let mut foreign_observed = saved
-        .project_hint
-        .as_ref()
-        .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
-        || saved
-            .role
-            .note_ref()
-            .is_some_and(|note| is_foreign_non_instance(call, &note.space_id));
+    let mut foreign_observed = !allow_degrade_none
+        && (saved
+            .project_hint
+            .as_ref()
+            .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+            || saved
+                .role
+                .note_ref()
+                .is_some_and(|note| is_foreign_non_instance(call, &note.space_id)));
     let outcome: Result<Option<Value>, PortError> = async {
         let mutes = call
             .registry

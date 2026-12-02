@@ -466,14 +466,14 @@ CSPRNG cluster identities and matches them across generations within a history
 scope; representative notes and generation-local dense indices do not serve as
 cluster identities, and isolated degree-0 notes remain unclustered.
 `GraphTier::Superclusters` and cluster-selected `GraphTier::Lens` queries
-require full plain-note access across the Space (`AccessDenied` for narrowed
-grants and mixed `InAppProviderScope` ceilings) so hidden cluster topology
-cannot be inferred. Requests carry that scope through `SpaceContext`, and
-results retain it in `SnapshotCut`. Cluster supernodes have no fabricated note
-card. A `Lens` may select a cluster, intersecting its members with the existing
-project, tag and field filters; for callers with full plain-note access, an
-unknown or empty-authorized cluster returns `ResourceNotFound`, without widening
-the query to the whole Space.
+require full plain-note access across the Space (`AccessDenied` for
+project-pinned or class-narrowed `SpaceGrant` ceilings) so hidden cluster
+topology cannot be inferred. Requests carry that scope through `SpaceContext`,
+and results retain it in `SnapshotCut`. Cluster supernodes have no fabricated
+note card. A `Lens` may select a cluster, intersecting its members with the
+existing project, tag and field filters; for callers with full plain-note
+access, an unknown or empty-authorized cluster returns `ResourceNotFound`,
+without widening the query to the whole Space.
 `GraphResult.hidden_count` counts active non-encrypted notes excluded by filters
 or node caps, never unauthorized notes. `GraphQuery` also accepts an optional
 `causal` basis so callers such as `get_note` can wait briefly for recent

@@ -554,6 +554,54 @@ async fn shared_attachment(
         (Some(_), Some(_)) | (None, None) => Err(unavailable()),
     }
 }
+pub(crate) const NARROW_AUTH_ATTACHMENTS_SQLITE: &str = "SELECT pa.* FROM json_each($2) s \
+ CROSS JOIN provider_attachments pa \
+ WHERE pa.target_kind='personal' \
+   AND pa.resource_id=$1 AND pa.target_owner=$6 AND pa.target_space=s.value \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4 IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ UNION ALL \
+ SELECT pa.* FROM json_each($2) s \
+ CROSS JOIN provider_attachments pa \
+ WHERE pa.target_kind='space' \
+   AND pa.resource_id=$1 AND pa.target_space=s.value \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4 IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ UNION ALL \
+ SELECT pa.* FROM provider_attachments pa \
+ WHERE $8 IS NOT NULL \
+   AND pa.target_kind='project' \
+   AND pa.resource_id=$1 AND pa.target_space=$7 AND pa.target_project=$8 \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4 IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ LIMIT $9";
+
+pub(crate) const NARROW_AUTH_ATTACHMENTS_PG: &str = "SELECT pa.* FROM v1_control.provider_attachments pa \
+ WHERE pa.target_kind='personal' \
+   AND pa.resource_id=$1 AND pa.target_owner=$6 AND pa.target_space = ANY($2::TEXT[]) \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4::BIGINT IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ UNION ALL \
+ SELECT pa.* FROM v1_control.provider_attachments pa \
+ WHERE pa.target_kind='space' \
+   AND pa.resource_id=$1 AND pa.target_space = ANY($2::TEXT[]) \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4::BIGINT IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ UNION ALL \
+ SELECT pa.* FROM v1_control.provider_attachments pa \
+ WHERE $8::TEXT IS NOT NULL \
+   AND pa.target_kind='project' \
+   AND pa.resource_id=$1 AND pa.target_space=$7 AND pa.target_project=$8 \
+   AND pa.state='approved' AND pa.resource_epoch=$3 \
+   AND (($4::BIGINT IS NULL AND pa.credential_epoch IS NULL) OR pa.credential_epoch=$4) \
+   AND (pa.expires_at IS NULL OR pa.expires_at>$5) \
+ LIMIT $9";
+
 impl ProviderService {
     /// Scope-wide change witness for background search repair. Membership and Space
     /// changes advance admission_epoch. Disabling or enabling a member advances
@@ -1083,18 +1131,7 @@ impl ProviderService {
                                 let encoded = serde_json::to_string(&candidate_spaces)
                                     .map_err(|_| invalid(ValidationReason::InvalidState))?;
                                 sqlx::query_as::<_, ProviderAttachmentsRow>(
-                                    "SELECT * FROM provider_attachments \
-                                     WHERE resource_id=$1 \
-                                       AND target_space IN (SELECT value FROM json_each($2)) \
-                                       AND state='approved' \
-                                       AND resource_epoch=$3 \
-                                       AND (($4 IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
-                                       AND (expires_at IS NULL OR expires_at>$5) \
-                                       AND ((target_kind='personal' AND target_owner=$6) \
-                                            OR target_kind='space' \
-                                            OR (target_kind='project' AND target_space=$7 AND $8 IS NOT NULL AND target_project=$8)) \
-                                     ORDER BY target_space, target_kind, target_project \
-                                     LIMIT $9",
+                                    NARROW_AUTH_ATTACHMENTS_SQLITE,
                                 )
                                 .bind(&resource.id)
                                 .bind(&encoded)
@@ -1111,18 +1148,7 @@ impl ProviderService {
                             }
                             Transaction::Postgres(conn) => {
                                 sqlx::query_as::<_, ProviderAttachmentsRow>(
-                                    "SELECT * FROM v1_control.provider_attachments \
-                                     WHERE resource_id=$1 \
-                                       AND target_space = ANY($2) \
-                                       AND state='approved' \
-                                       AND resource_epoch=$3 \
-                                       AND (($4::BIGINT IS NULL AND credential_epoch IS NULL) OR credential_epoch=$4) \
-                                       AND (expires_at IS NULL OR expires_at>$5) \
-                                       AND ((target_kind='personal' AND target_owner=$6) \
-                                            OR target_kind='space' \
-                                            OR (target_kind='project' AND target_space=$7 AND $8::TEXT IS NOT NULL AND target_project=$8)) \
-                                     ORDER BY target_space, target_kind, target_project \
-                                     LIMIT $9",
+                                    NARROW_AUTH_ATTACHMENTS_PG,
                                 )
                                 .bind(&resource.id)
                                 .bind(&candidate_spaces)

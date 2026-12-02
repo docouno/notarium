@@ -1460,9 +1460,6 @@ async fn board_delivery<'engine>(
                         (permit.head(), Some((descriptor, budget)))
                     }
                     (BoardAudience::Full, BoardNoticePayload::Published(slot)) => {
-                        let Ok(admission) = engine.current_admission(notice.generation) else {
-                            continue;
-                        };
                         let Some(delta) = slot.clone_payload() else {
                             drop(permit);
                             let floor = engine.erasure_floor(&notice.scope);
@@ -1474,6 +1471,9 @@ async fn board_delivery<'engine>(
                                 Some(floor.max(notice.seq)),
                             )
                             .await;
+                        };
+                        let Ok(admission) = engine.current_admission(notice.generation) else {
+                            continue;
                         };
                         if !board_ranks_visible(ctx, &permit, &delta)? {
                             return Ok(None);

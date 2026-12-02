@@ -158,19 +158,21 @@ impl StreamState {
         leaf: Option<ThreadEntrySeq>,
         revision: Option<&RevisionId>,
     ) -> bool {
-        if seq <= self.head_seq {
-            return false;
-        }
-        self.head_seq = seq;
+        let mut changed = false;
         if let Some(leaf) = leaf
             && leaf > self.committed_leaf
         {
             self.committed_leaf = leaf;
+            changed = true;
         }
-        if let Some(rev) = revision {
-            self.revision = rev.clone();
+        if seq > self.head_seq {
+            self.head_seq = seq;
+            if let Some(rev) = revision {
+                self.revision = rev.clone();
+            }
+            changed = true;
         }
-        true
+        changed
     }
 
     fn incomplete_step(&self) -> Option<u32> {
@@ -428,30 +430,47 @@ impl RunStream {
         }
         let mut state = lock(&self.state);
         self.sync_redaction(&mut state);
-        if state.terminal.is_some() || seq <= state.head_seq {
+        if state.terminal.is_some() {
             return Ok(false);
         }
-        if entry.kind == ChatEntryKind::Model && entry.run.as_ref() == Some(&self.run) {
+        let clears_own_step = entry.kind == ChatEntryKind::Model
+            && entry.run.as_ref() == Some(&self.run)
+            && (state.ephemeral.is_some() || state.aborted_step.is_some());
+        if seq < state.head_seq
+            || (seq == state.head_seq && entry.seq <= state.committed_leaf && !clears_own_step)
+        {
+            return Ok(false);
+        }
+        if clears_own_step {
             state.ephemeral = None;
             state.aborted_step = None;
         }
-        state.advance_head(seq, Some(entry.seq), revision);
+        let head_changed = state.advance_head(seq, Some(entry.seq), revision);
+        let taint_changed = entry.tainted && !state.entry_tainted;
         state.entry_tainted |= entry.tainted;
-        state.sync_seq = state.sync_seq.saturating_add(1);
-        self.changed.send_replace(state.signal());
-        Ok(true)
+        if head_changed || clears_own_step || taint_changed {
+            state.sync_seq = state.sync_seq.saturating_add(1);
+            self.changed.send_replace(state.signal());
+            return Ok(true);
+        }
+        Ok(false)
     }
 
-    /// Monotonically apply a committed redaction's `(SpaceSeq, RevisionId)`
+    /// Monotonically apply a committed redaction's `(SpaceSeq, Option<ThreadEntrySeq>, RevisionId)`
     /// before releasing the redaction hold so concurrent subscribers never
-    /// observe a stale pre-redaction revision.
-    pub fn reconcile_redaction(&self, seq: SpaceSeq, revision: &RevisionId) -> bool {
+    /// observe a stale pre-redaction revision or lose a concurrently committed leaf.
+    pub fn reconcile_redaction(
+        &self,
+        seq: SpaceSeq,
+        leaf: Option<ThreadEntrySeq>,
+        revision: &RevisionId,
+    ) -> bool {
         let mut state = lock(&self.state);
         self.sync_redaction(&mut state);
         if state.terminal.is_some() {
             return false;
         }
-        if state.advance_head(seq, None, Some(revision)) {
+        if state.advance_head(seq, leaf, Some(revision)) {
             state.sync_seq = state.sync_seq.saturating_add(1);
             self.changed.send_replace(state.signal());
             return true;

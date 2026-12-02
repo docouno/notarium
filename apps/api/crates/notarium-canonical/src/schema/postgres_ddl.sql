@@ -157,7 +157,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_note_heads_active_sibling
     WHERE lifecycle_state = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_parent_lifecycle
-    ON note_heads (space_id, parent_folder_id, lifecycle_state, note_id);
+    ON note_heads (space_id, parent_folder_id, lifecycle_state, note_id COLLATE "C");
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq
     ON note_heads (space_id, created_seq, note_id);
@@ -649,6 +649,14 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_created_change
 CREATE INDEX IF NOT EXISTS idx_chat_entries_redacted_change
     ON chat_entries (space_id, redacted_at_seq, thread_id, entry_seq)
     WHERE redacted_at_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_redacted
+    ON chat_entries (space_id, thread_id, redacted_at_seq, entry_seq)
+    WHERE redacted_at_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_compaction_created
+    ON chat_entries (space_id, thread_id, created_space_seq)
+    WHERE kind = 'compaction';
 
 CREATE TABLE IF NOT EXISTS chat_entry_note_refs (
     space_id TEXT NOT NULL,

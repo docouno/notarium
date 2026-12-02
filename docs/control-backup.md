@@ -112,7 +112,7 @@ references in its transaction; stream parsing alone does not publish a ready epo
 ## Restore cursors
 
 `restore_cursors` validates `ServicePurpose::Restore` authority and rejects
-duplicate Space IDs. Because control storage no longer persists per-owner or
+duplicate Space IDs. Because control storage does not persist per-owner or
 per-session delta cursors, no cursor rows are mutated during restore; repeating
 the same restore input is idempotent. External clients using stateless
 `recent_activity(since)` detect history incarnation shifts or sequence rewinds

@@ -777,10 +777,7 @@ async fn exercise_shared_isolation_and_revoked_space(
             },
         )
         .await;
-    assert!(
-        missing_res.is_err(),
-        "StartEpisode with missing active_role must fail, got {missing_res:?}"
-    );
+    not_found(missing_res);
     not_found(service.get_episode(amb_ctx.clone(), missing_ep_id).await);
 
     let live_role = AbilityRef {
@@ -834,7 +831,7 @@ async fn exercise_shared_isolation_and_revoked_space(
     assert_eq!(atomic_replayed.id, atomic_created.id);
     assert!(atomic_replayed.active_role.is_none());
     let muted_ep_id = EpisodeId::parse("ses_AtomMute0001").unwrap();
-    assert!(
+    not_found(
         service
             .start_or_resume_episode(
                 amb_ctx.clone(),
@@ -850,8 +847,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     },
                 },
             )
-            .await
-            .is_err()
+            .await,
     );
     not_found(service.get_episode(amb_ctx.clone(), muted_ep_id).await);
     // Unmute, mint a `BearerScope::Read` PAT, and verify it cannot persist `active_role`.

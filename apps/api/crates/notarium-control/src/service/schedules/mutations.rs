@@ -44,9 +44,9 @@ impl ControlService {
             ctx.auth().authorize_human_management()?;
             command.require(ctx.auth().principal(), ctx.auth().principal())?;
             let budget = OperationBudget::new(ctx.budget.clone());
-            let prechecked = match &change {
+            let (observed_revs, approved, mut schedule_pin) = match &change {
                 Change::Create(input) => {
-                    async {
+                    let res = async {
                         validate(
                             &input.definition,
                             Some(input.next_slot),
@@ -59,44 +59,64 @@ impl ControlService {
                             &input.approved_skills,
                         )
                         .await
-                        .map(|pin| (None, Some(pin)))
                     }
-                    .await
+                    .await;
+                    match res {
+                        Ok(pin) => (None, Ok(Some(pin.abilities().to_vec())), Some(pin)),
+                        Err(error) => (None, Err(error), None),
+                    }
                 }
                 Change::Update(input) => {
-                    async {
-                        let row = self.observe_schedule(&budget, &input.schedule).await?;
-                        if row.owner_id != ctx.auth().principal().as_str()
-                            || row.deleted_at.is_some()
-                        {
-                            return Err(DomainError::ResourceNotFound.into());
+                    match self.observe_schedule(&budget, &input.schedule).await {
+                        Err(error) => (None, Err(error), None),
+                        Ok(row) => {
+                            if row.owner_id != ctx.auth().principal().as_str()
+                                || row.deleted_at.is_some()
+                            {
+                                (None, Err(DomainError::ResourceNotFound.into()), None)
+                            } else {
+                                let observed_revs = Some((row.revision, row.config_revision));
+                                match schedule_info(&row) {
+                                    Err(error) => (observed_revs, Err(error), None),
+                                    Ok(previous) if pause_only(input, &previous) => {
+                                        (observed_revs, Ok(None), None)
+                                    }
+                                    Ok(previous) => {
+                                        if let Err(error) = validate(
+                                            &input.definition,
+                                            input.next_slot,
+                                            self.config.schedule_limits,
+                                        ) {
+                                            (observed_revs, Err(error), None)
+                                        } else {
+                                            let skills = input
+                                                .approved_skills
+                                                .as_deref()
+                                                .unwrap_or(&previous.approved_skills);
+                                            match self
+                                                .precheck_schedule_definition(
+                                                    &ctx,
+                                                    &budget,
+                                                    &input.definition,
+                                                    skills,
+                                                )
+                                                .await
+                                            {
+                                                Ok(pin) => (
+                                                    observed_revs,
+                                                    Ok(Some(pin.abilities().to_vec())),
+                                                    Some(pin),
+                                                ),
+                                                Err(error) => (observed_revs, Err(error), None),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        let observed_revs = Some((row.revision, row.config_revision));
-                        let previous = schedule_info(&row)?;
-                        if pause_only(input, &previous) {
-                            return Ok((observed_revs, None));
-                        }
-                        validate(
-                            &input.definition,
-                            input.next_slot,
-                            self.config.schedule_limits,
-                        )?;
-                        let skills = input
-                            .approved_skills
-                            .as_deref()
-                            .unwrap_or(&previous.approved_skills);
-                        self.precheck_schedule_definition(&ctx, &budget, &input.definition, skills)
-                            .await
-                            .map(|pin| (observed_revs, Some(pin)))
                     }
-                    .await
                 }
-                Change::Delete(_) => Ok((None, None)),
-            };
-            let (observed_revs, approved, mut schedule_pin) = match prechecked {
-                Ok((revs, Some(pin))) => (revs, Ok(Some(pin.abilities().to_vec())), Some(pin)),
-                Ok((revs, None)) => (revs, Ok(None), None),
-                Err(error) => (None, Err(error), None),
+                Change::Delete(_) => (None, Ok(None), None),
             };
             let mut tx = match self.store.write(budget.clone()).await {
                 Ok(tx) => tx,
@@ -244,11 +264,21 @@ impl ControlService {
                     let row = locked_row.expect("update pre-locked schedule");
                     if row.owner_id!=owner.user_id || row.deleted_at.is_some() {return Err(DomainError::ResourceNotFound.into());}
                     expect(&row,input.expected)?;
-                    if observed_revs != Some((row.revision, row.config_revision)) {
-                        return Err(DomainError::ControlRevisionConflict {
-                            current: ControlRevision::new(row.revision as u64)?,
+                    match observed_revs {
+                        Some(revs) if revs != (row.revision, row.config_revision) => {
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: ControlRevision::new(row.revision as u64)?,
+                            }
+                            .into());
                         }
-                        .into());
+                        None => {
+                            let _ = approved.as_ref().map_err(Clone::clone)?;
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: ControlRevision::new(row.revision as u64)?,
+                            }
+                            .into());
+                        }
+                        Some(_) => {}
                     }
                     if row.space_id!=input.definition.space.as_str() {return Err(invalid(ValidationReason::ScopeMismatch));}
                     let previous = schedule_info(&row)?;

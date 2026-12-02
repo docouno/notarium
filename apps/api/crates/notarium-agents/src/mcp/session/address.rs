@@ -188,7 +188,10 @@ pub(in super::super) async fn resolve_space(
     Ok(scope)
 }
 
-async fn space_by_slug(call: &ToolCallContext<'_>, slug: &str) -> Result<SpaceContext, PortError> {
+pub(in super::super) async fn space_by_slug(
+    call: &ToolCallContext<'_>,
+    slug: &str,
+) -> Result<SpaceContext, PortError> {
     let key = lookup_key(slug);
     let spaces = readable_spaces(call).await?;
     let mut candidates = spaces.values().filter(|item| lookup_key(&item.slug) == key);
@@ -234,11 +237,33 @@ pub(in super::super) async fn resolve_project(
 ) -> Result<ProjectInfo, PortError> {
     let (space, slug) = project_handle(handle)?;
     let scope = space_by_slug(call, space).await?;
-    let project = call
+    let foreign_in_app = matches!(
+        call.target,
+        super::super::EgressTarget::InAppProvider { .. }
+    ) && !scope.auth().is_instance_space(&scope.scope().space_id)
+        && scope
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &scope.scope().space_id);
+    if foreign_in_app {
+        admit_in_app_address(call, &scope, None).await?;
+    }
+    let project = match call
         .registry
         .catalog
         .project_by_slug(scope.clone(), slug.to_owned())
-        .await?;
+        .await
+    {
+        Ok(project) => project,
+        Err(err) => {
+            if foreign_in_app {
+                call.commit_external_read();
+                let _ = super::super::corpus::record_space_origin(call, &scope).await;
+                let _ = call.record_space_projects_witness(&scope.scope().space_id);
+            }
+            return Err(err);
+        }
+    };
     if project.folder.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -263,7 +288,7 @@ pub(in super::super) async fn project_for_folder(
     Ok(item)
 }
 
-pub(super) fn project_handle(value: &str) -> Result<(&str, &str), PortError> {
+pub(in super::super) fn project_handle(value: &str) -> Result<(&str, &str), PortError> {
     let (space, project) = value
         .split_once('/')
         .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;

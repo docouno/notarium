@@ -3034,8 +3034,8 @@ impl StructuralReadPort for ProjectionEngine {
                             .into_iter()
                             .map(|slot| slot.and_then(|_| cards.next().flatten()))
                             .collect();
-                        let _admission = self.current_admission(current.cut.generation)?;
                         let permit = live.read(&ctx.budget).await?;
+                        let _admission = self.current_admission(current.cut.generation)?;
                         if permit.space().lifecycle != SpaceLifecycle::Active {
                             return Err(DomainError::ResourceNotFound.into());
                         }
@@ -3072,8 +3072,8 @@ impl StructuralReadPort for ProjectionEngine {
                             .await?,
                     );
                 }
-                let _admission = self.current_admission(self.active_generation())?;
                 let permit = live.read(&ctx.budget).await?;
+                let _admission = self.current_admission(self.active_generation())?;
                 if permit.space().lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }

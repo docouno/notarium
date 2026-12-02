@@ -749,14 +749,127 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 .join("\n");
             assert!(
                 ranks_batch_details.contains("idx_revisions_projection_rank_key")
-                    && ranks_batch_details.contains("sqlite_autoindex_revisions_1"),
-                "{phase} ranks_at_batch must seek idx_revisions_projection_rank_key and revisions PK, got:\n{ranks_batch_details}"
+                    && ranks_batch_details
+                        .contains("sqlite_autoindex_revisions_1 (space_id=? AND rev_id=?)"),
+                "{phase} ranks_at_batch must seek idx_revisions_projection_rank_key and full revisions PK (space_id=?, rev_id=?), got:\n{ranks_batch_details}"
             );
             assert!(
                 !ranks_batch_details.contains("SCAN revisions")
                     && !ranks_batch_details.contains("SCAN r")
+                    && !ranks_batch_details.contains("AUTOMATIC")
                     && !ranks_batch_details.contains("TEMP B-TREE"),
-                "{phase} ranks_at_batch must not scan revisions or use temp B-tree, got:\n{ranks_batch_details}"
+                "{phase} ranks_at_batch must not scan revisions, build automatic indexes, or use temp B-tree, got:\n{ranks_batch_details}"
+            );
+
+            // Verify per-thread redacted & compaction queries use their thread-leading partial indexes.
+            let thread_redact_p1 = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                     FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND redacted_at_seq IS NOT NULL AND redacted_at_seq > ?3
+                       AND entry_seq < ?4 AND branch_depth < ?5
+                     ORDER BY redacted_at_seq ASC, entry_seq ASC
+                     LIMIT ?6",
+                )
+                .unwrap()
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        "th_1",
+                        10i64,
+                        100i64,
+                        50i32,
+                        256i64
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                thread_redact_p1.contains("idx_chat_entries_thread_redacted")
+                    && !thread_redact_p1.contains("SCAN chat_entries")
+                    && !thread_redact_p1.contains("TEMP B-TREE"),
+                "{phase} egress redacted page-1 must use idx_chat_entries_thread_redacted without temp B-tree, got:\n{thread_redact_p1}"
+            );
+            let thread_redact_p2 = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+                     FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND redacted_at_seq IS NOT NULL
+                       AND redacted_at_seq >= ?3
+                       AND (redacted_at_seq > ?3 OR entry_seq > ?4)
+                       AND entry_seq < ?5 AND branch_depth < ?6
+                     ORDER BY redacted_at_seq ASC, entry_seq ASC
+                     LIMIT ?7",
+                )
+                .unwrap()
+                .query_map(
+                    rusqlite::params![
+                        scope.space_id.as_str(),
+                        "th_1",
+                        10i64,
+                        5i64,
+                        100i64,
+                        50i32,
+                        256i64
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                thread_redact_p2.contains("idx_chat_entries_thread_redacted")
+                    && !thread_redact_p2.contains("SCAN chat_entries")
+                    && !thread_redact_p2.contains("TEMP B-TREE"),
+                "{phase} egress redacted keyset page must use idx_chat_entries_thread_redacted without temp B-tree, got:\n{thread_redact_p2}"
+            );
+            let thread_redact_exists = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT EXISTS (SELECT 1 FROM chat_entries
+                         WHERE space_id = ?1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > ?2 AND thread_id = ?3)",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![scope.space_id.as_str(), 10i64, "th_1"], |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                thread_redact_exists.contains("idx_chat_entries_thread_redacted")
+                    && !thread_redact_exists.contains("SCAN chat_entries"),
+                "{phase} delta redaction EXISTS must use idx_chat_entries_thread_redacted, got:\n{thread_redact_exists}"
+            );
+            let thread_compact_exists = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT EXISTS (SELECT 1 FROM chat_entries
+                         WHERE space_id = ?1 AND thread_id = ?2 AND kind = 'compaction'
+                           AND created_space_seq > ?3 AND created_space_seq <= ?4)",
+                )
+                .unwrap()
+                .query_map(
+                    rusqlite::params![scope.space_id.as_str(), "th_1", 10i64, 50i64],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                thread_compact_exists.contains("idx_chat_entries_thread_compaction_created")
+                    && !thread_compact_exists.contains("SCAN chat_entries"),
+                "{phase} delta compaction EXISTS must use idx_chat_entries_thread_compaction_created, got:\n{thread_compact_exists}"
             );
 
             // Verify all 4 purge rank/overlay DELETEs use their exact indexes on SQLite.
@@ -975,6 +1088,160 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
     assert!(
         !pg_ranks_batch_plan.contains("Seq Scan") && !pg_ranks_batch_plan.contains("Sort"),
         "PG16 ranks_at_batch must avoid Seq Scan and Sort, got:\n{pg_ranks_batch_plan}"
+    );
+
+    // Seed multi-thread redacted + compaction chat_entries so PG16 ANALYZE plans
+    // per-thread queries against idx_chat_entries_thread_redacted and
+    // idx_chat_entries_thread_compaction_created.
+    for t in 0..8u8 {
+        let th_id = format!("th_plan_{t}");
+        sqlx::query(
+            "INSERT INTO chat_threads
+                (space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
+                 title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
+                 ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
+                 created_at_nsec, updated_at_sec, updated_at_nsec)
+             VALUES ($1,$2,$3,'personal','u1',NULL,'Plan',40,'rev_t',41,NULL,0,1,40,1,0,1,0)",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind(&th_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for seq in 1..=40i64 {
+            let (kind, inline_text, redacted_at, compacts_through) = if seq > 1 && seq % 5 == 0 {
+                ("compaction", Some("summary"), None, Some(seq - 1))
+            } else if seq % 4 == 0 {
+                ("redacted", None, Some(seq + 100), None)
+            } else {
+                ("model", Some("body"), None, None)
+            };
+            let rev = format!("rev_{t}_{seq}");
+            sqlx::query(
+                "INSERT INTO chat_entries
+                    (space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                     inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                     branch_depth, created_space_seq, redacted_at_seq, checkpoint_stale,
+                     body_format, compacts_through)
+                 VALUES ($1,$2,$3,NULL,$4,$5,'u1',$6,'[]',0,0,$7,$8,$9,0,0,$10)",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(&th_id)
+            .bind(seq)
+            .bind(&rev)
+            .bind(kind)
+            .bind(inline_text)
+            .bind(seq as i32)
+            .bind(seq)
+            .bind(redacted_at)
+            .bind(compacts_through)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::raw_sql(sqlx::AssertSqlSafe("ANALYZE chat_entries"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let pg_redact_p1 = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+         SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+         FROM chat_entries
+         WHERE space_id = $1 AND thread_id = $2
+           AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $3
+           AND entry_seq < $4 AND branch_depth < $5
+         ORDER BY redacted_at_seq ASC, entry_seq ASC
+         LIMIT $6",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind("th_plan_0")
+    .bind(110i64)
+    .bind(35i64)
+    .bind(35i32)
+    .bind(256i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        pg_redact_p1.contains("idx_chat_entries_thread_redacted")
+            && !pg_redact_p1.contains("Seq Scan"),
+        "PG16 egress redacted page-1 must use idx_chat_entries_thread_redacted without Seq Scan, got:\n{pg_redact_p1}"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe("BEGIN"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe("SET LOCAL enable_bitmapscan = off"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let pg_redact_ordered = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+         SELECT entry_seq, CAST(branch_depth AS INTEGER), redacted_at_seq
+         FROM chat_entries
+         WHERE space_id = $1 AND thread_id = $2
+           AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $3
+           AND entry_seq < $4 AND branch_depth < $5
+         ORDER BY redacted_at_seq ASC, entry_seq ASC
+         LIMIT 2",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind("th_plan_0")
+    .bind(110i64)
+    .bind(35i64)
+    .bind(35i32)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    sqlx::raw_sql(sqlx::AssertSqlSafe("ROLLBACK"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        pg_redact_ordered.contains("Index Scan using idx_chat_entries_thread_redacted")
+            && !pg_redact_ordered.contains("Seq Scan")
+            && !pg_redact_ordered.contains("Sort"),
+        "PG16 ordered scan over idx_chat_entries_thread_redacted must support Sort-free Index Scan, got:\n{pg_redact_ordered}"
+    );
+    let pg_redact_exists = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+         SELECT EXISTS (SELECT 1 FROM chat_entries
+             WHERE space_id = $1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $2 AND thread_id = $3)",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind(110i64)
+    .bind("th_plan_0")
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        pg_redact_exists.contains("idx_chat_entries_thread_redacted")
+            && !pg_redact_exists.contains("Seq Scan"),
+        "PG16 delta redaction EXISTS must use idx_chat_entries_thread_redacted without Seq Scan, got:\n{pg_redact_exists}"
+    );
+    let pg_compact_exists = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+         SELECT EXISTS (SELECT 1 FROM chat_entries
+             WHERE space_id = $1 AND thread_id = $2 AND kind = 'compaction'
+               AND created_space_seq > $3 AND created_space_seq <= $4)",
+    ))
+    .bind(scope.space_id.as_str())
+    .bind("th_plan_0")
+    .bind(5i64)
+    .bind(30i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        pg_compact_exists.contains("idx_chat_entries_thread_compaction_created")
+            && !pg_compact_exists.contains("Seq Scan"),
+        "PG16 delta compaction EXISTS must use idx_chat_entries_thread_compaction_created without Seq Scan, got:\n{pg_compact_exists}"
     );
 
     // Run all 4 PG16 purge DELETE EXPLAIN (ANALYZE) checks inside a rolled-back transaction.

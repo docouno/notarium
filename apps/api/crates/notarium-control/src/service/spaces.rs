@@ -94,6 +94,9 @@ pub(super) async fn require_owner_read(
     space: &SpaceId,
 ) -> Result<(), PortError> {
     if auth.kind() != &PrincipalKind::DirectHuman
+        || auth.in_app_provider().is_some()
+        || auth.authorize_proposal_read().is_ok()
+        || auth.taint().is_tainted()
         || auth
             .spaces()
             .get(space)
@@ -312,11 +315,10 @@ impl ControlService {
         }
         let mut items = Vec::new();
         let mut continuation = None;
-        for (id, grant) in auth
-            .spaces()
-            .iter()
-            .filter(|(id, _)| cursor.as_ref().is_none_or(|cursor| *id > &cursor.last))
-        {
+        for (id, grant) in auth.spaces().iter().filter(|(id, grant)| {
+            !grant.read_classes.is_empty()
+                && cursor.as_ref().is_none_or(|cursor| *id > &cursor.last)
+        }) {
             if items.len() == usize::from(page.limit()) {
                 let last: &AccessibleSpace = items.last().expect("positive page limit");
                 continuation = Some(

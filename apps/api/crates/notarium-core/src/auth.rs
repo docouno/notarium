@@ -875,8 +875,7 @@ impl EngineAuthContext {
                 grant.read_classes.remove(&DocClass::Profile);
                 grant.write_classes.remove(&DocClass::Profile);
             }
-            if drop_empty_spaces && grant.read_classes.is_empty() && grant.write_classes.is_empty()
-            {
+            if drop_empty_spaces && grant.read_classes.is_empty() {
                 continue;
             }
             next_spaces.insert(space_id, grant);
@@ -953,6 +952,12 @@ impl EngineAuthContext {
         scope: InAppProviderScope,
         consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant>,
     ) -> DomainResult<Self> {
+        if self.is_instance_space(&scope.primary_space)
+            || self.is_search_indexing()
+            || self.proposal_read
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
         if scope
             .primary_project
             .as_ref()
@@ -1017,7 +1022,7 @@ impl EngineAuthContext {
                 }
                 grant.project_root = Some(primary_proj.folder_id.clone());
             }
-            if grant.read_classes.is_empty() && grant.write_classes.is_empty() {
+            if grant.read_classes.is_empty() {
                 continue;
             }
             next_spaces.insert(space_id, grant);

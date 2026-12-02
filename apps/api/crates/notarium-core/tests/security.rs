@@ -1600,7 +1600,7 @@ fn preflight_taint_drops_write_roles_and_project_only_abilities_stay_confined() 
 }
 
 #[test]
-fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_option_x() {
+fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants() {
     use notarium_core::auth::ProviderSpaceGrant;
 
     let s1 = SpaceId::from_bytes([1; 16]);
@@ -1917,7 +1917,9 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new()),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
     );
-    let watermarks = BTreeMap::from([(secondary.clone(), SpaceSeq::new(42).unwrap())]);
+    let inc1 = HistoryIncarnation::from_bytes([0x11; 16]);
+    let inc2 = HistoryIncarnation::from_bytes([0x22; 16]);
+    let watermarks = BTreeMap::from([(secondary.clone(), (inc1, SpaceSeq::new(42).unwrap()))]);
     scope
         .collapse_oversized_buckets_with_watermarks(&watermarks)
         .unwrap();
@@ -1930,7 +1932,22 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         scope.note_buckets.iter().next().unwrap().verified_at_seq,
         SpaceSeq::new(42).unwrap()
     );
+    assert_eq!(
+        scope
+            .note_buckets
+            .iter()
+            .next()
+            .unwrap()
+            .verified_incarnation,
+        inc1
+    );
     assert!(scope.spaces().contains(&secondary));
+    // Incarnation drift against an existing collapsed bucket fails closed.
+    let drifted = BTreeMap::from([(secondary.clone(), (inc2, SpaceSeq::new(42).unwrap()))]);
+    assert_eq!(
+        scope.check_bucket_incarnations(&drifted),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
     // Subsequent note in the same bucket is identified for live verification before skipping JSON write.
     let mut delta = BranchEgressScope::default();
     delta.insert_note_witness(NoteEgressWitness {
@@ -1949,6 +1966,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
         project: Some(proj.clone()),
+        verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(99).unwrap(),
     });
     scope.merge_from(&newer);
@@ -1962,7 +1980,8 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
     older.insert_note_bucket(NoteBucketEgressWitness {
         space_id: secondary.clone(),
         class: DocClass::UserDoc,
-        project: Some(proj),
+        project: Some(proj.clone()),
+        verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(17).unwrap(),
     });
     scope.merge_from(&older);
@@ -1971,12 +1990,23 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         scope.note_buckets.iter().next().unwrap().verified_at_seq,
         SpaceSeq::new(17).unwrap()
     );
+    // A bucket with a different incarnation is NOT covered by contains_all and stays distinct on merge.
+    let mut other_inc = BranchEgressScope::default();
+    other_inc.insert_note_bucket(NoteBucketEgressWitness {
+        space_id: secondary.clone(),
+        class: DocClass::UserDoc,
+        project: Some(proj),
+        verified_incarnation: inc2,
+        verified_at_seq: SpaceSeq::new(99).unwrap(),
+    });
+    assert!(!scope.contains_all(&other_inc));
     // EncryptedNote inside a collapsed bucket is still strictly rejected.
     let mut bad = BranchEgressScope::default();
     bad.note_buckets.insert(NoteBucketEgressWitness {
         space_id: secondary,
         class: DocClass::EncryptedNote,
         project: None,
+        verified_incarnation: inc1,
         verified_at_seq: SpaceSeq::new(1).unwrap(),
     });
     assert_eq!(
@@ -2795,7 +2825,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     ));
     assert!(pinned_ctx.is_explicitly_project_pinned());
     let narrowed_without_pinned_space =
-        pinned_ctx.restrict_to_spaces(&BTreeSet::from([secondary_id]));
+        pinned_ctx.restrict_to_spaces(&BTreeSet::from([secondary_id.clone()]));
     assert!(
         narrowed_without_pinned_space.is_explicitly_project_pinned(),
         "narrowing away the pinned Space must preserve explicit project-pin monotonicity"
@@ -2808,4 +2838,168 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         ),
         Err(DomainError::ResourceNotFound)
     );
+
+    // 5. `for_in_app_provider` rejects Instance primary, SearchIndexing, and proposal_read,
+    //    and drops non-Instance secondary Spaces whose effective `read_classes` intersect to empty.
+    let instance_id = SpaceId::from_bytes([0x99; 16]);
+    let mut base_grants = BTreeMap::new();
+    base_grants.insert(
+        primary_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    );
+    base_grants.insert(
+        secondary_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    base_grants.insert(
+        instance_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let human_with_inst = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x93; 16]),
+            GrantId::from_bytes([0x94; 16]),
+            base_grants.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x95; 16],
+        )))
+        .with_human_management(true)
+        .with_instance_space(Some(instance_id.clone())),
+    );
+    let inst_primary_err = human_with_inst.for_in_app_provider(
+        InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([1; 16]),
+            model: ModelProfileId::from_bytes([2; 16]),
+            primary_space: instance_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::Skill]),
+        },
+        BTreeMap::from([(
+            instance_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::Skill]),
+                project_root: None,
+            },
+        )]),
+    );
+    assert_eq!(
+        inst_primary_err.unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+
+    let prop_live = VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x93; 16]),
+        GrantId::from_bytes([0x94; 16]),
+        base_grants,
+        false,
+    )
+    .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+        [0x95; 16],
+    )))
+    .with_human_management(true)
+    .with_instance_space(Some(instance_id.clone()));
+    let prop_ro = EngineAuthContext::for_proposal_human(
+        &human_with_inst,
+        prop_live,
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let prop_err = prop_ro.for_in_app_provider(
+        InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([1; 16]),
+            model: ModelProfileId::from_bytes([2; 16]),
+            primary_space: primary_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::UserDoc]),
+        },
+        BTreeMap::from([(
+            primary_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+    );
+    assert_eq!(
+        prop_err.unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+
+    let search_idx = EngineAuthContext::for_search_indexing(
+        PrincipalId::from_bytes([0x93; 16]),
+        GrantId::from_bytes([0x94; 16]),
+        primary_id.clone(),
+        ProviderResourceId::from_bytes([1; 16]),
+    );
+    let search_idx_err = search_idx.for_in_app_provider(
+        InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([1; 16]),
+            model: ModelProfileId::from_bytes([2; 16]),
+            primary_space: primary_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::UserDoc]),
+        },
+        BTreeMap::from([(
+            primary_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+    );
+    assert_eq!(
+        search_idx_err.unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+
+    // Disjoint read_classes (`Skill` requested on a `UserDoc`-only secondary Space) drops that Space.
+    let disjoint_iap = human_with_inst
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([
+                (
+                    primary_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    secondary_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    assert!(
+        !disjoint_iap.spaces().contains_key(&secondary_id),
+        "secondary Space whose intersected read_classes are empty must be dropped from spaces()"
+    );
+    assert!(disjoint_iap.spaces().contains_key(&primary_id));
 }

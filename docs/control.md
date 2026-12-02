@@ -453,7 +453,7 @@ client, with an LRU limit of 128 clients and eviction restricted to idle clients
 A newer resource epoch or credential epoch replaces older pools. Credential
 rotation can advance independently while resource identity remains unchanged;
 older credential versions cannot reuse the new pool. Post-commit revocations
-keyed by the monotonic `ProviderResource` or `ProviderCredential` revision
+keyed by the monotonic `ProviderResource` or `Credential` revision
 cancel active calls through `CancellationRegistry`. Resource update/delete
 calls `invalidate_provider` to discard an owner's pools, and operator policy replacement
 cancels all old pools. Fresh DB checks remain mandatory after idle
@@ -552,7 +552,7 @@ For `AgentRun` and `Keeper` callers with recorded provider calls, query
 admission also checks `provider_call_log` (`policy_epochs` v2, indexed by
 `call_run`) so the remote embedding provider covers every non-encrypted class
 and respects the project confinement previously disclosed to that run; missing,
-unparseable, legacy v1, or overflow (>64 rows) call-log entries fail closed.
+unparseable, non-v2, or overflow (>64 rows) call-log entries fail closed.
 For a folder-scoped query with project consent, the canonical egress lease
 verifies the requested folder's current membership in that project (and pins
 it against local canonical mutations on SQLite until dispatch).
@@ -674,8 +674,7 @@ preferences.
 Canonical storage owns current note/folder facts and `.abilities/*.md`
 (`DocClass::Skill`) ability notes across project folders, Space roots, and the
 singleton `SpaceKind::Instance` Space. Control exposes `instance_space` lookup
-and stores per-user suppression in `ability_mutes` (replacing legacy ability
-availability, binding, preference, and placement-trail tables). Effective
+and stores per-user suppression in `ability_mutes`. Effective
 precedence is project, Space, Instance, then System. A muted or wrong-kind
 candidate yields to visible candidates per scope rules. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing

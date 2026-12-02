@@ -650,6 +650,14 @@ CREATE INDEX IF NOT EXISTS idx_chat_entries_redacted_change
     ON chat_entries (space_id, redacted_at_seq, thread_id, entry_seq)
     WHERE redacted_at_seq IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_redacted
+    ON chat_entries (space_id, thread_id, redacted_at_seq, entry_seq)
+    WHERE redacted_at_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_entries_thread_compaction_created
+    ON chat_entries (space_id, thread_id, created_space_seq)
+    WHERE kind = 'compaction';
+
 CREATE TABLE IF NOT EXISTS chat_entry_note_refs (
     space_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,

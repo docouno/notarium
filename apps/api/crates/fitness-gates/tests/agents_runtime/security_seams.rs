@@ -1368,7 +1368,7 @@ async fn exact_causal_graph_and_control_replay_seams(
         .start_or_resume_episode(
             tainted_owner.clone(),
             AccountMutation {
-                identity: identity(fixture, tainted_owner, 123).await,
+                identity: identity(fixture, &fixture.human, 123).await,
                 input: StartEpisode {
                     selector: EpisodeSelector::New {
                         requested: ep_id.clone(),
@@ -1510,7 +1510,7 @@ async fn exact_causal_graph_and_control_replay_seams(
             .set_ability_mute(
                 tainted_owner.clone(),
                 AccountMutation {
-                    identity: identity(fixture, tainted_owner, 126).await,
+                    identity: identity(fixture, owner, 126).await,
                     input: SetAbilityMute {
                         ability: owned_ability.clone(),
                         muted: true,

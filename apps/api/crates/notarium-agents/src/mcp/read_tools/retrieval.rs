@@ -7,7 +7,7 @@ use notarium_core::{
     DomainError,
     classes::{ClassifiedMetadata, DocClass},
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, NoteId, RequestId},
+    ids::{EpisodeId, NoteId, RequestId, SpaceId},
     model::FolderRef,
     ports::{
         AgentRetrieval, PageLimit, PortFuture, RecallQuery, RetrievalKind, SearchDegradation,
@@ -16,7 +16,7 @@ use notarium_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CANDIDATES: usize = 200;
 
@@ -162,7 +162,7 @@ pub(super) async fn retrieve(
     let mut candidate_bytes = 0usize;
     let mut truncated = false;
     let mut own_degradation = BTreeSet::new();
-    let mut foreign_degradation = BTreeSet::new();
+    let mut foreign_degradation: BTreeMap<SpaceId, BTreeSet<&'static str>> = BTreeMap::new();
     let mut observed_foreign = false;
     let outcome: Result<Value, PortError> = async {
         for (index, target) in targets.iter().enumerate() {
@@ -346,7 +346,10 @@ pub(super) async fn retrieve(
             }
             if let Some(reason) = result.degraded {
                 if foreign_space {
-                    foreign_degradation.insert(degraded(reason));
+                    foreign_degradation
+                        .entry(target.scope.space_id.clone())
+                        .or_default()
+                        .insert(degraded(reason));
                 } else {
                     own_degradation.insert(degraded(reason));
                 }
@@ -716,7 +719,12 @@ pub(super) async fn retrieve(
 
         let mut degradation = own_degradation;
         if call.auth.taint().is_tainted() {
-            degradation.extend(foreign_degradation);
+            let witnessed_spaces = call.clone_egress().spaces();
+            for (space_id, reasons) in foreign_degradation {
+                if witnessed_spaces.contains(&space_id) {
+                    degradation.extend(reasons);
+                }
+            }
         }
 
         let kind = if recall || (call.registry.vector_search && degradation.is_empty()) {

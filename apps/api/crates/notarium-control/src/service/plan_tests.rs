@@ -16,7 +16,10 @@ use super::{
             LIST_OFFERS_PROJECT_PINNED_POSTGRES_SQL, LIST_OFFERS_PROJECT_PINNED_SQLITE_SQL,
             LIST_OFFERS_SPACE_POSTGRES_SQL, LIST_OFFERS_SPACE_SQLITE_SQL,
         },
-        selection::{SEARCH_DEFAULT_PROJECT_POSTGRES_SQL, SEARCH_DEFAULT_PROJECT_SQLITE_SQL},
+        selection::{
+            NARROW_AUTH_ATTACHMENTS_PG, NARROW_AUTH_ATTACHMENTS_SQLITE,
+            SEARCH_DEFAULT_PROJECT_POSTGRES_SQL, SEARCH_DEFAULT_PROJECT_SQLITE_SQL,
+        },
     },
     schedules::queries::{
         DUE_SCHEDULES_POSTGRES_SQL, DUE_SCHEDULES_SQLITE_SQL, EXPIRED_SCHEDULE_RUNS_POSTGRES_SQL,
@@ -725,6 +728,40 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
                 "SEARCH p USING INDEX preference_scope (scope_kind=? AND scope_id>? AND scope_id<?)"
             ),
             "{phase} search_default_project must range-seek scope_id on preference_scope, got:\n{joined_pref}"
+        );
+
+        // 20. narrow_auth_attachments (3 UNION ALL exact unique partial-index seeks, no TEMP B-TREE)
+        let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
+        let spaces_json = serde_json::to_string(&[&first_space]).unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {NARROW_AUTH_ATTACHMENTS_SQLITE}"
+        )))
+        .bind(&first_res)
+        .bind(&spaces_json)
+        .bind(1i64)
+        .bind(Some(1i64))
+        .bind(0i64)
+        .bind(&first_uid)
+        .bind(&first_space)
+        .bind(Some("fld_00_01"))
+        .bind(64i64)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let joined_narrow: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_narrow.contains("USING INDEX attachment_personal")
+                && (joined_narrow.contains("USING INDEX attachment_space")
+                    || joined_narrow.contains("USING INDEX attachment_target"))
+                && joined_narrow.contains("USING INDEX attachment_project")
+                && !joined_narrow.contains("SCAN provider_attachments")
+                && !joined_narrow.contains("SCAN pa")
+                && !joined_narrow.contains("TEMP B-TREE"),
+            "{phase} narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
         );
     }
 
@@ -1510,6 +1547,37 @@ async fn postgres_hot_control_queries_use_indexes_after_analyze() {
     .await
     .unwrap();
     check_pg_plan("search_default_project", "preference_scope", &rows);
+
+    // 20. narrow_auth_attachments (3 UNION ALL exact unique partial-index seeks, no Seq Scan or Sort)
+    let first_res = ProviderResourceId::from_bytes([0x30; 16]).to_string();
+    let spaces_arr = vec![first_space.clone()];
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF) {NARROW_AUTH_ATTACHMENTS_PG}"
+    )))
+    .bind(&first_res)
+    .bind(&spaces_arr)
+    .bind(1i64)
+    .bind(Some(1i64))
+    .bind(0i64)
+    .bind(&first_uid)
+    .bind(&first_space)
+    .bind(Some("fld_00_01"))
+    .bind(64i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let joined_narrow = rows.join("\n");
+    assert!(
+        joined_narrow.contains("attachment_personal")
+            && (joined_narrow.contains("attachment_space")
+                || joined_narrow.contains("attachment_target"))
+            && (joined_narrow.contains("attachment_project")
+                || joined_narrow.contains("attachment_target_project_approved_id"))
+            && !joined_narrow.contains("Seq Scan")
+            && !joined_narrow.contains("Sort")
+            && !joined_narrow.contains("Join Filter"),
+        "pg narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms without Seq Scan/Sort/Join Filter, got:\n{joined_narrow}"
+    );
 
     conn.close().await.unwrap();
     let _ = sqlx::query("DROP DATABASE IF EXISTS control_hot_query_plans WITH (FORCE)")

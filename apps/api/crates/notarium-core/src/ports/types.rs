@@ -579,15 +579,18 @@ pub struct NoteBucketKey {
 /// accumulates many exact note witnesses inside the same `(space_id, class,
 /// project)` tuple.
 ///
-/// `verified_at_seq` records the canonical `SpaceSeq` of `space_id` at which
-/// every collapsed witness was verified live; `acquire_egress` fails closed if
-/// any structural or lifecycle change occurs in `space_id` after this sequence.
+/// `verified_incarnation` and `verified_at_seq` record the canonical history
+/// incarnation and `SpaceSeq` of `space_id` at which every collapsed witness
+/// was verified live; `acquire_egress` fails closed if `space_id` changes
+/// incarnation, rewinds, or undergoes any structural or lifecycle change after
+/// this sequence.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NoteBucketEgressWitness {
     pub space_id: SpaceId,
     pub class: DocClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<FolderId>,
+    pub verified_incarnation: HistoryIncarnation,
     pub verified_at_seq: SpaceSeq,
 }
 impl NoteBucketEgressWitness {
@@ -643,6 +646,7 @@ pub struct FolderBucketEgressWitness {
     pub space_id: SpaceId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<FolderId>,
+    pub verified_incarnation: HistoryIncarnation,
     pub verified_at_seq: SpaceSeq,
 }
 impl FolderBucketEgressWitness {
@@ -775,7 +779,12 @@ impl BranchEgressScope {
 
     pub fn insert_note_bucket(&mut self, bucket: NoteBucketEgressWitness) {
         let key = bucket.key();
-        if let Some(existing) = self.note_buckets.iter().find(|b| b.key() == key).cloned() {
+        if let Some(existing) = self
+            .note_buckets
+            .iter()
+            .find(|b| b.key() == key && b.verified_incarnation == bucket.verified_incarnation)
+            .cloned()
+        {
             let min_seq = existing.verified_at_seq.min(bucket.verified_at_seq);
             if min_seq != existing.verified_at_seq {
                 self.note_buckets.remove(&existing);
@@ -790,7 +799,12 @@ impl BranchEgressScope {
 
     pub fn insert_folder_bucket(&mut self, bucket: FolderBucketEgressWitness) {
         let key = bucket.key();
-        if let Some(existing) = self.folder_buckets.iter().find(|b| b.key() == key).cloned() {
+        if let Some(existing) = self
+            .folder_buckets
+            .iter()
+            .find(|b| b.key() == key && b.verified_incarnation == bucket.verified_incarnation)
+            .cloned()
+        {
             let min_seq = existing.verified_at_seq.min(bucket.verified_at_seq);
             if min_seq != existing.verified_at_seq {
                 self.folder_buckets.remove(&existing);
@@ -920,23 +934,51 @@ impl BranchEgressScope {
         (notes, folders)
     }
 
+    /// Fail closed if any existing collapsed bucket in `self` belongs to a
+    /// Space whose live canonical history incarnation no longer matches the
+    /// incarnation recorded when that bucket was formed.
+    pub fn check_bucket_incarnations(
+        &self,
+        watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
+    ) -> DomainResult<()> {
+        for bucket in &self.note_buckets {
+            if let Some((live_inc, _)) = watermarks.get(&bucket.space_id)
+                && &bucket.verified_incarnation != live_inc
+            {
+                return Err(DomainError::validation(ValidationReason::SourceMismatch));
+            }
+        }
+        for bucket in &self.folder_buckets {
+            if let Some((live_inc, _)) = watermarks.get(&bucket.space_id)
+                && &bucket.verified_incarnation != live_inc
+            {
+                return Err(DomainError::validation(ValidationReason::SourceMismatch));
+            }
+        }
+        Ok(())
+    }
+
     /// Server-side fail-closed collapse: stamps each newly collapsed bucket
-    /// with the verified canonical `SpaceSeq` watermark of its Space (keeping
-    /// the minimum watermark when merging into an existing bucket).
+    /// with the verified canonical `(HistoryIncarnation, SpaceSeq)` watermark
+    /// of its Space (keeping the minimum watermark when merging into an
+    /// existing bucket of the same incarnation, and failing closed on
+    /// incarnation drift).
     pub fn collapse_oversized_buckets_with_watermarks(
         &mut self,
-        watermarks: &BTreeMap<SpaceId, SpaceSeq>,
+        watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
     ) -> DomainResult<()> {
+        self.check_bucket_incarnations(watermarks)?;
         let (note_keys, folder_keys) = self.collapse_bucket_keys();
         for key in &note_keys {
-            let seq = *watermarks
+            let (incarnation, seq) = watermarks
                 .get(&key.space_id)
                 .ok_or_else(|| DomainError::validation(ValidationReason::SourceMismatch))?;
             self.insert_note_bucket(NoteBucketEgressWitness {
                 space_id: key.space_id.clone(),
                 class: key.class,
                 project: key.project.clone(),
-                verified_at_seq: seq,
+                verified_incarnation: *incarnation,
+                verified_at_seq: *seq,
             });
         }
         if !note_keys.is_empty() {
@@ -944,13 +986,14 @@ impl BranchEgressScope {
         }
 
         for key in &folder_keys {
-            let seq = *watermarks
+            let (incarnation, seq) = watermarks
                 .get(&key.space_id)
                 .ok_or_else(|| DomainError::validation(ValidationReason::SourceMismatch))?;
             self.insert_folder_bucket(FolderBucketEgressWitness {
                 space_id: key.space_id.clone(),
                 project: key.project.clone(),
-                verified_at_seq: seq,
+                verified_incarnation: *incarnation,
+                verified_at_seq: *seq,
             });
         }
         if !folder_keys.is_empty() {
@@ -961,35 +1004,33 @@ impl BranchEgressScope {
     }
 
     pub fn contains_all(&self, other: &Self) -> bool {
-        let note_keys: BTreeMap<NoteBucketKey, SpaceSeq> = self
-            .note_buckets
-            .iter()
-            .map(|b| (b.key(), b.verified_at_seq))
-            .collect();
-        let folder_keys: BTreeMap<FolderBucketKey, SpaceSeq> = self
-            .folder_buckets
-            .iter()
-            .map(|b| (b.key(), b.verified_at_seq))
-            .collect();
+        let note_keys: BTreeSet<NoteBucketKey> =
+            self.note_buckets.iter().map(|b| b.key()).collect();
+        let folder_keys: BTreeSet<FolderBucketKey> =
+            self.folder_buckets.iter().map(|b| b.key()).collect();
         (!other.system_ability || self.system_ability)
             && other.note_buckets.iter().all(|b| {
-                note_keys
-                    .get(&b.key())
-                    .is_some_and(|seq| *seq <= b.verified_at_seq)
+                self.note_buckets.iter().any(|sb| {
+                    sb.key() == b.key()
+                        && sb.verified_incarnation == b.verified_incarnation
+                        && sb.verified_at_seq <= b.verified_at_seq
+                })
             })
             && other
                 .notes
                 .iter()
-                .all(|n| self.notes.contains(n) || note_keys.contains_key(&n.bucket_key()))
+                .all(|n| self.notes.contains(n) || note_keys.contains(&n.bucket_key()))
             && other.folder_buckets.iter().all(|b| {
-                folder_keys
-                    .get(&b.key())
-                    .is_some_and(|seq| *seq <= b.verified_at_seq)
+                self.folder_buckets.iter().any(|sb| {
+                    sb.key() == b.key()
+                        && sb.verified_incarnation == b.verified_incarnation
+                        && sb.verified_at_seq <= b.verified_at_seq
+                })
             })
             && other
                 .folders
                 .iter()
-                .all(|f| self.folders.contains(f) || folder_keys.contains_key(&f.bucket_key()))
+                .all(|f| self.folders.contains(f) || folder_keys.contains(&f.bucket_key()))
             && other.space_metadata.is_subset(&self.space_metadata)
             && other.space_projects.is_subset(&self.space_projects)
             && other.skill_spaces.is_subset(&self.skill_spaces)

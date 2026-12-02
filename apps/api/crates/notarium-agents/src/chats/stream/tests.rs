@@ -706,7 +706,7 @@ async fn redacted_stream_guards_backward_and_post_terminal_and_wakes_on_same_lea
     let rev3 = RevisionId::from_bytes([0x9B; 16]);
     trigger_redaction(&redaction_tx, true);
     assert!(
-        stream.reconcile_redaction(sseq(30), &rev3),
+        stream.reconcile_redaction(sseq(30), None, &rev3),
         "subsequent redaction with strictly higher SpaceSeq must advance cleanly"
     );
     let same_leaf_snap2 = snapshot(&mut sub).await;
@@ -770,7 +770,7 @@ async fn reconcile_redaction_and_reconcile_committed_never_rewind_revision() {
 
     // Redaction advances generation and pushes `(sseq(20), rev2)` directly.
     trigger_redaction(&redaction, true);
-    assert!(stream.reconcile_redaction(sseq(20), &rev2));
+    assert!(stream.reconcile_redaction(sseq(20), None, &rev2));
 
     // Delayed concurrent `refresh_head` carrying `(sseq(15), rev1)` is rejected monotonically.
     assert!(
@@ -802,7 +802,7 @@ async fn consecutive_same_leaf_redactions_reject_stale_intermediate_revision() {
     trigger_redaction(&redaction, true);
     trigger_redaction(&redaction, true);
     assert!(
-        stream.reconcile_redaction(sseq(25), &rev4),
+        stream.reconcile_redaction(sseq(25), None, &rev4),
         "latest redaction sseq(25) must advance stream revision to rev4"
     );
 
@@ -818,4 +818,55 @@ async fn consecutive_same_leaf_redactions_reject_stale_intermediate_revision() {
     assert_eq!(snap.committed_leaf, seq(1));
     assert_eq!(snap.revision, rev4);
     assert!(snap.redacted);
+}
+
+#[tokio::test]
+async fn redaction_race_still_advances_leaf_and_clears_step_without_rewinding_revision() {
+    // Path A: redaction at SpaceSeq 12 reconciles BEFORE own step commit at SpaceSeq 11, leaf 2.
+    let (stream, redaction) = stream_with_redaction();
+    let rev_redact = RevisionId::from_bytes([0xC1; 16]);
+    let rev_step = RevisionId::from_bytes([0xC2; 16]);
+    let mut sub = stream.subscribe(None);
+    let _ = snapshot(&mut sub).await;
+    stream.begin_step(0).unwrap();
+    stream.text_delta(0, "partial").unwrap();
+
+    trigger_redaction(&redaction, true);
+    assert!(stream.reconcile_redaction(sseq(12), Some(seq(1)), &rev_redact));
+    let _ = snapshot(&mut sub).await;
+
+    let step_entry = entry(&stream, 1, 2, ChatEntryKind::Model);
+    assert!(
+        stream
+            .committed(&step_entry, Some(0), Some(&rev_step), sseq(11))
+            .unwrap(),
+        "own step commit arriving after higher-seq redaction must clear incomplete step and advance leaf"
+    );
+    let snap_a = snapshot(&mut stream.subscribe(None)).await;
+    assert_eq!(snap_a.committed_leaf, seq(2));
+    assert_eq!(snap_a.revision, rev_redact);
+    assert_eq!(snap_a.incomplete_step, None);
+    assert!(snap_a.redacted);
+
+    // Path B: same SpaceSeq `reconcile_committed` after redaction advances leaf and clears aborted step.
+    let (stream_b, redaction_b) = stream_with_redaction();
+    let rev_b_redact = RevisionId::from_bytes([0xD1; 16]);
+    let rev_b_other = RevisionId::from_bytes([0xD2; 16]);
+    stream_b.begin_step(0).unwrap();
+    stream_b.text_delta(0, "in-flight").unwrap();
+    trigger_redaction(&redaction_b, true);
+    assert!(stream_b.reconcile_redaction(sseq(20), Some(seq(1)), &rev_b_redact));
+
+    let step_b = entry(&stream_b, 1, 2, ChatEntryKind::Model);
+    assert!(
+        stream_b
+            .reconcile_committed(&step_b, Some(&rev_b_other), sseq(20))
+            .unwrap(),
+        "equal-seq reconcile_committed with newer leaf must advance leaf and clear aborted step"
+    );
+    let snap_b = snapshot(&mut stream_b.subscribe(None)).await;
+    assert_eq!(snap_b.committed_leaf, seq(2));
+    assert_eq!(snap_b.revision, rev_b_redact);
+    assert_eq!(snap_b.incomplete_step, None);
+    assert!(snap_b.redacted);
 }

@@ -2362,7 +2362,7 @@ async fn compute_entry_egress_tx(
     if inherited_anchor.is_some() && merged.contains_all(delta) {
         let (covered_notes, covered_folders) = merged.witnesses_covered_by_buckets(delta);
         if !covered_notes.is_empty() || !covered_folders.is_empty() {
-            crate::catalog::egress::verify_witnesses_for_collapse_tx(
+            let watermarks = crate::catalog::egress::verify_witnesses_for_collapse_tx(
                 tx,
                 auth,
                 space_id,
@@ -2371,6 +2371,7 @@ async fn compute_entry_egress_tx(
                 &covered_folders,
             )
             .await?;
+            merged.check_bucket_incarnations(&watermarks)?;
         }
         return Ok((None, inherited_anchor));
     }
