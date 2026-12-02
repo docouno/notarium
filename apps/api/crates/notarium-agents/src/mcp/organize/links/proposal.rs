@@ -193,6 +193,9 @@ pub(in crate::mcp) async fn plan_links(
                 .map_err(collapse)?;
             let scope = call.space(provider_scope.scope().clone())?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
+            corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
+                .await
+                .map_err(collapse)?;
             scope
                 .auth()
                 .authorize_direct_write(&source_note.facts, &source_note.facts)?;
@@ -227,7 +230,10 @@ pub(in crate::mcp) async fn plan_links(
             Ok(plan) => planned.push(ProposalLink::Ready(plan)),
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
-                    && !matches!(error, DomainError::RateLimited { .. }) =>
+                    && !matches!(
+                        error,
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                    ) =>
             {
                 planned.push(ProposalLink::Rejected {
                     error: error.code().to_owned(),
@@ -337,7 +343,12 @@ pub(in crate::mcp) async fn describe_links(
         .await;
         match checked {
             Ok(()) => (),
-            Err(PortError::Domain(error)) if !matches!(error, DomainError::RateLimited { .. }) => {
+            Err(PortError::Domain(error))
+                if !matches!(
+                    error,
+                    DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                ) =>
+            {
                 output.push(json!({"index": index, "ok": false, "error": error.code()}));
                 continue;
             }
@@ -394,13 +405,14 @@ pub(in crate::mcp) async fn apply_links(
         let source = (plan.scope.clone(), plan.source.clone());
         let attempt = async {
             let scope = call.space(plan.scope.clone())?;
-            let _ = authorize_confirmed_link(call, &scope, plan).await?;
             let ordinal =
                 u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
             let identity = step_identity(ordinal, &plan.scope)?;
             let pinned = scope
                 .clone()
                 .with_confirmed_chat_step(witness.clone(), &identity)?;
+            let pinned = call.fence_confirmed_effect(pinned).await?;
+            let _ = authorize_confirmed_link(call, &pinned, plan).await?;
             let mut mutation = plan.mutation(identity);
             mutation.preconditions.revision = Some(
                 applied
@@ -409,7 +421,6 @@ pub(in crate::mcp) async fn apply_links(
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?
                     .clone(),
             );
-            let pinned = call.fence_confirmed_effect(pinned).await?;
             let persisted = call.registry.engine.link(pinned, mutation).await?;
             if persisted.value.source != plan.source {
                 return Err(PortError::Unavailable(
@@ -448,7 +459,11 @@ pub(in crate::mcp) async fn apply_links(
                     !applied.is_empty(),
                 ) {
                     PortError::Domain(domain)
-                        if !single && !matches!(domain, DomainError::RateLimited { .. }) =>
+                        if !single
+                            && !matches!(
+                                domain,
+                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                            ) =>
                     {
                         output.push(json!({"index": index, "ok": false, "error": domain.code()}));
                     }

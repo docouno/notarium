@@ -1225,6 +1225,153 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         "mixed-ceiling provider must be denied GraphTier::Lens cluster query, got {lens_err:?}"
     );
 
+    // 3b. Multi-project-only `InAppProviderScope` (`space_wide: None`, 2 projects)
+    //     has `grant.project_root == None`, yet MUST pass space-level entry for
+    //     `query_graph(Neighborhood)`, `note_links`, `acquire_snapshot`, and `subscribe`,
+    //     while still denying root-anchored `list_notes(folder: None)` and `Superclusters`.
+    let multi_proj_ceiling = InAppProviderCeiling {
+        space_wide: None,
+        projects: BTreeMap::from([
+            (
+                visible_project_id.clone(),
+                BTreeSet::from([DocClass::UserDoc]),
+            ),
+            (
+                hidden_project_id.clone(),
+                BTreeSet::from([DocClass::AgentMemory]),
+            ),
+        ]),
+    };
+    let multi_proj_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+        spaces: BTreeMap::from([(scope.space_id.clone(), multi_proj_ceiling)]),
+    };
+    let multi_proj_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(multi_proj_scope)
+        .unwrap();
+    assert!(
+        multi_proj_auth
+            .spaces()
+            .get(&scope.space_id)
+            .unwrap()
+            .project_root
+            .is_none(),
+        "2-project ceiling must keep grant.project_root == None"
+    );
+    let multi_proj_ctx = SpaceContext::new(multi_proj_auth, scope.clone(), budget()).unwrap();
+    let neighborhood = engine
+        .query_graph(
+            multi_proj_ctx.clone(),
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: visible_card.note.clone(),
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await
+        .expect("multi-project-only provider must pass space entry for Neighborhood graph");
+    assert!(
+        neighborhood
+            .nodes
+            .iter()
+            .any(|node| node.id
+                == notarium_core::ports::GraphNodeId::Note(visible_card.note.clone())),
+        "Neighborhood graph must contain consented visible_card"
+    );
+    let _links = engine
+        .note_links(
+            multi_proj_ctx.clone(),
+            &visible_card.note,
+            notarium_core::ports::NoteLinkDirection::Outgoing,
+            None,
+            notarium_core::ports::PageLimit::new(10).unwrap(),
+        )
+        .await
+        .expect("multi-project-only provider must pass space entry for note_links");
+    let _snap = engine
+        .acquire_snapshot(
+            multi_proj_ctx.clone(),
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .expect("multi-project-only provider must pass space entry for acquire_snapshot");
+    let _multi_stream = bus
+        .subscribe(
+            multi_proj_ctx.clone(),
+            ChangeCursor {
+                scope: scope.clone(),
+                after: store.read_space(&scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .expect("multi-project-only provider must pass space entry for EventBusPort::subscribe");
+    let root_list_err = engine
+        .list_notes(
+            multi_proj_ctx.clone(),
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::NoteQuery {
+                    folder: None,
+                    recursive: true,
+                    classes: BTreeSet::new(),
+                    lifecycle: notarium_core::model::LifecycleMask::Active,
+                    filter: FieldFilterAstV1 {
+                        version: 1,
+                        predicate: Predicate::All(Vec::new()),
+                    },
+                    tag: None,
+                    sort: notarium_core::query::SortSpec::default(),
+                    limit: notarium_core::ports::PageLimit::new(10).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            root_list_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "root-anchored list_notes(folder: None) must stay denied without space_wide consent, got {root_list_err:?}"
+    );
+    let multi_sc_err = engine
+        .query_graph(
+            multi_proj_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Superclusters,
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            multi_sc_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "multi-project-only provider must remain denied GraphTier::Superclusters, got {multi_sc_err:?}"
+    );
+
     // 4. `space_delivery` must mask `seq` to `delivered` on `Lifecycle` events for
     //    project-scoped subscribers and must not deliver `Job` events to `SearchIndexing`.
     let delivered_before_hidden = store.read_space(&scope.space_id).await.unwrap().last_seq;

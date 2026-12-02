@@ -49,8 +49,9 @@ uncommitted transaction drops run inline without per-operation spawned worker
 tasks; PostgreSQL transactions wrap pooled connections in a close-on-abort guard
 so cancelling mid-`BEGIN`, mid-query, or mid-`COMMIT`/`ROLLBACK` closes the socket
 instead of returning an open transaction to the pool. Startup bootstrap tasks, commits carrying canonical schedule pins, and
-revocation outbox commits/flushes (bounded by a 32-slot concurrency semaphore,
-shared per-batch deadline, and service shutdown cancellation) remain owned
+revocation outbox commits/flushes (bounded by a 32-slot active delivery
+semaphore, 64-slot commit waiter queue, pre-spawn flush backpressure, shared
+per-batch deadline, and service shutdown cancellation) remain owned
 through completion so SQLite revocations and single-connection canonical pins
 settle cleanly even if the caller future cancels. SQLite bootstrap initializes WAL under an exclusive file fence before
 opening its request pool; PostgreSQL bootstrap holds a separate shared session

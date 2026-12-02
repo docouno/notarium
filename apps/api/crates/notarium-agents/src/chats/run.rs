@@ -22,9 +22,11 @@ impl AgentRunSupervisor {
             } else {
                 true
             };
+            const MAX_DRAIN_INTERNAL_RETRIES: u8 = 8;
             let mut delay = Duration::from_millis(25);
             let mut unsettled = None;
             let mut pending_stalls = 0u8;
+            let mut internal_retries = 0u8;
             let gate = self.thread_gate(&run.scope, &run.thread);
             loop {
                 let admission = gate.lock().await;
@@ -35,11 +37,19 @@ impl AgentRunSupervisor {
                     .and_then(queue::concurrency_retry_delay);
                 match drained {
                     Err(error)
-                        if (advised.is_some() || queue::retry_cleanup(&error))
+                        if (advised.is_some()
+                            || (queue::retry_cleanup(&error)
+                                && (!matches!(error, PortError::Internal(_))
+                                    || internal_retries < MAX_DRAIN_INTERNAL_RETRIES)))
                             && run.owner.check().is_ok()
                             && !self.inner.shutdown.is_cancelled() =>
                     {
-                        pending_stalls = 0;
+                        if matches!(error, PortError::Internal(_)) && advised.is_none() {
+                            internal_retries = internal_retries.saturating_add(1);
+                        } else {
+                            internal_retries = 0;
+                            pending_stalls = 0;
+                        }
                         drop(admission);
                     }
                     // A failed drain can leave this exact claim in storage. Recheck
@@ -295,7 +305,8 @@ impl AgentRunSupervisor {
                     )
                     .await?;
                 leaf = entry.seq;
-                run.stream.committed(&entry, None, None)?;
+                run.stream
+                    .committed(&entry, None, entry.thread_revision.as_ref())?;
                 continue;
             }
 
@@ -348,12 +359,13 @@ impl AgentRunSupervisor {
                 )
                 .await?;
             leaf = model_entry.seq;
-            run.stream.committed(&model_entry, Some(step), None)?;
+            let mut expected_revision = model_entry
+                .thread_revision
+                .clone()
+                .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+            run.stream
+                .committed(&model_entry, Some(step), Some(&expected_revision))?;
             if settled.calls.is_empty() {
-                let current = self
-                    .thread_at(run.context(MAINTENANCE_BUDGET)?, &run.thread, leaf)
-                    .await?;
-                run.stream.observe_revision(&current.thread.revision);
                 return crate::completion::terminal_outcome(settled.finish);
             }
             for call in settled.calls {
@@ -361,8 +373,15 @@ impl AgentRunSupervisor {
                 let current = self
                     .thread_at(run.context(budget.remaining())?, &run.thread, leaf)
                     .await?;
+                let head_redacted = current.entries.iter().any(|entry| {
+                    entry.seq == leaf
+                        && (entry.kind == ChatEntryKind::Redacted
+                            || matches!(entry.body, ChatBody::Redacted))
+                });
                 if current.thread.head != leaf
                     || current.thread.active_run.as_ref() != Some(&run.id)
+                    || current.thread.revision != expected_revision
+                    || head_redacted
                 {
                     return Err(invalid(ValidationReason::SourceMismatch));
                 }
@@ -407,7 +426,12 @@ impl AgentRunSupervisor {
                     )
                     .await?;
                 leaf = entry.seq;
-                run.stream.committed(&entry, None, None)?;
+                expected_revision = entry
+                    .thread_revision
+                    .clone()
+                    .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+                run.stream
+                    .committed(&entry, None, Some(&expected_revision))?;
             }
         }
     }

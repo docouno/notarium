@@ -732,6 +732,14 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(abilities::list_space_abilities(self, ctx, project))
     }
+
+    fn list_project_abilities(
+        &self,
+        ctx: SpaceContext,
+        projects: Vec<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(abilities::list_project_abilities(self, ctx, projects))
+    }
     fn ability_summary(
         &self,
         ctx: AccountContext,

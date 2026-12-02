@@ -384,10 +384,13 @@ impl RunStream {
             None if superseded => return Ok(false),
             None => {}
         }
+        let prev_leaf = state.committed_leaf;
         if entry.seq > state.committed_leaf {
             state.committed_leaf = entry.seq;
         }
-        if let Some(revision) = revision {
+        if entry.seq >= prev_leaf
+            && let Some(revision) = revision
+        {
             state.revision = revision.clone();
         }
         state.entry_tainted |= entry.tainted;

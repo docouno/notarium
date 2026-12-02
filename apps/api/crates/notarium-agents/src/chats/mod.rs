@@ -18,14 +18,16 @@ use notarium_core::{
     DomainError,
     auth::{BranchTaint, ChatAudience, EngineAuthContext, PrincipalKind, ProposalHumanAccess},
     classes::DocClass,
-    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
+    error::{
+        BudgetKind, CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason,
+    },
     ids::*,
     model::{FolderRef, HistoryScope},
     ports::{schedules::RunLimits, *},
     receipt::CommandIdentity,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, oneshot},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot},
     time::Instant,
 };
 
@@ -39,6 +41,7 @@ use crate::{
 use stream::{RunFailure, RunStream, StepSubscription, StreamCursor, StreamRead};
 
 const MAINTENANCE_BUDGET: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_CHAT_RUNS: usize = 64;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChatRunOptions {
@@ -202,6 +205,7 @@ struct SupervisorState {
     registry: Arc<ToolRegistry>,
     revocations: Arc<RevocationHub>,
     coordination: Coordination,
+    run_slots: Arc<Semaphore>,
     threads: Mutex<ThreadRuns>,
     shutdown: Cancellation,
 }
@@ -244,6 +248,7 @@ struct ActiveRun {
     cancellation: Cancellation,
     lease: RunRevocationLease,
     owner: OwnerLease,
+    _slot: Option<OwnedSemaphorePermit>,
     admitted: AtomicBool,
 }
 
@@ -297,6 +302,7 @@ impl AgentRunSupervisor {
                 registry,
                 revocations,
                 coordination,
+                run_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHAT_RUNS)),
                 threads: Mutex::new(ThreadRuns::default()),
                 shutdown: Cancellation::default(),
             }),
@@ -328,12 +334,19 @@ impl AgentRunSupervisor {
                     deadline,
                 )
                 .await?;
-            let owner = service.independent_chat_human(&account).await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(gate_deadline());
             }
             account.budget.remaining = remaining;
+            account = service.live_account(account).await?;
+            if account.auth().kind() != &PrincipalKind::DirectHuman {
+                return Err(DomainError::AccessDenied.into());
+            }
+            service
+                .authorize_chat_space_write(&account, &request.scope)
+                .await?;
+            let owner = service.independent_chat_human(&account).await?;
             let ctx = SpaceContext::new(
                 account.auth().clone(),
                 request.scope.clone(),
@@ -669,6 +682,9 @@ impl AgentRunSupervisor {
                 return Err(gate_deadline());
             }
             account.budget.remaining = remaining;
+            account = service.live_account(account).await?;
+            require_write_bearer(account.auth())?;
+            service.authorize_chat_space_write(&account, &scope).await?;
             let caller_cancellation = account.budget.cancellation.clone();
             let ownership_lost = Cancellation::default();
             let _cancel_bridge = CancelBridge::link(caller_cancellation, ownership_lost.clone());
@@ -976,6 +992,33 @@ impl AgentRunSupervisor {
         {
             return Ok(LaunchOutcome::Settled(owner_unavailable()));
         }
+        let target_grant = account
+            .auth()
+            .spaces()
+            .get(&request.scope.space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if target_grant.project_root.is_some()
+            || !matches!(
+                target_grant.role,
+                notarium_core::auth::SpaceRole::Owner | notarium_core::auth::SpaceRole::Editor
+            )
+        {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+        let slot = if predecessor.is_none() {
+            Some(
+                Arc::clone(&self.inner.run_slots)
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        PortError::Domain(DomainError::RateLimited {
+                            retry_after_ms: 1_000,
+                            budget: BudgetKind::Concurrency,
+                        })
+                    })?,
+            )
+        } else {
+            Arc::clone(&self.inner.run_slots).try_acquire_owned().ok()
+        };
         let run = new_run()?;
         let mut requested = account.auth().spaces().clone();
         for (space_id, grant) in &mut requested {
@@ -1009,6 +1052,7 @@ impl AgentRunSupervisor {
             Some((request.scope.clone(), request.thread.clone())),
             sender,
         )?;
+        lease.check()?;
         let registration = {
             let mut threads = self
                 .inner
@@ -1124,6 +1168,7 @@ impl AgentRunSupervisor {
             cancellation,
             lease,
             owner,
+            _slot: slot,
             admitted: AtomicBool::new(false),
         });
         let previous = {

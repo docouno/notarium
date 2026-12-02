@@ -604,13 +604,29 @@ impl LocalBlobStore {
         }
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.read(true).follow(FollowSymlinks::No);
-        let mut file = blobs_dir
+        let file = blobs_dir
             .dir
             .open_with(".pairing.json", &opts)
             .map_err(|err| internal_not_committed("local_cas_pairing_open", err.to_string()))?;
-        let mut raw = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut raw)
+        let opened_meta = file
+            .metadata()
+            .map_err(|err| internal_not_committed("local_cas_pairing_stat", err.to_string()))?;
+        if !opened_meta.is_file() {
+            return Err(internal_not_committed(
+                "local_cas_pairing_symlink_rejected",
+                "refusing non-regular blobs/.pairing.json",
+            ));
+        }
+        let mut raw = Vec::with_capacity(opened_meta.len().min(4096) as usize);
+        file.take(4097)
+            .read_to_end(&mut raw)
             .map_err(|err| internal_not_committed("local_cas_pairing_read", err.to_string()))?;
+        if raw.len() > 4096 {
+            return Err(internal_not_committed(
+                "local_cas_pairing_corrupt",
+                "blobs/.pairing.json exceeds maximum length",
+            ));
+        }
         let parsed: crate::schema::LocalCasPairingIdentity = serde_json::from_slice(&raw)
             .map_err(|err| internal_not_committed("local_cas_pairing_corrupt", err.to_string()))?;
         if parsed.version != 1 {
@@ -620,6 +636,72 @@ impl LocalBlobStore {
             ));
         }
         Ok(Some(parsed))
+    }
+
+    /// Verifies in O(1) extra memory that every `(space_id, pub_id)` exists as a
+    /// regular `.zst` publication file on disk without following symlinks.
+    pub fn verify_publications_on_disk(
+        &self,
+        pubs: &[(SpaceId, String)],
+    ) -> Result<bool, PortError> {
+        let blobs_dir = match self.open_dir("blobs", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(pubs.is_empty()),
+            Err(err) => {
+                return Err(internal_not_committed(
+                    "local_cas_pairing_dir",
+                    err.to_string(),
+                ));
+            }
+        };
+        for (space_id, pub_id) in pubs {
+            if !safe_component(pub_id) {
+                return Ok(false);
+            }
+            let space_name = space_id.as_str();
+            let space_dir = match blobs_dir.dir.open_dir_nofollow(space_name) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => {
+                    return Err(internal_not_committed(
+                        "local_cas_scan_open_space",
+                        format!("{space_name}: {err}"),
+                    ));
+                }
+            };
+            let shard_name = local_blob_shard(pub_id);
+            let shard_dir = match space_dir.open_dir_nofollow(&shard_name) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => {
+                    return Err(internal_not_committed(
+                        "local_cas_scan_open_shard",
+                        format!("{space_name}/{shard_name}: {err}"),
+                    ));
+                }
+            };
+            let file_name = format!("{pub_id}.zst");
+            let meta = match shard_dir.symlink_metadata(&file_name) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => {
+                    return Err(internal_not_committed(
+                        "local_cas_scan_file_stat",
+                        format!("{space_name}/{shard_name}/{file_name}: {err}"),
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return Err(internal_not_committed(
+                    "local_cas_scan_symlink_rejected",
+                    format!("{space_name}/{shard_name}/{file_name}"),
+                ));
+            }
+            if !meta.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn write_pairing_identity(
@@ -1047,6 +1129,12 @@ fn collect_publications_in_dir(
                         format!("{space_name}/{shard_name}/{file_name}: {err}"),
                     )
                 })?;
+                if meta.file_type().is_symlink() {
+                    return Err(internal_not_committed(
+                        "local_cas_scan_symlink_rejected",
+                        format!("{space_name}/{shard_name}/{file_name}"),
+                    ));
+                }
                 if !meta.is_file() {
                     continue;
                 }

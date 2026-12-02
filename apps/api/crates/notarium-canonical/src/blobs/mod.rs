@@ -738,7 +738,8 @@ impl crate::CanonicalStore {
                             unreachable!("local pairing requires LocalSqlite profile");
                         };
                         let exists: i64 = sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM blob_publications WHERE state <> 'retired')",
+                            "SELECT EXISTS(SELECT 1 FROM blob_publications WHERE state <> 'retired')
+                                 OR EXISTS(SELECT 1 FROM blob_catalog WHERE ref_count > 0)",
                         )
                         .fetch_one(&mut **conn)
                         .await
@@ -773,48 +774,122 @@ impl crate::CanonicalStore {
         }
 
         // Legacy/restored local CAS without `.pairing.json`: verify every live
-        // referenced publication in `blob_catalog` exists on disk (or, when no
-        // live references exist, that at least one non-retired publication
-        // matches SQLite) before stamping `.pairing.json`.
-        let local_scan = Arc::clone(local);
-        let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
-            .await
-            .map_err(|err| {
-                internal_not_committed("local_cas_pairing_scan_join", err.to_string())
-            })??;
-        let on_disk: HashSet<(SpaceId, String)> = entries.iter().cloned().collect();
-        let live_refs: Vec<(String, String)> = self
+        // referenced publication in `blob_catalog` exists on disk in bounded
+        // keyset chunks (O(1) extra RAM), or when no live references exist, that
+        // at least one non-retired publication matches SQLite, before stamping
+        // `.pairing.json`.
+        let has_live_refs: bool = self
             .with_read_tx(|tx| {
                 Box::pin(async move {
                     let BackendConn::Sqlite(conn) = tx else {
                         unreachable!("local pairing requires LocalSqlite profile");
                     };
-                    sqlx::query_as(
-                        "SELECT space_id, current_publication_id
-                         FROM blob_catalog
-                         WHERE ref_count > 0 AND current_publication_id IS NOT NULL",
+                    let exists: i64 = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM blob_catalog WHERE ref_count > 0)",
                     )
-                    .fetch_all(&mut **conn)
+                    .fetch_one(&mut **conn)
                     .await
                     .map_err(|err| {
-                        internal_not_committed("sqlite_pairing_live_refs", err.to_string())
-                    })
+                        internal_not_committed("sqlite_pairing_live_refs_exists", err.to_string())
+                    })?;
+                    Ok(exists != 0)
                 })
             })
             .await?;
-        if !live_refs.is_empty() {
-            for (space_str, pub_id) in live_refs {
-                let space_id = SpaceId::parse(&space_str).map_err(|err| {
-                    internal_not_committed("sqlite_pairing_live_space_id", err.to_string())
-                })?;
-                if !on_disk.contains(&(space_id, pub_id)) {
+        if has_live_refs {
+            const PAIRING_CATALOG_CHUNK: i64 = 4096;
+            let mut cursor: Option<(String, Vec<u8>)> = None;
+            loop {
+                let page_cursor = cursor.clone();
+                let rows: Vec<(String, Vec<u8>, Option<String>)> = self
+                    .with_read_tx(move |tx| {
+                        Box::pin(async move {
+                            let BackendConn::Sqlite(conn) = tx else {
+                                unreachable!("local pairing requires LocalSqlite profile");
+                            };
+                            match page_cursor {
+                                None => sqlx::query_as(
+                                    "SELECT space_id, content_blake3, current_publication_id
+                                     FROM blob_catalog
+                                     WHERE ref_count > 0
+                                     ORDER BY space_id ASC, content_blake3 ASC
+                                     LIMIT ?1",
+                                )
+                                .bind(PAIRING_CATALOG_CHUNK)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_pairing_live_refs",
+                                        err.to_string(),
+                                    )
+                                }),
+                                Some((after_space, after_hash)) => sqlx::query_as(
+                                    "SELECT space_id, content_blake3, current_publication_id
+                                     FROM blob_catalog
+                                     WHERE ref_count > 0
+                                       AND (space_id > ?1 OR (space_id = ?1 AND content_blake3 > ?2))
+                                     ORDER BY space_id ASC, content_blake3 ASC
+                                     LIMIT ?3",
+                                )
+                                .bind(after_space)
+                                .bind(after_hash)
+                                .bind(PAIRING_CATALOG_CHUNK)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_pairing_live_refs",
+                                        err.to_string(),
+                                    )
+                                }),
+                            }
+                        })
+                    })
+                    .await?;
+                if rows.is_empty() {
+                    break;
+                }
+                let mut batch = Vec::with_capacity(rows.len());
+                for (space_str, hash_bytes, pub_id_opt) in rows {
+                    cursor = Some((space_str.clone(), hash_bytes));
+                    let pub_id = pub_id_opt.ok_or_else(|| {
+                        internal_not_committed(
+                            "local_cas_pairing_corrupt_catalog",
+                            "live blob_catalog row has ref_count > 0 without current_publication_id",
+                        )
+                    })?;
+                    let space_id = SpaceId::parse(&space_str).map_err(|err| {
+                        internal_not_committed("sqlite_pairing_live_space_id", err.to_string())
+                    })?;
+                    batch.push((space_id, pub_id));
+                }
+                let batch_len = batch.len();
+                let local_check = Arc::clone(local);
+                let all_present = tokio::task::spawn_blocking(move || {
+                    local_check.verify_publications_on_disk(&batch)
+                })
+                .await
+                .map_err(|err| {
+                    internal_not_committed("local_cas_pairing_verify_join", err.to_string())
+                })??;
+                if !all_present {
                     return Err(internal_not_committed(
                         "local_cas_pairing_mismatch",
                         "unmarked local CAS is missing live publications referenced by canonical SQLite",
                     ));
                 }
+                if (batch_len as i64) < PAIRING_CATALOG_CHUNK {
+                    break;
+                }
             }
         } else {
+            let local_scan = Arc::clone(local);
+            let entries = tokio::task::spawn_blocking(move || local_scan.list_all_publications())
+                .await
+                .map_err(|err| {
+                    internal_not_committed("local_cas_pairing_scan_join", err.to_string())
+                })??;
             let mut by_space: HashMap<SpaceId, Vec<String>> = HashMap::new();
             for (space_id, pub_id) in entries {
                 by_space.entry(space_id).or_default().push(pub_id);

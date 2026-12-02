@@ -100,7 +100,11 @@ fn visible(ctx: &AccountContext, builtin: &Builtin) -> bool {
             .auth()
             .readonly_system_abilities()
             .contains(builtin.name),
-        _ => true,
+        _ => ctx.auth().spaces().values().any(|grant| {
+            grant
+                .read_classes
+                .contains(&notarium_core::classes::DocClass::Skill)
+        }),
     }
 }
 
@@ -144,6 +148,14 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         project: Option<FolderId>,
     ) -> PortFuture<'_, Vec<AbilitySummary>> {
         self.owned.list_space_abilities(ctx, project)
+    }
+
+    fn list_project_abilities(
+        &self,
+        ctx: SpaceContext,
+        projects: Vec<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        self.owned.list_project_abilities(ctx, projects)
     }
 
     fn ability_summary(

@@ -10,7 +10,7 @@ use notarium_core::{
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
         ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote, FolderSnapshot,
-        Mutation, RenameNote, SpaceContext,
+        Mutation, NoteSnapshot, RenameNote, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity},
 };
@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 
 use super::{
     EgressTarget, MoveInput, NoteInput, NoteRoute, RenameInput, ToolCallContext, ToolName,
-    authorize_note_write, clean_path, corpus, create, decode, edit::EditInput, folder_base,
-    generated_slug, invalid, metadata_snapshot, note_slug, observe_note, preconditions,
-    receipt_result, snapshot, validated_title,
+    authorize_metadata_note_write, authorize_note_write, clean_path, corpus, create, decode,
+    edit::EditInput, folder_base, generated_slug, invalid, metadata_snapshot, note_slug,
+    preconditions, receipt_result, snapshot, validated_title,
 };
 
 pub(in crate::mcp) type ConfirmedStep<'a> = dyn Fn(&HistoryScope, &'static str, u16) -> Result<(SpaceContext, CommandIdentity), PortError>
@@ -1047,6 +1047,94 @@ pub(in crate::mcp) async fn preflight_proposal(
     }
 }
 
+async fn observe_note_for_proposal(
+    owner: &ToolCallContext<'_>,
+    provider: &mut ToolCallContext<'_>,
+    note: &NoteId,
+    expected: Option<&RevisionId>,
+    read_document: bool,
+) -> Result<
+    (
+        NoteRoute,
+        SpaceContext,
+        Option<NoteSnapshot>,
+        Option<notarium_core::ports::NoteMetadataSnapshot>,
+    ),
+    PortError,
+> {
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    let (scope, catalog) = corpus::locate_note_preflight(owner, note).await?;
+    let provider_scope = provider.space(scope.scope().clone()).map_err(collapse)?;
+    corpus::admit_provider_note_read(provider, &provider_scope, &catalog)
+        .await
+        .map_err(collapse)?;
+    let (revision, doc_snap, meta_snap) = if read_document {
+        let before = snapshot(
+            owner,
+            &scope,
+            note,
+            None,
+            CausalBasis::Await(Default::default()),
+        )
+        .await?;
+        let metadata = before.document.metadata();
+        if metadata.lifecycle() != Lifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let _ = corpus::note_document(provider, &provider_scope, &before.document)
+            .await
+            .map_err(collapse)?;
+        let revision = metadata.revision().clone();
+        (revision, Some(before), None)
+    } else {
+        let before = metadata_snapshot(
+            owner,
+            &scope,
+            note,
+            None,
+            CausalBasis::Await(Default::default()),
+        )
+        .await?;
+        if before.metadata.lifecycle() != Lifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
+            .await
+            .map_err(collapse)?;
+        corpus::record_note_origin_by_id(provider, &provider_scope, note)
+            .await
+            .map_err(collapse)?;
+        let revision = before.metadata.revision().clone();
+        (revision, None, Some(before))
+    };
+    corpus::admit_note_write(owner, &scope, &catalog).await?;
+    authorize_note_write(&scope, &catalog.facts)?;
+    if let Some(doc) = &doc_snap {
+        authorize_metadata_note_write(&scope, &doc.document.metadata())?;
+    } else if let Some(meta) = &meta_snap {
+        authorize_metadata_note_write(&scope, &meta.metadata)?;
+    }
+    if expected.is_some_and(|expected| expected != &revision) {
+        return Err(DomainError::RevisionConflict {
+            current: revision,
+            lineage: None,
+        }
+        .into());
+    }
+    let route = NoteRoute {
+        scope: scope.scope().clone(),
+        note: note.clone(),
+        revision,
+    };
+    Ok((route, scope, doc_snap, meta_snap))
+}
+
 pub(in crate::mcp) async fn plan_proposal(
     owner: &ToolCallContext<'_>,
     provider: &mut ToolCallContext<'_>,
@@ -1067,20 +1155,15 @@ pub(in crate::mcp) async fn plan_proposal(
         ToolName::EditNote => {
             let input: EditInput = decode(arguments)?;
             input.validate()?;
-            let route = observe_note(owner, &input.note, input.version_token.as_ref()).await?;
-            let scope = owner.space(route.scope.clone())?;
-            let before = snapshot(
+            let (route, scope, before, _) = observe_note_for_proposal(
                 owner,
-                &scope,
-                &route.note,
-                Some(route.revision.clone()),
-                CausalBasis::Await(Default::default()),
+                provider,
+                &input.note,
+                input.version_token.as_ref(),
+                true,
             )
             .await?;
-            let provider_scope = provider.space(route.scope.clone()).map_err(collapse)?;
-            let _ = corpus::note_document(provider, &provider_scope, &before.document)
-                .await
-                .map_err(collapse)?;
+            let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let original = ClassEgressFence::mcp_note(&before.document, scope.auth())?;
             let schema = if input.edits_view() {
                 owner.registry.engine.space_schema(scope.clone()).await?
@@ -1097,46 +1180,18 @@ pub(in crate::mcp) async fn plan_proposal(
         }
         ToolName::DeleteNote => {
             let input: NoteInput = decode(arguments)?;
-            let route = observe_note(owner, &input.note, None).await?;
-            let scope = owner.space(route.scope.clone())?;
-            let before = metadata_snapshot(
-                owner,
-                &scope,
-                &route.note,
-                Some(route.revision.clone()),
-                CausalBasis::Await(Default::default()),
-            )
-            .await?;
-            let provider_scope = provider.space(route.scope.clone()).map_err(collapse)?;
-            corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
-                .await
-                .map_err(collapse)?;
-            corpus::record_note_origin_by_id(provider, &provider_scope, &route.note)
-                .await
-                .map_err(collapse)?;
+            let (route, _, _, _) =
+                observe_note_for_proposal(owner, provider, &input.note, None, false).await?;
             PreparedNoteAction::Delete { route }
         }
         ToolName::MoveNote => {
             let input: MoveInput = decode(arguments)?;
-            let route = observe_note(owner, &input.target.note, None).await?;
-            let scope = owner.space(route.scope.clone())?;
-            let before = metadata_snapshot(
-                owner,
-                &scope,
-                &route.note,
-                Some(route.revision.clone()),
-                CausalBasis::Await(Default::default()),
-            )
-            .await?;
+            let (route, scope, _, before) =
+                observe_note_for_proposal(owner, provider, &input.target.note, None, false).await?;
+            let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let slug = note_slug(before.provenance.as_ref())?;
             let class = before.metadata.class();
             let provider_scope = provider.space(route.scope.clone()).map_err(collapse)?;
-            corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
-                .await
-                .map_err(collapse)?;
-            corpus::record_note_origin_by_id(provider, &provider_scope, &route.note)
-                .await
-                .map_err(collapse)?;
             let base = provider_scope
                 .auth()
                 .spaces()
@@ -1187,23 +1242,9 @@ pub(in crate::mcp) async fn plan_proposal(
         ToolName::RenameNote => {
             let input: RenameInput = decode(arguments)?;
             let title = validated_title(&input.title)?;
-            let route = observe_note(owner, &input.target.note, None).await?;
-            let scope = owner.space(route.scope.clone())?;
-            let before = metadata_snapshot(
-                owner,
-                &scope,
-                &route.note,
-                Some(route.revision.clone()),
-                CausalBasis::Await(Default::default()),
-            )
-            .await?;
-            let provider_scope = provider.space(route.scope.clone()).map_err(collapse)?;
-            corpus::admit_note_metadata_write(provider, &provider_scope, &before.metadata)
-                .await
-                .map_err(collapse)?;
-            corpus::record_note_origin_by_id(provider, &provider_scope, &route.note)
-                .await
-                .map_err(collapse)?;
+            let (route, _, _, before) =
+                observe_note_for_proposal(owner, provider, &input.target.note, None, false).await?;
+            let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let metadata = before
                 .provenance
                 .ok_or_else(|| invalid(ValidationReason::NotReady))?;
@@ -1264,9 +1305,10 @@ pub(in crate::mcp) async fn apply_proposal(
             edited_view,
         } => {
             let (scope, identity) = step(&route.scope, "edit_note", 0)?;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             let before = snapshot(
                 owner,
-                &scope,
+                &fenced,
                 &route.note,
                 Some(route.revision.clone()),
                 CausalBasis::Await(Default::default()),
@@ -1275,7 +1317,8 @@ pub(in crate::mcp) async fn apply_proposal(
             if before.document.class() == DocClass::EncryptedNote {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let original = before.document.explicit_read(scope.auth())?;
+            authorize_metadata_note_write(&fenced, &before.document.metadata())?;
+            let original = before.document.explicit_read(fenced.auth())?;
             if before.document.digest() != plan.base_content_hash {
                 return Err(DomainError::RevisionConflict {
                     current: before.document.revision().clone(),
@@ -1287,7 +1330,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 let changed = notarium_syntax::patch::apply(original, &plan)?;
                 super::edit::validate_confirmed_view_with_schema_journal(
                     owner,
-                    &scope,
+                    &fenced,
                     "confirmed-edit-note-view-schema",
                     &changed,
                     &route.note,
@@ -1299,7 +1342,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 .registry
                 .engine
                 .edit_note(
-                    owner.fence_confirmed_effect(scope.clone()).await?,
+                    fenced,
                     Mutation {
                         identity,
                         preconditions: preconditions(&route),

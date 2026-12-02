@@ -165,7 +165,9 @@ pub(in crate::mcp::note_tools) async fn prepare(
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
     let project = observe_project(owner, &project).await?;
-    let place = project_placement(owner, project, false).await?;
+    if project.scope.space_id != project.reference.space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
     let collapse = |error: PortError| {
         if corpus::hidden(&error) {
             notarium_core::DomainError::ResourceNotFound.into()
@@ -173,19 +175,23 @@ pub(in crate::mcp::note_tools) async fn prepare(
             error
         }
     };
-    let provider_scope = provider
-        .space(place.project.scope.clone())
-        .map_err(collapse)?;
+    let provider_scope = provider.space(project.scope.clone()).map_err(collapse)?;
     let project_info = owner
         .registry
         .catalog
-        .folder(owner.account(), place.project.reference.clone())
+        .folder(owner.account(), project.reference.clone())
         .await?;
+    if project_info.reference != project.reference
+        || project_info.space.id != project.scope.space_id
+        || project_info.lifecycle != notarium_core::model::Lifecycle::Active
+    {
+        return Err(notarium_core::DomainError::ResourceNotFound.into());
+    }
     corpus::admit_folder_write(
         provider,
         &provider_scope,
-        &place.project.reference,
-        Some(place.project.reference.clone()),
+        &project.reference,
+        Some(project.reference.clone()),
         &project_info.ancestor_folders,
         DocClass::UserDoc,
     )
@@ -194,11 +200,12 @@ pub(in crate::mcp::note_tools) async fn prepare(
     corpus::record_folder_origin(
         provider,
         &provider_scope,
-        &place.project.reference,
-        Some(place.project.reference.clone()),
+        &project.reference,
+        Some(project.reference.clone()),
     )
     .await
     .map_err(collapse)?;
+    let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
         let plan = async {
@@ -269,7 +276,12 @@ pub(in crate::mcp::note_tools) async fn prepare(
         steps.push(match proposed {
             Ok(draft) => CreateStep::Ready(Box::new(draft)),
             Err(PortError::Domain(error))
-                if batch && !matches!(error, notarium_core::DomainError::RateLimited { .. }) =>
+                if batch
+                    && !matches!(
+                        error,
+                        notarium_core::DomainError::AuthenticationFailed
+                            | notarium_core::DomainError::RateLimited { .. }
+                    ) =>
             {
                 CreateStep::Invalid {
                     code: error.code().to_owned(),
@@ -399,7 +411,11 @@ pub(in crate::mcp::note_tools) async fn apply(
             }
             Err(error) => match batch_operational_error(LABEL, error, committed_any) {
                 PortError::Domain(domain)
-                    if !matches!(domain, notarium_core::DomainError::RateLimited { .. }) =>
+                    if !matches!(
+                        domain,
+                        notarium_core::DomainError::AuthenticationFailed
+                            | notarium_core::DomainError::RateLimited { .. }
+                    ) =>
                 {
                     results.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }

@@ -136,6 +136,7 @@ async fn project_placement(
     if project.scope.space_id != project.reference.space_id {
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
+    call.record_external_space(project.scope.space_id.clone());
     let read_scope = call.space(project.scope.clone())?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
@@ -1037,7 +1038,12 @@ pub(super) async fn create_many(
                 created.push(Ok(item));
             }
             Err(error) => match batch_operational_error(LABEL, error, committed_any) {
-                PortError::Domain(domain) if !matches!(domain, DomainError::RateLimited { .. }) => {
+                PortError::Domain(domain)
+                    if !matches!(
+                        domain,
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                    ) =>
+                {
                     created.push(Err(domain));
                 }
                 operational => return Err(operational),
@@ -1053,18 +1059,22 @@ pub(super) async fn create_many(
                 continue;
             }
         };
-        let (committed, link_error) = match resolve_batch_links(call, &placement, &draft, &titles)
-            .await
-        {
-            Ok(Some(committed)) => (committed, None),
-            Ok(None) => (draft.committed, None),
-            Err(error) => match batch_operational_error(LABEL, error, true) {
-                PortError::Domain(domain) if !matches!(domain, DomainError::RateLimited { .. }) => {
-                    (draft.committed, Some(domain.code()))
-                }
-                operational => return Err(operational),
-            },
-        };
+        let (committed, link_error) =
+            match resolve_batch_links(call, &placement, &draft, &titles).await {
+                Ok(Some(committed)) => (committed, None),
+                Ok(None) => (draft.committed, None),
+                Err(error) => match batch_operational_error(LABEL, error, true) {
+                    PortError::Domain(domain)
+                        if !matches!(
+                            domain,
+                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                        ) =>
+                    {
+                        (draft.committed, Some(domain.code()))
+                    }
+                    operational => return Err(operational),
+                },
+            };
         let mut value = result(call, &placement, &draft.prepared, committed, draft.parent)
             .await
             .map_err(|error| batch_operational_error(LABEL, error, true))?;

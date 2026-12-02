@@ -58,6 +58,7 @@ pub(super) async fn run_keeper_turn(
     let initial = turn.ensure_log(&budget).await?;
     let first_parent = initial.head;
     let mut head = initial.head;
+    let mut expected_revision = initial.revision;
     let selection = turn.select(revocations, &budget).await?;
     let model = selection
         .completion
@@ -79,7 +80,7 @@ pub(super) async fn run_keeper_turn(
         .await?;
         let branch = &history.branch;
         turn.check_log(&branch.thread)?;
-        if branch.thread.head != head {
+        if branch.thread.head != head || branch.thread.revision != expected_revision {
             return Err(conflict(&branch.thread));
         }
         let abilities_ctx = turn.context(&budget)?;
@@ -183,7 +184,9 @@ pub(super) async fn run_keeper_turn(
             )
             .await?;
         head = appended.seq;
-        let mut expected_revision = appended.thread_revision;
+        expected_revision = appended
+            .thread_revision
+            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
         if compacting {
             continue;
         }
@@ -201,12 +204,7 @@ pub(super) async fn run_keeper_turn(
                     && (entry.kind == ChatEntryKind::Redacted
                         || matches!(entry.body, ChatBody::Redacted))
             });
-            if current.head != head
-                || expected_revision
-                    .as_ref()
-                    .is_some_and(|expected| expected != &current.revision)
-                || head_redacted
-            {
+            if current.head != head || current.revision != expected_revision || head_redacted {
                 return Err(conflict(&current));
             }
             let (display, egress) = turn
@@ -237,7 +235,9 @@ pub(super) async fn run_keeper_turn(
                 )
                 .await?;
             head = appended_tool.seq;
-            expected_revision = appended_tool.thread_revision;
+            expected_revision = appended_tool
+                .thread_revision
+                .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
         }
     }
 }

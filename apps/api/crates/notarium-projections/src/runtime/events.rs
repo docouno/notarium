@@ -10,7 +10,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::{ChatAudience, SpaceLifecycle},
+    auth::{ChatAudience, SpaceKind, SpaceLifecycle},
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{NoteId, ProjectionGeneration, SpaceSeq},
@@ -23,8 +23,6 @@ use notarium_core::{
     receipt::{ChangeCursor, MutationEffect},
 };
 use tokio::sync::{RwLockReadGuard, broadcast, watch};
-
-use crate::query::entry_folder;
 
 use super::{
     ProjectionEngine, PublishedCut, SpaceSlot, apply,
@@ -767,33 +765,12 @@ pub(super) fn authorize_entry(
     ctx: &SpaceContext,
     permit: &LiveReadPermit,
 ) -> Result<(), PortError> {
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    super::read::authorize_entry(
-        permit,
-        ctx,
-        entry_folder(grant, permit.root_folder_id(), None),
-    )
+    super::read::authorize_space_entry(permit, ctx, permit.root_folder_id(), true)
 }
 
 /// Read-only entry check that never mutates shared branch taint.
 fn can_view_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Result<(), PortError> {
-    ctx.check_current(permit.scope())?;
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    let folder = entry_folder(grant, permit.root_folder_id(), None);
-    let facts = permit
-        .folder_facts(folder)
-        .ok_or(DomainError::ResourceNotFound)?;
-    ctx.auth()
-        .can_view_folder(permit.space(), folder, &facts.ancestor_folders)?;
-    Ok(())
+    super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
 }
 
 /// Lifecycle closing/archiving notices must remain deliverable even after
@@ -813,6 +790,21 @@ fn can_view_lifecycle_entry(ctx: &SpaceContext, permit: &LiveReadPermit) -> Resu
             .folder_facts_any_space_lifecycle(root, true)
             .ok_or(DomainError::ResourceNotFound)?;
         if !facts.ancestor_folders.contains(root) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    } else if let Some(scope) = ctx.auth().in_app_provider()
+        && permit.space().kind != SpaceKind::Instance
+        && let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id)
+        && ceiling.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
+        && !ceiling.projects.is_empty()
+    {
+        let any_active_project = ceiling.projects.iter().any(|(project, classes)| {
+            !classes.is_empty()
+                && permit
+                    .folder_facts_any_space_lifecycle(project, true)
+                    .is_some_and(|facts| facts.ancestor_folders.contains(project))
+        });
+        if !any_active_project {
             return Err(DomainError::ResourceNotFound.into());
         }
     }
@@ -1126,13 +1118,6 @@ async fn space_delivery<'engine>(
             }
         } else {
             if let SpaceEventKind::Job(job) = &event.kind {
-                let floor = engine.erasure_floor(&event.scope);
-                if event.seq <= floor {
-                    drop(permit);
-                    let target = floor.max(event.seq);
-                    return transport_refresh(engine, ctx, generation, delivered, Some(target))
-                        .await;
-                }
                 let Some(grant) = ctx.auth().spaces().get(&event.scope.space_id) else {
                     return Ok(None);
                 };
@@ -1143,6 +1128,13 @@ async fn space_delivery<'engine>(
                         .is_err()
                 {
                     return Ok(None);
+                }
+                let floor = engine.erasure_floor(&event.scope);
+                if event.seq <= floor {
+                    drop(permit);
+                    let target = floor.max(event.seq);
+                    return transport_refresh(engine, ctx, generation, delivered, Some(target))
+                        .await;
                 }
                 if let ContentJobKind::Export { notes, .. } = &job.kind {
                     for note in notes {

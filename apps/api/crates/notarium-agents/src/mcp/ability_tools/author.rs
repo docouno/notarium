@@ -213,10 +213,17 @@ async fn resolve_role_skill_refs(
     for raw in raw_skills {
         let trimmed = raw.trim();
         let summary = if let Some(identity) = parse_explicit_identity(call, trimmed).await? {
-            call.registry
+            let summary = call
+                .registry
                 .catalog
                 .ability_summary(call.account(), identity)
-                .await?
+                .await?;
+            if let Some(meta) = &summary.metadata {
+                call.record_external_note_metadata(meta.clone());
+            } else if let AbilityIdentity::Note { note } = &summary.reference.identity {
+                call.record_external_space(note.space_id.clone());
+            }
+            summary
         } else {
             let wanted = normalize_ability_name(trimmed)?;
             let mut candidates = crate::abilities::list_system_abilities(&call.account());
@@ -523,6 +530,7 @@ async fn load_saved_edit_source(
             },
         )
         .await?;
+    call.record_external_trashed_replay_note_metadata(snapshot.document.metadata());
     if snapshot.document.class() != DocClass::Skill {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -602,6 +610,7 @@ async fn load_mute_only_metadata(
                 Err(err) if corpus::hidden(&err) => return Ok((String::new(), None, Vec::new())),
                 Err(err) => return Err(err),
             };
+            call.record_external_trashed_replay_note_metadata(snapshot.document.metadata());
             if snapshot.document.class() != DocClass::Skill {
                 return Ok((String::new(), None, Vec::new()));
             }

@@ -2332,6 +2332,13 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
         self.inner.list_space_abilities(ctx, project)
     }
+    fn list_project_abilities(
+        &self,
+        ctx: SpaceContext,
+        projects: Vec<FolderId>,
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        self.inner.list_project_abilities(ctx, projects)
+    }
     fn ability_summary(
         &self,
         ctx: AccountContext,
@@ -3245,7 +3252,7 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
         .unwrap()
         .value;
     let bob_id = bob_account.id;
-    fixture
+    let bob_mem_add = fixture
         .control
         .change_membership(
             shared_ctx.clone(),
@@ -3283,10 +3290,10 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
         .account(bob_ctx.clone(), bob_id.clone())
         .await
         .unwrap();
-    let bob_pat = fixture
+    let bob_pat_commit = fixture
         .control
         .create_pat(
-            bob_ctx,
+            bob_ctx.clone(),
             CreatePat {
                 name: "bob-ability-write".into(),
                 scope: BearerScope::Write,
@@ -3297,8 +3304,8 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
             },
         )
         .await
-        .unwrap()
-        .value;
+        .unwrap();
+    let bob_pat = bob_pat_commit.value;
     let bob_pat_auth = fixture
         .control
         .resolve(support::evidence(
@@ -3311,7 +3318,7 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
         .registry
         .call_tool(
             McpInvocationContext {
-                account: AccountContext::new(bob_pat_auth, budget()),
+                account: AccountContext::new(bob_pat_auth.clone(), budget()),
                 target: EgressTarget::ExternalMcp,
                 request_key: CommandKey::from_bytes([209; 16]),
             },
@@ -3326,6 +3333,89 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
         ),
         "pg={pg}: delete_ability on EncryptedNote in Viewer Shared Space must return ResourceNotFound (not SpaceReadOnly), got {:?}",
         del_enc_res.err()
+    );
+
+    // 1b. Zero-space narrowed PAT (after removal from its only selected Space)
+    //     must NOT resurrect muted built-in system abilities (`use_role` -> ResourceNotFound).
+    let _ = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(bob_pat_auth, budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([208; 16]),
+            },
+            "edit_ability",
+            json!({ "ref": "system:research", "muted": true }),
+        )
+        .await
+        .unwrap();
+    let bob_rev_after_mute = fixture
+        .control
+        .account(bob_ctx.clone(), bob_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let bob_narrow_pat = fixture
+        .control
+        .create_pat(
+            bob_ctx,
+            CreatePat {
+                name: "bob-narrow-shared".into(),
+                scope: BearerScope::Read,
+                ability_write: false,
+                selected_spaces: Some(vec![shared.history.space_id.clone()]),
+                expires_at_ms: None,
+                expected: bob_rev_after_mute,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    fixture
+        .control
+        .change_membership(
+            shared_ctx.clone(),
+            MembershipChange {
+                command: CommandKey::from_bytes([205; 16]),
+                member: bob_id.clone(),
+                role: None,
+                expected: bob_mem_add.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let bob_zero_space_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Pat,
+            bob_narrow_pat.token.expose(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        bob_zero_space_auth.spaces().is_empty(),
+        "pg={pg}: narrowed PAT after removal from its only Space must have zero Space grants"
+    );
+    let zero_sys_res = fixture
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(bob_zero_space_auth, budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([204; 16]),
+            },
+            "use_role",
+            json!({ "role": "research" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            zero_sys_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: zero-space PAT must not activate muted system role, got {:?}",
+        zero_sys_res.err()
     );
 
     // -----------------------------------------------------------------------
@@ -3484,6 +3574,69 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
     assert_eq!(
         replayed_use["instructions"],
         "Original compact instructions rev1."
+    );
+
+    // RoleBindPlan in control `mcp_dedup.safe_result` must remain strictly content-free
+    // (zero persisted role name/description), and after deleting the role note,
+    // `use_role` replay must fail closed (`ResourceNotFound`) while `start_session`
+    // replay degrades `activeRole` cleanly to null.
+    let leaked_role_frontmatter = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT COUNT(*) FROM mcp_dedup \
+             WHERE safe_result LIKE '%Compact initial role%' \
+                OR safe_result LIKE '%sec-retry-role%'",
+        )
+        .await;
+    assert_eq!(
+        leaked_role_frontmatter, 0,
+        "pg={pg}: RoleBindPlan in mcp_dedup.safe_result must not persist ability frontmatter"
+    );
+    let _ = call(
+        &fixture,
+        &human,
+        219,
+        "delete_ability",
+        json!({ "ref": retry_role_ref }),
+    )
+    .await
+    .unwrap();
+    let deleted_use_replay = call(
+        &fixture,
+        &human,
+        214,
+        "use_role",
+        json!({
+            "session": replay_session_id,
+            "role": "sec-retry-role",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            deleted_use_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: replaying use_role after deleting the bound role note must fail closed with ResourceNotFound, got {:?}",
+        deleted_use_replay.err()
+    );
+    let deleted_start_replay = call(
+        &fixture,
+        &human,
+        213,
+        "start_session",
+        json!({
+            "session": { "name": "sec-never-squatted" },
+            "role": "sec-retry-role",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(
+        deleted_start_replay["activeRole"].is_null(),
+        "pg={pg}: replaying start_session after deleting the bound role note must degrade activeRole to null"
     );
 
     // -----------------------------------------------------------------------
@@ -3768,7 +3921,7 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
     )
     .await;
     let race_note_id = NoteId::from_bytes([251; 16]);
-    fixture
+    let race_note_rev = fixture
         .canonical
         .create_note(
             proj_only_ctx.clone(),
@@ -3791,7 +3944,9 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .value
+        .revision;
     let toctou_thread = ChatThreadId::from_bytes([252; 16]);
     let toctou_run = AgentRunId::from_bytes([252; 16]);
     let toctou_run_auth = human_with_proj_space
@@ -3851,6 +4006,7 @@ async fn exercise_mcp_ability_preview_and_keeper_regressions(pg: bool) {
     let toctou_key = CommandKey::from_bytes([253; 16]);
     let toctou_args = json!({
         "ref": race_note_id,
+        "versionToken": race_note_rev,
         "operation": "findReplace",
         "find": "definitely-absent-toctou-probe",
         "content": "replacement",

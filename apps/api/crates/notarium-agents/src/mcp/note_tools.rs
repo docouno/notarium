@@ -205,6 +205,7 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     } else if replayed {
+        call.record_external_space(route.scope.space_id.clone());
         let scope = call.space(route.scope.clone())?;
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
@@ -219,6 +220,7 @@ async fn route_inner(
                     CausalBasis::Await(Default::default()),
                 )
                 .await?;
+                call.record_external_trashed_replay_note_metadata(observed.metadata.clone());
                 authorize_metadata_note_write(&scope, &observed.metadata)?;
                 if observed.metadata.lifecycle() == Lifecycle::Trashed {
                     trashed_replay = true;

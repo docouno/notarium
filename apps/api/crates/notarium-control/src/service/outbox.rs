@@ -145,6 +145,10 @@ const DETACHED_DELIVERY_BUDGET: Duration = Duration::from_secs(30);
 /// Bounded below `MAX_QUEUED_WRITERS` (64) so concurrent detached revocation
 /// deliveries and `delivered_at` mark writes can never starve Control writes.
 pub(super) const MAX_CONCURRENT_REVOCATION_DELIVERIES: usize = 32;
+/// Bounds detached post-commit tasks parked waiting for an active delivery slot
+/// under revoker stalls; overflow fails fast as `CommitEffect::Unknown` so
+/// retries or startup drain settle the committed outbox row later.
+pub(super) const MAX_QUEUED_REVOCATION_WAITERS: usize = 64;
 
 impl ControlService {
     /// Commit the Control SQL transaction first, then deliver all newly enqueued
@@ -182,11 +186,15 @@ impl ControlService {
                 to_revoke.push(decode_event(event)?);
             }
         }
+        if to_revoke.is_empty() {
+            return budget.commit_tx(tx).await;
+        }
         budget.check(CommitEffect::NotCommitted)?;
         let store = self.store.clone();
         let revoker = Arc::clone(&self.revoker);
         let clock = Arc::clone(&self.clock);
         let outbox_delivery = Arc::clone(&self.outbox_delivery);
+        let outbox_waiters = Arc::clone(&self.outbox_waiters);
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
             tx.commit().await?;
@@ -202,6 +210,12 @@ impl ControlService {
                 cancellation: shutdown.clone(),
                 remaining: remaining(),
             });
+            let waiter = outbox_waiters.try_acquire_owned().map_err(|_| {
+                unavailable(
+                    "control revocation delivery queue full",
+                    CommitEffect::Unknown,
+                )
+            })?;
             let _permit = gate_budget
                 .run(
                     async {
@@ -215,6 +229,7 @@ impl ControlService {
                     CommitEffect::Unknown,
                 )
                 .await?;
+            drop(waiter);
 
             let mut delivered_ids = Vec::with_capacity(to_revoke.len());
             let mut first_error: Option<PortError> = None;
@@ -346,35 +361,44 @@ impl ControlService {
                     CommitEffect::Unknown,
                 )
             })?;
-        let _ = read_tx.finish().await;
+        let _ = budget.run(read_tx.finish(), CommitEffect::Unknown).await;
         if event.delivered_at.is_some() {
             return Ok(());
         }
-        let store = self.store.clone();
-        let revoker = Arc::clone(&self.revoker);
-        let clock = Arc::clone(&self.clock);
-        let outbox_delivery = Arc::clone(&self.outbox_delivery);
-        let shutdown = self.shutdown.clone();
-        let event_id = id.clone();
-        let handle = tokio::spawn(async move {
-            let detached = OperationBudget::new(CallBudget {
-                request: event_id.clone(),
-                cancellation: shutdown,
-                remaining: DETACHED_DELIVERY_BUDGET,
-            });
-            let _permit = detached
-                .run(
-                    async {
-                        outbox_delivery.acquire_owned().await.map_err(|_| {
+        let permit = budget
+            .run(
+                async {
+                    Arc::clone(&self.outbox_delivery)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| {
                             unavailable(
                                 "control revocation delivery gate closed",
                                 CommitEffect::Unknown,
                             )
                         })
-                    },
+                },
+                CommitEffect::Unknown,
+            )
+            .await
+            .map_err(|_: PortError| {
+                unavailable(
+                    "control committed revocation pending",
                     CommitEffect::Unknown,
                 )
-                .await?;
+            })?;
+        let store = self.store.clone();
+        let revoker = Arc::clone(&self.revoker);
+        let clock = Arc::clone(&self.clock);
+        let shutdown = self.shutdown.clone();
+        let event_id = id.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            let detached = OperationBudget::new(CallBudget {
+                request: event_id.clone(),
+                cancellation: shutdown,
+                remaining: DETACHED_DELIVERY_BUDGET,
+            });
             deliver_revocation_parts(&store, &revoker, &clock, &detached, event).await
         });
         budget

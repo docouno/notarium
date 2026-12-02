@@ -624,6 +624,7 @@ pub(super) async fn handle(
             plan(call, &parsed).await
         })
         .await?;
+    call.record_external_space(route.scope.space_id.clone());
     let scope = call.space(route.scope.clone())?;
     let in_app = matches!(
         call.target,

@@ -76,6 +76,7 @@ pub struct ControlService {
     config: ControlConfig,
     installation: InstallationId,
     outbox_delivery: Arc<tokio::sync::Semaphore>,
+    outbox_waiters: Arc<tokio::sync::Semaphore>,
     shutdown: Cancellation,
 }
 impl Drop for ControlService {
@@ -127,6 +128,9 @@ impl ControlService {
             installation,
             outbox_delivery: Arc::new(tokio::sync::Semaphore::new(
                 outbox::MAX_CONCURRENT_REVOCATION_DELIVERIES,
+            )),
+            outbox_waiters: Arc::new(tokio::sync::Semaphore::new(
+                outbox::MAX_QUEUED_REVOCATION_WAITERS,
             )),
             shutdown: Cancellation::default(),
         };

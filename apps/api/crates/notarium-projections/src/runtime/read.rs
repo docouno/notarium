@@ -343,10 +343,10 @@ impl ProjectionEngine {
                 }
                 Some(RetainedQuery::View(view)) => ensure_active(&permit, ctx, &view.view.note)?,
                 None if mark_taint => {
-                    authorize_query(&permit, ctx, permit.root_folder_id(), None, true)?;
+                    authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 }
                 None => {
-                    can_view_query_entry(&permit, ctx, permit.root_folder_id(), None, true)?;
+                    can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 }
             }
         }
@@ -1747,6 +1747,80 @@ fn can_view_query_entry(
     Ok(entry)
 }
 
+pub(super) fn authorize_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+) -> Result<(), PortError> {
+    let grant = ctx
+        .auth()
+        .spaces()
+        .get(&ctx.scope().space_id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    if grant.project_root.is_none()
+        && let Some(scope) = ctx.auth().in_app_provider()
+        && permit.space().kind != notarium_core::auth::SpaceKind::Instance
+        && let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id)
+        && ceiling.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
+        && !ceiling.projects.is_empty()
+    {
+        ctx.check_current(permit.scope())?;
+        for (project, classes) in &ceiling.projects {
+            if classes.is_empty() {
+                continue;
+            }
+            if let Some(facts) = permit.active_folder_facts(project, active_only)
+                && ctx
+                    .auth()
+                    .authorize_folder_read(permit.space(), project, &facts.ancestor_folders)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    authorize_query(permit, ctx, root, None, active_only).map(|_| ())
+}
+
+pub(super) fn can_view_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+) -> Result<(), PortError> {
+    let grant = ctx
+        .auth()
+        .spaces()
+        .get(&ctx.scope().space_id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    if grant.project_root.is_none()
+        && let Some(scope) = ctx.auth().in_app_provider()
+        && permit.space().kind != notarium_core::auth::SpaceKind::Instance
+        && let Some(ceiling) = scope.spaces.get(&ctx.scope().space_id)
+        && ceiling.space_wide.as_ref().is_none_or(BTreeSet::is_empty)
+        && !ceiling.projects.is_empty()
+    {
+        ctx.check_current(permit.scope())?;
+        for (project, classes) in &ceiling.projects {
+            if classes.is_empty() {
+                continue;
+            }
+            if let Some(facts) = permit.active_folder_facts(project, active_only)
+                && ctx
+                    .auth()
+                    .can_view_folder(permit.space(), project, &facts.ancestor_folders)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    can_view_query_entry(permit, ctx, root, None, active_only).map(|_| ())
+}
+
 pub(super) fn ensure_active(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
@@ -2841,9 +2915,9 @@ impl ProjectionEngine {
                 let index = self.open_index_async(&cut).await?;
                 let permit = cut.live.read(&ctx.budget).await?;
                 if mark_taint {
-                    authorize_query(&permit, &ctx, &cut.root_folder_id, None, true)?;
+                    authorize_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
                 } else {
-                    can_view_query_entry(&permit, &ctx, &cut.root_folder_id, None, true)?;
+                    can_view_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
                 }
                 let universe = query::structural_universe(
                     &index,
@@ -2902,7 +2976,7 @@ impl ProjectionEngine {
                     {
                         let permit = handle.read(&ctx.budget).await?;
                         let _admission = self.current_admission(self.active_generation())?;
-                        can_view_query_entry(&permit, ctx, permit.root_folder_id(), None, true)?;
+                        can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                         if checked_head != Some(permit.head()) {
                             results.clear();
                             checked_head = Some(permit.head());
@@ -2958,7 +3032,7 @@ impl StructuralReadPort for ProjectionEngine {
                 let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
                 let permit = handle.read(&ctx.budget).await?;
                 let _admission = self.current_admission(self.active_generation())?;
-                can_view_query_entry(&permit, ctx, permit.root_folder_id(), None, true)?;
+                can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 match permit.classify(ctx, note, true)? {
                     LiveNoteStatus::ActiveVisible(facts) => {
                         ctx.auth().authorize_read(&facts)?;
@@ -3006,7 +3080,7 @@ impl StructuralReadPort for ProjectionEngine {
                     .await?;
                 let head = {
                     let permit = live.read(&ctx.budget).await?;
-                    authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                     permit.head()
                 };
                 if let Ok(current) = self.published_cut(ctx.scope())
@@ -3051,7 +3125,7 @@ impl StructuralReadPort for ProjectionEngine {
                             return Err(stale());
                         }
                         if permit.head() != head {
-                            authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                            authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                             for (card, id) in result.iter_mut().zip(&notes) {
                                 if card.is_some() && ensure_active(&permit, &ctx, id).is_err() {
                                     *card = None;
@@ -3086,7 +3160,7 @@ impl StructuralReadPort for ProjectionEngine {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if permit.head() != head {
-                    authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                 }
                 for (card, id) in cards.iter_mut().zip(notes) {
                     if card.is_some() && ensure_active(&permit, &ctx, &id).is_err() {

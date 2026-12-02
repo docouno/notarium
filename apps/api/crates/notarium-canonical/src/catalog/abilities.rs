@@ -507,6 +507,90 @@ pub(super) async fn list_space_abilities(
         .await
 }
 
+pub(super) async fn list_project_abilities(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    projects: Vec<FolderId>,
+) -> Result<Vec<AbilitySummary>, PortError> {
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = ctx.scope().clone();
+    let auth = ctx.auth().clone();
+    store
+        .with_read_tx_budget(Some(&ctx.budget), |tx| {
+            Box::pin(async move {
+                if auth
+                    .spaces()
+                    .get(&scope.space_id)
+                    .is_none_or(|g| g.read_classes.is_empty())
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let space = load_space_record(tx, &scope.space_id).await?;
+                space.scope.check(&scope)?;
+                if space.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if space.space.kind == SpaceKind::Instance {
+                    return Ok(Vec::new());
+                }
+                let mut cache = FolderAncestryCache::default();
+                let mut out = Vec::new();
+                for project_id in projects {
+                    let anc = match cache
+                        .load_ancestry_tx(tx, &space.scope.space_id, &project_id, false)
+                        .await
+                    {
+                        Ok(anc) => anc,
+                        Err(PortError::Domain(
+                            DomainError::ResourceNotFound | DomainError::AccessDenied,
+                        )) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if auth
+                        .can_view_folder(&space.space, &project_id, &anc.ancestors)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let proj_row =
+                        match load_folder_head_row(tx, &space.scope.space_id, &project_id).await {
+                            Ok(row) => row,
+                            Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                            Err(error) => return Err(error),
+                        };
+                    if proj_row.lifecycle == Lifecycle::Active
+                        && proj_row.is_project
+                        && proj_row.parent_folder_id.as_ref() == Some(&space.root_folder_id)
+                        && let Some(proj_ab) =
+                            find_active_abilities_folder_tx(tx, &space.scope.space_id, &project_id)
+                                .await?
+                    {
+                        let ab_scope = AbilityScope::Project(FolderRef {
+                            space_id: space.scope.space_id.clone(),
+                            folder_id: project_id,
+                        });
+                        scan_abilities_folder_tx(
+                            tx, &auth, &space, &proj_ab, ab_scope, &mut cache, &mut out, false,
+                        )
+                        .await?;
+                    }
+                }
+                out.sort_by(|a, b| {
+                    a.reference
+                        .scope
+                        .precedence()
+                        .cmp(&b.reference.scope.precedence())
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.reference.identity.cmp(&b.reference.identity))
+                });
+                Ok(out)
+            })
+        })
+        .await
+}
+
 pub(super) async fn ability_summary(
     store: &CanonicalStore,
     ctx: AccountContext,

@@ -1535,6 +1535,32 @@ async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked
             !pairing_file.exists(),
             "failed pre-open scan must not stamp .pairing.json"
         );
+
+        // Case 4: Leaf `.zst` symlink in an otherwise empty unmarked CAS must fail
+        // closed during pre-open scan instead of being treated as an empty CAS.
+        let sym_blob = TempDataRoot::new("cas-sym-blob");
+        let sym_sql = TempDataRoot::new("cas-sym-sql");
+        let sym_pub = "aa00000000000000";
+        let sym_shard = sym_blob
+            .data_root()
+            .root()
+            .join("blobs")
+            .join(scope.space_id.as_str())
+            .join(notarium_core::epoch::local_blob_shard(sym_pub));
+        fs::create_dir_all(&sym_shard).unwrap();
+        let outside_target = sym_blob.data_root().root().join("outside.txt");
+        fs::write(&outside_target, b"not-a-cas-blob").unwrap();
+        std::os::unix::fs::symlink(&outside_target, sym_shard.join(format!("{sym_pub}.zst")))
+            .unwrap();
+        let sym_open = CanonicalRuntime::open(make_pair(&sym_sql, &sym_blob)).await;
+        assert!(
+            sym_open.is_err(),
+            "leaf .zst symlink in unmarked CAS must fail closed"
+        );
+        assert!(
+            !sym_sql.data_root().canonical().exists(),
+            "failed symlink scan must not create canonical.sqlite"
+        );
     }
 
     // Positive control: original (sql_a, blob_a) pair still opens cleanly and reads both notes.

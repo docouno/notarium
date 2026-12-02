@@ -23,12 +23,12 @@ use crate::{
     derived::{LinkAddress, LinkPosition},
     graph::{SettledGraph, plan_graph},
     index::{IndexView, PostingKey},
-    query::{entry_folder, exact_filter, structural_universe},
+    query::{exact_filter, structural_universe},
 };
 
 use super::{
     ProjectionEngine, PublishedCut, checkpoint_error, graph_settle,
-    read::{authorize_entry, current_bitmap},
+    read::{authorize_space_entry, current_bitmap},
 };
 
 const MAX_ROWS: usize = 200;
@@ -429,12 +429,7 @@ fn authorize_graph_entry(
     ctx: &SpaceContext,
     cut: &PublishedCut,
 ) -> Result<(), PortError> {
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    authorize_entry(permit, ctx, entry_folder(grant, &cut.root_folder_id, None))
+    authorize_space_entry(permit, ctx, &cut.root_folder_id, true)
 }
 
 fn has_full_plain_graph_access(ctx: &SpaceContext) -> bool {

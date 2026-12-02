@@ -9,11 +9,15 @@ use notarium_core::{
     document::estimate_conservative_tokens,
     error::{PortError, ValidationReason},
     ids::*,
-    model::{FolderRef, Lifecycle, NoteRef},
+    model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{catalog::AbilitySummary, *},
     receipt::{AccountCommandIdentity, CausalBasis},
 };
-use notarium_syntax::{ability::normalize_ability_name, carrier::Carrier};
+use notarium_syntax::{
+    ability::{normalize_ability_name, parse_ability_frontmatter},
+    carrier::Carrier,
+    frontmatter,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -220,7 +224,7 @@ fn in_app_allows_system_abilities(call: &ToolCallContext<'_>) -> bool {
 /// Collects active ability summaries across System, Instance, and the target
 /// Space(s)/Project. For InAppProvider, enforces `ClassEgressFence` metadata
 /// checks on detached preflight taint so hidden candidates never leak or taint.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 async fn collect_candidates(
     call: &ToolCallContext<'_>,
     explicit_space: Option<&str>,
@@ -229,13 +233,23 @@ async fn collect_candidates(
     episode: Option<&EpisodeId>,
     system_only: bool,
     include_all_projects: bool,
-) -> Result<(Vec<AbilitySummary>, Option<FolderRef>, Option<SpaceId>), PortError> {
+) -> Result<
+    (
+        Vec<AbilitySummary>,
+        Option<FolderRef>,
+        Option<SpaceId>,
+        std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    ),
+    PortError,
+> {
     let project = match project_ref {
         Some(proj) => Some(proj.clone()),
         None => session::selected_project(call, explicit_project, episode).await?,
     };
     let mut explicit_resolved_space = None;
-    let mut target_spaces: Vec<(SpaceId, Option<FolderId>)> = Vec::new();
+    let mut target_spaces: Vec<(SpaceId, Option<HistoryScope>, Option<FolderId>)> = Vec::new();
+    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
+        std::collections::HashMap::new();
     if let Some(proj) = &project {
         if let Some(sp) = explicit_space {
             let resolved = match session::resolve_space(call, sp).await {
@@ -255,14 +269,18 @@ async fn collect_candidates(
                 }
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            explicit_resolved_space = Some(resolved.scope().space_id.clone());
+            let space_id = resolved.scope().space_id.clone();
+            space_cache.insert(space_id.clone(), Some(resolved));
+            explicit_resolved_space = Some(space_id);
         }
-        target_spaces.push((proj.space_id.clone(), Some(proj.folder_id.clone())));
+        target_spaces.push((proj.space_id.clone(), None, Some(proj.folder_id.clone())));
     } else if let Some(sp) = explicit_space {
         let resolved = session::resolve_space(call, sp).await?;
-        explicit_resolved_space = Some(resolved.scope().space_id.clone());
-        if !call.auth.is_instance_space(&resolved.scope().space_id) {
-            target_spaces.push((resolved.scope().space_id.clone(), None));
+        let space_id = resolved.scope().space_id.clone();
+        space_cache.insert(space_id.clone(), Some(resolved));
+        explicit_resolved_space = Some(space_id.clone());
+        if !call.auth.is_instance_space(&space_id) {
+            target_spaces.push((space_id, None, None));
         }
     }
     if system_only {
@@ -271,199 +289,256 @@ async fn collect_candidates(
         } else {
             Vec::new()
         };
-        return Ok((items, project, explicit_resolved_space));
+        return Ok((items, project, explicit_resolved_space, space_cache));
     }
-    if target_spaces.is_empty() && explicit_resolved_space.is_none() {
-        if call.auth.chat_audience() == Some(ChatAudience::Shared)
-            || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-        {
-            if let Some(pin) = call.auth.pinned_write_space() {
-                let project_root = if include_all_projects {
-                    call.auth
-                        .spaces()
-                        .get(pin)
-                        .and_then(|g| g.project_root.clone())
-                } else {
-                    None
-                };
-                target_spaces.push((pin.clone(), project_root));
-            }
-        } else {
-            let readable = session::readable_spaces(call).await?;
-            for card in readable.into_values() {
-                if card.space.kind == SpaceKind::Instance {
-                    continue;
+
+    let mut scanned_foreign = project
+        .as_ref()
+        .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+        || explicit_resolved_space
+            .as_ref()
+            .is_some_and(|s| is_foreign_non_instance(call, s));
+
+    let scan_result: Result<Vec<AbilitySummary>, PortError> = async {
+        const MAX_ABILITY_SPACES_SCANNED: usize = 128;
+        const MAX_ABILITY_PROJECTS_SCANNED: usize = 512;
+        const MAX_ABILITY_CANDIDATES: usize = 4096;
+
+        if target_spaces.is_empty() && explicit_resolved_space.is_none() {
+            if call.auth.chat_audience() == Some(ChatAudience::Shared)
+                || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+            {
+                if let Some(pin) = call.auth.pinned_write_space() {
+                    let project_root = if include_all_projects {
+                        call.auth
+                            .spaces()
+                            .get(pin)
+                            .and_then(|g| g.project_root.clone())
+                    } else {
+                        None
+                    };
+                    target_spaces.push((pin.clone(), None, project_root));
                 }
-                let project_root = if include_all_projects {
-                    call.auth
-                        .spaces()
-                        .get(&card.space.id)
-                        .and_then(|g| g.project_root.clone())
-                } else {
-                    None
-                };
-                target_spaces.push((card.space.id, project_root));
-            }
-        }
-    }
-
-    const MAX_ABILITY_PROJECTS_SCANNED: usize = 512;
-    const MAX_ABILITY_CANDIDATES: usize = 4096;
-
-    let mut out = Vec::new();
-    let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
-        std::collections::HashMap::new();
-    if in_app_allows_system_abilities(call) {
-        out.extend(list_system_abilities(&call.account()));
-    }
-
-    if let Some(instance_id) = call.auth.instance_space().cloned() {
-        match session::space(call, &instance_id).await {
-            Ok(ctx) => {
-                space_cache.insert(instance_id, Some(ctx.clone()));
-                match call
-                    .registry
-                    .catalog
-                    .list_space_abilities(ctx.with_preflight_taint(), None)
-                    .await
-                {
-                    Ok(items) => {
-                        if out.len().saturating_add(items.len()) > MAX_ABILITY_CANDIDATES {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        out.extend(items);
+            } else {
+                let readable = session::readable_spaces(call).await?;
+                for card in readable.into_values() {
+                    if card.space.kind == SpaceKind::Instance {
+                        continue;
                     }
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(err) if corpus::hidden(&err) => {
-                space_cache.insert(instance_id, None);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    let mut projects_scanned = 0_usize;
-    for (space_id, proj_folder) in target_spaces {
-        let ctx = match session::space(call, &space_id).await {
-            Ok(ctx) => {
-                space_cache.insert(space_id.clone(), Some(ctx.clone()));
-                ctx
-            }
-            Err(err) if corpus::hidden(&err) => {
-                space_cache.insert(space_id, None);
-                continue;
-            }
-            Err(err) => return Err(err),
-        };
-        let mut seen_ids: BTreeSet<AbilityIdentity> = BTreeSet::new();
-        match call
-            .registry
-            .catalog
-            .list_space_abilities(ctx.with_preflight_taint(), proj_folder.clone())
-            .await
-        {
-            Ok(items) => {
-                for item in items {
-                    if seen_ids.insert(item.reference.identity.clone()) {
-                        if out.len() >= MAX_ABILITY_CANDIDATES {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        out.push(item);
+                    if is_foreign_non_instance(call, &card.space.id) {
+                        scanned_foreign = true;
                     }
-                }
-            }
-            Err(err) if corpus::hidden(&err) => {}
-            Err(err) => return Err(err),
-        }
-        if include_all_projects && proj_folder.is_none() {
-            let mut cursor = None;
-            for _ in 0..64 {
-                let page = match call
-                    .registry
-                    .catalog
-                    .projects(
-                        ctx.with_preflight_taint(),
-                        ControlPageRequest::new(128, cursor.clone())?,
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(err) if corpus::hidden(&err) => break,
-                    Err(err) => return Err(err),
-                };
-                for project in page.items {
-                    if projects_scanned >= MAX_ABILITY_PROJECTS_SCANNED {
+                    if target_spaces.len() >= MAX_ABILITY_SPACES_SCANNED {
                         return Err(invalid(ValidationReason::BudgetExceeded));
                     }
-                    projects_scanned += 1;
-                    let proj_id = project.folder.folder_id;
+                    let project_root = if include_all_projects {
+                        call.auth
+                            .spaces()
+                            .get(&card.space.id)
+                            .and_then(|g| g.project_root.clone())
+                    } else {
+                        None
+                    };
+                    target_spaces.push((card.space.id, Some(card.history), project_root));
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        if in_app_allows_system_abilities(call) {
+            out.extend(list_system_abilities(&call.account()));
+        }
+
+        if let Some(instance_id) = call.auth.instance_space().cloned() {
+            match session::space(call, &instance_id).await {
+                Ok(ctx) => {
+                    space_cache.insert(instance_id, Some(ctx.clone()));
                     match call
                         .registry
                         .catalog
-                        .list_space_abilities(ctx.with_preflight_taint(), Some(proj_id))
+                        .list_space_abilities(ctx.with_preflight_taint(), None)
                         .await
                     {
                         Ok(items) => {
-                            for item in items {
-                                if seen_ids.insert(item.reference.identity.clone()) {
-                                    if out.len() >= MAX_ABILITY_CANDIDATES {
-                                        return Err(invalid(ValidationReason::BudgetExceeded));
-                                    }
-                                    out.push(item);
-                                }
+                            if out.len().saturating_add(items.len()) > MAX_ABILITY_CANDIDATES {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
                             }
+                            out.extend(items);
                         }
                         Err(err) if corpus::hidden(&err) => {}
                         Err(err) => return Err(err),
                     }
                 }
-                match page.continuation {
-                    Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
-                    _ => break,
+                Err(err) if corpus::hidden(&err) => {
+                    space_cache.insert(instance_id, None);
                 }
-            }
-        }
-    }
-
-    // Filter out items that fail InAppProvider metadata fence without tainting.
-    // ExternalMcp records Space visibility via `session::space` above and per-item
-    // metadata visibility on the filtered/selected items returned to the caller.
-    if !matches!(call.target, EgressTarget::ExternalMcp) {
-        let mut admitted = Vec::with_capacity(out.len());
-        for item in out {
-            let Some(meta) = &item.metadata else {
-                admitted.push(item);
-                continue;
-            };
-            let space_id = meta.reference().space_id.clone();
-            let cached = if let Some(entry) = space_cache.get(&space_id) {
-                entry.clone()
-            } else {
-                let fetched = match session::space(call, &space_id).await {
-                    Ok(scope) => Some(scope),
-                    Err(err) if corpus::hidden(&err) => None,
-                    Err(err) => return Err(err),
-                };
-                space_cache.insert(space_id, fetched.clone());
-                fetched
-            };
-            let Some(scope) = cached else {
-                continue;
-            };
-            match corpus::note_metadata_visible_preflight(call, &scope.with_preflight_taint(), meta)
-                .await
-            {
-                Ok(()) => admitted.push(item),
-                Err(err) if corpus::hidden(&err) => {}
                 Err(err) => return Err(err),
             }
         }
-        out = admitted;
-    }
 
-    Ok((out, project, explicit_resolved_space))
+        let mut projects_scanned = 0_usize;
+        for (space_id, known_history, proj_folder) in target_spaces {
+            if is_foreign_non_instance(call, &space_id) {
+                scanned_foreign = true;
+            }
+            let ctx = if let Some(cached) = space_cache.get(&space_id) {
+                match cached {
+                    Some(ctx) => ctx.clone(),
+                    None => continue,
+                }
+            } else if let Some(history) = known_history {
+                call.record_external_space(space_id.clone());
+                match call.space(history) {
+                    Ok(ctx) => {
+                        space_cache.insert(space_id.clone(), Some(ctx.clone()));
+                        ctx
+                    }
+                    Err(err) if corpus::hidden(&err) => {
+                        space_cache.insert(space_id, None);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match session::space(call, &space_id).await {
+                    Ok(ctx) => {
+                        space_cache.insert(space_id.clone(), Some(ctx.clone()));
+                        ctx
+                    }
+                    Err(err) if corpus::hidden(&err) => {
+                        space_cache.insert(space_id, None);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let mut seen_ids: BTreeSet<AbilityIdentity> = BTreeSet::new();
+            match call
+                .registry
+                .catalog
+                .list_space_abilities(ctx.with_preflight_taint(), proj_folder.clone())
+                .await
+            {
+                Ok(items) => {
+                    for item in items {
+                        if seen_ids.insert(item.reference.identity.clone()) {
+                            if out.len() >= MAX_ABILITY_CANDIDATES {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
+                            }
+                            out.push(item);
+                        }
+                    }
+                }
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            }
+            if include_all_projects && proj_folder.is_none() {
+                let mut cursor = None;
+                for _ in 0..64 {
+                    let page = match call
+                        .registry
+                        .catalog
+                        .projects(
+                            ctx.with_preflight_taint(),
+                            ControlPageRequest::new(128, cursor.clone())?,
+                        )
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(err) if corpus::hidden(&err) => break,
+                        Err(err) => return Err(err),
+                    };
+                    let mut batch_projects = Vec::with_capacity(page.items.len());
+                    for project in page.items {
+                        if projects_scanned >= MAX_ABILITY_PROJECTS_SCANNED {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        projects_scanned += 1;
+                        batch_projects.push(project.folder.folder_id);
+                    }
+                    if !batch_projects.is_empty() {
+                        match call
+                            .registry
+                            .catalog
+                            .list_project_abilities(ctx.with_preflight_taint(), batch_projects)
+                            .await
+                        {
+                            Ok(items) => {
+                                for item in items {
+                                    if seen_ids.insert(item.reference.identity.clone()) {
+                                        if out.len() >= MAX_ABILITY_CANDIDATES {
+                                            return Err(invalid(ValidationReason::BudgetExceeded));
+                                        }
+                                        out.push(item);
+                                    }
+                                }
+                            }
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    match page.continuation {
+                        Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        // Filter out items that fail InAppProvider metadata fence without tainting.
+        // ExternalMcp records Space visibility via `session::space` above and per-item
+        // metadata visibility on the filtered/selected items returned to the caller.
+        if !matches!(call.target, EgressTarget::ExternalMcp) {
+            let mut admitted = Vec::with_capacity(out.len());
+            for item in out {
+                let Some(meta) = &item.metadata else {
+                    admitted.push(item);
+                    continue;
+                };
+                let space_id = meta.reference().space_id.clone();
+                let cached = if let Some(entry) = space_cache.get(&space_id) {
+                    entry.clone()
+                } else {
+                    let fetched = match session::space(call, &space_id).await {
+                        Ok(scope) => Some(scope),
+                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) => return Err(err),
+                    };
+                    space_cache.insert(space_id, fetched.clone());
+                    fetched
+                };
+                let Some(scope) = cached else {
+                    continue;
+                };
+                match corpus::note_metadata_visible_preflight(
+                    call,
+                    &scope.with_preflight_taint(),
+                    meta,
+                )
+                .await
+                {
+                    Ok(()) => admitted.push(item),
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            out = admitted;
+        }
+        Ok(out)
+    }
+    .await;
+
+    let out = match scan_result {
+        Ok(out) => out,
+        Err(err) => {
+            if scanned_foreign {
+                call.commit_external_read();
+            }
+            return Err(err);
+        }
+    };
+
+    Ok((out, project, explicit_resolved_space, space_cache))
 }
 
 async fn list(call: &mut ToolCallContext<'_>, args: ListArgs) -> Result<Value, PortError> {
@@ -488,16 +563,17 @@ async fn list_with_project(
         .control
         .list_ability_mutes(call.account())
         .await?;
-    let (candidates, resolved_project, explicit_resolved_space) = collect_candidates(
-        call,
-        args.space.as_deref(),
-        args.project.as_deref(),
-        project_ref,
-        args.session.as_ref(),
-        system_only,
-        view == View::Authoring && args.project.is_none() && project_ref.is_none(),
-    )
-    .await?;
+    let (candidates, resolved_project, explicit_resolved_space, mut space_cache) =
+        collect_candidates(
+            call,
+            args.space.as_deref(),
+            args.project.as_deref(),
+            project_ref,
+            args.session.as_ref(),
+            system_only,
+            view == View::Authoring && args.project.is_none() && project_ref.is_none(),
+        )
+        .await?;
 
     let mut foreign_observed = resolved_project
         .as_ref()
@@ -613,33 +689,27 @@ async fn list_with_project(
             items.push((item, muted));
         }
     }
-    items.sort_by(|(a, _), (b, _)| {
+    items.sort_by_cached_key(|(a, _)| {
         (
             a.reference.scope.precedence(),
-            &a.name,
+            a.name.clone(),
             a.reference.identity.mute_key(),
         )
-            .cmp(&(
-                b.reference.scope.precedence(),
-                &b.name,
-                b.reference.identity.mute_key(),
-            ))
     });
     items.truncate(limit);
 
     let outcome: Result<Value, PortError> = async {
         let mut rendered = Vec::with_capacity(items.len());
-        let mut space_cache: std::collections::HashMap<SpaceId, SpaceContext> =
-            std::collections::HashMap::new();
         for (item, muted) in items {
             if let Some(meta) = &item.metadata {
                 let space_id = &meta.reference().space_id;
-                let scope = if let Some(cached) = space_cache.get(space_id) {
-                    cached.clone()
-                } else {
-                    let fetched = session::space(call, space_id).await?;
-                    space_cache.insert(space_id.clone(), fetched.clone());
-                    fetched
+                let scope = match space_cache.get(space_id) {
+                    Some(Some(cached)) => cached.clone(),
+                    _ => {
+                        let fetched = session::space(call, space_id).await?;
+                        space_cache.insert(space_id.clone(), Some(fetched.clone()));
+                        fetched
+                    }
                 };
                 corpus::note_metadata(call, &scope, meta).await?;
                 if is_foreign_non_instance(call, &meta.reference().space_id) {
@@ -735,7 +805,17 @@ async fn resolve_ability(
         None => session::selected_project(call, explicit_project, episode).await?,
     };
 
-    if let Some(identity) = parse_explicit_identity(call, selector).await? {
+    if let Some(identity) = parse_explicit_identity(call, selector)
+        .await
+        .inspect_err(|_| {
+            if project
+                .as_ref()
+                .is_some_and(|p| is_foreign_non_instance(call, &p.space_id))
+            {
+                call.commit_external_read();
+            }
+        })?
+    {
         let explicit_space_id = match explicit_space {
             Some(sp) => {
                 let resolved = match session::resolve_space(call, sp).await {
@@ -841,11 +921,11 @@ async fn resolve_ability(
     }
 
     let wanted = normalize_ability_name(selector)?;
-    let (candidates, project, explicit_resolved_space) = collect_candidates(
+    let (candidates, project, explicit_resolved_space, _) = collect_candidates(
         call,
         explicit_space,
         explicit_project,
-        project_ref,
+        project.as_ref(),
         episode,
         false,
         false,
@@ -1333,7 +1413,7 @@ async fn use_ability(
         replay_bind_episode_role(call, episode_id, &saved).await?;
         let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
             .await?
-            .expect("non-degrading replay always returns a role payload");
+            .ok_or(DomainError::ResourceNotFound)?;
         return Ok(payload);
     }
 
@@ -1403,7 +1483,14 @@ async fn use_ability(
                 PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
             )
         {
-            bind_episode_role_from_mcp(call, episode_id, &summary, project.as_ref()).await?;
+            let plan =
+                bind_episode_role_from_mcp(call, episode_id, &summary, project.as_ref()).await?;
+            if plan.role != summary.reference {
+                let payload = replay_pinned_role_payload(call, &plan, Some(budget_tokens), false)
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?;
+                return Ok(payload);
+            }
         }
 
         Ok(json!({
@@ -1432,12 +1519,6 @@ struct RoleBindPlan {
     already_active: bool,
     role: AbilityRef,
     project_hint: Option<FolderRef>,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    skill_links: Vec<AbilitySkillLink>,
 }
 
 async fn replay_bind_episode_role(
@@ -1456,7 +1537,15 @@ async fn replay_bind_episode_role(
     if call.auth.taint().is_tainted() {
         return Err(DomainError::CrossSpaceTainted.into());
     }
+    if let Some(project) = &plan.project_hint {
+        call.record_external_space(project.space_id.clone());
+    }
     if plan.already_active {
+        let _ = call
+            .registry
+            .control
+            .get_episode(call.account(), episode_id.clone())
+            .await?;
         return Ok(());
     }
     call.registry
@@ -1481,7 +1570,7 @@ async fn bind_episode_role_from_mcp(
     episode_id: &EpisodeId,
     summary: &AbilitySummary,
     project: Option<&FolderRef>,
-) -> Result<(), PortError> {
+) -> Result<RoleBindPlan, PortError> {
     if matches!(
         call.auth.kind(),
         PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
@@ -1513,15 +1602,84 @@ async fn bind_episode_role_from_mcp(
                 already_active,
                 role: summary.reference.clone(),
                 project_hint: project.cloned(),
-                name: summary.name.clone(),
-                description: summary.description.clone(),
-                skill_links: summary.skill_links.clone(),
             };
             call.journal("bind-episode-role", || async move { Ok(prepared) })
                 .await?
         }
     };
-    replay_bind_episode_role(call, episode_id, &plan).await
+    replay_bind_episode_role(call, episode_id, &plan).await?;
+    Ok(plan)
+}
+
+async fn load_pinned_role_snapshot(
+    call: &mut ToolCallContext<'_>,
+    role: &AbilityRef,
+) -> Result<(AbilitySummary, String, bool), PortError> {
+    match &role.identity {
+        AbilityIdentity::System { .. } => {
+            let summary = list_system_abilities(&call.account())
+                .into_iter()
+                .find(|item| item.reference == *role && item.kind == AbilityKind::Role)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let (instructions, foreign) = read_ability_body(call, &summary).await?;
+            Ok((summary, instructions, foreign))
+        }
+        AbilityIdentity::Note { note } => {
+            let ctx = session::space(call, &note.space_id).await?;
+            let snapshot = call
+                .registry
+                .engine
+                .get_note(
+                    ctx.clone(),
+                    GetNote {
+                        note: note.note_id.clone(),
+                        revision: Some(role.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await?;
+            if snapshot.document.class() != DocClass::Skill {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let metadata = snapshot.document.metadata();
+            let carrier_text = corpus::note_document(call, &ctx, &snapshot.document).await?;
+            let foreign = is_foreign_non_instance(call, &note.space_id);
+            if foreign {
+                call.commit_external_read();
+            }
+            if !matches!(call.target, EgressTarget::ExternalMcp)
+                && carrier_text.len() > MAX_IN_APP_BODY_BYTES
+            {
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            let header = frontmatter::analyze(&carrier_text, DocClass::Skill)?;
+            let fallback_slug = snapshot
+                .provenance
+                .as_ref()
+                .and_then(|p| p.path.rsplit('/').next())
+                .and_then(|file| file.strip_suffix(".md"))
+                .unwrap_or(note.note_id.as_str());
+            let parsed = parse_ability_frontmatter(header.fields.as_ref(), fallback_slug)?;
+            if parsed.kind != AbilityKind::Role {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let carrier = Carrier::scan(&carrier_text)?;
+            let raw_body =
+                carrier_text[carrier.body.start()..carrier.body.end()].trim_start_matches('\n');
+            let instructions = raw_body.strip_suffix('\n').unwrap_or(raw_body).to_owned();
+            let summary = AbilitySummary {
+                reference: role.clone(),
+                kind: AbilityKind::Role,
+                name: parsed.name,
+                description: parsed.description,
+                healthy: true,
+                lifecycle: metadata.lifecycle(),
+                skill_links: parsed.skills,
+                metadata: Some(metadata),
+            };
+            Ok((summary, instructions, foreign))
+        }
+    }
 }
 
 async fn replay_pinned_role_payload(
@@ -1533,16 +1691,9 @@ async fn replay_pinned_role_payload(
     if let Some(note) = saved.role.note_ref() {
         call.record_external_space(note.space_id.clone());
     }
-    let pinned_summary = AbilitySummary {
-        reference: saved.role.clone(),
-        kind: AbilityKind::Role,
-        name: saved.name.clone(),
-        description: saved.description.clone(),
-        healthy: true,
-        lifecycle: Lifecycle::Active,
-        skill_links: saved.skill_links.clone(),
-        metadata: None,
-    };
+    if let Some(project) = &saved.project_hint {
+        call.record_external_space(project.space_id.clone());
+    }
     let mut foreign_observed = saved
         .project_hint
         .as_ref()
@@ -1552,29 +1703,17 @@ async fn replay_pinned_role_payload(
             .note_ref()
             .is_some_and(|note| is_foreign_non_instance(call, &note.space_id));
     let outcome: Result<Option<Value>, PortError> = async {
-        let (instructions, body_foreign) = match read_ability_body(call, &pinned_summary).await {
-            Ok(loaded) => loaded,
-            Err(err) if corpus::hidden(&err) => {
-                if allow_degrade_none {
-                    return Ok(None);
+        let (pinned_summary, instructions, body_foreign) =
+            match load_pinned_role_snapshot(call, &saved.role).await {
+                Ok(loaded) => loaded,
+                Err(err) if corpus::hidden(&err) => {
+                    if allow_degrade_none {
+                        return Ok(None);
+                    }
+                    return Err(DomainError::ResourceNotFound.into());
                 }
-                let fallback_budget = budget_override.unwrap_or(DEFAULT_ACTIVATION_TOKENS);
-                return Ok(Some(json!({
-                    "ref": saved.role.identity.mute_key(),
-                    "versionToken": saved.role.revision,
-                    "kind": "role",
-                    "name": saved.name,
-                    "description": saved.description,
-                    "scope": scope_json(&saved.role.scope),
-                    "instructions": "",
-                    "skills": [],
-                    "omittedSkills": [],
-                    "budgetTokens": fallback_budget,
-                    "usedTokens": 0,
-                })));
-            }
-            Err(err) => return Err(err),
-        };
+                Err(err) => return Err(err),
+            };
         foreign_observed |= body_foreign;
         let mut used_tokens = estimate_conservative_tokens(&pinned_summary.name)
             .saturating_add(
@@ -1800,9 +1939,6 @@ pub(super) async fn activate_session_role(
                 already_active: episode.active_role.as_ref() == Some(&summary.reference),
                 role: summary.reference.clone(),
                 project_hint: episode.project_hint.clone(),
-                name: summary.name.clone(),
-                description: summary.description.clone(),
-                skill_links: summary.skill_links.clone(),
             };
             let plan = call
                 .journal(
@@ -1823,12 +1959,15 @@ pub(super) async fn activate_session_role(
                             ),
                             input: EpisodeMutation::BindRole(BindEpisodeRole {
                                 episode: episode.id.clone(),
-                                active_role: plan.role,
-                                project_hint: plan.project_hint,
+                                active_role: plan.role.clone(),
+                                project_hint: plan.project_hint.clone(),
                             }),
                         },
                     )
                     .await?;
+            }
+            if plan.role != summary.reference {
+                return replay_pinned_role_payload(call, &plan, None, true).await;
             }
         }
         Ok(Some(json!({

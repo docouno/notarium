@@ -203,12 +203,8 @@ pub trait ScheduleAbilityLease: Send {
     fn close(&mut self) -> PortFuture<'_, ()>;
 }
 
-/// Implementations check exact identity/placement and return only admitted metadata.
-/// Pages contain current candidates, including disabled candidates so control can
-/// enforce precedence. Continuations are bounded to 2048 UTF-8 bytes and detect
-/// catalog changes. Cursor positions must not disclose candidate entity IDs:
-/// control can filter additional candidates and forwards the bounded continuation.
-/// Control binds the outer cursor to its own current authority.
+/// Implementations check exact identity/placement and return only admitted metadata
+/// from canonical Space, folder, and `.abilities/*.md` catalog state.
 /// Cross-owner writes are idempotent on the supplied identity and exact payload.
 pub trait ControlCatalogPort: Send + Sync {
     fn disclosure(
@@ -325,6 +321,38 @@ pub trait ControlCatalogPort: Send + Sync {
         ctx: SpaceContext,
         project: Option<FolderId>,
     ) -> PortFuture<'_, Vec<AbilitySummary>>;
+    /// Scan `.abilities/*.md` folders strictly inside the given projects of one
+    /// Space in a single read transaction without re-scanning the Space root
+    /// `.abilities/` folder.
+    fn list_project_abilities(
+        &self,
+        ctx: SpaceContext,
+        projects: Vec<FolderId>,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for project in projects {
+                match self
+                    .list_space_abilities(ctx.clone(), Some(project.clone()))
+                    .await
+                {
+                    Ok(items) => {
+                        out.extend(items.into_iter().filter(|item| {
+                            matches!(
+                                &item.reference.scope,
+                                AbilityScope::Project(folder) if folder.folder_id == project
+                            )
+                        }));
+                    }
+                    Err(PortError::Domain(
+                        DomainError::ResourceNotFound | DomainError::AccessDenied,
+                    )) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(out)
+        })
+    }
     /// Inspect the live tip of a single note-backed or system ability.
     fn ability_summary(
         &self,
