@@ -362,7 +362,7 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                 let parent_id = FolderId::parse(&parent_raw)
                     .map_err(|_| internal_not_committed("corrupt_ref_fid", "invalid folder_id"))?;
                 let doc_class = crate::codec::doc_class_from_db(&class_raw)?;
-                if let Some((mut facts, _)) = crate::domain::common::optional_read(
+                if let Some((facts, _)) = crate::domain::common::optional_read(
                     folder_cache
                         .build_resource_facts_tx(
                             tx,
@@ -371,15 +371,12 @@ pub(super) async fn filter_branch_referenced_notes_tx(
                             doc_class,
                             Some(note_id.clone()),
                             true,
+                            Some(auth),
                         )
                         .await,
-                )? {
-                    folder_cache
-                        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-                        .await?;
-                    if auth.can_view_resource(&facts).is_ok() {
-                        readable.insert((target_space.id.clone(), note_id));
-                    }
+                )? && auth.can_view_resource(&facts).is_ok()
+                {
+                    readable.insert((target_space.id.clone(), note_id));
                 }
             }
         }
@@ -497,16 +494,10 @@ fn filter_branch_referenced_notes_rusqlite(
                             doc_class,
                             Some(note_id.clone()),
                             true,
+                            Some(auth),
                         ),
                     )? {
-                        Some((mut facts, _)) => {
-                            if let Some(root_id) = facts.ancestor_folders.last().cloned() {
-                                crate::sqlite_fast::gate_provider_space_abilities_rusqlite(
-                                    conn, auth, &root_id, &mut facts,
-                                )?;
-                            }
-                            auth.can_view_resource(&facts).is_ok()
-                        }
+                        Some((facts, _)) => auth.can_view_resource(&facts).is_ok(),
                         None => false,
                     };
                     placement_cache.insert(pkey, allowed);

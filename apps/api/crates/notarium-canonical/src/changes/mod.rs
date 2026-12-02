@@ -1667,12 +1667,13 @@ impl CanonicalStore {
 
                                 // Current live fence check: if currently purged -> CursorStale;
                                 // if SpaceContext caller, enforce BOTH current live fence AND snapshot facts!
-                                let Some((mut live_facts, _)) = folder_cache
+                                let Some((live_facts, _)) = folder_cache
                                     .live_note_facts(
                                         tx,
                                         &space_rec.space,
                                         &note_meta.note_id,
                                         false,
+                                        auth_in.as_ref(),
                                     )
                                     .await?
                                 else {
@@ -1681,7 +1682,7 @@ impl CanonicalStore {
                                     )
                                     .into());
                                 };
-                                let (mut snap_facts, ancestry) = historical
+                                let (snap_facts, ancestry) = historical
                                     .build_resource_facts_tx(
                                         tx,
                                         &space_rec.space,
@@ -1689,6 +1690,7 @@ impl CanonicalStore {
                                         note_meta.doc_class,
                                         Some(note_meta.note_id.clone()),
                                         false,
+                                        auth_in.as_ref(),
                                     )
                                     .await?;
                                 let recorded_lifecycle = crate::domain::common::combine_lifecycle(
@@ -1699,18 +1701,11 @@ impl CanonicalStore {
                                     continue;
                                 }
 
-                                if let Some(auth) = &auth_in {
-                                    folder_cache
-                                        .gate_provider_space_abilities_tx(tx, auth, &mut live_facts)
-                                        .await?;
-                                    historical
-                                        .gate_provider_space_abilities_tx(tx, auth, &mut snap_facts)
-                                        .await?;
-                                    if auth.can_view_resource(&live_facts).is_err()
-                                        || auth.can_view_resource(&snap_facts).is_err()
-                                    {
-                                        continue;
-                                    }
+                                if let Some(auth) = &auth_in
+                                    && (auth.can_view_resource(&live_facts).is_err()
+                                        || auth.can_view_resource(&snap_facts).is_err())
+                                {
+                                    continue;
                                 }
 
                                 if collected_notes.len() == max_items {
@@ -1933,19 +1928,17 @@ impl CanonicalStore {
                 }
                 let mut current = crate::domain::common::FolderAncestryCache::default();
                 for note in &mut hydrated_notes {
-                    let (mut facts, lifecycle) = current
+                    let (facts, lifecycle) = current
                         .live_note_facts(
                             tx,
                             &space.space,
                             &note.document.reference().note_id,
                             false,
+                            space_auth.as_ref(),
                         )
                         .await?
                         .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
                     if let Some(auth) = &space_auth {
-                        current
-                            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-                            .await?;
                         auth.authorize_read(&facts)?;
                     }
                     note.document.bind_current(facts, lifecycle)?;

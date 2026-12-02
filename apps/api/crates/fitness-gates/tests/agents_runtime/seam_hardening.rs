@@ -9602,11 +9602,6 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
             }),
             false,
         ),
-        (
-            "move_note",
-            json!({ "ref": n1, "toFolder": "unconsented-p2/p2-sub" }),
-            true,
-        ),
     ]
     .into_iter()
     .enumerate()
@@ -9641,8 +9636,9 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
             "pre-probe rejected proposal {tool} must not flip BranchTaint"
         );
     }
-    // Positive control: valid FindReplace probe that fails needle lookup
-    // (`ResourceNotFound`) MUST flip BranchTaint even on failure.
+    // Positive controls: post-source-admission foreign probes that fail with
+    // `ResourceNotFound` (`findReplace` needle miss on `edit_note` or destination
+    // path check on `move_note`) MUST flip BranchTaint to prevent zero-taint oracles.
     let probe_res = local
         .registry
         .call_personal_tool(
@@ -9668,6 +9664,23 @@ async fn staged_taint_list_notes_cursor_and_proposal_preflight_probes(
     assert!(
         prop_auth.taint().is_tainted(),
         "post-preflight FindReplace content probe MUST flip BranchTaint even on failure"
+    );
+    let move_probe = local
+        .registry
+        .call_personal_tool(
+            make_ctx(&prop_acc, 19),
+            binding.clone(),
+            "move_note",
+            json!({ "ref": n1, "toFolder": "unconsented-p2/p2-sub" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            &move_probe,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "move_note outside consented project must fail ResourceNotFound, got {:?}",
+        move_probe.as_ref().err()
     );
     // And a matching FindReplace on the same thread/note succeeds as approvalRequired.
     let matched_prop = local
@@ -15444,7 +15457,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
-                    primary_project: None,
+                    primary_project: Some(s1_p1.clone()),
                 },
                 request_key: rename_key.clone(),
             },
@@ -15498,7 +15511,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
-                    primary_project: None,
+                    primary_project: Some(s1_p1.clone()),
                 },
                 request_key: rename_key,
             },
@@ -16648,7 +16661,7 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         .await
         .unwrap();
     box_step(|| {
-        foreign_oracle_and_management_seams(fixture, local, &owner, &pscope, s1, s2, s2_p1)
+        foreign_oracle_and_management_seams(fixture, local, &owner, &pscope, s1, s1_p1, s2, s2_p1)
     })
     .await;
     box_step(|| {
@@ -17008,7 +17021,7 @@ async fn authority_and_cursor_edge_seams(
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
-                    primary_project: None,
+                    primary_project: Some(s1_p1.clone()),
                 },
                 request_key: CommandKey::from_bytes([
                     0xE9, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
@@ -17037,7 +17050,7 @@ async fn authority_and_cursor_edge_seams(
                     target: EgressTarget::InAppProvider {
                         provider: local.resource.id.clone(),
                         model: local.model.clone(),
-                        primary_project: None,
+                        primary_project: Some(s1_p1.clone()),
                     },
                     request_key: CommandKey::from_bytes([
                         0xE9,
@@ -17188,7 +17201,7 @@ async fn shared_proposal_and_trashed_replay_edge_seams(
                     target: EgressTarget::InAppProvider {
                         provider: local.resource.id.clone(),
                         model: local.model.clone(),
-                        primary_project: None,
+                        primary_project: Some(s1_p1.clone()),
                     },
                     request_key: CommandKey::from_bytes([
                         0xE9,
@@ -18316,6 +18329,7 @@ async fn foreign_oracle_and_management_seams(
     owner: &AccountContext,
     pscope: &HistoryScope,
     s1: &AccessibleSpace,
+    s1_p1: &FolderRef,
     s2: &AccessibleSpace,
     s2_p1: &FolderRef,
 ) {
@@ -18342,7 +18356,8 @@ async fn foreign_oracle_and_management_seams(
         target: EgressTarget::InAppProvider {
             provider: local.resource.id.clone(),
             model: local.model.clone(),
-            primary_project: None,
+            primary_project: (acc.auth().pinned_write_space() == Some(&s1.history.space_id))
+                .then(|| s1_p1.clone()),
         },
         request_key: CommandKey::from_bytes([0xEC, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag]),
     };

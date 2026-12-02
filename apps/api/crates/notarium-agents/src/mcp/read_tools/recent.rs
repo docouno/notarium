@@ -7,7 +7,7 @@ use notarium_core::{
     DomainError,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{EpisodeId, HistoryIncarnation, NoteId, SpaceId, SpaceSeq},
+    ids::{EpisodeId, HistoryIncarnation, NoteId, RevisionId, SpaceId, SpaceSeq},
     model::{FolderRef, Lifecycle},
     ports::{
         Change, ChangeKind, ChangeRead, ChangeReadResult, EntityId, GetNote, PageLimit,
@@ -238,11 +238,18 @@ pub(super) async fn recent(
             };
             let mut recorded_folder_origin = false;
             if !external {
-                let selection = if let Some(cached) = &target.provider_selection {
+                let selection_project = corpus::provider_selection_project(
+                    call,
+                    &target.scope.space_id,
+                    target.project.clone(),
+                );
+                let selection = if let Some(cached) = &target.provider_selection
+                    && selection_project == target.project
+                {
                     Some(cached.clone())
                 } else {
                     match call
-                        .provider_selection(&read_scope, target.project.clone())
+                        .provider_selection(&read_scope, selection_project)
                         .await
                     {
                         Ok(selection) => selection,
@@ -552,7 +559,23 @@ pub(super) async fn recent(
         } else {
             candidates.sort_by(rank);
         }
+        let any_project_confined = !external
+            && (targets.iter().any(|target| target.project.is_some())
+                || prepared_targets
+                    .iter()
+                    .flatten()
+                    .any(|prepared| prepared.project_only.is_some())
+                || call
+                    .auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.project_root.is_some())
+                || space_progress
+                    .keys()
+                    .any(|space_id| !call.auth.can_access_space_wide(space_id)));
+        let need_truncation_witness = !external && has_since && any_project_confined;
         let mut items = Vec::new();
+        let mut seen_changes = BTreeSet::<(SpaceId, NoteId, RevisionId)>::new();
         let mut handles = BTreeMap::<_, Option<String>>::new();
         let mut inactive_notes = BTreeSet::<(usize, NoteId)>::new();
         let mut scope_cache = BTreeMap::<usize, SpaceContext>::new();
@@ -563,7 +586,7 @@ pub(super) async fn recent(
         let mut prefetched_through = 0usize;
         const METADATA_BATCH_WINDOW: usize = 64;
         for (pos, Candidate { index, change }) in candidates.iter().enumerate() {
-            if items.len() == limit {
+            if items.len() == limit && !need_truncation_witness {
                 visible_limit_truncated = true;
                 stopped_at = Some(pos);
                 break;
@@ -578,6 +601,15 @@ pub(super) async fn recent(
                     prog.emitted_through = prog.emitted_through.max(change.cursor.after);
                 }
             };
+            let change_key = (
+                target.scope.space_id.clone(),
+                id.clone(),
+                change.revision.clone(),
+            );
+            if seen_changes.contains(&change_key) {
+                advance_cursor(&mut space_progress);
+                continue;
+            }
             if inactive_notes.contains(&(index, id.clone())) {
                 advance_cursor(&mut space_progress);
                 continue;
@@ -637,7 +669,7 @@ pub(super) async fn recent(
                 }
             }
             if pos >= prefetched_through {
-                let remaining_limit = limit.saturating_sub(items.len());
+                let remaining_limit = limit.saturating_sub(items.len()).max(1);
                 let window_size = remaining_limit.clamp(16, METADATA_BATCH_WINDOW);
                 let mut end = (pos + window_size).min(candidates.len());
                 if !external {
@@ -763,6 +795,12 @@ pub(super) async fn recent(
                 }
                 facts
             };
+            if items.len() == limit {
+                visible_limit_truncated = true;
+                stopped_at = Some(pos);
+                break;
+            }
+            seen_changes.insert(change_key);
             advance_cursor(&mut space_progress);
             let project = if external {
                 if let Some(id) = &facts.project {
@@ -824,20 +862,6 @@ pub(super) async fn recent(
             }
         }
         let mut result = json!({ "items": items });
-        let any_project_confined = !external
-            && (targets.iter().any(|target| target.project.is_some())
-                || prepared_targets
-                    .iter()
-                    .flatten()
-                    .any(|prepared| prepared.project_only.is_some())
-                || call
-                    .auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.project_root.is_some())
-                || space_progress
-                    .keys()
-                    .any(|space_id| !call.auth.can_access_space_wide(space_id)));
         if external || has_since {
             if !external && space_progress.values().any(|prog| prog.foreign) {
                 call.commit_external_read();

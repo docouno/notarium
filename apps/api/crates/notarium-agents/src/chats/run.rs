@@ -18,7 +18,7 @@ impl AgentRunSupervisor {
                 RunTaskStart::DrainOnly(error) => Err(error),
             };
             let own_reconciled = if result.is_err() && !self.inner.shutdown.is_cancelled() {
-                self.refresh_current_head(&run, true).await.is_ok()
+                matches!(self.refresh_current_head(&run, true).await, Ok(true))
             } else {
                 true
             };

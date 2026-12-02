@@ -378,6 +378,7 @@ async fn purge_note_inner(
                     old_head.doc_class,
                     Some(old_head.note_id.clone()),
                     false,
+                    None,
                 )
                 .await?;
                 auth.authorize_direct_write(&old_facts, &old_facts)?;
@@ -610,6 +611,7 @@ async fn authorize_mint_placement_tx(
         old_head.doc_class,
         Some(old_head.note_id.clone()),
         true,
+        None,
     )
     .await?;
     let (new_facts, new_anc) = build_resource_facts_tx(
@@ -619,6 +621,7 @@ async fn authorize_mint_placement_tx(
         DocClass::EncryptedNote,
         None,
         true,
+        None,
     )
     .await?;
     auth.authorize_direct_write(&old_facts, &new_facts)?;

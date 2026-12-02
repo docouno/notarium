@@ -954,13 +954,21 @@ impl Eligible {
             .collect();
         let root = grant.project_root.as_ref();
         // A Keeper's authorized structural snapshot includes its pinned skills,
-        // which can live outside the project. A requested folder still narrows
-        // those notes just as it narrows ordinary project notes.
+        // and a provider-confined non-Keeper caller with Skill consent can read
+        // Space-level `.abilities/` Skills outside its single project root.
+        // A requested folder still narrows those notes just as it narrows ordinary
+        // project notes.
         let includes_pins = classes.contains(&DocClass::Skill)
             && !ctx.auth().readonly_abilities_in_project_only()
-            && ctx
+            && (ctx
                 .auth()
-                .has_readonly_abilities_in_space(&cut.scope.space_id);
+                .has_readonly_abilities_in_space(&cut.scope.space_id)
+                || (!matches!(
+                    ctx.auth().kind(),
+                    notarium_core::auth::PrincipalKind::Keeper(_)
+                ) && ctx
+                    .auth()
+                    .is_provider_derived_project_space(&cut.scope.space_id)));
         let note_root = root.filter(|_| !includes_pins);
         let scope_folders = [query.folder.as_ref(), note_root];
         let mut folders: Option<BTreeSet<FolderId>> = None;

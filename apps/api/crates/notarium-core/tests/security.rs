@@ -2439,6 +2439,91 @@ fn in_app_provider_ceiling_intersects_grant_classes_and_sanitizes_encrypted() {
         DomainError::validation(ValidationReason::ProviderConsentRequired),
         "intersect_current must fail ProviderConsentRequired when primary_space is revoked"
     );
+    // Space-selected PAT/OAuth callers carry `current.spaces_narrowed == true`;
+    // revoking `primary_space` MUST still fail `ProviderConsentRequired` even when
+    // the sub-context was narrowed to a secondary Space.
+    let sec_space = SpaceId::from_bytes([0x7E; 16]);
+    let mut multi_spaces = BTreeMap::from([
+        (
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        ),
+        (
+            sec_space.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                write_classes: BTreeSet::new(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let base_pat = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            multi_spaces.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Pat(
+            CredentialTokenId::parse("0123456789ab").unwrap(),
+        )),
+    )
+    .for_pat(multi_spaces.clone())
+    .unwrap();
+    let iap_multi = base_pat
+        .for_in_app_provider(InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([1; 16]),
+            model: ModelProfileId::from_bytes([2; 16]),
+            primary_space: space_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            spaces: BTreeMap::from([
+                (
+                    space_id.clone(),
+                    InAppProviderCeiling {
+                        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
+                        projects: BTreeMap::new(),
+                    },
+                ),
+                (
+                    sec_space.clone(),
+                    InAppProviderCeiling {
+                        space_wide: Some(BTreeSet::from([DocClass::UserDoc])),
+                        projects: BTreeMap::new(),
+                    },
+                ),
+            ]),
+        })
+        .unwrap();
+    let sec_only_sub = iap_multi.restrict_to_spaces(&BTreeSet::from([sec_space.clone()]));
+    multi_spaces.remove(&space_id);
+    let narrowed_revoked_primary = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            multi_spaces.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Pat(
+            CredentialTokenId::parse("0123456789ab").unwrap(),
+        )),
+    )
+    .for_pat(multi_spaces)
+    .unwrap()
+    .restrict_to_spaces(&BTreeSet::from([sec_space]));
+    assert_eq!(
+        sec_only_sub
+            .intersect_current(&narrowed_revoked_primary)
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::ProviderConsentRequired),
+        "space-narrowed current auth revoking primary_space must fail ProviderConsentRequired"
+    );
     assert_eq!(
         pinned_a.can_view_folder(&inst_space, &root, std::slice::from_ref(&root)),
         Err(DomainError::ResourceNotFound)

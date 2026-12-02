@@ -400,7 +400,24 @@ impl ProviderService {
             TargetRecord::from(row.clone()).validate()?;
             if old.is_some() {
                 execute!(tx,"UPDATE provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7","UPDATE v1_control.provider_attachments SET resource_epoch=$1,credential_epoch=$2,state=$3,disclosure=$4,expires_at=$5,revision=$6 WHERE id=$7";row.resource_epoch,row.credential_epoch,&row.state,&row.disclosure,row.expires_at,row.revision,&row.id)?;
-            } else {TargetRecord::from(row.clone()).insert_or_conflict(tx).await?;}
+            } else {
+                if row.target_kind == "project" {
+                    let count = rows!(
+                        tx,
+                        (i64,),
+                        fetch_one,
+                        "SELECT count(*) FROM provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project'",
+                        "SELECT count(*) FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_space=$2 AND target_kind='project'";
+                        &row.resource_id,
+                        &row.target_space
+                    )?
+                    .0;
+                    if count >= super::selection::MAX_PROVIDER_PROJECT_ATTACHMENTS_PER_SPACE {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                }
+                TargetRecord::from(row.clone()).insert_or_conflict(tx).await?;
+            }
             let resource_rev = bump(tx,&resource).await?;
             let mut selectors = vec![(RevocationSelector::ProviderResource(input.resource), resource_rev)];
             if let Some(previous) = previous { selectors.extend(previous.changed(tx, clock.now_ms()?).await?); }

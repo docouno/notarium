@@ -3,6 +3,8 @@ use crate::store::statements::read_rows;
 
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL: &str = "SELECT s.* FROM context_set_attachments a INDEXED BY context_attachment_target CROSS JOIN context_sets s WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.set_id=a.set_id AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
+const LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL: &str = "SELECT s.* FROM context_sets s WHERE s.home_space=?1 AND s.set_id>?2 AND EXISTS (SELECT 1 FROM json_each(?3) j CROSS JOIN context_set_attachments a WHERE a.set_id=s.set_id AND a.target_kind='project' AND a.target_id=j.value AND a.target_space=?1) ORDER BY s.set_id LIMIT ?4";
+const LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_sets s WHERE s.home_space=$1 AND s.set_id>$2 AND EXISTS (SELECT 1 FROM v1_control.context_set_attachments a WHERE a.set_id=s.set_id AND a.target_kind='project' AND a.target_space=$1 AND a.target_id=ANY($3::text[])) ORDER BY s.set_id LIMIT $4";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,7 +121,7 @@ impl ControlService {
                 let targets_json = serde_json::to_string(&targets)
                     .map_err(|_| invalid(ValidationReason::InvalidState))?;
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM context_set_attachments a JOIN json_each(?3) j ON a.target_id = j.value WHERE a.set_id = ?1 AND a.target_kind = 'project' AND a.target_space = ?2 LIMIT 1",
+                    "SELECT 1 FROM json_each(?3) j CROSS JOIN context_set_attachments a WHERE a.set_id = ?1 AND a.target_kind = 'project' AND a.target_id = j.value AND a.target_space = ?2 LIMIT 1",
                 )
                 .bind(&row.set_id)
                 .bind(home.as_str())
@@ -315,6 +317,13 @@ impl ControlService {
         let single_project_target = confined_targets
             .as_deref()
             .and_then(|targets| (targets.len() == 1).then(|| targets[0].as_str()));
+        let multi_project_targets_json = match confined_targets.as_deref() {
+            Some(targets) if targets.len() > 1 => Some(
+                serde_json::to_string(targets)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?,
+            ),
+            _ => None,
+        };
         let home_space = budget
             .run(
                 self.catalog_space(&current, &home),
@@ -363,10 +372,6 @@ impl ControlService {
                         if batch_confined_targets != confined_targets {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        let batch_ctx = AccountContext::new(
-                            batch_auth,
-                            budget.context(ctx.budget.request.clone()),
-                        );
                         let values = if let Some(target_proj) = single_project_target {
                             rows!(
                                 tx.inner_mut(),
@@ -379,6 +384,29 @@ impl ControlService {
                                 target_proj,
                                 fetch_limit
                             )?
+                        } else if let Some(targets) = confined_targets.as_deref() {
+                            match tx.inner_mut() {
+                                Transaction::Sqlite(conn) => sqlx::query_as::<_, ContextSetsRow>(
+                                    LIST_CONTEXT_SETS_PROJECTS_SQLITE_SQL,
+                                )
+                                .bind(home.as_str())
+                                .bind(&after)
+                                .bind(multi_project_targets_json.as_deref().unwrap_or("[]"))
+                                .bind(fetch_limit)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(crate::error::database_not_committed)?,
+                                Transaction::Postgres(conn) => sqlx::query_as::<_, ContextSetsRow>(
+                                    LIST_CONTEXT_SETS_PROJECTS_POSTGRES_SQL,
+                                )
+                                .bind(home.as_str())
+                                .bind(&after)
+                                .bind(targets)
+                                .bind(fetch_limit)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(crate::error::database_not_committed)?,
+                            }
                         } else {
                             rows!(
                                 tx.inner_mut(),
@@ -394,28 +422,12 @@ impl ControlService {
                         let batch_len = values.len();
                         let mut next_after = after.clone();
                         let mut allowed_rows = Vec::with_capacity(batch_len);
-                        let mut skipped_since_last = 0usize;
                         for row in values {
                             next_after = row.set_id.clone();
-                            if single_project_target.is_some() {
-                                // SQL already enforced `home_space = $1` and matching project attachment.
-                                allowed_rows.push((skipped_since_last, row));
-                                skipped_since_last = 0;
-                            } else {
-                                match self
-                                    .check_bundle_attachment_db(tx.inner_mut(), &batch_ctx, &row)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        allowed_rows.push((skipped_since_last, row));
-                                        skipped_since_last = 0;
-                                    }
-                                    Err(error) if hidden(&error) => skipped_since_last += 1,
-                                    Err(error) => return Err(error),
-                                }
-                            }
+                            // SQL already enforced `home_space = $1` and any single/multi-project confinement.
+                            allowed_rows.push((0usize, row));
                         }
-                        Ok::<_, PortError>((batch_len, next_after, allowed_rows, skipped_since_last))
+                        Ok::<_, PortError>((batch_len, next_after, allowed_rows, 0usize))
                     },
                     CommitEffect::NotCommitted,
                 )

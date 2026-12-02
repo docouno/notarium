@@ -340,11 +340,11 @@ async fn admit_receipt_metadata(
         } => primary_project.as_ref(),
         EgressTarget::ExternalMcp => return Err(DomainError::AccessDenied.into()),
     };
-    let project = target_project.clone().or_else(|| {
-        primary
-            .filter(|project| project.space_id == note.space_id)
-            .cloned()
-    });
+    let project = if call.auth.pinned_write_space() == Some(&note.space_id) {
+        primary.cloned()
+    } else {
+        target_project.clone()
+    };
     let selection = call
         .provider_selection(&scope, project.clone())
         .await?

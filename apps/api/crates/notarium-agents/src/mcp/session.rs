@@ -410,6 +410,10 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         Vec::new()
                     };
                     for folder in consented_folders {
+                        total_consented = total_consented.saturating_add(1);
+                        if total_consented > MAX_PROJECTS {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
                         match call
                             .registry
                             .catalog
@@ -429,10 +433,6 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 {
                                     if let Some(taint) = taint {
                                         pending_taints.push(taint);
-                                    }
-                                    total_consented = total_consented.saturating_add(1);
-                                    if total_consented > MAX_PROJECTS {
-                                        return Err(invalid(ValidationReason::BudgetExceeded));
                                     }
                                     let space_slug = required_text(&proof, "spaceSlug")?.to_owned();
                                     let slug = required_text(&proof, "projectSlug")?.to_owned();
@@ -514,14 +514,7 @@ async fn project_metadata(
             .auth()
             .pinned_write_space()
             .is_some_and(|space| space != &scope.scope().space_id);
-    let project = match &call.target {
-        EgressTarget::InAppProvider {
-            primary_project, ..
-        } if auth.auth().pinned_write_space() == Some(&scope.scope().space_id) => {
-            primary_project.clone().or(project)
-        }
-        _ => project,
-    };
+    let project = corpus::provider_selection_project(call, &scope.scope().space_id, project);
     let selection = match call.provider_selection(&scope, project.clone()).await {
         Ok(value) => value,
         Err(PortError::Domain(DomainError::Provider {
@@ -829,7 +822,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         Ok(output)
     }
     .await
-    .map_err(|error| super::note_tools::batch_operational_error(SESSION_LABEL, error, true))
+    .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
 }
 
 fn selector(

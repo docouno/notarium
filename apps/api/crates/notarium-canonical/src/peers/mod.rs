@@ -1075,7 +1075,7 @@ async fn authorize_export_notes_tx(
         if head.lifecycle != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let (mut facts, _) = folders
+        let (facts, _) = folders
             .build_resource_facts_tx(
                 tx,
                 space,
@@ -1083,10 +1083,8 @@ async fn authorize_export_notes_tx(
                 head.doc_class,
                 Some(head.note_id.clone()),
                 true,
+                Some(auth),
             )
-            .await?;
-        folders
-            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
             .await?;
         auth.authorize_read(&facts)?;
     }
@@ -3882,6 +3880,7 @@ async fn settle_and_update_collab_session(
                     head.doc_class,
                     Some(head.note_id.clone()),
                     require_active_folders,
+                    None,
                 )
                 .await?;
                 settlement.actor.authorize_resource(&facts)?;
@@ -4194,6 +4193,7 @@ impl RoomCarrierTransition {
                         head.doc_class,
                         Some(head.note_id.clone()),
                         require_active_folders,
+                        None,
                     )
                     .await?;
                     actor.authorize_resource(&facts)?;

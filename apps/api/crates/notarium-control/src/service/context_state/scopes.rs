@@ -229,7 +229,9 @@ impl ControlService {
         let (revision, saved) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
             if let Some(replay) = command.replay::<ContextScopeInfo>(tx.inner_mut()).await? {
-                let _ = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
+                let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
+                let key = scope_key(&owner, &scope)?;
+                Self::context_scope_grant_ok(&auth, &scope, &key)?;
                 return Ok(replay);
             }
             let key = scope_key(&owner, &scope)?;

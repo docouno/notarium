@@ -254,7 +254,7 @@ async fn append_batch_tx(
             }
             BackendConn::Sqlite(_) => {
                 let (head, facts) =
-                    load_room_note_facts_after_purge_tx(tx, space, &batch.note, true).await?;
+                    load_room_note_facts_after_purge_tx(tx, space, &batch.note, true, None).await?;
                 if head.doc_class != DocClass::UserDoc {
                     return Err(DomainError::ResourceNotFound.into());
                 }

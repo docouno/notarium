@@ -1161,7 +1161,10 @@ async fn restored_retirements_release_terminal_workers_and_serve_other_spaces() 
     // Eight blocked physical objects must release the restore scan slots.
     // The ninth Space completes with every obstruction still in place.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while spaces[8].1.exists() || store.active_retirement_workers_for_test() != 8 {
+        while spaces[8].1.exists()
+            || store.active_retirement_workers_for_test() != 8
+            || pending(&store).await != 8
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

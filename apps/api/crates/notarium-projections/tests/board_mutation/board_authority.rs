@@ -1815,8 +1815,12 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
     {}
 
-    // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for a
-    // Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`.
+    // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for both:
+    // 1. A Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`, and
+    // 2. A non-provider subscriber whose `grant.read_classes` lacks `DocClass::EncryptedNote`.
+    // Publish at committed `last_seq` followed immediately by a positive-control
+    // `Export { encrypted: false }` job at `last_seq` so both streams prove the filter
+    // ran at `events.rs` (not dropped by `event.seq > permit.head()`).
     let provider_wide_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),
@@ -1844,33 +1848,52 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         .unwrap();
     let wide_provider_ctx =
         SpaceContext::new(wide_provider_auth, ab_scope.clone(), budget()).unwrap();
+    let mut non_provider_spaces = ab_owner.auth().spaces().clone();
+    non_provider_spaces
+        .get_mut(&ab_scope.space_id)
+        .unwrap()
+        .read_classes = BTreeSet::from([DocClass::UserDoc]);
+    let non_provider_no_enc_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            non_provider_spaces,
+        )
+        .unwrap();
+    let non_provider_no_enc_ctx =
+        SpaceContext::new(non_provider_no_enc_auth, ab_scope.clone(), budget()).unwrap();
+    let job_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
     let mut wide_job_stream = bus
         .subscribe(
             wide_provider_ctx,
             ChangeCursor {
                 scope: ab_scope.clone(),
-                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
+                after: job_seq,
             },
         )
         .await
         .unwrap();
-    let job_seq = notarium_core::ids::SpaceSeq::new(
-        store
-            .read_space(&ab_scope.space_id)
-            .await
-            .unwrap()
-            .last_seq
-            .get()
-            + 1,
-    )
-    .unwrap();
+    let mut non_provider_job_stream = bus
+        .subscribe(
+            non_provider_no_enc_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
+    let encrypted_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
+    let plain_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
     bus.publish(
         event_publication(),
         SpaceEvent {
             scope: ab_scope.clone(),
             seq: job_seq,
             kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
-                id: notarium_core::ids::JobId::from_bytes(random_bytes()),
+                id: encrypted_job_id,
                 kind: notarium_core::ports::ContentJobKind::Export {
                     notes: Vec::new(),
                     encrypted: true,
@@ -1885,12 +1908,52 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     )
     .await
     .unwrap();
-    let encrypted_job_delivery =
-        tokio::time::timeout(Duration::from_millis(200), wide_job_stream.next()).await;
-    assert!(
-        encrypted_job_delivery.is_err(),
-        "InAppProvider subscriber must not receive Export {{ encrypted: true }} job event, got {encrypted_job_delivery:?}"
-    );
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: plain_job_id.clone(),
+                kind: notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: false,
+                },
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: Some(1),
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    for (label, stream) in [
+        ("InAppProvider", &mut wide_job_stream),
+        (
+            "non-provider without EncryptedNote",
+            &mut non_provider_job_stream,
+        ),
+    ] {
+        let delivered = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("positive-control plain export job must arrive promptly")
+            .expect("stream must not error")
+            .expect("stream must stay open");
+        assert!(
+            matches!(
+                delivered.kind,
+                SpaceEventKind::Job(ref job)
+                    if job.id == plain_job_id
+                        && matches!(
+                            job.kind,
+                            notarium_core::ports::ContentJobKind::Export { encrypted: false, .. }
+                        )
+            ),
+            "{label} subscriber must skip Export {{ encrypted: true }} and receive plain positive-control job directly, got {delivered:?}"
+        );
+    }
 
     // `query_graph` with future `CausalBasis::Exact` on `skill_only_ctx` (whose only
     // overlapping project is now trashed) must fail fast with ResourceNotFound instead

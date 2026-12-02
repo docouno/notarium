@@ -192,95 +192,91 @@ pub(super) async fn retrieve(
             );
             let mut effective_classes = classes.clone();
             let mut effective_project = target.project.clone();
-            let (source_classes, source_project) = if let EgressTarget::InAppProvider {
-                primary_project,
-                ..
-            } = &call.target
-            {
-                let grant_readable: BTreeSet<DocClass> = scope
-                    .auth()
-                    .spaces()
-                    .get(&target.scope.space_id)
-                    .map(|grant| {
-                        grant
-                            .read_classes
-                            .iter()
-                            .copied()
-                            .filter(|class| *class != DocClass::EncryptedNote)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let selection_project = target.project.clone().or_else(|| {
-                    primary_project
-                        .as_ref()
-                        .filter(|project| project.space_id == target.scope.space_id)
-                        .cloned()
-                });
-                let selection = if let Some(cached) = &target.provider_selection
-                    && selection_project == target.project
-                {
-                    cached.clone()
-                } else {
-                    match call.provider_selection(&scope, selection_project).await {
-                        Ok(Some(selection)) => selection,
-                        Ok(None) => continue,
-                        Err(error) if corpus::hidden(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
-                };
-                let allowed: BTreeSet<DocClass> = selection
-                    .policy
-                    .allowed_classes
-                    .into_iter()
-                    .filter(|class| grant_readable.contains(class))
-                    .collect();
-                effective_classes.retain(|class| allowed.contains(class));
-                if let Some(confined) = &selection.project_only {
-                    if let Some(existing) = &effective_project
-                        && existing != confined
+            let (source_classes, source_project) =
+                if matches!(&call.target, EgressTarget::InAppProvider { .. }) {
+                    let grant_readable: BTreeSet<DocClass> = scope
+                        .auth()
+                        .spaces()
+                        .get(&target.scope.space_id)
+                        .map(|grant| {
+                            grant
+                                .read_classes
+                                .iter()
+                                .copied()
+                                .filter(|class| *class != DocClass::EncryptedNote)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let selection_project = corpus::provider_selection_project(
+                        call,
+                        &target.scope.space_id,
+                        target.project.clone(),
+                    );
+                    let selection = if let Some(cached) = &target.provider_selection
+                        && selection_project == target.project
                     {
+                        cached.clone()
+                    } else {
+                        match call.provider_selection(&scope, selection_project).await {
+                            Ok(Some(selection)) => selection,
+                            Ok(None) => continue,
+                            Err(error) if corpus::hidden(&error) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    let allowed: BTreeSet<DocClass> = selection
+                        .policy
+                        .allowed_classes
+                        .into_iter()
+                        .filter(|class| grant_readable.contains(class))
+                        .collect();
+                    effective_classes.retain(|class| allowed.contains(class));
+                    if let Some(confined) = &selection.project_only {
+                        if let Some(existing) = &effective_project
+                            && existing != confined
+                        {
+                            continue;
+                        }
+                        effective_project = Some(confined.clone());
+                    }
+                    if foreign_space && targeted_project {
+                        // Targeting a consented foreign project observes that Space even
+                        // when class intersection leaves no searchable classes or zero hits.
+                        call.auth.taint().mark_external_read();
+                        observed_foreign = true;
+                        if let Some(proj) = &effective_project {
+                            corpus::record_folder_origin(
+                                call,
+                                &scope,
+                                proj,
+                                selection.project_only.clone(),
+                            )
+                            .await?;
+                        }
+                    }
+                    if effective_classes.is_empty() {
                         continue;
                     }
-                    effective_project = Some(confined.clone());
-                }
-                if foreign_space && targeted_project {
-                    // Targeting a consented foreign project observes that Space even
-                    // when class intersection leaves no searchable classes or zero hits.
-                    call.auth.taint().mark_external_read();
-                    observed_foreign = true;
-                    if let Some(proj) = &effective_project {
-                        corpus::record_folder_origin(
-                            call,
-                            &scope,
-                            proj,
-                            selection.project_only.clone(),
-                        )
-                        .await?;
-                    }
-                }
-                if effective_classes.is_empty() {
-                    continue;
-                }
-                // Narrow the space auth to the completion provider's live consented
-                // classes (`allowed`), NOT `effective_classes` (the requested result
-                // filter), so `query_disclosure` sees all consented query-source
-                // classes while `SearchQuery.classes` and `Recipient::admit` still
-                // restrict all search/recall candidates and graph hops strictly to
-                // `effective_classes`.
-                scope = match scope.restrict_read_classes(&allowed) {
-                    Ok(narrowed) => narrowed,
-                    Err(_) => continue,
-                };
-                if let Some(project) = &effective_project {
-                    scope = match scope.restrict_to_project(project) {
+                    // Narrow the space auth to the completion provider's live consented
+                    // classes (`allowed`), NOT `effective_classes` (the requested result
+                    // filter), so `query_disclosure` sees all consented query-source
+                    // classes while `SearchQuery.classes` and `Recipient::admit` still
+                    // restrict all search/recall candidates and graph hops strictly to
+                    // `effective_classes`.
+                    scope = match scope.restrict_read_classes(&allowed) {
                         Ok(narrowed) => narrowed,
                         Err(_) => continue,
                     };
-                }
-                (Some(allowed), Some(selection.project_only))
-            } else {
-                (None, None)
-            };
+                    if let Some(project) = &effective_project {
+                        scope = match scope.restrict_to_project(project) {
+                            Ok(narrowed) => narrowed,
+                            Err(_) => continue,
+                        };
+                    }
+                    (Some(allowed), Some(selection.project_only))
+                } else {
+                    (None, None)
+                };
             if foreign_space && targeted_project {
                 // Targeting a consented foreign project (explicitly or via episode
                 // project_hint) observes that Space even when the query returns zero hits.
@@ -454,10 +450,6 @@ pub(super) async fn retrieve(
             // one Space cannot starve higher-scoring hits from other Spaces.
             let mut recalled: Vec<RecalledNote> = Vec::new();
             for Candidate { index, hit } in candidates {
-                if recalled.len() >= limit {
-                    truncated = true;
-                    break;
-                }
                 let target = &targets[index];
                 let scope = call.space(target.scope.clone())?;
                 let metadata = hit.card.document.provenance();
@@ -465,6 +457,10 @@ pub(super) async fn retrieve(
                 let key = (reference.space_id.clone(), reference.note_id.clone());
                 if seen.contains(&key) {
                     continue;
+                }
+                if recalled.len() >= limit {
+                    truncated = true;
+                    break;
                 }
                 let title_charge = title_only_framing_tokens(&reference.note_id);
                 let header_charge = framing_tokens(&reference.note_id, true);
@@ -642,10 +638,6 @@ pub(super) async fn retrieve(
             }
         } else {
             for Candidate { index, hit } in candidates {
-                if output.len() >= limit {
-                    truncated = true;
-                    break;
-                }
                 let target = &targets[index];
                 let scope = call.space(target.scope.clone())?;
                 let metadata = hit.card.document.provenance();
@@ -653,6 +645,10 @@ pub(super) async fn retrieve(
                 let key = (reference.space_id.clone(), reference.note_id.clone());
                 if seen.contains(&key) {
                     continue;
+                }
+                if output.len() >= limit {
+                    truncated = true;
+                    break;
                 }
                 let search_parts = if matches!(args.response_format, Some(Format::Detailed)) {
                     3

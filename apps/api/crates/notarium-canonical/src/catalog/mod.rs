@@ -147,7 +147,7 @@ async fn note_metadata_with_digest(
     if row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (mut facts, _) = ancestry
+    let (facts, _) = ancestry
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -155,10 +155,8 @@ async fn note_metadata_with_digest(
             row.doc_class,
             Some(reference.note_id.clone()),
             true,
+            Some(auth),
         )
-        .await?;
-    ancestry
-        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
         .await?;
     auth.can_view_resource(&facts)?;
     Ok((
@@ -439,6 +437,21 @@ impl ControlCatalogPort for CanonicalStore {
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    let provider_scope = ctx.auth().in_app_provider().map(|iap| {
+                        let ceilings: Vec<_> = iap
+                            .spaces
+                            .iter()
+                            .map(|(space, ceiling)| (space, &ceiling.space_wide, &ceiling.projects))
+                            .collect();
+                        (
+                            &iap.provider,
+                            &iap.model,
+                            &iap.primary_space,
+                            &iap.primary_project,
+                            &iap.primary_classes,
+                            ceilings,
+                        )
+                    });
                     let scope = digest((
                         "visible-projects-v2",
                         &rec.scope,
@@ -447,36 +460,135 @@ impl ControlCatalogPort for CanonicalStore {
                         ctx.auth().principal(),
                         &grant.project_root,
                         &grant.read_classes,
+                        provider_scope,
                     ))?;
                     let after = match continuation::<i64>(&page, &scope)? {
                         Some(seq) => cursor_entity(tx, &rec.space.id, "folder", seq).await?,
                         None => String::new(),
                     };
-                    let pin = grant
-                        .project_root
-                        .as_ref()
-                        .filter(|id| *id != &rec.root_folder_id);
-                    let mut rows: Vec<(String, i64)> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(LIST_PROJECTS_SQLITE)
-                            .bind(rec.space.id.as_str())
-                            .bind(&after)
-                            .bind(pin.map_or("", FolderId::as_str))
-                            .bind(i64::from(page.limit()) + 1)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("canonical_catalog_query", err)
-                            })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(LIST_PROJECTS_PG)
-                            .bind(rec.space.id.as_str())
-                            .bind(&after)
-                            .bind(pin.map_or("", FolderId::as_str))
-                            .bind(i64::from(page.limit()) + 1)
-                            .fetch_all(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                crate::runtime::pg_read_error("canonical_catalog_query", err)
-                            })?,
+                    let confined_projects = ctx.auth().confined_projects_in_space(&rec.space.id);
+                    if confined_projects.as_deref().is_some_and(|p| p.is_empty()) {
+                        return Ok(ControlPage {
+                            items: Vec::new(),
+                            continuation: None,
+                        });
+                    }
+                    let mut rows: Vec<(String, i64)> = if let Some(confined) =
+                        confined_projects.as_deref()
+                    {
+                        let allowed_ids: Vec<&str> = confined
+                            .iter()
+                            .filter(|id| *id != &rec.root_folder_id)
+                            .map(FolderId::as_str)
+                            .filter(|id| *id > after.as_str())
+                            .collect();
+                        if allowed_ids.is_empty() {
+                            Vec::new()
+                        } else if allowed_ids.len() == 1 {
+                            match tx {
+                                BackendConn::Sqlite(conn) => sqlx::query_as(LIST_PROJECTS_SQLITE)
+                                    .bind(rec.space.id.as_str())
+                                    .bind(&after)
+                                    .bind(allowed_ids[0])
+                                    .bind(i64::from(page.limit()) + 1)
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        crate::runtime::pg_read_error(
+                                            "canonical_catalog_query",
+                                            err,
+                                        )
+                                    })?,
+                                BackendConn::Postgres(conn) => sqlx::query_as(LIST_PROJECTS_PG)
+                                    .bind(rec.space.id.as_str())
+                                    .bind(&after)
+                                    .bind(allowed_ids[0])
+                                    .bind(i64::from(page.limit()) + 1)
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        crate::runtime::pg_read_error(
+                                            "canonical_catalog_query",
+                                            err,
+                                        )
+                                    })?,
+                            }
+                        } else {
+                            match tx {
+                                BackendConn::Sqlite(conn) => {
+                                    let encoded =
+                                        serde_json::to_string(&allowed_ids).map_err(|err| {
+                                            internal_not_committed(
+                                                "encode_confined_projects",
+                                                err.to_string(),
+                                            )
+                                        })?;
+                                    sqlx::query_as(
+                                        "SELECT fh.folder_id, fh.created_seq \
+                                         FROM json_each(?2) j \
+                                         CROSS JOIN folder_heads fh \
+                                         WHERE fh.space_id=?1 \
+                                           AND fh.folder_id=j.value \
+                                           AND fh.lifecycle_state='active' \
+                                           AND fh.is_project=1 \
+                                         ORDER BY fh.folder_id \
+                                         LIMIT ?3",
+                                    )
+                                    .bind(rec.space.id.as_str())
+                                    .bind(&encoded)
+                                    .bind(i64::from(page.limit()) + 1)
+                                    .fetch_all(&mut **conn)
+                                    .await
+                                    .map_err(|err| {
+                                        crate::runtime::pg_read_error(
+                                            "canonical_catalog_query",
+                                            err,
+                                        )
+                                    })?
+                                }
+                                BackendConn::Postgres(conn) => sqlx::query_as(
+                                    "SELECT folder_id, created_seq \
+                                     FROM folder_heads \
+                                     WHERE space_id=$1 \
+                                       AND folder_id=ANY($2::text[]) \
+                                       AND lifecycle_state='active' \
+                                       AND is_project=1 \
+                                     ORDER BY folder_id COLLATE \"C\" \
+                                     LIMIT $3",
+                                )
+                                .bind(rec.space.id.as_str())
+                                .bind(&allowed_ids)
+                                .bind(i64::from(page.limit()) + 1)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    crate::runtime::pg_read_error("canonical_catalog_query", err)
+                                })?,
+                            }
+                        }
+                    } else {
+                        match tx {
+                            BackendConn::Sqlite(conn) => sqlx::query_as(LIST_PROJECTS_SQLITE)
+                                .bind(rec.space.id.as_str())
+                                .bind(&after)
+                                .bind("")
+                                .bind(i64::from(page.limit()) + 1)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    crate::runtime::pg_read_error("canonical_catalog_query", err)
+                                })?,
+                            BackendConn::Postgres(conn) => sqlx::query_as(LIST_PROJECTS_PG)
+                                .bind(rec.space.id.as_str())
+                                .bind(&after)
+                                .bind("")
+                                .bind(i64::from(page.limit()) + 1)
+                                .fetch_all(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    crate::runtime::pg_read_error("canonical_catalog_query", err)
+                                })?,
+                        }
                     };
                     let next = if rows.len() > usize::from(page.limit()) {
                         rows.pop();

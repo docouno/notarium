@@ -745,3 +745,47 @@ async fn reconcile_peer_head_and_reconcile_committed_never_rewind_revision() {
     assert_eq!(snap.revision, rev2);
     assert!(snap.redacted);
 }
+
+#[tokio::test]
+async fn consecutive_same_leaf_redactions_reject_stale_intermediate_revision() {
+    let (stream, redaction) = stream_with_redaction();
+    let rev2 = RevisionId::from_bytes([0xB2; 16]);
+    let rev3 = RevisionId::from_bytes([0xB3; 16]);
+    let rev4 = RevisionId::from_bytes([0xB4; 16]);
+    let human_entry = entry(&stream, 0, 1, ChatEntryKind::Human);
+    assert!(
+        stream
+            .reconcile_committed(&human_entry, Some(&rev2))
+            .unwrap()
+    );
+
+    // First redaction bumps generation to 1 (`rev3`), observed by a slow reader.
+    trigger_redaction(&redaction, true);
+    let gen1 = stream.redaction_generation_if_idle().unwrap();
+    let redacted_entry = entry(&stream, 0, 1, ChatEntryKind::Redacted);
+
+    // Second redaction bumps generation to 2 (`rev4`) and reconciles stream to `rev4`
+    // before the slow reader from generation 1 delivers `rev3`.
+    trigger_redaction(&redaction, true);
+    let gen2 = stream.redaction_generation_if_idle().unwrap();
+    assert!(gen2 > gen1);
+    assert!(
+        stream
+            .reconcile_peer_head(&redacted_entry, Some(&rev4), gen2)
+            .unwrap(),
+        "latest redaction gen2 must advance stream revision to rev4"
+    );
+
+    // Delayed refresh carrying `rev3` from `gen1` MUST be rejected without rewinding
+    // `rev4 -> rev3` or blacklisting `rev4`.
+    assert!(
+        !stream
+            .reconcile_peer_head(&redacted_entry, Some(&rev3), gen1)
+            .unwrap(),
+        "stale gen1 refresh must be ignored once gen2 reconciled rev4"
+    );
+    let snap = snapshot(&mut stream.subscribe(None)).await;
+    assert_eq!(snap.committed_leaf, seq(1));
+    assert_eq!(snap.revision, rev4);
+    assert!(snap.redacted);
+}

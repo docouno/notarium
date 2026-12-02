@@ -991,7 +991,7 @@ pub(super) async fn edit(
             .await
             .map_err(|err| {
                 if renamed_slug {
-                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
                 } else {
                     err
                 }
@@ -1042,7 +1042,7 @@ pub(super) async fn edit(
             .await
             .map_err(|err| {
                 if has_content_edit {
-                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
                 } else {
                     err
                 }
@@ -1055,7 +1055,7 @@ pub(super) async fn edit(
             .await
             .map_err(|err| {
                 if has_content_edit {
-                    super::super::note_tools::batch_operational_error("edit_ability", err, true)
+                    super::super::note_tools::post_commit_error("notarium.mcp.edit-ability.v1", err)
                 } else {
                     err
                 }

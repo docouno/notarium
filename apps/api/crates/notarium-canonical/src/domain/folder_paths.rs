@@ -456,7 +456,7 @@ async fn batch_readable_cover_notes_tx(
             internal_not_committed("corrupt_cover_parent", "invalid cover parent_folder_id")
         })?;
         let doc_class = doc_class_from_db(&class_raw)?;
-        let Some((mut facts, _)) = super::common::optional_read(
+        let Some((facts, _)) = super::common::optional_read(
             folders
                 .build_resource_facts_tx(
                     tx,
@@ -465,15 +465,13 @@ async fn batch_readable_cover_notes_tx(
                     doc_class,
                     Some(note_id.clone()),
                     true,
+                    Some(auth),
                 )
                 .await,
         )?
         else {
             continue;
         };
-        folders
-            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-            .await?;
         if auth.authorize_read(&facts).is_ok() {
             readable.insert(note_id);
         }
@@ -724,7 +722,7 @@ pub(super) async fn ensure(
                         check_move_source_tx(tx, &live, &auth, source).await?;
                     }
                     let (facts, ancestry) = FolderAncestryCache::default()
-                        .build_resource_facts_tx(tx, &live.space, &folder, class, None, true)
+                        .build_resource_facts_tx(tx, &live.space, &folder, class, None, true, None)
                         .await?;
                     auth.authorize_direct_write(&facts, &facts)?;
                     if missing.is_empty() {
@@ -876,7 +874,7 @@ async fn authorize_existing_folder_ensure(
                 }
                 let class = folder_mutation_class(&auth, &scope.space_id)?;
                 let (facts, _) = FolderAncestryCache::default()
-                    .build_resource_facts_tx(tx, &space.space, &folder, class, None, true)
+                    .build_resource_facts_tx(tx, &space.space, &folder, class, None, true, None)
                     .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 Ok(Some(FolderRef {
@@ -1064,7 +1062,7 @@ async fn confirmed_existing(
                     check_move_source_tx(tx, &space, &auth, source).await?;
                 }
                 let (facts, _) = FolderAncestryCache::default()
-                    .build_resource_facts_tx(tx, &space.space, &folder_id, class, None, true)
+                    .build_resource_facts_tx(tx, &space.space, &folder_id, class, None, true, None)
                     .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 Ok(FolderRef {
@@ -1240,7 +1238,15 @@ pub(super) async fn plan_note_destination_tx(
             folder_mutation_class(auth, &space.scope.space_id)?
         };
         let (facts, ancestry) = FolderAncestryCache::default()
-            .build_resource_facts_tx(tx, &space.space, &nearest_folder, folder_class, None, true)
+            .build_resource_facts_tx(
+                tx,
+                &space.space,
+                &nearest_folder,
+                folder_class,
+                None,
+                true,
+                None,
+            )
             .await?;
         auth.authorize_direct_write(&facts, &facts)?;
         if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {

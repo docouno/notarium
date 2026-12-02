@@ -111,16 +111,18 @@ async fn load_bootstrap_scope_items(
             if grant.read_classes.is_empty() {
                 continue;
             }
-            if let Some(root) = &grant.project_root {
-                let expected_target = serde_json::to_string(&FolderRef {
-                    space_id: home.clone(),
-                    folder_id: root.clone(),
-                })
-                .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                if !(kind == "project"
-                    && target_id == expected_target
-                    && set.target_space == home.as_str())
-                {
+            if let Some(confined) = current.auth().confined_projects_in_space(&home) {
+                if confined.is_empty() {
+                    continue;
+                }
+                let matches_current_target = kind == "project"
+                    && set.target_space == home.as_str()
+                    && serde_json::from_str::<FolderRef>(target_id)
+                        .ok()
+                        .is_some_and(|folder| {
+                            folder.space_id == home && confined.contains(&folder.folder_id)
+                        });
+                if !matches_current_target {
                     let bundle_row = ContextSetsRow {
                         set_id: set.set_id.clone(),
                         owner_id: set.owner_id.clone(),
@@ -839,16 +841,22 @@ impl ControlService {
                                         skipped_since_last += 1;
                                         continue;
                                     }
-                                    if let Some(root) = &grant.project_root {
-                                        let expected_target = serde_json::to_string(&FolderRef {
-                                            space_id: home.clone(),
-                                            folder_id: root.clone(),
-                                        })
-                                        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                        if !(key.kind == "project"
-                                            && key.id == expected_target
-                                            && qrow.target_space == home.as_str())
-                                        {
+                                    if let Some(confined) =
+                                        current.auth().confined_projects_in_space(&home)
+                                    {
+                                        if confined.is_empty() {
+                                            skipped_since_last += 1;
+                                            continue;
+                                        }
+                                        let matches_current_target = key.kind == "project"
+                                            && qrow.target_space == home.as_str()
+                                            && serde_json::from_str::<FolderRef>(&key.id)
+                                                .ok()
+                                                .is_some_and(|folder| {
+                                                    folder.space_id == home
+                                                        && confined.contains(&folder.folder_id)
+                                                });
+                                        if !matches_current_target {
                                             let bundle_row = ContextSetsRow {
                                                 set_id: row.entity.clone(),
                                                 owner_id: qrow.set_owner.clone(),

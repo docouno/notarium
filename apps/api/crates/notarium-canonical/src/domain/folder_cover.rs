@@ -50,9 +50,16 @@ pub(super) async fn authorize_cover_folder_mutation_tx(
     require_active: bool,
 ) -> Result<(), PortError> {
     let class = super::folders::folder_mutation_class(auth, &space.id)?;
-    let (facts, _) =
-        super::common::build_resource_facts_tx(tx, space, folder, class, None, require_active)
-            .await?;
+    let (facts, _) = super::common::build_resource_facts_tx(
+        tx,
+        space,
+        folder,
+        class,
+        None,
+        require_active,
+        None,
+    )
+    .await?;
     auth.authorize_direct_write(&facts, &facts)?;
     Ok(())
 }

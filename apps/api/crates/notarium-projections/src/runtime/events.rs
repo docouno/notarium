@@ -1217,19 +1217,8 @@ async fn transport_refresh<'engine>(
     requested: Option<SpaceSeq>,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     while wait_event_publication(engine, generation).await? {
-        let permit = if requested.is_none() {
-            Some(engine.live_handle(ctx.scope())?.read(&ctx.budget).await?)
-        } else {
-            // A history reset can invalidate the old live scope entirely.
-            // In that case only the previously delivered cursor may be reused.
-            engine
-                .live_handle(ctx.scope())
-                .and_then(|live| live.try_read())
-                .ok()
-        };
-        if let Some(permit) = &permit {
-            authorize_entry(ctx, permit)?;
-        }
+        let permit = engine.live_handle(ctx.scope())?.read(&ctx.budget).await?;
+        authorize_entry(ctx, &permit)?;
         let Ok(admission) = engine.current_admission(generation) else {
             continue;
         };
@@ -1237,9 +1226,7 @@ async fn transport_refresh<'engine>(
         // canonical cursor would suppress the delivery when its cut catches up.
         let projected = admitted_seq(engine, ctx.scope()).unwrap_or(delivered);
         let floor = match requested {
-            Some(seq) => permit
-                .as_ref()
-                .map_or(delivered, |live| seq.min(live.head()).min(projected)),
+            Some(seq) => seq.min(permit.head()).min(projected),
             None => projected,
         }
         .max(delivered);
@@ -1252,7 +1239,7 @@ async fn transport_refresh<'engine>(
             seq,
             floor,
             kind: SpaceEventKind::ResyncRequired,
-            _permit: permit,
+            _permit: Some(permit),
             _admission: admission,
         }));
     }

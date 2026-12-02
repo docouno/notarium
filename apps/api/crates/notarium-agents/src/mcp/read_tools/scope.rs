@@ -1,7 +1,7 @@
-use super::super::{ProviderSelection, ToolCallContext, session};
+use super::super::{ProviderSelection, ToolCallContext, invalid, session};
 use notarium_core::{
     auth::SpaceKind,
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::{EpisodeId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
     receipt::{AwaitWatermarks, CausalBasis},
@@ -43,7 +43,16 @@ pub(super) fn targets<'a>(
             });
         }
         if all_spaces {
+            const MAX_READ_TARGETS: usize = 4096;
             let mut out = Vec::new();
+            let push_target =
+                |out: &mut Vec<ReadTarget>, target: ReadTarget| -> Result<(), PortError> {
+                    if out.len() >= MAX_READ_TARGETS {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    out.push(target);
+                    Ok(())
+                };
             for space in session::readable_spaces(call).await?.into_values() {
                 if space.space.kind == SpaceKind::Instance {
                     continue;
@@ -62,47 +71,66 @@ pub(super) fn targets<'a>(
                         continue;
                     };
                     if let Some(project) = grant_project {
-                        out.push(ReadTarget {
-                            scope: space.history,
-                            slug: space.slug,
-                            project: Some(project),
-                            last_seq: space.last_seq,
-                            provider_selection: None,
-                        });
-                    } else if ceiling.space_wide.as_ref().is_some_and(|c| !c.is_empty()) {
-                        out.push(ReadTarget {
-                            scope: space.history,
-                            slug: space.slug,
-                            project: None,
-                            last_seq: space.last_seq,
-                            provider_selection: None,
-                        });
-                    } else {
-                        for (folder_id, classes) in &ceiling.projects {
-                            if classes.is_empty() {
-                                continue;
-                            }
-                            out.push(ReadTarget {
-                                scope: space.history.clone(),
-                                slug: space.slug.clone(),
-                                project: Some(FolderRef {
-                                    space_id: space.space.id.clone(),
-                                    folder_id: folder_id.clone(),
-                                }),
+                        push_target(
+                            &mut out,
+                            ReadTarget {
+                                scope: space.history,
+                                slug: space.slug,
+                                project: Some(project),
                                 last_seq: space.last_seq,
                                 provider_selection: None,
-                            });
+                            },
+                        )?;
+                    } else {
+                        let space_wide = ceiling
+                            .space_wide
+                            .as_ref()
+                            .filter(|classes| !classes.is_empty());
+                        if space_wide.is_some() {
+                            push_target(
+                                &mut out,
+                                ReadTarget {
+                                    scope: space.history.clone(),
+                                    slug: space.slug.clone(),
+                                    project: None,
+                                    last_seq: space.last_seq,
+                                    provider_selection: None,
+                                },
+                            )?;
+                        }
+                        for (folder_id, classes) in &ceiling.projects {
+                            if classes.is_empty()
+                                || space_wide.is_some_and(|wide| classes.is_subset(wide))
+                            {
+                                continue;
+                            }
+                            push_target(
+                                &mut out,
+                                ReadTarget {
+                                    scope: space.history.clone(),
+                                    slug: space.slug.clone(),
+                                    project: Some(FolderRef {
+                                        space_id: space.space.id.clone(),
+                                        folder_id: folder_id.clone(),
+                                    }),
+                                    last_seq: space.last_seq,
+                                    provider_selection: None,
+                                },
+                            )?;
                         }
                     }
                     continue;
                 }
-                out.push(ReadTarget {
-                    scope: space.history,
-                    slug: space.slug,
-                    project: grant_project,
-                    last_seq: space.last_seq,
-                    provider_selection: None,
-                });
+                push_target(
+                    &mut out,
+                    ReadTarget {
+                        scope: space.history,
+                        slug: space.slug,
+                        project: grant_project,
+                        last_seq: space.last_seq,
+                        provider_selection: None,
+                    },
+                )?;
             }
             Ok(ReadTargets {
                 targets: out,

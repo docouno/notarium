@@ -815,13 +815,13 @@ impl EmbeddingProviderPort for ProviderService {
                 .get(&ctx.scope().space_id)
                 .map(|grant| grant.read_classes.clone())
                 .unwrap_or_default();
-            let selected = self
+            let mut selected = self
                 .select_provider(
                     ctx.clone(),
                     SelectProvider {
                         kind: PreferenceModelKind::Embedding,
-                        resource: Some(provider),
-                        model: Some(model),
+                        resource: Some(provider.clone()),
+                        model: Some(model.clone()),
                         project: project.clone(),
                     },
                 )
@@ -859,7 +859,40 @@ impl EmbeddingProviderPort for ProviderService {
                     &selected.policy.allowed_classes,
                     selected.project_only.as_ref(),
                 ) {
-                    return Ok(BTreeSet::new());
+                    if project.is_some() && selected.project_only.is_some() {
+                        match self
+                            .select_provider(
+                                ctx.clone(),
+                                SelectProvider {
+                                    kind: PreferenceModelKind::Embedding,
+                                    resource: Some(provider),
+                                    model: Some(model),
+                                    project: None,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(wide)
+                                if wide.project_only.is_none()
+                                    && required
+                                        .allows_embedder(&wide.policy.allowed_classes, None) =>
+                            {
+                                selected = wide;
+                            }
+                            Ok(_)
+                            | Err(PortError::Domain(
+                                DomainError::ResourceNotFound
+                                | DomainError::Provider {
+                                    error: ProviderErrorCode::Unavailable,
+                                },
+                            )) => {
+                                return Ok(BTreeSet::new());
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        return Ok(BTreeSet::new());
+                    }
                 }
             }
             Ok(selected

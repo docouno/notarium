@@ -1747,21 +1747,14 @@ pub(super) async fn cut_space_abilities(
         notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => true,
         notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => false,
         notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
-            let mut any_active = false;
-            for project in candidates {
-                if let Some(folder) = cut
-                    .store
-                    .folder_by_id(&cut.cut.scope, cut.cut.projected_seq, &project)
-                    .await?
-                    && folder.lifecycle == Lifecycle::Active
-                    && folder.is_project
-                    && folder.parent_folder_id.as_ref() == Some(&cut.root_folder_id)
-                {
-                    any_active = true;
-                    break;
-                }
-            }
-            any_active
+            cut.store
+                .has_active_root_project_in(
+                    &cut.cut.scope,
+                    cut.cut.projected_seq,
+                    &cut.root_folder_id,
+                    &candidates,
+                )
+                .await?
         }
     };
     if !cut_allowed {

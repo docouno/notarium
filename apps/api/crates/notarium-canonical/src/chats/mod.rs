@@ -1605,6 +1605,9 @@ async fn create_chat_impl(
     };
 
     let stored: StoredCommittedChatThreadV1 = deadline.submit(store, &ctx.budget, intent).await?;
+    if stored.value.tainted {
+        ctx.auth().taint().mark_external_read();
+    }
     Ok(stored.into_committed())
 }
 
@@ -1689,6 +1692,7 @@ async fn fork_chat_impl(
                 {
                     return Err(DomainError::CrossSpaceTainted.into());
                 }
+                auth.mark_chat_read_taint(&live_space.space, new_tainted);
 
                 if let Some(expected_rev) = &preconditions.revision
                     && *expected_rev != th.head_rev_id
@@ -1838,6 +1842,9 @@ async fn fork_chat_impl(
     };
 
     let stored: StoredCommittedChatThreadV1 = deadline.submit(store, &ctx.budget, intent).await?;
+    if stored.value.tainted {
+        ctx.auth().taint().mark_external_read();
+    }
     Ok(stored.into_committed())
 }
 
@@ -2438,7 +2445,7 @@ async fn append_chat_tx(
             if nhead.lifecycle == Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (mut facts, _) = folder_cache
+            let (facts, _) = folder_cache
                 .build_resource_facts_tx(
                     tx,
                     &live_space.space,
@@ -2446,10 +2453,8 @@ async fn append_chat_tx(
                     nhead.doc_class,
                     Some(nhead.note_id.clone()),
                     false,
+                    Some(&auth),
                 )
-                .await?;
-            folder_cache
-                .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
                 .await?;
             auth.authorize_read(&facts)?;
             owner_notes.push(nref.note_id.clone());
@@ -2472,7 +2477,7 @@ async fn append_chat_tx(
             if nhead.lifecycle == Lifecycle::Purged {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (mut facts, _) = folder_cache
+            let (facts, _) = folder_cache
                 .build_resource_facts_tx(
                     tx,
                     &target_space.space,
@@ -2480,10 +2485,8 @@ async fn append_chat_tx(
                     nhead.doc_class,
                     Some(nhead.note_id.clone()),
                     false,
+                    Some(&auth),
                 )
-                .await?;
-            folder_cache
-                .gate_provider_space_abilities_tx(tx, &auth, &mut facts)
                 .await?;
             auth.authorize_read(&facts)?;
             if target_space.space.kind != SpaceKind::Instance {

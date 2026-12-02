@@ -106,7 +106,9 @@ async fn admit_proposal_targets(
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
-            note_tools::preflight_proposal(call, planning, call.tool, args).await
+            note_tools::preflight_proposal(call, planning, call.tool, args)
+                .await
+                .inspect_err(|_| call.commit_external_read())
         }
         ToolName::CreateNote | ToolName::CreateNotes => {
             let has_links = note_tools::preflight_proposal(call, planning, call.tool, args).await?;
@@ -286,7 +288,9 @@ pub(super) async fn prepare(
         match Box::pin(admit_proposal_targets(call, &planning, &args)).await {
             Ok(probes) => probes,
             Err(error) => {
-                if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) {
+                if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                    && !call.auth.taint().is_tainted()
+                {
                     call.rollback_egress(checkpoint);
                 } else {
                     call.commit_external_read();

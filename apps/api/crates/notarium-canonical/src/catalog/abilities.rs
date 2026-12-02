@@ -207,18 +207,22 @@ async fn summary_from_note_tx(
     if doc_class != DocClass::Skill || lifecycle != Lifecycle::Active {
         return Ok(None);
     }
-    let (mut facts, _) = match ancestry_cache
-        .build_resource_facts_tx(tx, &space.space, parent_folder_id, doc_class, None, true)
+    let (facts, _) = match ancestry_cache
+        .build_resource_facts_tx(
+            tx,
+            &space.space,
+            parent_folder_id,
+            doc_class,
+            Some(note_id.clone()),
+            true,
+            Some(auth),
+        )
         .await
     {
         Ok(pair) => pair,
         Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    facts.note = Some(note_id.clone());
-    ancestry_cache
-        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-        .await?;
     let visible = if ignore_keeper_pin_mask {
         can_view_for_slug_shadowing(auth, &facts)
     } else {
@@ -901,186 +905,199 @@ pub(super) async fn pin_schedule(
             pin_spaces.insert(note.space_id.clone());
         }
     }
-    // Also pin instance space if present on auth so slug shadowing checks see it consistently.
-    if let Some(inst) = &inst_space
-        && ctx.auth().spaces().contains_key(inst)
-    {
-        pin_spaces.insert(inst.clone());
-    }
 
-    let mut guard = store
-        .pin_disclosure(
-            &ctx.budget,
-            &pin_spaces,
-            &ctx.budget.cancellation,
-            super::egress::PgDisclosureMode::HoldForShare,
-        )
-        .await?;
-    let snapshot_deadline = guard.snapshot_deadline();
-    let pinned = {
-        let query = async {
-            let (history, abilities) = {
-                let mut tx = guard.connection();
-                let mut spaces = BTreeMap::new();
-                for sid in &pin_spaces {
-                    let rec = load_space_record(&mut tx, sid).await?;
-                    if rec.space.lifecycle != SpaceLifecycle::Active {
-                        return Err(DomainError::ResourceNotFound.into());
+    let (mut guard, history, abilities) = loop {
+        let mut guard = store
+            .pin_disclosure(
+                &ctx.budget,
+                &pin_spaces,
+                &ctx.budget.cancellation,
+                super::egress::PgDisclosureMode::HoldForShare,
+            )
+            .await?;
+        let snapshot_deadline = guard.snapshot_deadline();
+        let attempt = {
+            let query = async {
+                let (history, abilities, needs_inst_pin) = {
+                    let mut tx = guard.connection();
+                    let mut spaces = BTreeMap::new();
+                    for sid in &pin_spaces {
+                        let rec = load_space_record(&mut tx, sid).await?;
+                        if rec.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        spaces.insert(sid.clone(), rec);
                     }
-                    spaces.insert(sid.clone(), rec);
-                }
-                let target_rec = spaces
-                    .get(&target_space)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if target_rec.space.kind == SpaceKind::Instance || grant.read_classes.is_empty() {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if let Some(project) = &grant.project_root {
-                    let reference = FolderRef {
-                        space_id: target_space.clone(),
-                        folder_id: project.clone(),
-                    };
-                    let (_, row) =
-                        folder_metadata(&mut tx, ctx.auth(), target_rec, reference).await?;
-                    if !row.is_project {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-                let mut abilities = Vec::with_capacity(refs.len());
-                let mut live_ancestry = FolderAncestryCache::default();
-                for reference in &refs {
-                    let AbilityIdentity::Note { note } = &reference.identity else {
-                        continue;
-                    };
-                    let space_rec = spaces
-                        .get(&note.space_id)
+                    let target_rec = spaces
+                        .get(&target_space)
                         .ok_or(DomainError::ResourceNotFound)?;
-                    let head =
-                        load_note_head_row_tx(&mut tx, &note.space_id, &note.note_id).await?;
-                    let current = summary_from_note_tx(
-                        &mut tx,
-                        ctx.auth(),
-                        space_rec,
-                        &note.note_id,
-                        &head.parent_folder_id,
-                        &head.slug,
-                        &head.head_rev_id,
-                        head.doc_class,
-                        head.lifecycle,
-                        head.content_digest,
-                        head.updated_seq,
-                        None,
-                        None,
-                        &mut live_ancestry,
-                        false,
-                    )
-                    .await?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                    if !current.healthy || &current.reference != reference {
+                    if target_rec.space.kind == SpaceKind::Instance || grant.read_classes.is_empty()
+                    {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    abilities.push(current);
-                }
-                // Guard slug-based skill links on any pinned Role against higher-precedence
-                // shadowing or equal-precedence ambiguity in Project / Space / Instance `.abilities/`.
-                let needs_slug_check = abilities.iter().any(|item| {
-                    item.kind == AbilityKind::Role
-                        && item
-                            .skill_links
-                            .iter()
-                            .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
-                });
-                if needs_slug_check {
-                    let mut live_catalog = Vec::new();
-                    for space_rec in spaces.values() {
-                        if let Some(root_ab) = find_active_abilities_folder_tx(
+                    if let Some(project) = &grant.project_root {
+                        let reference = FolderRef {
+                            space_id: target_space.clone(),
+                            folder_id: project.clone(),
+                        };
+                        let (_, row) =
+                            folder_metadata(&mut tx, ctx.auth(), target_rec, reference).await?;
+                        if !row.is_project {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
+                    let mut abilities = Vec::with_capacity(refs.len());
+                    let mut live_ancestry = FolderAncestryCache::default();
+                    for reference in &refs {
+                        let AbilityIdentity::Note { note } = &reference.identity else {
+                            continue;
+                        };
+                        let space_rec = spaces
+                            .get(&note.space_id)
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        let head =
+                            load_note_head_row_tx(&mut tx, &note.space_id, &note.note_id).await?;
+                        let current = summary_from_note_tx(
                             &mut tx,
-                            &space_rec.scope.space_id,
-                            &space_rec.root_folder_id,
+                            ctx.auth(),
+                            space_rec,
+                            &note.note_id,
+                            &head.parent_folder_id,
+                            &head.slug,
+                            &head.head_rev_id,
+                            head.doc_class,
+                            head.lifecycle,
+                            head.content_digest,
+                            head.updated_seq,
+                            None,
+                            None,
+                            &mut live_ancestry,
+                            false,
                         )
                         .await?
-                        {
-                            let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
-                                AbilityScope::Instance
-                            } else {
-                                AbilityScope::Space(space_rec.scope.space_id.clone())
-                            };
-                            scan_abilities_folder_tx(
-                                &mut tx,
-                                ctx.auth(),
-                                space_rec,
-                                &root_ab,
-                                ab_scope,
-                                &mut live_ancestry,
-                                &mut live_catalog,
-                                true,
-                            )
-                            .await?;
+                        .ok_or(DomainError::ResourceNotFound)?;
+                        if !current.healthy || &current.reference != reference {
+                            return Err(DomainError::ResourceNotFound.into());
                         }
-                        if space_rec.scope.space_id == target_space
-                            && let Some(project_id) = &grant.project_root
-                            && let Some(proj_ab) = find_active_abilities_folder_tx(
-                                &mut tx,
-                                &space_rec.scope.space_id,
-                                project_id,
-                            )
-                            .await?
-                        {
-                            let ab_scope = AbilityScope::Project(FolderRef {
-                                space_id: target_space.clone(),
-                                folder_id: project_id.clone(),
-                            });
-                            scan_abilities_folder_tx(
-                                &mut tx,
-                                ctx.auth(),
-                                space_rec,
-                                &proj_ab,
-                                ab_scope,
-                                &mut live_ancestry,
-                                &mut live_catalog,
-                                true,
-                            )
-                            .await?;
-                        }
+                        abilities.push(current);
                     }
-                    let unmuted_live: Vec<&AbilitySummary> = live_catalog
-                        .iter()
-                        .filter(|cand| !muted.contains(&cand.reference.identity))
-                        .collect();
-                    for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
-                        for link in &role.skill_links {
-                            if let AbilitySkillLink::Slug(slug) = link {
-                                let winners = notarium_core::ports::select_best_slug_matches(
-                                    role,
-                                    slug,
-                                    &unmuted_live,
-                                );
-                                if !winners.is_empty()
-                                    && (winners.len() != 1 || !refs.contains(&winners[0].reference))
+                    // Guard slug-based skill links on any pinned Role against higher-precedence
+                    // shadowing or equal-precedence ambiguity in Project / Space / Instance `.abilities/`.
+                    let needs_slug_check = abilities.iter().any(|item| {
+                        item.kind == AbilityKind::Role
+                            && item
+                                .skill_links
+                                .iter()
+                                .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+                    });
+                    if needs_slug_check
+                        && let Some(inst) = &inst_space
+                        && ctx.auth().spaces().contains_key(inst)
+                        && !pin_spaces.contains(inst)
+                    {
+                        (target_rec.scope.clone(), Vec::new(), true)
+                    } else {
+                        if needs_slug_check {
+                            let mut live_catalog = Vec::new();
+                            for space_rec in spaces.values() {
+                                if let Some(root_ab) = find_active_abilities_folder_tx(
+                                    &mut tx,
+                                    &space_rec.scope.space_id,
+                                    &space_rec.root_folder_id,
+                                )
+                                .await?
                                 {
-                                    return Err(DomainError::ResourceNotFound.into());
+                                    let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
+                                        AbilityScope::Instance
+                                    } else {
+                                        AbilityScope::Space(space_rec.scope.space_id.clone())
+                                    };
+                                    scan_abilities_folder_tx(
+                                        &mut tx,
+                                        ctx.auth(),
+                                        space_rec,
+                                        &root_ab,
+                                        ab_scope,
+                                        &mut live_ancestry,
+                                        &mut live_catalog,
+                                        true,
+                                    )
+                                    .await?;
+                                }
+                                if space_rec.scope.space_id == target_space
+                                    && let Some(project_id) = &grant.project_root
+                                    && let Some(proj_ab) = find_active_abilities_folder_tx(
+                                        &mut tx,
+                                        &space_rec.scope.space_id,
+                                        project_id,
+                                    )
+                                    .await?
+                                {
+                                    let ab_scope = AbilityScope::Project(FolderRef {
+                                        space_id: target_space.clone(),
+                                        folder_id: project_id.clone(),
+                                    });
+                                    scan_abilities_folder_tx(
+                                        &mut tx,
+                                        ctx.auth(),
+                                        space_rec,
+                                        &proj_ab,
+                                        ab_scope,
+                                        &mut live_ancestry,
+                                        &mut live_catalog,
+                                        true,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            let unmuted_live: Vec<&AbilitySummary> = live_catalog
+                                .iter()
+                                .filter(|cand| !muted.contains(&cand.reference.identity))
+                                .collect();
+                            for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
+                                for link in &role.skill_links {
+                                    if let AbilitySkillLink::Slug(slug) = link {
+                                        let winners =
+                                            notarium_core::ports::select_best_slug_matches(
+                                                role,
+                                                slug,
+                                                &unmuted_live,
+                                            );
+                                        if !winners.is_empty()
+                                            && (winners.len() != 1
+                                                || !refs.contains(&winners[0].reference))
+                                        {
+                                            return Err(DomainError::ResourceNotFound.into());
+                                        }
+                                    }
                                 }
                             }
                         }
+                        (target_rec.scope.clone(), abilities, false)
                     }
-                }
-                (target_rec.scope.clone(), abilities)
+                };
+                guard.check()?;
+                Ok::<_, PortError>((history, abilities, needs_inst_pin))
             };
-            guard.check()?;
-            Ok::<_, PortError>((history, abilities))
+            tokio::select! {
+                biased;
+                _ = ctx.budget.cancellation.cancelled() => Err(super::egress::cancelled()),
+                _ = tokio::time::sleep_until(snapshot_deadline) => Err(super::egress::expired()),
+                result = query => result,
+            }
         };
-        tokio::select! {
-            biased;
-            _ = ctx.budget.cancellation.cancelled() => Err(super::egress::cancelled()),
-            _ = tokio::time::sleep_until(snapshot_deadline) => Err(super::egress::expired()),
-            result = query => result,
-        }
-    };
-    let (history, abilities) = match pinned {
-        Ok(pair) => pair,
-        Err(error) => {
-            guard.release_clean().await;
-            return Err(error);
+        match attempt {
+            Ok((_, _, true)) => {
+                guard.release_clean().await;
+                if let Some(inst) = &inst_space {
+                    pin_spaces.insert(inst.clone());
+                }
+            }
+            Ok((history, abilities, false)) => break (guard, history, abilities),
+            Err(error) => {
+                guard.release_clean().await;
+                return Err(error);
+            }
         }
     };
     guard.finish_snapshot().await;

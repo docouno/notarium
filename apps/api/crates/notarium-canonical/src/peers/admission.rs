@@ -765,7 +765,8 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let srec = load_space_record(tx, &scope_cl.space_id).await?;
                     srec.scope.check(&scope_cl)?;
-                    let (head, _) = load_room_note_facts_tx(tx, &srec.space, &note, false).await?;
+                    let (head, _) =
+                        load_room_note_facts_tx(tx, &srec.space, &note, false, None).await?;
                     if head.doc_class != DocClass::UserDoc {
                         return Err(DomainError::ResourceNotFound.into());
                     }
@@ -815,13 +816,14 @@ pub(super) async fn load_room_note_facts_tx(
     space: &Space,
     note: &NoteId,
     require_active_folders: bool,
+    auth: Option<&notarium_core::auth::EngineAuthContext>,
 ) -> Result<(NoteHeadRow, ResourceFacts), PortError> {
     if space.lifecycle != SpaceLifecycle::Active
         || is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await?
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    load_room_note_facts_after_purge_tx(tx, space, note, require_active_folders).await
+    load_room_note_facts_after_purge_tx(tx, space, note, require_active_folders, auth).await
 }
 
 /// Loads active note head and folder ancestry when purge fence has already been
@@ -831,6 +833,7 @@ pub(super) async fn load_room_note_facts_after_purge_tx(
     space: &Space,
     note: &NoteId,
     require_active_folders: bool,
+    auth: Option<&notarium_core::auth::EngineAuthContext>,
 ) -> Result<(NoteHeadRow, ResourceFacts), PortError> {
     if space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
@@ -846,6 +849,7 @@ pub(super) async fn load_room_note_facts_after_purge_tx(
         head.doc_class,
         Some(head.note_id.clone()),
         require_active_folders,
+        auth,
     )
     .await?;
     Ok((head, facts))
@@ -866,10 +870,8 @@ async fn read_note_collab_admission_meta(
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope.space_id).await?;
                 srec.scope.check(&scope)?;
-                let (head, mut facts) =
-                    load_room_note_facts_tx(tx, &srec.space, &note, true).await?;
-                crate::domain::common::gate_provider_space_abilities_tx(tx, &auth, &mut facts)
-                    .await?;
+                let (head, facts) =
+                    load_room_note_facts_tx(tx, &srec.space, &note, true, Some(&auth)).await?;
                 auth.authorize_read(&facts)?;
                 if head.doc_class != DocClass::UserDoc {
                     return Err(DomainError::validation(ValidationReason::ClassMismatch).into());

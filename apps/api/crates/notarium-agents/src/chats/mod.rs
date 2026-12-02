@@ -898,10 +898,13 @@ impl AgentRunSupervisor {
         &self,
         run: &ActiveRun,
         include_own: bool,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         if run.kind != ChatThreadKind::SpaceGroup && !include_own {
-            return Ok(());
+            return Ok(true);
         }
+        let Some(redaction_gen) = run.stream.redaction_generation_if_idle() else {
+            return Ok(false);
+        };
         run.owner.check()?;
         let account = self
             .live_account(AccountContext::new(
@@ -914,7 +917,7 @@ impl AgentRunSupervisor {
             .thread_at(ctx.clone(), &run.thread, ThreadEntrySeq::ZERO)
             .await?;
         if branch.thread.head == ThreadEntrySeq::ZERO {
-            return Ok(());
+            return Ok(run.stream.redaction_generation_if_idle() == Some(redaction_gen));
         }
         let head = branch.thread.head;
         let tail = self.thread_at(ctx, &run.thread, head).await?;
@@ -935,9 +938,9 @@ impl AgentRunSupervisor {
             })
         {
             run.stream
-                .reconcile_committed(entry, Some(&tail.thread.revision))?;
+                .reconcile_peer_head(entry, Some(&tail.thread.revision), redaction_gen)?;
         }
-        Ok(())
+        Ok(run.stream.redaction_generation_if_idle() == Some(redaction_gen))
     }
 
     fn thread_gate(&self, scope: &HistoryScope, thread: &ChatThreadId) -> Arc<AsyncMutex<()>> {

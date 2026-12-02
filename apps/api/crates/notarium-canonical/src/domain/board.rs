@@ -729,6 +729,7 @@ pub(crate) async fn move_board_card_impl(
                         head.doc_class,
                         Some(head.note_id.clone()),
                         true,
+                        None,
                     )
                     .await?;
                     ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
@@ -1113,6 +1114,7 @@ impl CanonicalStore {
                         head.doc_class,
                         Some(head.note_id.clone()),
                         true,
+                        None,
                     )
                     .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
@@ -1726,7 +1728,7 @@ pub(crate) async fn verified_board_row_tx(
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (mut facts, _) = folders
+    let (facts, _) = folders
         .build_resource_facts_tx(
             tx,
             space,
@@ -1734,10 +1736,8 @@ pub(crate) async fn verified_board_row_tx(
             head.doc_class,
             Some(head.note_id.clone()),
             true,
+            Some(auth),
         )
-        .await?;
-    folders
-        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
         .await?;
     auth.authorize_read(&facts)?;
     if head.head_rev_id != row.expected_note {
@@ -1762,16 +1762,16 @@ pub(crate) async fn authorized_view_head(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (mut facts, _) = build_resource_facts_tx(
+    let (facts, _) = build_resource_facts_tx(
         tx,
         space,
         &head.parent_folder_id,
         head.doc_class,
         Some(head.note_id.clone()),
         true,
+        Some(auth),
     )
     .await?;
-    super::common::gate_provider_space_abilities_tx(tx, auth, &mut facts).await?;
     auth.authorize_read(&facts)?;
     Ok(head)
 }

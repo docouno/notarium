@@ -138,6 +138,7 @@ struct WatchSignal {
 struct StreamState {
     committed_leaf: ThreadEntrySeq,
     revision: RevisionId,
+    revision_redaction_gen: u64,
     superseded_revisions: std::collections::BTreeSet<RevisionId>,
     leaf_redacted: bool,
     base_redaction_gen: u64,
@@ -158,10 +159,12 @@ impl StreamState {
         leaf: ThreadEntrySeq,
         kind: &ChatEntryKind,
         revision: Option<&RevisionId>,
+        redaction_gen: u64,
     ) {
         self.committed_leaf = leaf;
         self.superseded_revisions.clear();
         self.leaf_redacted = *kind == ChatEntryKind::Redacted;
+        self.revision_redaction_gen = redaction_gen;
         if let Some(rev) = revision {
             self.revision = rev.clone();
         }
@@ -171,10 +174,14 @@ impl StreamState {
         &mut self,
         kind: &ChatEntryKind,
         revision: Option<&RevisionId>,
+        redaction_gen: u64,
     ) -> bool {
         let Some(rev) = revision else {
             return false;
         };
+        if redaction_gen < self.revision_redaction_gen {
+            return false;
+        }
         if rev == &self.revision || self.superseded_revisions.contains(rev) {
             return false;
         }
@@ -183,6 +190,7 @@ impl StreamState {
         }
         self.superseded_revisions.insert(self.revision.clone());
         self.revision = rev.clone();
+        self.revision_redaction_gen = self.revision_redaction_gen.max(redaction_gen);
         if *kind == ChatEntryKind::Redacted {
             self.leaf_redacted = true;
         }
@@ -262,6 +270,7 @@ impl RunStream {
         let state = StreamState {
             committed_leaf: initial_leaf,
             revision: initial_revision,
+            revision_redaction_gen: base_redaction_gen,
             superseded_revisions: std::collections::BTreeSet::new(),
             leaf_redacted: false,
             base_redaction_gen,
@@ -409,7 +418,8 @@ impl RunStream {
             };
         }
         if state.redacted {
-            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision));
+            let current_gen = self.redaction.borrow().generation;
+            return Ok(self.apply_redacted_commit(&mut state, entry, step, revision, current_gen));
         }
         state.require_open()?;
         let superseded = entry.seq <= state.committed_leaf;
@@ -435,10 +445,11 @@ impl RunStream {
             None => {}
         }
         let prev_leaf = state.committed_leaf;
+        let current_gen = self.redaction.borrow().generation;
         if entry.seq > prev_leaf {
-            state.advance_leaf(entry.seq, &entry.kind, revision);
+            state.advance_leaf(entry.seq, &entry.kind, revision, current_gen);
         } else if entry.seq == prev_leaf {
-            state.try_update_same_leaf_revision(&entry.kind, revision);
+            state.try_update_same_leaf_revision(&entry.kind, revision, current_gen);
         }
         state.entry_tainted |= entry.tainted;
         state.sync_seq = state.sync_seq.saturating_add(1);
@@ -446,6 +457,7 @@ impl RunStream {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn reconcile_committed(
         &self,
         entry: &ChatEntry,
@@ -473,21 +485,22 @@ impl RunStream {
             return Err(invalid_state());
         }
         let mut state = lock(&self.state);
-        if let Some(expected) = expected_redaction_gen {
-            let current = *self.redaction.borrow();
-            if current.pending > 0 || current.generation != expected {
-                return Ok(false);
-            }
+        let current = *self.redaction.borrow();
+        if let Some(expected) = expected_redaction_gen
+            && (current.pending > 0 || current.generation != expected)
+        {
+            return Ok(false);
         }
+        let observed_gen = expected_redaction_gen.unwrap_or(current.generation);
         self.sync_redaction(&mut state);
         if state.redacted {
-            return Ok(self.apply_redacted_commit(&mut state, entry, None, revision));
+            return Ok(self.apply_redacted_commit(&mut state, entry, None, revision, observed_gen));
         }
         if state.terminal.is_some() || entry.seq < state.committed_leaf {
             return Ok(false);
         }
         if entry.seq == state.committed_leaf {
-            if state.try_update_same_leaf_revision(&entry.kind, revision) {
+            if state.try_update_same_leaf_revision(&entry.kind, revision, observed_gen) {
                 state.sync_seq = state.sync_seq.saturating_add(1);
                 self.changed.send_replace(state.signal());
                 return Ok(true);
@@ -498,7 +511,7 @@ impl RunStream {
             state.ephemeral = None;
             state.aborted_step = None;
         }
-        state.advance_leaf(entry.seq, &entry.kind, revision);
+        state.advance_leaf(entry.seq, &entry.kind, revision, observed_gen);
         state.entry_tainted |= entry.tainted;
         state.sync_seq = state.sync_seq.saturating_add(1);
         self.changed.send_replace(state.signal());
@@ -511,6 +524,7 @@ impl RunStream {
         entry: &ChatEntry,
         step: Option<u32>,
         revision: Option<&RevisionId>,
+        redaction_gen: u64,
     ) -> bool {
         if state.terminal.is_some() {
             return false;
@@ -526,10 +540,10 @@ impl RunStream {
         }
         let prev_leaf = state.committed_leaf;
         if entry.seq > prev_leaf {
-            state.advance_leaf(entry.seq, &entry.kind, revision);
+            state.advance_leaf(entry.seq, &entry.kind, revision, redaction_gen);
             changed = true;
         } else if entry.seq == prev_leaf
-            && state.try_update_same_leaf_revision(&entry.kind, revision)
+            && state.try_update_same_leaf_revision(&entry.kind, revision, redaction_gen)
         {
             changed = true;
         }

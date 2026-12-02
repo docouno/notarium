@@ -4,7 +4,7 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::{ChatThreadId, FolderId, NoteId, SpaceId, SpaceSeq, ThreadEntrySeq},
-    model::HistoryScope,
+    model::{HistoryScope, Lifecycle},
     ports::{PageLimit, ViewRef},
 };
 
@@ -217,6 +217,64 @@ impl DerivedStore {
             .at_cut(scope, cut, "folder_id = ?", vec![value(folder)], "")
             .await?
             .pop())
+    }
+
+    pub async fn has_active_root_project_in(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        root_folder_id: &FolderId,
+        candidates: &[FolderId],
+    ) -> Result<bool, PortError> {
+        if candidates.is_empty() {
+            self.check_cut(scope, cut).await?;
+            return Ok(false);
+        }
+        let scope = scope.clone();
+        let root_folder_id = root_folder_id.clone();
+        let ids: Vec<String> = candidates.iter().map(|id| id.as_str().to_owned()).collect();
+        self.database
+            .read(move |mut tx| {
+                Box::pin(async move {
+                    let row = watermark(&mut tx, &scope.space_id)
+                        .await?
+                        .ok_or_else(not_ready)?;
+                    assert_cut(&row, &scope, cut)?;
+                    let found: Vec<FolderIdentity> = if tx.postgres() {
+                        tx.records(
+                            "SELECT folder_id FROM projected_folders \
+                             WHERE space_id = ? AND folder_id = ANY(?) \
+                               AND parent_folder_id = ? AND is_project = 1 AND lifecycle = ? \
+                             LIMIT 1",
+                            vec![
+                                value(&scope.space_id),
+                                SqlValue::TextArray(ids),
+                                value(&root_folder_id),
+                                value(&Lifecycle::Active),
+                            ],
+                        )
+                        .await?
+                    } else {
+                        let json = serde_json::to_string(&ids).map_err(|_| invalid_row())?;
+                        tx.records(
+                            "SELECT f.folder_id FROM json_each(?) AS j \
+                             CROSS JOIN projected_folders AS f \
+                             ON f.space_id = ? AND f.folder_id = j.value \
+                             WHERE f.parent_folder_id = ? AND f.is_project = 1 AND f.lifecycle = ? \
+                             LIMIT 1",
+                            vec![
+                                value(&json),
+                                value(&scope.space_id),
+                                value(&root_folder_id),
+                                value(&Lifecycle::Active),
+                            ],
+                        )
+                        .await?
+                    };
+                    Ok(!found.is_empty())
+                })
+            })
+            .await
     }
 
     pub async fn view_descriptor(

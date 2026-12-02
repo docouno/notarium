@@ -676,6 +676,7 @@ impl CanonicalStore {
                                 meta.doc_class,
                                 Some(meta.note_id.clone()),
                                 false,
+                                None,
                             )
                             .await?;
                         pending.push(PendingNote {
@@ -859,7 +860,7 @@ async fn load_exact_note(
     })?;
     let cutoff = i64_to_space_seq(visibility)?;
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
-    let (mut facts, ancestry) = history
+    let (facts, ancestry) = history
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -867,10 +868,8 @@ async fn load_exact_note(
             meta.doc_class,
             Some(meta.note_id.clone()),
             false,
+            Some(auth),
         )
-        .await?;
-    history
-        .gate_provider_space_abilities_tx(tx, auth, &mut facts)
         .await?;
     if !history.all_active(&space.space.id, &ancestry.ancestors)
         || auth.can_view_resource(&facts).is_err()
@@ -915,7 +914,7 @@ async fn load_projected_search_rows(
         let digest = meta.content_digest.ok_or_else(|| {
             internal_not_committed("search_note_revision", "active note is missing its carrier")
         })?;
-        let (mut facts, ancestry) = historical
+        let (facts, ancestry) = historical
             .build_resource_facts_tx(
                 tx,
                 &space.space,
@@ -923,10 +922,8 @@ async fn load_projected_search_rows(
                 meta.doc_class,
                 Some(meta.note_id.clone()),
                 false,
+                Some(auth),
             )
-            .await?;
-        historical
-            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
             .await?;
         if !historical.all_active(&space.space.id, &ancestry.ancestors)
             || auth.can_view_resource(&facts).is_err()
@@ -997,7 +994,7 @@ async fn live_search_batch(
         if head.lifecycle != Lifecycle::Active || head.doc_class == DocClass::EncryptedNote {
             continue;
         }
-        let (mut facts, ancestry) = folders
+        let (facts, ancestry) = folders
             .build_resource_facts_tx(
                 tx,
                 &space.space,
@@ -1005,13 +1002,9 @@ async fn live_search_batch(
                 head.doc_class,
                 Some(id.clone()),
                 false,
+                auth,
             )
             .await?;
-        if let Some(auth) = auth {
-            folders
-                .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-                .await?;
-        }
         live.insert(
             id,
             (
@@ -1031,7 +1024,7 @@ async fn live_search_facts(
     live: &mut FolderAncestryCache,
 ) -> Result<Option<ResourceFacts>, PortError> {
     Ok(live
-        .live_note_facts(tx, &space.space, note, false)
+        .live_note_facts(tx, &space.space, note, false, None)
         .await?
         .and_then(|(facts, lifecycle)| {
             (lifecycle == Lifecycle::Active

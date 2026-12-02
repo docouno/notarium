@@ -279,22 +279,7 @@ impl ProjectionEngine {
                 *slot = (*slot).max(required);
                 return Ok(());
             }
-            if matches!(
-                ctx.auth().kind(),
-                notarium_core::auth::PrincipalKind::SearchIndexing
-            ) || ctx.auth().is_instance_space(&scope.space_id)
-            {
-                return Ok(());
-            }
-            let Some(grant) = ctx.auth().spaces().get(&scope.space_id) else {
-                return Ok(());
-            };
-            if grant.read_classes.is_empty()
-                || ctx
-                    .auth()
-                    .in_app_provider()
-                    .is_some_and(|iap| !iap.spaces.contains_key(&scope.space_id))
-            {
+            if !can_probe_foreign_backlink_space(ctx.auth(), &scope.space_id) {
                 return Ok(());
             }
             let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
@@ -392,12 +377,15 @@ impl ProjectionEngine {
         let mut scopes = BTreeMap::from([(scope.space_id.clone(), Some(scope.clone()))]);
         for row in candidates {
             if scopes.contains_key(&row.thread_space_id)
-                || !ctx.auth().spaces().contains_key(&row.thread_space_id)
+                || !can_probe_foreign_backlink_space(ctx.auth(), &row.thread_space_id)
             {
                 continue;
             }
             let current = match self.canonical().read_space(&row.thread_space_id).await {
-                Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
+                Ok(record)
+                    if record.space.lifecycle == SpaceLifecycle::Active
+                        && record.space.kind != SpaceKind::Instance =>
+                {
                     Some(record.scope)
                 }
                 Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
@@ -550,6 +538,26 @@ impl ProjectionEngine {
             permits,
         })
     }
+}
+
+fn can_probe_foreign_backlink_space(
+    auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &SpaceId,
+) -> bool {
+    if matches!(
+        auth.kind(),
+        notarium_core::auth::PrincipalKind::SearchIndexing
+    ) || auth.is_instance_space(space_id)
+    {
+        return false;
+    }
+    let Some(grant) = auth.spaces().get(space_id) else {
+        return false;
+    };
+    !grant.read_classes.is_empty()
+        && auth
+            .in_app_provider()
+            .is_none_or(|iap| iap.spaces.contains_key(space_id))
 }
 
 fn apply_delivered_taint(ctx: &SpaceContext, verified: &VerifiedBacklinks) {

@@ -98,13 +98,15 @@ pub(super) fn episode_project_admitted(
             {
                 return false;
             }
-            let project_restricted = if let Some(iap) = auth.in_app_provider() {
+            let explicit_pin = auth.spaces().iter().any(|(id, grant)| {
+                !auth.is_instance_space(id)
+                    && grant.project_root.is_some()
+                    && !auth.is_provider_derived_project_space(id)
+            });
+            let provider_pin = auth.in_app_provider().is_some_and(|iap| {
                 iap.primary_project.is_some() || !auth.can_access_space_wide(&iap.primary_space)
-            } else {
-                auth.spaces()
-                    .iter()
-                    .any(|(id, grant)| !auth.is_instance_space(id) && grant.project_root.is_some())
-            };
+            });
+            let project_restricted = explicit_pin || provider_pin;
             if project_restricted {
                 return false;
             }

@@ -1616,28 +1616,23 @@ impl EngineAuthContext {
         });
         if let Some(scope) = result.in_app_provider.as_deref_mut() {
             let had_primary = self.spaces.contains_key(&scope.primary_space);
-            if let Some(cur_primary) = current.spaces.get(&scope.primary_space) {
-                if let (Some(req_proj), Some(cur_root)) =
-                    (&scope.primary_project, &cur_primary.project_root)
-                    && &req_proj.folder_id != cur_root
-                {
-                    scope.primary_classes.clear();
-                } else {
-                    scope.primary_classes.retain(|c| {
-                        *c != DocClass::EncryptedNote && cur_primary.read_classes.contains(c)
-                    });
-                }
-                if (had_primary || !current.spaces_narrowed) && scope.primary_classes.is_empty() {
-                    return Err(DomainError::validation(
-                        ValidationReason::ProviderConsentRequired,
-                    ));
-                }
-            } else if had_primary || !current.spaces_narrowed {
+            let cur_primary = current.spaces.get(&scope.primary_space).ok_or_else(|| {
+                DomainError::validation(ValidationReason::ProviderConsentRequired)
+            })?;
+            if let (Some(req_proj), Some(cur_root)) =
+                (&scope.primary_project, &cur_primary.project_root)
+                && &req_proj.folder_id != cur_root
+            {
+                scope.primary_classes.clear();
+            } else {
+                scope.primary_classes.retain(|c| {
+                    *c != DocClass::EncryptedNote && cur_primary.read_classes.contains(c)
+                });
+            }
+            if scope.primary_classes.is_empty() {
                 return Err(DomainError::validation(
                     ValidationReason::ProviderConsentRequired,
                 ));
-            } else {
-                scope.primary_classes.clear();
             }
             result.reconcile_in_app_provider(true, false, had_primary)?;
             result.spaces_narrowed =

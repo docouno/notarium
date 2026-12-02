@@ -2110,12 +2110,13 @@ impl From<crate::runtime::FolderHeadRow> for AncestryRow {
     }
 }
 
-type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, AncestryRow);
+type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, Option<AncestryRow>);
 
 /// Cross-cut memoization cache for historical folder ancestry queries.
 /// Reuses live `FolderAncestryCache` rows when `updated_seq <= cutoff` and caches
-/// historical revision validity intervals `[rev_vis_seq, next_change_seq)` so
-/// multi-item pages across distinct publication cuts avoid repeated ancestor walks.
+/// historical revision validity intervals `[rev_vis_seq, next_change_seq)` (including
+/// negative intervals for missing folders) so multi-item pages across distinct
+/// publication cuts avoid repeated ancestor walks.
 #[derive(Default)]
 pub(crate) struct HistoricalFolderCache {
     intervals: HashMap<(SpaceId, FolderId), Vec<HistoricalFolderInterval>>,
@@ -2142,7 +2143,7 @@ impl HistoricalFolderCache {
                 .iter()
                 .find(|(lo, hi, _)| *lo <= cutoff && hi.is_none_or(|next| cutoff < next))
         {
-            return Ok(Some(row.clone()));
+            return Ok(row.clone());
         }
         let Some(rev) = crate::runtime::read_immutable_revision_tx(
             tx,
@@ -2153,6 +2154,11 @@ impl HistoricalFolderCache {
         )
         .await?
         else {
+            let next_seq = next_folder_revision_seq_tx(tx, scope, folder, cutoff).await?;
+            self.intervals
+                .entry(key)
+                .or_default()
+                .push((SpaceSeq::ZERO, next_seq, None));
             return Ok(None);
         };
         let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
@@ -2177,7 +2183,7 @@ impl HistoricalFolderCache {
         self.intervals.entry(key).or_default().push((
             rev.visibility_seq,
             next_seq,
-            anc_row.clone(),
+            Some(anc_row.clone()),
         ));
         Ok(Some(anc_row))
     }
@@ -2195,12 +2201,11 @@ impl HistoricalFolderCache {
             .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale).into())
     }
 
-    pub(crate) async fn gate_provider_space_abilities_at_cut_tx(
+    async fn gate_provider_space_abilities_at_cut_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
-        live: &FolderAncestryCache,
         auth: &EngineAuthContext,
         facts: &mut ResourceFacts,
     ) -> Result<(), PortError> {
@@ -2222,19 +2227,14 @@ impl HistoricalFolderCache {
                 let allowed = if let Some(&cached) = self.provider_space_abilities.get(&key) {
                     cached
                 } else {
-                    let mut any_active = false;
-                    for project in &candidates {
-                        if let Some(row) = self
-                            .load_row_at_cut_opt(tx, scope, cutoff, live, project)
-                            .await?
-                            && row.lifecycle == Lifecycle::Active
-                            && row.is_project
-                            && row.parent_folder_id.as_ref() == Some(&root_folder_id)
-                        {
-                            any_active = true;
-                            break;
-                        }
-                    }
+                    let any_active = has_active_root_project_at_cut_tx(
+                        tx,
+                        scope,
+                        cutoff,
+                        &root_folder_id,
+                        &candidates,
+                    )
+                    .await?;
                     self.provider_space_abilities.insert(key, any_active);
                     any_active
                 };
@@ -2258,6 +2258,7 @@ impl HistoricalFolderCache {
         class: DocClass,
         note: Option<NoteId>,
         require_active_folders: bool,
+        auth: &EngineAuthContext,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
@@ -2316,7 +2317,7 @@ impl HistoricalFolderCache {
                     folder_lifecycle,
                 };
                 let in_space_abilities = anc.is_space_abilities(class);
-                let facts = ResourceFacts {
+                let mut facts = ResourceFacts {
                     space: space.clone(),
                     class,
                     project: anc.project.clone(),
@@ -2325,6 +2326,8 @@ impl HistoricalFolderCache {
                     note,
                     in_space_abilities,
                 };
+                self.gate_provider_space_abilities_at_cut_tx(tx, scope, cutoff, auth, &mut facts)
+                    .await?;
                 return Ok((facts, anc));
             }
             segments_rev.push(row.slug);
@@ -2593,6 +2596,7 @@ impl FolderAncestryCache {
         space: &Space,
         note: &NoteId,
         active_only: bool,
+        auth: Option<&EngineAuthContext>,
     ) -> Result<Option<(ResourceFacts, Lifecycle)>, PortError> {
         if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
             return Ok(None);
@@ -2613,6 +2617,7 @@ impl FolderAncestryCache {
                 head.doc_class,
                 Some(head.note_id.clone()),
                 active_only,
+                auth,
             )
             .await?;
         let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
@@ -2622,7 +2627,41 @@ impl FolderAncestryCache {
         Ok(Some((facts, effective)))
     }
 
-    pub(crate) async fn gate_provider_space_abilities_tx(
+    pub(crate) async fn allows_provider_space_abilities_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        auth: &EngineAuthContext,
+        space: &Space,
+        root_folder_id: &FolderId,
+    ) -> Result<bool, PortError> {
+        match auth.provider_space_abilities_gate(space) {
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => Ok(true),
+            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => Ok(false),
+            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
+                let key = (space.id.clone(), candidates.clone());
+                if let Some(&cached) = self.provider_space_abilities.get(&key) {
+                    return Ok(cached);
+                }
+                let any_active = if let Some((scope, cutoff)) = self.snapshot.clone() {
+                    has_active_root_project_at_cut_tx(
+                        tx,
+                        &scope,
+                        cutoff,
+                        root_folder_id,
+                        &candidates,
+                    )
+                    .await?
+                } else {
+                    has_active_root_project_live_tx(tx, &space.id, root_folder_id, &candidates)
+                        .await?
+                };
+                self.provider_space_abilities.insert(key, any_active);
+                Ok(any_active)
+            }
+        }
+    }
+
+    async fn gate_provider_space_abilities_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
         auth: &EngineAuthContext,
@@ -2631,50 +2670,20 @@ impl FolderAncestryCache {
         if !facts.in_space_abilities {
             return Ok(());
         }
-        match auth.provider_space_abilities_gate(&facts.space) {
-            notarium_core::auth::ProviderSpaceAbilitiesGate::Allowed => Ok(()),
-            notarium_core::auth::ProviderSpaceAbilitiesGate::Denied => {
-                facts.in_space_abilities = false;
-                Ok(())
-            }
-            notarium_core::auth::ProviderSpaceAbilitiesGate::NeedsActiveRootProject(candidates) => {
-                let Some(root_folder_id) = facts.ancestor_folders.last().cloned() else {
-                    facts.in_space_abilities = false;
-                    return Ok(());
-                };
-                let key = (facts.space.id.clone(), candidates.clone());
-                let allowed = if let Some(&cached) = self.provider_space_abilities.get(&key) {
-                    cached
-                } else {
-                    let any_active = if let Some((scope, cutoff)) = self.snapshot.clone() {
-                        has_active_root_project_at_cut_tx(
-                            tx,
-                            &scope,
-                            cutoff,
-                            &root_folder_id,
-                            &candidates,
-                        )
-                        .await?
-                    } else {
-                        has_active_root_project_live_tx(
-                            tx,
-                            &facts.space.id,
-                            &root_folder_id,
-                            &candidates,
-                        )
-                        .await?
-                    };
-                    self.provider_space_abilities.insert(key, any_active);
-                    any_active
-                };
-                if !allowed {
-                    facts.in_space_abilities = false;
-                }
-                Ok(())
-            }
+        let Some(root_folder_id) = facts.ancestor_folders.last().cloned() else {
+            facts.in_space_abilities = false;
+            return Ok(());
+        };
+        if !self
+            .allows_provider_space_abilities_tx(tx, auth, &facts.space, &root_folder_id)
+            .await?
+        {
+            facts.in_space_abilities = false;
         }
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_resource_facts_tx(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -2683,12 +2692,13 @@ impl FolderAncestryCache {
         class: DocClass,
         note: Option<NoteId>,
         require_active_folders: bool,
+        auth: Option<&EngineAuthContext>,
     ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
         let anc = self
             .load_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders)
             .await?;
-        let in_space_abilities = anc.is_space_abilities(class);
-        let facts = ResourceFacts {
+        let in_space_abilities = auth.is_some() && anc.is_space_abilities(class);
+        let mut facts = ResourceFacts {
             space: space.clone(),
             class,
             project: anc.project.clone(),
@@ -2697,6 +2707,10 @@ impl FolderAncestryCache {
             note,
             in_space_abilities,
         };
+        if let Some(auth) = auth {
+            self.gate_provider_space_abilities_tx(tx, auth, &mut facts)
+                .await?;
+        }
         Ok((facts, anc))
     }
 
@@ -2870,19 +2884,56 @@ async fn has_active_root_project_at_cut_tx(
     root_folder_id: &FolderId,
     candidates: &[FolderId],
 ) -> Result<bool, PortError> {
-    for project in candidates {
-        let Some(rev) = crate::runtime::read_immutable_revision_tx(
-            tx,
-            scope,
-            "folder",
-            project.as_str(),
-            cutoff,
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let cut_i64 = cutoff.get() as i64;
+    let ids: Vec<&str> = candidates.iter().map(FolderId::as_str).collect();
+    let payloads: Vec<Vec<u8>> = match tx {
+        BackendConn::Sqlite(conn) => {
+            let encoded = serde_json::to_string(&ids).map_err(|err| {
+                internal_not_committed("encode_cut_skill_projects", err.to_string())
+            })?;
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT (
+                     SELECT r.metadata_msgpack
+                     FROM revisions r
+                     WHERE r.space_id = ?1 AND r.entity_type = 'folder'
+                       AND r.entity_key = j.value AND r.visibility_seq <= ?3
+                     ORDER BY r.visibility_seq DESC, r.space_seq DESC
+                     LIMIT 1
+                 )
+                 FROM json_each(?2) j",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(&encoded)
+            .bind(cut_i64)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_cut_provider_skill_projects", err.to_string())
+            })?
+            .into_iter()
+            .flatten()
+            .collect()
+        }
+        BackendConn::Postgres(conn) => sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT DISTINCT ON (entity_key) metadata_msgpack
+             FROM revisions
+             WHERE space_id = $1 AND entity_type = 'folder'
+               AND entity_key = ANY($2::text[]) AND visibility_seq <= $3
+             ORDER BY entity_key, visibility_seq DESC, space_seq DESC",
         )
-        .await?
-        else {
-            continue;
-        };
-        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
+        .bind(scope.space_id.as_str())
+        .bind(&ids)
+        .bind(cut_i64)
+        .fetch_all(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_cut_provider_skill_projects", err))?,
+    };
+    for bytes in payloads {
+        let env = crate::codec::RevisionMetadataEnvelope::decode(&bytes)?;
+        let RevisionMetadataPayload::Folder(row) = env.payload else {
             return Err(internal_not_committed(
                 "corrupt_folder_revision",
                 "expected folder metadata",
@@ -2898,7 +2949,7 @@ async fn has_active_root_project_at_cut_tx(
     Ok(false)
 }
 
-pub(crate) async fn gate_provider_space_abilities_tx(
+async fn gate_provider_space_abilities_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     facts: &mut ResourceFacts,
@@ -2934,11 +2985,12 @@ pub(crate) async fn build_resource_facts_tx(
     class: DocClass,
     note: Option<NoteId>,
     require_active_folders: bool,
+    auth: Option<&EngineAuthContext>,
 ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
     let anc =
         load_folder_ancestry_tx(tx, &space.id, parent_folder_id, require_active_folders).await?;
-    let in_space_abilities = anc.is_space_abilities(class);
-    let facts = ResourceFacts {
+    let in_space_abilities = auth.is_some() && anc.is_space_abilities(class);
+    let mut facts = ResourceFacts {
         space: space.clone(),
         class,
         project: anc.project.clone(),
@@ -2947,6 +2999,9 @@ pub(crate) async fn build_resource_facts_tx(
         note,
         in_space_abilities,
     };
+    if let Some(auth) = auth {
+        gate_provider_space_abilities_tx(tx, auth, &mut facts).await?;
+    }
     Ok((facts, anc))
 }
 
@@ -2969,6 +3024,7 @@ pub(crate) async fn authorized_collision_revision_tx(
         head.doc_class,
         Some(head.note_id.clone()),
         false,
+        None,
     )
     .await?;
     auth.authorize_direct_write(&facts, &facts)?;

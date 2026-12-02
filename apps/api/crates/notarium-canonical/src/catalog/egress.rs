@@ -105,6 +105,7 @@ enum DisclosureConnection {
     Postgres {
         conn: Option<StorePgConnection>,
         hold_for_share: bool,
+        _hold_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
 }
 
@@ -128,10 +129,13 @@ impl Drop for CanonicalDisclosureGuard {
                 }
                 let _ = wal_guard.take();
             }
-            DisclosureConnection::Postgres { conn, .. } => {
+            DisclosureConnection::Postgres {
+                conn, _hold_permit, ..
+            } => {
                 if let Some(mut conn) = conn.take() {
                     conn.close_on_drop();
                 }
+                let _ = _hold_permit.take();
             }
         }
     }
@@ -166,12 +170,16 @@ impl CanonicalDisclosureGuard {
             DisclosureConnection::Postgres {
                 conn,
                 hold_for_share,
+                _hold_permit,
             } => {
                 // Provider egress returns the PostgreSQL connection to the pool immediately
                 // after snapshot verification so LLM I/O never holds PG transactions/locks.
                 // Short Control DB schedule pins retain FOR SHARE until `release_clean`.
-                if !*hold_for_share && let Some(conn) = conn.take() {
-                    rollback_pg_clean(conn).await;
+                if !*hold_for_share {
+                    if let Some(conn) = conn.take() {
+                        rollback_pg_clean(conn).await;
+                    }
+                    let _ = _hold_permit.take();
                 }
             }
         }
@@ -191,10 +199,13 @@ impl CanonicalDisclosureGuard {
                     guard.finish_cleanly();
                 }
             }
-            DisclosureConnection::Postgres { conn, .. } => {
+            DisclosureConnection::Postgres {
+                conn, _hold_permit, ..
+            } => {
                 if let Some(conn) = conn.take() {
                     rollback_pg_clean(conn).await;
                 }
+                let _ = _hold_permit.take();
             }
         }
     }
@@ -269,13 +280,30 @@ impl CanonicalStore {
                         snapshot_deadline,
                     )
                 }
-                SqlDriverState::Postgres { pool, .. } => {
+                SqlDriverState::Postgres {
+                    pool,
+                    hold_for_share_sem,
+                    ..
+                } => {
+                    let hold_for_share = matches!(pg_mode, PgDisclosureMode::HoldForShare);
+                    let hold_permit =
+                        if hold_for_share {
+                            Some(hold_for_share_sem.clone().acquire_owned().await.map_err(
+                                |_| {
+                                    internal_not_committed(
+                                        "egress_hold_sem_closed",
+                                        "hold_for_share semaphore closed",
+                                    )
+                                },
+                            )?)
+                        } else {
+                            None
+                        };
                     let conn = pool
                         .acquire()
                         .await
                         .map_err(|e| pg_read_error("egress_acquire", e))?;
                     let mut guarded = CloseOnAbort::new(conn);
-                    let hold_for_share = matches!(pg_mode, PgDisclosureMode::HoldForShare);
                     let begin_sql = if hold_for_share {
                         // READ COMMITTED lets `FOR SHARE` wait via EvalPlanQual across
                         // concurrent `spaces.last_seq` updates without 40001 aborts; once
@@ -317,6 +345,7 @@ impl CanonicalStore {
                         DisclosureConnection::Postgres {
                             conn: Some(guarded.disarm()),
                             hold_for_share,
+                            _hold_permit: hold_permit,
                         },
                         deadline,
                     )
@@ -891,18 +920,19 @@ async fn verify_chat_branch_egress_scopes_tx(
         if ancestry.project != bucket.project {
             return Err(mismatch());
         }
-        let mut facts = notarium_core::auth::ResourceFacts {
+        let in_space_abilities = bucket.in_space_abilities
+            && live_ancestry
+                .allows_provider_space_abilities_tx(tx, auth, &record.space, &record.root_folder_id)
+                .await?;
+        let facts = notarium_core::auth::ResourceFacts {
             space: record.space.clone(),
             note: None,
             class: bucket.class,
             project: ancestry.project,
             ancestor_folders: ancestry.ancestors,
             folder_write_locked: ancestry.write_locked,
-            in_space_abilities: bucket.in_space_abilities,
+            in_space_abilities,
         };
-        live_ancestry
-            .gate_provider_space_abilities_tx(tx, auth, &mut facts)
-            .await?;
         auth.can_view_resource(&facts)?;
         auth.authorize_read(&facts)?;
         if let Some(po) = &bucket.project_only {
@@ -1093,7 +1123,7 @@ async fn verify_exact_witnesses_live_tx(
             if record.space.kind == SpaceKind::Instance && live_row.doc_class != DocClass::Skill {
                 return Err(DomainError::AccessDenied.into());
             }
-            let (mut facts, _) = live_ancestry
+            let (facts, _) = live_ancestry
                 .build_resource_facts_tx(
                     tx,
                     &record.space,
@@ -1101,10 +1131,8 @@ async fn verify_exact_witnesses_live_tx(
                     live_row.doc_class,
                     Some(witness.reference.note_id.clone()),
                     true,
+                    Some(auth),
                 )
-                .await?;
-            live_ancestry
-                .gate_provider_space_abilities_tx(tx, auth, &mut facts)
                 .await?;
             auth.can_view_resource(&facts)?;
             auth.authorize_read(&facts)?;
@@ -1390,7 +1418,7 @@ async fn note_current_batched(
     if live_row.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (mut live_facts, _) = live_ancestry
+    let (live_facts, _) = live_ancestry
         .build_resource_facts_tx(
             tx,
             &space.space,
@@ -1398,10 +1426,8 @@ async fn note_current_batched(
             live_row.doc_class,
             Some(reference.note_id.clone()),
             true,
+            Some(auth),
         )
-        .await?;
-    live_ancestry
-        .gate_provider_space_abilities_tx(tx, auth, &mut live_facts)
         .await?;
     auth.can_view_resource(&live_facts)?;
     let rev_row = revs
@@ -1422,7 +1448,7 @@ async fn note_current_batched(
         .content_digest
         .ok_or(DomainError::ResourceNotFound)?;
     let visibility = i64_to_space_seq(*visible)?;
-    let (mut recorded, _) = historical_ancestry
+    let (recorded, _) = historical_ancestry
         .build_resource_facts_at_cut_tx(
             tx,
             &space.scope,
@@ -1433,16 +1459,7 @@ async fn note_current_batched(
             snapshot.doc_class,
             Some(reference.note_id.clone()),
             true,
-        )
-        .await?;
-    historical_ancestry
-        .gate_provider_space_abilities_at_cut_tx(
-            tx,
-            &space.scope,
-            visibility,
-            live_ancestry,
             auth,
-            &mut recorded,
         )
         .await?;
     let mut metadata = ClassifiedMetadata::from_canonical(

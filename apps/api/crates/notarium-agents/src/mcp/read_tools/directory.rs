@@ -70,15 +70,11 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             .is_some_and(|pin| pin != &scope.scope().space_id);
     let mut allow_user_doc = true;
     if !external {
-        let selection_project = target.project.clone().or_else(|| match &call.target {
-            EgressTarget::InAppProvider {
-                primary_project, ..
-            } => primary_project
-                .as_ref()
-                .filter(|project| project.space_id == target.scope.space_id)
-                .cloned(),
-            EgressTarget::ExternalMcp => None,
-        });
+        let selection_project = corpus::provider_selection_project(
+            call,
+            &target.scope.space_id,
+            target.project.clone(),
+        );
         let selection = match call.provider_selection(&scope, selection_project).await {
             Ok(selection) => selection,
             Err(error) if corpus::hidden(&error) => {

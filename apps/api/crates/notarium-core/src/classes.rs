@@ -284,6 +284,9 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
+    pub fn in_space_abilities(&self) -> bool {
+        self.facts.iter().all(|facts| facts.in_space_abilities)
+    }
     pub fn listing(&self, auth: &EngineAuthContext) -> DomainResult<ListedDocument> {
         if self.facts.is_purged(self.lifecycle) {
             return Err(DomainError::ResourceNotFound);
@@ -401,6 +404,9 @@ impl ClassifiedDocument {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
+    }
+    pub fn in_space_abilities(&self) -> bool {
+        self.facts.iter().all(|facts| facts.in_space_abilities)
     }
     pub fn explicit_read<'a>(&'a self, auth: &EngineAuthContext) -> DomainResult<&'a str> {
         if self.facts.is_purged(self.lifecycle) {

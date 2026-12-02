@@ -962,9 +962,14 @@ pub(super) async fn clear_chat_proposals_for_redaction_tx(
                          WHERE e.kind = 'tool' AND d.depth < 64
                      )
                      DELETE FROM chat_proposals
-                     WHERE space_id = ? AND thread_id = ?
-                       AND model_entry_seq < ?
-                       AND entry_seq IN (SELECT entry_seq FROM desc_tools)",
+                     WHERE rowid IN (
+                         SELECT p.rowid
+                         FROM desc_tools d
+                         CROSS JOIN chat_proposals p
+                         WHERE p.space_id = ? AND p.thread_id = ?
+                           AND p.entry_seq = d.entry_seq
+                           AND p.model_entry_seq < ?
+                     )",
                 )
                 .bind(space.as_str())
                 .bind(thread.as_str())
@@ -1510,4 +1515,52 @@ async fn load_branch_payloads(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod query_plan_tests {
+    #[test]
+    fn sqlite_redaction_proposal_cleanup_uses_entry_seq_pk_join() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+            .unwrap();
+        let sql = "EXPLAIN QUERY PLAN \
+            WITH RECURSIVE desc_tools(entry_seq, depth) AS ( \
+                SELECT entry_seq, 1 \
+                FROM chat_entries \
+                WHERE space_id = ?1 AND thread_id = ?2 AND parent_seq = ?3 AND kind = 'tool' \
+                UNION ALL \
+                SELECT e.entry_seq, d.depth + 1 \
+                FROM desc_tools d \
+                CROSS JOIN chat_entries e \
+                  ON e.space_id = ?1 AND e.thread_id = ?2 AND e.parent_seq = d.entry_seq \
+                WHERE e.kind = 'tool' AND d.depth < 64 \
+            ) \
+            DELETE FROM chat_proposals \
+            WHERE rowid IN ( \
+                SELECT p.rowid \
+                FROM desc_tools d \
+                CROSS JOIN chat_proposals p \
+                WHERE p.space_id = ?1 AND p.thread_id = ?2 \
+                  AND p.entry_seq = d.entry_seq \
+                  AND p.model_entry_seq < ?3 \
+            )";
+        let mut stmt = db.prepare(sql).unwrap();
+        let mut rows = stmt.raw_query();
+        let mut details = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            details.push(row.get::<_, String>(3).unwrap());
+        }
+        let joined = details.join("\n");
+        assert!(
+            !joined.contains("idx_chat_proposals_model_entry"),
+            "SQLite must not scan idx_chat_proposals_model_entry across the whole thread:\n{joined}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("SEARCH p USING") && line.contains("entry_seq=?")),
+            "expected PK/index seek on chat_proposals (space_id, thread_id, entry_seq):\n{joined}"
+        );
+    }
 }

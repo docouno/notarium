@@ -698,6 +698,112 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
     assert_eq!(ids(&keeper_hits).first().copied(), Some(&inside));
     assert!(!ids(&keeper_hits).contains(&&outside));
 
+    // A single-project Skill-consenting InAppProvider (non-Keeper) MUST discover
+    // Space-level `.abilities/` Skill notes outside its project root via Search,
+    // while keeping non-`.abilities` Skills and sibling UserDocs hidden.
+    let abilities_dir = FolderId::from_bytes(random_bytes_16());
+    store
+        .create_folder(CreateFolderSpec {
+            scope: space.scope.clone(),
+            active_epoch: lease,
+            folder_id: abilities_dir.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (space_ability_skill, _) = create_note(
+        &store,
+        &owner,
+        Some(&abilities_dir),
+        DocClass::Skill,
+        "space-skill-card",
+        "---\nclass: skill\nkind: skill\nname: space-skill-card\ntitle: Space Skill Card\n---\nspaceabilitysearchtoken\n",
+    )
+    .await;
+    let after_writes = store
+        .read_space(&space.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let single_proj_provider_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes_16()),
+            space.scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(notarium_core::auth::InAppProviderScope {
+            provider: ProviderResourceId::from_bytes(random_bytes_16()),
+            model: ModelProfileId::from_bytes(random_bytes_16()),
+            primary_space: space.scope.space_id.clone(),
+            primary_project: Some(FolderRef {
+                space_id: space.scope.space_id.clone(),
+                folder_id: project.clone(),
+            }),
+            primary_classes: [DocClass::UserDoc, DocClass::Skill].into(),
+            spaces: std::collections::BTreeMap::from([(
+                space.scope.space_id.clone(),
+                notarium_core::auth::InAppProviderCeiling {
+                    space_wide: None,
+                    projects: std::collections::BTreeMap::from([(
+                        project.clone(),
+                        [DocClass::UserDoc, DocClass::Skill].into(),
+                    )]),
+                },
+            )]),
+        })
+        .unwrap();
+    let single_proj_provider = SpaceContext::new(
+        single_proj_provider_auth,
+        space.scope.clone(),
+        owner.budget.clone(),
+    )
+    .unwrap();
+    let mut ability_q = query(&space.scope, after_writes, "spaceabilitysearchtoken");
+    ability_q.classes = [DocClass::Skill].into();
+    assert_eq!(
+        ids(&search
+            .search(single_proj_provider.clone(), ability_q)
+            .await
+            .unwrap()),
+        [&space_ability_skill],
+        "single-project Skill-consenting InAppProvider search must find Space-level .abilities/ Skill"
+    );
+    let mut non_abilities_q = query(&space.scope, after_writes, "pinnedhandbook");
+    non_abilities_q.classes = [DocClass::Skill].into();
+    let non_abilities_res = search
+        .search(single_proj_provider.clone(), non_abilities_q)
+        .await
+        .unwrap();
+    let non_abilities_ids = ids(&non_abilities_res);
+    assert!(
+        !non_abilities_ids.contains(&&skill),
+        "non-.abilities Skill outside project root must stay hidden from single-project InAppProvider (got {non_abilities_ids:?}, skill={skill:?}, space_ability_skill={space_ability_skill:?})"
+    );
+    assert!(
+        non_abilities_ids
+            .iter()
+            .all(|id| **id == space_ability_skill),
+        "unexpected Skill hits for single-project InAppProvider: {non_abilities_ids:?}"
+    );
+    let provider_user_hits = search
+        .search(
+            single_proj_provider,
+            query(&space.scope, after_writes, "concordance"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids(&provider_user_hits).first().copied(), Some(&inside));
+    assert!(!ids(&provider_user_hits).contains(&&outside));
+
     // Even a query guaranteed to have no hits must honor its requested cut.
     // Hold the next publication beyond the projection's partial-page wait.
     let mut empty = query(

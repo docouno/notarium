@@ -127,7 +127,7 @@ impl<'a> ChangeVisibility<'a> {
                 if head.lifecycle == Lifecycle::Purged {
                     false
                 } else {
-                    let (mut facts, anc) = self
+                    let (facts, anc) = self
                         .live
                         .build_resource_facts_tx(
                             tx,
@@ -136,10 +136,8 @@ impl<'a> ChangeVisibility<'a> {
                             head.doc_class,
                             Some(head.note_id.clone()),
                             false,
+                            Some(self.auth),
                         )
-                        .await?;
-                    self.live
-                        .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
                         .await?;
                     let effective = combine_lifecycle(head.lifecycle, anc.folder_lifecycle);
                     effective != Lifecycle::Purged && self.auth.can_view_resource(&facts).is_ok()
@@ -147,14 +145,11 @@ impl<'a> ChangeVisibility<'a> {
             } else {
                 false
             }
-        } else if let Some((mut facts, _)) = self
+        } else if let Some((facts, _)) = self
             .live
-            .live_note_facts(tx, &self.space.space, note, false)
+            .live_note_facts(tx, &self.space.space, note, false, Some(self.auth))
             .await?
         {
-            self.live
-                .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
-                .await?;
             self.auth.can_view_resource(&facts).is_ok()
         } else {
             false
@@ -201,7 +196,7 @@ impl<'a> ChangeVisibility<'a> {
             let RevisionMetadataPayload::Note(meta) = &revision.metadata.payload else {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             };
-            let (mut facts, ancestry) = self
+            let (facts, ancestry) = self
                 .historical
                 .build_resource_facts_tx(
                     tx,
@@ -210,10 +205,8 @@ impl<'a> ChangeVisibility<'a> {
                     meta.doc_class,
                     Some(note.clone()),
                     false,
+                    Some(self.auth),
                 )
-                .await?;
-            self.historical
-                .gate_provider_space_abilities_tx(tx, self.auth, &mut facts)
                 .await?;
             self.auth.authorize_read(&facts)?;
             let provenance = want_provenance.then(|| {

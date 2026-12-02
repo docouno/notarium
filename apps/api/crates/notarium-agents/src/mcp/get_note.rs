@@ -253,16 +253,19 @@ async fn describe_view(
     let mut groups = None;
     let mut query_scope = call.space(ctx.scope().clone())?;
     if !external {
-        let project_opt = call
-            .auth
-            .spaces()
-            .get(&ctx.scope().space_id)
-            .and_then(|grant| grant.project_root.as_ref())
-            .map(|folder_id| notarium_core::model::FolderRef {
-                space_id: ctx.scope().space_id.clone(),
-                folder_id: folder_id.clone(),
-            })
-            .or_else(|| note_project.cloned());
+        let project_opt = corpus::provider_selection_project(
+            call,
+            &ctx.scope().space_id,
+            call.auth
+                .spaces()
+                .get(&ctx.scope().space_id)
+                .and_then(|grant| grant.project_root.as_ref())
+                .map(|folder_id| notarium_core::model::FolderRef {
+                    space_id: ctx.scope().space_id.clone(),
+                    folder_id: folder_id.clone(),
+                })
+                .or_else(|| note_project.cloned()),
+        );
         match call.provider_selection(&query_scope, project_opt).await {
             Ok(Some(selection)) => {
                 query_scope =

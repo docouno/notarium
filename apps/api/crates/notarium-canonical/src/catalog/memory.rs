@@ -104,8 +104,16 @@ pub(crate) async fn authorized_slot(
         }
         _ => return Err(DomainError::ResourceNotFound.into()),
     };
-    let (facts, _) =
-        build_resource_facts_tx(tx, &rec.space, &parent, DocClass::AgentMemory, None, true).await?;
+    let (facts, _) = build_resource_facts_tx(
+        tx,
+        &rec.space,
+        &parent,
+        DocClass::AgentMemory,
+        None,
+        true,
+        Some(auth),
+    )
+    .await?;
     if auth.in_app_provider().is_some() {
         auth.can_view_folder(&rec.space, &parent, &facts.ancestor_folders)?;
     } else {

@@ -691,7 +691,13 @@ impl ToolRegistry {
             let payload = match payload_result {
                 Ok(payload) => {
                     if matches!(call.target, EgressTarget::ExternalMcp) {
-                        call.revalidate_external_reads().await?;
+                        call.revalidate_external_reads().await.map_err(|error| {
+                            if !tool.read_only_hint() {
+                                note_tools::batch_operational_error(tool.name(), error, true)
+                            } else {
+                                error
+                            }
+                        })?;
                     }
                     payload
                 }
@@ -1287,6 +1293,11 @@ impl<'a> ToolCallContext<'a> {
             selection.project_only = None;
             return Ok(Some(selection));
         }
+        let project = if self.auth.pinned_write_space() == Some(&source.scope().space_id) {
+            primary_project.clone()
+        } else {
+            project
+        };
         let mut source = source.clone();
         source.budget = self.budget();
         let selection = self

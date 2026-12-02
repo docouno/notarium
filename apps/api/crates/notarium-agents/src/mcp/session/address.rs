@@ -149,14 +149,11 @@ async fn admit_in_app_address(
     ) {
         return Ok(());
     }
-    let selection_project = match &call.target {
-        super::super::EgressTarget::InAppProvider {
-            primary_project, ..
-        } if call.auth.pinned_write_space() == Some(&scope.scope().space_id) => {
-            primary_project.clone().or_else(|| project.cloned())
-        }
-        _ => project.cloned(),
-    };
+    let selection_project = super::super::corpus::provider_selection_project(
+        call,
+        &scope.scope().space_id,
+        project.cloned(),
+    );
     let selection = match call.provider_selection(scope, selection_project).await {
         Ok(Some(selection)) => selection,
         Ok(None) => return Ok(()),

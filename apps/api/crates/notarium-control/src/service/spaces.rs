@@ -294,22 +294,7 @@ impl ControlService {
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
-        let facts: Vec<_> = auth
-            .spaces()
-            .iter()
-            .map(|(id, grant)| {
-                (
-                    id,
-                    grant.role,
-                    &grant.read_classes,
-                    &grant.write_classes,
-                    &grant.project_root,
-                )
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&(1, "spaces", auth.principal(), auth.grant(), facts))
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        let scope = ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes());
+        let scope = super::metadata::digest(&auth, "spaces")?;
         let cursor: Option<SpaceCursor> = page
             .continuation()
             .map(|value| {

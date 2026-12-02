@@ -129,6 +129,7 @@ pub(crate) enum SqlDriverState {
         fast_read_conn: std::sync::Mutex<Option<StorePgConnection>>,
         can_cache_fast_conn: bool,
         statement_timeout: Duration,
+        hold_for_share_sem: Arc<tokio::sync::Semaphore>,
     },
 }
 
@@ -550,6 +551,9 @@ impl CanonicalRuntime {
                         fast_read_conn: std::sync::Mutex::new(None),
                         can_cache_fast_conn: *pool_size > 2,
                         statement_timeout: *statement_timeout,
+                        hold_for_share_sem: Arc::new(tokio::sync::Semaphore::new(
+                            ((*pool_size as usize) / 2).max(1),
+                        )),
                     },
                     witness,
                     None,
