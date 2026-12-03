@@ -42,6 +42,45 @@ pub(super) fn role_scope_matches_project(
     }
 }
 
+pub(super) fn role_admitted_by_auth(
+    auth: &notarium_core::auth::EngineAuthContext,
+    reference: &AbilityRef,
+) -> bool {
+    match (&reference.scope, &reference.identity) {
+        (AbilityScope::System, AbilityIdentity::System { name }) => {
+            auth.can_view_system_ability(name)
+        }
+        (AbilityScope::Instance, AbilityIdentity::Note { note }) => {
+            auth.is_instance_space(&note.space_id)
+                && auth
+                    .in_app_provider()
+                    .is_none_or(|iap| iap.primary_classes.contains(&DocClass::Skill))
+                && auth.spaces().get(&note.space_id).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill) && grant.project_root.is_none()
+                })
+        }
+        (AbilityScope::Space(space), AbilityIdentity::Note { note }) => {
+            &note.space_id == space
+                && !auth.is_instance_space(space)
+                && auth.spaces().get(space).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill) && grant.project_root.is_none()
+                })
+        }
+        (AbilityScope::Project(project), AbilityIdentity::Note { note }) => {
+            note.space_id == project.space_id
+                && !auth.is_instance_space(&project.space_id)
+                && auth.spaces().get(&project.space_id).is_some_and(|grant| {
+                    grant.read_classes.contains(&DocClass::Skill)
+                        && grant
+                            .project_root
+                            .as_ref()
+                            .is_none_or(|root| root == &project.folder_id)
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(super) async fn is_ability_muted_db(
     tx: &mut Transaction,
     owner: &PrincipalId,
@@ -89,7 +128,9 @@ impl ControlService {
         reference: &AbilityRef,
         project: Option<&FolderRef>,
     ) -> Result<Option<AbilitySummary>, PortError> {
-        if !role_scope_matches_project(&reference.scope, project) {
+        if !role_admitted_by_auth(ctx.auth(), reference)
+            || !role_scope_matches_project(&reference.scope, project)
+        {
             return Ok(None);
         }
         let summary = match self

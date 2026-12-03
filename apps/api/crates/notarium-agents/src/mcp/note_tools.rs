@@ -100,8 +100,6 @@ async fn observe_note_with_class(
         && call.tool != ToolName::DeleteNote
     {
         corpus::note_metadata(call, &scope, &current.metadata).await?;
-    } else if matches!(call.target, EgressTarget::ExternalMcp) {
-        call.record_external_note_metadata(current.metadata.clone());
     }
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {
@@ -231,7 +229,6 @@ async fn verify_note_replay_write_inner(
         authorize_proposal_note_class(observed.metadata.current_class())?;
     }
     authorize_metadata_note_write(scope, &observed.metadata)?;
-    call.record_external_trashed_replay_write_note_metadata(observed.metadata);
     Ok(true)
 }
 
@@ -323,7 +320,6 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     } else if replayed {
-        call.record_external_space(route.scope.space_id.clone());
         let scope = call.space(route.scope.clone())?;
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
@@ -338,7 +334,6 @@ async fn route_inner(
                     CausalBasis::Await(Default::default()),
                 )
                 .await?;
-                call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
                 authorize_metadata_note_write(&scope, &observed.metadata)?;
                 if observed.metadata.lifecycle() == Lifecycle::Trashed {
                     trashed_replay = true;

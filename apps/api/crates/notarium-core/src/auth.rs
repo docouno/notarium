@@ -333,6 +333,7 @@ pub struct EngineAuthContext {
     kind: PrincipalKind,
     spaces: BTreeMap<SpaceId, SpaceGrant>,
     instance_space: Option<SpaceId>,
+    inactive_management_space: Option<SpaceId>,
     spaces_narrowed: bool,
     explicit_project_pinned: bool,
     human_management: bool,
@@ -378,17 +379,141 @@ impl EngineAuthContext {
             .any(|(id, grant)| instance_space != Some(id) && grant.project_root.is_some())
     }
 
+    fn role_rank(role: SpaceRole) -> u8 {
+        match role {
+            SpaceRole::Viewer => 0,
+            SpaceRole::Editor => 1,
+            SpaceRole::Owner => 2,
+        }
+    }
+
+    /// Enforce structural invariants on `self.spaces`, derived capabilities,
+    /// `Keeper` scope, and `observed_versions` across every constructor and
+    /// narrowing transformation:
+    /// - Every Space in `self.spaces` has non-empty `read_classes`.
+    /// - `Viewer` grants and `BearerScope::Read` contexts carry empty `write_classes`.
+    /// - `Instance` Space grants carry at most `{Skill}` and `project_root: None`.
+    /// - `ChatAudience::Shared` never carries `Profile`; `InAppProvider` never carries `EncryptedNote`.
+    /// - `Keeper` readonly ability pins are pruned to live `Skill` read grants.
+    fn normalize(&mut self, track_narrowing: bool) {
+        self.explicit_project_pinned |=
+            Self::has_project_pin(&self.spaces, self.instance_space.as_ref());
+        let before_len = self.spaces.len();
+        let inst = self.instance_space.clone();
+        let readonly_instance = matches!(
+            self.kind,
+            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+        ) || self.in_app_provider.is_some();
+        let shared_audience = self.chat_audience == Some(ChatAudience::Shared);
+        let in_app = self.in_app_provider.is_some();
+        let force_viewer = self.proposal_read || self.is_search_indexing();
+        let read_only_context = force_viewer || self.bearer_scope == Some(BearerScope::Read);
+        self.spaces.retain(|space_id, grant| {
+            if inst.as_ref() == Some(space_id) {
+                grant.read_classes.retain(|c| *c == DocClass::Skill);
+                grant.write_classes.retain(|c| *c == DocClass::Skill);
+                grant.project_root = None;
+                if readonly_instance {
+                    grant.role = SpaceRole::Viewer;
+                    grant.write_classes.clear();
+                }
+            }
+            if shared_audience {
+                grant.read_classes.remove(&DocClass::Profile);
+                grant.write_classes.remove(&DocClass::Profile);
+            }
+            if in_app {
+                grant.read_classes.remove(&DocClass::EncryptedNote);
+                grant.write_classes.remove(&DocClass::EncryptedNote);
+            }
+            if force_viewer {
+                grant.role = SpaceRole::Viewer;
+                grant.write_classes.clear();
+            }
+            if read_only_context || grant.role == SpaceRole::Viewer {
+                grant.write_classes.clear();
+            }
+            !grant.read_classes.is_empty()
+        });
+        if track_narrowing && self.spaces.len() < before_len {
+            self.spaces_narrowed = true;
+        }
+        if self.in_app_provider.is_some()
+            || self.is_search_indexing()
+            || self.proposal_read
+            || self.inactive_management_space.is_some()
+            || matches!(
+                self.kind,
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            )
+            || self.bearer_scope == Some(BearerScope::Read)
+            || (!self.human_management && !Self::has_writable_space(&self.spaces))
+        {
+            self.ability_write = false;
+        }
+        if let Some(keeper) = self.keeper.as_deref_mut() {
+            let spaces = &self.spaces;
+            keeper.readonly_abilities.retain(|note| {
+                spaces
+                    .get(&note.space_id)
+                    .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
+            });
+            let can_sys = self.has_live_skill_read_grant();
+            if !can_sys {
+                if let Some(keeper) = self.keeper.as_deref_mut() {
+                    keeper.readonly_system_abilities.clear();
+                }
+            }
+        }
+        let spaces = &self.spaces;
+        let inactive = self.inactive_management_space.as_ref();
+        self.observed_versions
+            .spaces
+            .retain(|id, _| spaces.contains_key(id) || inactive == Some(id));
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_invariants(&self) {
+        if self.inactive_management_space.is_some() {
+            debug_assert!(self.spaces.is_empty());
+            debug_assert!(self.spaces_narrowed);
+            debug_assert!(!self.ability_write);
+            debug_assert_eq!(self.kind, PrincipalKind::DirectHuman);
+            debug_assert!(self.human_management);
+            debug_assert!(self.in_app_provider.is_none());
+            debug_assert!(self.keeper.is_none());
+        }
+        for (id, grant) in &self.spaces {
+            debug_assert!(
+                !grant.read_classes.is_empty(),
+                "EngineAuthContext invariant violated: empty read_classes for {id}"
+            );
+            if grant.role == SpaceRole::Viewer || self.bearer_scope == Some(BearerScope::Read) {
+                debug_assert!(
+                    grant.write_classes.is_empty(),
+                    "EngineAuthContext invariant violated: non-empty write_classes on read-only grant for {id}"
+                );
+            }
+            if self.instance_space.as_ref() == Some(id) {
+                debug_assert!(grant.project_root.is_none());
+                debug_assert!(grant.read_classes.iter().all(|c| *c == DocClass::Skill));
+                debug_assert!(grant.write_classes.iter().all(|c| *c == DocClass::Skill));
+            }
+        }
+    }
+
     pub fn for_human(verified: VerifiedHuman) -> Self {
-        let explicit_project_pinned =
-            Self::has_project_pin(&verified.spaces, verified.instance_space.as_ref());
-        Self {
+        let mut ctx = Self {
             principal: verified.principal,
             grant: verified.grant,
             kind: PrincipalKind::DirectHuman,
             spaces: verified.spaces,
             instance_space: verified.instance_space,
+            inactive_management_space: None,
             spaces_narrowed: false,
-            explicit_project_pinned,
+            explicit_project_pinned: false,
             human_management: verified.human_management,
             proposal_read: false,
             ability_write: verified.human_management && verified.ability_write,
@@ -401,8 +526,57 @@ impl EngineAuthContext {
             credential: verified.credential,
             bearer_scope: None,
             observed_versions: verified.observed_versions,
-        }
+        };
+        ctx.normalize(true);
+        ctx
     }
+
+    /// Authentication owner only: dedicated lifecycle-management context for a
+    /// verified owner of a `Closing` or `Archived` Space. Carries zero readable
+    /// Spaces so content, catalog, provider, schedule, and MCP ports fail closed
+    /// with `ResourceNotFound` by construction.
+    pub fn for_inactive_space_management(
+        principal: PrincipalId,
+        grant: GrantId,
+        space: SpaceId,
+        credential: AuthenticatedCredential,
+        principal_version: AuthorityVersion,
+        space_versions: (AuthorityVersion, AuthorityVersion),
+    ) -> Self {
+        let mut ctx = Self {
+            principal,
+            grant,
+            kind: PrincipalKind::DirectHuman,
+            spaces: BTreeMap::new(),
+            instance_space: None,
+            inactive_management_space: Some(space.clone()),
+            spaces_narrowed: true,
+            explicit_project_pinned: false,
+            human_management: true,
+            proposal_read: false,
+            ability_write: false,
+            write_space: None,
+            chat_audience: None,
+            chat_episode: None,
+            taint: BranchTaint::default(),
+            keeper: None,
+            in_app_provider: None,
+            credential: Some(credential),
+            bearer_scope: None,
+            observed_versions: ObservedVersions {
+                principal: principal_version,
+                schedule: 0,
+                spaces: BTreeMap::from([(space, space_versions)]),
+            },
+        };
+        ctx.normalize(false);
+        ctx
+    }
+
+    pub fn inactive_management_space(&self) -> Option<&SpaceId> {
+        self.inactive_management_space.as_ref()
+    }
+
     pub fn for_bearer(verified: VerifiedBearer) -> Self {
         let (kind, credential) = match verified.credential {
             BearerCredential::Pat(id) => (PrincipalKind::Pat, AuthenticatedCredential::Pat(id)),
@@ -422,25 +596,16 @@ impl EngineAuthContext {
                 },
             ),
         };
-        let mut spaces = verified.spaces;
-        if verified.scope == BearerScope::Read {
-            for grant in spaces.values_mut() {
-                grant.write_classes.clear();
-            }
-        }
-        let explicit_project_pinned =
-            Self::has_project_pin(&spaces, verified.instance_space.as_ref());
-        Self {
+        let mut ctx = Self {
             principal: verified.principal,
             grant: verified.grant,
             kind,
-            ability_write: verified.scope == BearerScope::Write
-                && verified.ability_write
-                && Self::has_writable_space(&spaces),
-            spaces,
+            ability_write: verified.scope == BearerScope::Write && verified.ability_write,
+            spaces: verified.spaces,
             instance_space: verified.instance_space,
+            inactive_management_space: None,
             spaces_narrowed: false,
-            explicit_project_pinned,
+            explicit_project_pinned: false,
             human_management: false,
             proposal_read: false,
             write_space: None,
@@ -452,7 +617,9 @@ impl EngineAuthContext {
             credential: Some(credential),
             bearer_scope: Some(verified.scope),
             observed_versions: verified.observed_versions,
-        }
+        };
+        ctx.normalize(true);
+        ctx
     }
     fn has_writable_space(spaces: &BTreeMap<SpaceId, SpaceGrant>) -> bool {
         spaces
@@ -499,6 +666,7 @@ impl EngineAuthContext {
                 },
             )]),
             instance_space: None,
+            inactive_management_space: None,
             spaces_narrowed: true,
             explicit_project_pinned: false,
             human_management: false,
@@ -578,7 +746,10 @@ impl EngineAuthContext {
         if self.keeper_log().is_some() {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() || self.is_instance_space(&thread_space) {
+        if self.is_search_indexing()
+            || self.is_instance_space(&thread_space)
+            || self.inactive_management_space.is_some()
+        {
             return Err(DomainError::AccessDenied);
         }
         let mut derived = self.narrow(requested)?;
@@ -605,26 +776,14 @@ impl EngineAuthContext {
                 grant.write_classes.remove(&DocClass::Profile);
             }
         }
-        if let Some(inst) = &inst_id
-            && let Some(grant) = derived.spaces.get_mut(inst)
-        {
-            grant.role = SpaceRole::Viewer;
-            grant.read_classes.retain(|class| *class == DocClass::Skill);
-            grant.write_classes.clear();
-            if grant.read_classes.is_empty() {
-                derived.spaces.remove(inst);
-            }
-        }
         derived.chat_audience = Some(effective_audience);
+        derived.kind = PrincipalKind::AgentRun(run);
         // Re-reconcile any attached in-app provider scope after audience/Instance
         // adjustments so dropped Spaces, stripped `Profile` classes, or `Instance`
         // grants without `Skill` consent never survive post-`narrow` mutations.
         if derived.in_app_provider.is_some() {
-            derived.reconcile_in_app_provider(false, true)?;
+            derived.reconcile_in_app_provider(true)?;
         }
-        derived.explicit_project_pinned = self.explicit_project_pinned
-            || derived.explicit_project_pinned
-            || Self::has_project_pin(&derived.spaces, derived.instance_space.as_ref());
         // A nested run cannot choose a new write Space outside its parent's pin.
         if self
             .write_space
@@ -633,13 +792,16 @@ impl EngineAuthContext {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        derived.kind = PrincipalKind::AgentRun(run);
-        derived.write_space = Some(thread_space);
+        derived.write_space = Some(thread_space.clone());
         derived.chat_episode = self.chat_episode.clone();
         if self.kind == PrincipalKind::DirectHuman {
             let taint = BranchTaint::default();
             taint.merge(&self.taint);
             derived.taint = taint;
+        }
+        derived.normalize(true);
+        if !derived.spaces.contains_key(&thread_space) {
+            return Err(DomainError::ResourceNotFound);
         }
         Ok(derived)
     }
@@ -677,7 +839,10 @@ impl EngineAuthContext {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() || self.is_instance_space(&space) {
+        if self.is_search_indexing()
+            || self.is_instance_space(&space)
+            || self.inactive_management_space.is_some()
+        {
             return Err(DomainError::AccessDenied);
         }
         let mut grant = self
@@ -755,6 +920,7 @@ impl EngineAuthContext {
             readonly_abilities_in_project_only: in_project_only,
             keeper_log: self.keeper_log().cloned(),
         }));
+        derived.normalize(true);
         Ok(derived)
     }
     pub fn for_oauth(
@@ -770,7 +936,7 @@ impl EngineAuthContext {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() {
+        if self.is_search_indexing() || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
         }
         let mut derived = self.narrow(requested)?;
@@ -787,6 +953,7 @@ impl EngineAuthContext {
                 BearerScope::Read
             },
         );
+        derived.normalize(true);
         Ok(derived)
     }
     /// Personal access tokens are delegated credentials, never interactive humans.
@@ -799,7 +966,7 @@ impl EngineAuthContext {
         {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
-        if self.is_search_indexing() {
+        if self.is_search_indexing() || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
         }
         let mut derived = self.narrow(requested)?;
@@ -813,13 +980,14 @@ impl EngineAuthContext {
                 BearerScope::Read
             },
         );
+        derived.normalize(true);
         Ok(derived)
     }
 
     /// Keep the same authenticated credential and confine this operation to one
     /// project. Canonical writes check live folder ancestry against this pin.
     pub fn restrict_to_project(&self, project: &FolderRef) -> DomainResult<Self> {
-        if self.is_instance_space(&project.space_id) {
+        if self.is_instance_space(&project.space_id) || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
         }
         let mut grant = self
@@ -841,20 +1009,19 @@ impl EngineAuthContext {
         {
             spaces.insert(inst_id, inst_grant);
         }
-        let spaces_narrowed = true;
-        let ability_write = self.ability_write && Self::has_writable_space(&spaces);
         let mut narrowed = Self {
             spaces,
-            spaces_narrowed,
+            spaces_narrowed: true,
             explicit_project_pinned: true,
-            ability_write,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible(false);
+        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.ability_write = self.ability_write && Self::has_writable_space(&narrowed.spaces);
+        narrowed.normalize(true);
         Ok(narrowed)
     }
 
-    fn reconcile_in_app_provider_infallible(&mut self, drop_empty_spaces: bool) {
+    fn reconcile_in_app_provider_infallible(&mut self) {
         let Some(mut effective) = self.in_app_provider.take() else {
             return;
         };
@@ -871,11 +1038,12 @@ impl EngineAuthContext {
                 continue;
             }
             grant.read_classes.remove(&DocClass::EncryptedNote);
+            grant.write_classes.remove(&DocClass::EncryptedNote);
             if shared_audience {
                 grant.read_classes.remove(&DocClass::Profile);
                 grant.write_classes.remove(&DocClass::Profile);
             }
-            if drop_empty_spaces && grant.read_classes.is_empty() {
+            if grant.read_classes.is_empty() {
                 continue;
             }
             next_spaces.insert(space_id, grant);
@@ -888,9 +1056,7 @@ impl EngineAuthContext {
                 effective.primary_classes.clear();
                 primary_grant.read_classes.clear();
                 primary_grant.write_classes.clear();
-                if drop_empty_spaces {
-                    next_spaces.remove(&effective.primary_space);
-                }
+                next_spaces.remove(&effective.primary_space);
             } else {
                 if effective.primary_project.is_none()
                     && let Some(grant_root) = &primary_grant.project_root
@@ -908,12 +1074,16 @@ impl EngineAuthContext {
                 primary_grant
                     .read_classes
                     .retain(|c| effective.primary_classes.contains(c));
-                if drop_empty_spaces && primary_grant.read_classes.is_empty() {
+                if primary_grant.read_classes.is_empty() {
                     next_spaces.remove(&effective.primary_space);
                 }
             }
         }
+        let primary_admits_skill = next_spaces
+            .get(&effective.primary_space)
+            .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill));
         if let Some((inst_id, mut inst_grant)) = instance_entry
+            && primary_admits_skill
             && effective.primary_classes.contains(&DocClass::Skill)
             && inst_grant.read_classes.contains(&DocClass::Skill)
         {
@@ -924,8 +1094,8 @@ impl EngineAuthContext {
             next_spaces.insert(inst_id, inst_grant);
         }
         self.spaces = next_spaces;
-        self.ability_write = self.ability_write && Self::has_writable_space(&self.spaces);
-        if !effective.primary_classes.contains(&DocClass::Skill)
+        self.ability_write = false;
+        if (!primary_admits_skill || !effective.primary_classes.contains(&DocClass::Skill))
             && let Some(keeper) = self.keeper.as_deref_mut()
         {
             keeper.readonly_abilities.clear();
@@ -934,11 +1104,7 @@ impl EngineAuthContext {
         self.in_app_provider = Some(effective);
     }
 
-    fn reconcile_in_app_provider(
-        &mut self,
-        drop_empty_spaces: bool,
-        require_primary_space: bool,
-    ) -> DomainResult<()> {
+    fn reconcile_in_app_provider(&mut self, require_primary_space: bool) -> DomainResult<()> {
         if let Some(scope) = self.in_app_provider.as_deref()
             && require_primary_space
             && scope
@@ -950,7 +1116,7 @@ impl EngineAuthContext {
                 ValidationReason::ProviderConsentRequired,
             ));
         }
-        self.reconcile_in_app_provider_infallible(drop_empty_spaces);
+        self.reconcile_in_app_provider_infallible();
         if require_primary_space
             && let Some(scope) = self.in_app_provider.as_deref()
             && (!self.spaces.contains_key(&scope.primary_space) || scope.primary_classes.is_empty())
@@ -974,6 +1140,7 @@ impl EngineAuthContext {
         if self.is_instance_space(&scope.primary_space)
             || self.is_search_indexing()
             || self.proposal_read
+            || self.inactive_management_space.is_some()
             || !matches!(
                 self.kind,
                 PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
@@ -1070,7 +1237,8 @@ impl EngineAuthContext {
         if primary_provider_project_only && let Some(keeper) = narrowed.keeper.as_deref_mut() {
             keeper.readonly_abilities_in_project_only = true;
         }
-        narrowed.reconcile_in_app_provider(true, true)?;
+        narrowed.reconcile_in_app_provider(true)?;
+        narrowed.normalize(false);
         narrowed.spaces_narrowed = self.spaces_narrowed || narrowed.spaces.len() < before_len;
         narrowed.explicit_project_pinned = self.explicit_project_pinned
             || Self::has_project_pin(&narrowed.spaces, narrowed.instance_space.as_ref());
@@ -1093,6 +1261,7 @@ impl EngineAuthContext {
             .get(space)
             .ok_or(DomainError::ResourceNotFound)?
             .clone();
+        let before_len = self.spaces.len();
         grant.read_classes.retain(|class| allowed.contains(class));
         let mut spaces = self.spaces.clone();
         spaces.insert(space.clone(), grant);
@@ -1100,7 +1269,18 @@ impl EngineAuthContext {
             spaces,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible(false);
+        if let Some(iap) = narrowed.in_app_provider.as_deref_mut()
+            && &iap.primary_space == space
+        {
+            iap.primary_classes.retain(|class| allowed.contains(class));
+        }
+        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.normalize(false);
+        if narrowed.spaces.len() < before_len {
+            narrowed.spaces_narrowed = true;
+            narrowed.ability_write =
+                self.ability_write && Self::has_writable_space(&narrowed.spaces);
+        }
         Ok(narrowed)
     }
 
@@ -1120,13 +1300,16 @@ impl EngineAuthContext {
             grant.role = SpaceRole::Viewer;
             grant.write_classes.clear();
         }
-        Self {
+        let mut preflight = Self {
             spaces,
+            inactive_management_space: None,
             human_management: false,
             ability_write: false,
             taint,
             ..self.clone()
-        }
+        };
+        preflight.normalize(false);
+        preflight
     }
 
     /// Clone this auth context with a detached `BranchTaint` initialized from
@@ -1149,14 +1332,15 @@ impl EngineAuthContext {
     pub fn restrict_to_spaces(&self, allowed: &BTreeSet<SpaceId>) -> Self {
         let mut spaces = self.spaces.clone();
         spaces.retain(|space_id, _| allowed.contains(space_id));
-        let ability_write = self.ability_write && Self::has_writable_space(&spaces);
         let mut narrowed = Self {
             spaces,
+            inactive_management_space: None,
             spaces_narrowed: true,
-            ability_write,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible(false);
+        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.ability_write = self.ability_write && Self::has_writable_space(&narrowed.spaces);
+        narrowed.normalize(true);
         narrowed
     }
 
@@ -1242,7 +1426,7 @@ impl EngineAuthContext {
     }
 
     fn narrow(&self, requested: BTreeMap<SpaceId, SpaceGrant>) -> DomainResult<Self> {
-        if self.proposal_read {
+        if self.proposal_read || self.inactive_management_space.is_some() {
             return Err(DomainError::AccessDenied);
         }
         let mut spaces = BTreeMap::new();
@@ -1279,6 +1463,7 @@ impl EngineAuthContext {
             || Self::has_project_pin(&spaces, self.instance_space.as_ref());
         let mut narrowed = Self {
             spaces,
+            inactive_management_space: None,
             spaces_narrowed,
             explicit_project_pinned,
             human_management: false,
@@ -1286,7 +1471,8 @@ impl EngineAuthContext {
             bearer_scope: self.bearer_scope,
             ..self.clone()
         };
-        narrowed.reconcile_in_app_provider_infallible(false);
+        narrowed.reconcile_in_app_provider_infallible();
+        narrowed.normalize(true);
         Ok(narrowed)
     }
     pub fn principal(&self) -> &PrincipalId {
@@ -1297,7 +1483,7 @@ impl EngineAuthContext {
     pub fn can_access_space_wide(&self, space: &SpaceId) -> bool {
         self.spaces
             .get(space)
-            .is_some_and(|grant| !grant.read_classes.is_empty() && grant.project_root.is_none())
+            .is_some_and(|grant| grant.project_root.is_none())
     }
     /// Returns true when the caller holds non-empty readable access to `project`
     /// in `space` (honoring `grant.project_root`).
@@ -1306,11 +1492,10 @@ impl EngineAuthContext {
             return false;
         }
         self.spaces.get(space).is_some_and(|grant| {
-            !grant.read_classes.is_empty()
-                && grant
-                    .project_root
-                    .as_ref()
-                    .is_none_or(|root| root == project)
+            grant
+                .project_root
+                .as_ref()
+                .is_none_or(|root| root == project)
         })
     }
     /// Retain the credential and its existing ceilings in one admitted Space.
@@ -1321,17 +1506,24 @@ impl EngineAuthContext {
             .ok_or(DomainError::ResourceNotFound)?;
         let mut scoped = self.clone();
         let mut spaces = BTreeMap::from([(space.clone(), grant.clone())]);
-        if let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
+        let allow_instance = self
+            .in_app_provider
+            .as_deref()
+            .is_none_or(|iap| &iap.primary_space == space);
+        if allow_instance
+            && let Some((inst_id, inst_grant)) = self.readonly_instance_grant()
             && &inst_id != space
         {
             spaces.insert(inst_id, inst_grant);
         }
         scoped.spaces = spaces;
+        scoped.inactive_management_space = None;
         scoped.spaces_narrowed = true;
         scoped.explicit_project_pinned = self.explicit_project_pinned
             || Self::has_project_pin(&scoped.spaces, scoped.instance_space.as_ref());
-        scoped.ability_write &= Self::has_writable_space(&scoped.spaces);
-        scoped.reconcile_in_app_provider_infallible(false);
+        scoped.reconcile_in_app_provider_infallible();
+        scoped.ability_write = self.ability_write && Self::has_writable_space(&scoped.spaces);
+        scoped.normalize(true);
         Ok(scoped)
     }
     /// The authentication owner supplies freshly verified durable authority.
@@ -1348,6 +1540,23 @@ impl EngineAuthContext {
         {
             return Err(DomainError::AuthenticationFailed);
         }
+        if self.inactive_management_space.is_some() || current.inactive_management_space.is_some() {
+            return Err(DomainError::AccessDenied);
+        }
+        let write_space = match (&self.write_space, &current.write_space) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+            (Some(a), _) | (_, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        let chat_episode = match (&self.chat_episode, &current.chat_episode) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
+            (Some(a), _) | (_, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
         let requested = current
             .spaces
             .iter()
@@ -1364,6 +1573,8 @@ impl EngineAuthContext {
             })
             .collect();
         let mut result = self.narrow(requested)?;
+        result.write_space = write_space;
+        result.chat_episode = chat_episode;
         result.instance_space = match (&self.instance_space, &current.instance_space) {
             (Some(a), Some(b)) if a == b => Some(a.clone()),
             _ => None,
@@ -1447,14 +1658,8 @@ impl EngineAuthContext {
                     ValidationReason::ProviderConsentRequired,
                 ));
             }
-            result.reconcile_in_app_provider(true, had_primary)?;
+            result.reconcile_in_app_provider(had_primary)?;
         }
-        result.explicit_project_pinned = self.explicit_project_pinned
-            || current.explicit_project_pinned
-            || Self::has_project_pin(&result.spaces, result.instance_space.as_ref());
-        result.spaces_narrowed = self.spaces_narrowed
-            || current.spaces_narrowed
-            || result.spaces.len() < current.spaces.len();
         result.human_management = self.human_management()
             && current.human_management()
             && result.in_app_provider.is_none();
@@ -1467,10 +1672,10 @@ impl EngineAuthContext {
         };
         result.ability_write = self.has_cap(Cap::AbilityWrite)
             && current.has_cap(Cap::AbilityWrite)
-            && result.in_app_provider.is_none()
-            && (result.human_management
-                || (result.bearer_scope == Some(BearerScope::Write)
-                    && Self::has_writable_space(&result.spaces)));
+            && result.in_app_provider.is_none();
+        result.explicit_project_pinned = self.explicit_project_pinned
+            || current.explicit_project_pinned
+            || Self::has_project_pin(&result.spaces, result.instance_space.as_ref());
         result.observed_versions.principal = self
             .observed_versions
             .principal
@@ -1501,6 +1706,10 @@ impl EngineAuthContext {
             taint.mark_external_read();
             result.taint = taint;
         }
+        result.normalize(false);
+        result.spaces_narrowed = self.spaces_narrowed
+            || current.spaces_narrowed
+            || result.spaces.len() < current.spaces.len();
         Ok(result)
     }
     pub fn chat_audience(&self) -> Option<ChatAudience> {
@@ -1733,7 +1942,139 @@ impl EngineAuthContext {
                     .retain(|class| matches!(class, DocClass::UserDoc | DocClass::AgentMemory));
             }
         }
+        fresh.normalize(false);
         Ok(fresh)
+    }
+
+    /// Monotonic read-visibility check for `ExternalMcp` and proposal-read->write
+    /// transitions: verifies identity, external mode, and that `fresh` has not
+    /// dropped or narrowed any readable Space, `read_classes`, `project_root`,
+    /// `instance_space`, or system-ability visibility relative to `self`.
+    /// Exhaustively destructures `EngineAuthContext` and `SpaceGrant` so any new
+    /// authority field forces an explicit monotonicity rule at compile time.
+    pub fn check_external_read_not_narrowed(&self, fresh: &Self) -> DomainResult<()> {
+        let Self {
+            principal,
+            grant,
+            kind,
+            spaces,
+            instance_space,
+            inactive_management_space,
+            spaces_narrowed: _,
+            explicit_project_pinned: _,
+            human_management: _,
+            proposal_read: _,
+            ability_write: _,
+            write_space,
+            chat_audience,
+            chat_episode,
+            taint: _,
+            keeper,
+            in_app_provider,
+            credential,
+            bearer_scope: _,
+            observed_versions: _,
+        } = self;
+
+        if fresh.principal != *principal || fresh.grant != *grant || fresh.credential != *credential
+        {
+            return Err(DomainError::AuthenticationFailed);
+        }
+        if fresh.kind != *kind
+            || fresh.in_app_provider.is_some()
+            || in_app_provider.is_some()
+            || fresh.keeper.is_some()
+            || keeper.is_some()
+            || fresh.inactive_management_space != *inactive_management_space
+            || fresh.is_search_indexing()
+            || self.is_search_indexing()
+            || fresh.write_space != *write_space
+            || fresh.chat_audience != *chat_audience
+            || fresh.chat_episode != *chat_episode
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        if fresh.instance_space != *instance_space {
+            return Err(DomainError::ResourceNotFound);
+        }
+        for (space_id, base_grant) in spaces {
+            let SpaceGrant {
+                role: _,
+                read_classes: base_read,
+                write_classes: _,
+                project_root: base_root,
+            } = base_grant;
+            let Some(fresh_grant) = fresh.spaces.get(space_id) else {
+                return Err(DomainError::ResourceNotFound);
+            };
+            let SpaceGrant {
+                role: _,
+                read_classes: fresh_read,
+                write_classes: _,
+                project_root: fresh_root,
+            } = fresh_grant;
+            if fresh_read.is_empty() || !base_read.is_subset(fresh_read) {
+                return Err(DomainError::ResourceNotFound);
+            }
+            match (base_root, fresh_root) {
+                (None, Some(_)) => return Err(DomainError::ResourceNotFound),
+                (Some(a), Some(b)) if a != b => return Err(DomainError::ResourceNotFound),
+                _ => {}
+            }
+        }
+        if !self.is_explicitly_project_pinned() && fresh.is_explicitly_project_pinned() {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if self.can_view_any_system_ability() && !fresh.can_view_any_system_ability() {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    }
+
+    /// Full 2-tier monotonic check for `ExternalMcp` tool calls and proposal
+    /// previews: enforces Tier-2 read visibility (`ResourceNotFound`) BEFORE
+    /// Tier-3 write/capability privileges (`AbilityWriteForbidden`, `SpaceReadOnly`,
+    /// `AccessDenied`, `CrossSpaceTainted`).
+    pub fn check_external_not_narrowed(
+        &self,
+        fresh: &Self,
+        require_ability_write: bool,
+    ) -> DomainResult<()> {
+        self.check_external_read_not_narrowed(fresh)?;
+        if !self.is_external_principal() || !fresh.is_external_principal() {
+            return Err(DomainError::AccessDenied);
+        }
+        if self.bearer_scope != Some(BearerScope::Read)
+            && fresh.bearer_scope == Some(BearerScope::Read)
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        if self.human_management && !fresh.human_management {
+            return Err(DomainError::AccessDenied);
+        }
+        if require_ability_write {
+            fresh.authorize_ability_mutation()?;
+        }
+        for (space_id, base_grant) in &self.spaces {
+            let fresh_grant = fresh
+                .spaces
+                .get(space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            if Self::role_rank(fresh_grant.role) < Self::role_rank(base_grant.role)
+                || !base_grant
+                    .write_classes
+                    .is_subset(&fresh_grant.write_classes)
+            {
+                return Err(DomainError::SpaceReadOnly);
+            }
+        }
+        if self.has_cap(Cap::AbilityWrite) && !fresh.has_cap(Cap::AbilityWrite) {
+            return Err(DomainError::AbilityWriteForbidden);
+        }
+        if !self.taint.is_tainted() && fresh.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted);
+        }
+        Ok(())
     }
 
     /// Dedicated read authority for the canonical proposal witness.
@@ -1749,18 +2090,21 @@ impl EngineAuthContext {
         self.proposal_read
     }
     /// Interactive human session authority (excludes `InAppProvider`,
-    /// `ProposalRead`, and `SearchIndexing`).
+    /// `ProposalRead`, `SearchIndexing`, and inactive Space management).
     pub fn is_interactive_direct_human(&self) -> bool {
         self.kind == PrincipalKind::DirectHuman
             && !self.is_search_indexing()
             && !self.proposal_read
+            && self.inactive_management_space.is_none()
             && self.in_app_provider.is_none()
     }
     /// External human or bearer principal authority (excludes `AgentRun`,
-    /// `Keeper`, `InAppProvider`, `ProposalRead`, and `SearchIndexing`).
+    /// `Keeper`, `InAppProvider`, `ProposalRead`, `SearchIndexing`, and
+    /// inactive Space management).
     pub fn is_external_principal(&self) -> bool {
         !self.is_search_indexing()
             && !self.proposal_read
+            && self.inactive_management_space.is_none()
             && self.in_app_provider.is_none()
             && matches!(
                 self.kind,
@@ -1797,7 +2141,6 @@ impl EngineAuthContext {
             .get(&space.id)
             .ok_or(DomainError::ResourceNotFound)?;
         if space.lifecycle != SpaceLifecycle::Active
-            || grant.read_classes.is_empty()
             || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
         {
             return Err(DomainError::ResourceNotFound);
@@ -2106,7 +2449,7 @@ impl EngineAuthContext {
             .spaces
             .get(&space.id)
             .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active || grant.read_classes.is_empty() {
+        if space.lifecycle != SpaceLifecycle::Active {
             return Err(DomainError::ResourceNotFound);
         }
         if let Some(root) = &grant.project_root

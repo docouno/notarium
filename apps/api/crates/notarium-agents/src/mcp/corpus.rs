@@ -21,12 +21,7 @@ async fn catalog_note(
     space: &SpaceId,
     id: &NoteId,
 ) -> Result<CatalogNote, PortError> {
-    if call
-        .auth
-        .spaces()
-        .get(space)
-        .is_none_or(|grant| grant.read_classes.is_empty())
-    {
+    if !call.auth.spaces().contains_key(space) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let reference = NoteRef {
@@ -45,7 +40,6 @@ async fn catalog_note(
         return Err(DomainError::ResourceNotFound.into());
     }
     call.auth.can_view_resource(&note.facts)?;
-    call.record_external_resource_facts(note.facts.clone());
     Ok(note)
 }
 
@@ -93,16 +87,10 @@ pub(super) async fn locate_note_preflight(
     if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if call
-        .auth
-        .spaces()
-        .get(&note.reference.space_id)
-        .is_none_or(|grant| grant.read_classes.is_empty())
-    {
+    if !call.auth.spaces().contains_key(&note.reference.space_id) {
         return Err(DomainError::ResourceNotFound.into());
     }
     call.auth.can_view_resource(&note.facts)?;
-    call.record_external_resource_facts(note.facts.clone());
     let scope = session::space(call, &note.reference.space_id).await?;
     admit_provider_note_read(call, &scope, &note).await?;
     Ok((scope, note))
@@ -286,7 +274,6 @@ async fn admit_metadata(
             ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
-        call.record_external_note_metadata(metadata.clone());
     }
     Ok(())
 }
@@ -417,9 +404,7 @@ pub(super) async fn note_document(
         call.record_note_document(document)?;
         Ok(content.text().to_owned())
     } else {
-        let text = ClassEgressFence::mcp_note(document, scope.auth())?.to_owned();
-        call.record_external_note_metadata(metadata);
-        Ok(text)
+        Ok(ClassEgressFence::mcp_note(document, scope.auth())?.to_owned())
     }
 }
 
@@ -443,7 +428,6 @@ pub(super) async fn admit_metadata_with_selection(
         call.record_note_metadata(metadata)
     } else {
         let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
-        call.record_external_note_metadata(metadata.clone());
         Ok(())
     }
 }
@@ -472,12 +456,11 @@ pub(super) async fn search_part_with_selection(
         Ok(content.text().to_owned())
     } else {
         ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
-        let text = ClassEgressFence::search_part(part.part().clone(), scope.auth())?
-            .text()
-            .to_owned();
-        call.record_external_note_metadata(card.clone());
-        call.record_external_note_metadata(document.clone());
-        Ok(text)
+        Ok(
+            ClassEgressFence::search_part(part.part().clone(), scope.auth())?
+                .text()
+                .to_owned(),
+        )
     }
 }
 
@@ -590,7 +573,6 @@ async fn admit_folder_disclosure(
         call.record_current(proof.current())?;
     }
     let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
-    call.record_external_canonical_metadata(proof);
     serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))
 }
 
@@ -745,19 +727,6 @@ pub(super) async fn authorize_folder_direct_write(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.record_external_folder(
-        folder.reference.clone(),
-        folder.space.clone(),
-        folder.ancestor_folders.clone(),
-    );
-    if call
-        .auth
-        .spaces()
-        .get(&folder.space.id)
-        .is_some_and(|grant| grant.read_classes.contains(&class))
-    {
-        call.record_external_space_class(folder.space.id.clone(), class);
-    }
     let facts = notarium_core::auth::ResourceFacts {
         space: folder.space.clone(),
         class,
@@ -872,8 +841,8 @@ pub(super) async fn authorize_nearest_folder_write(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
-) -> Result<(), PortError> {
-    let (anchor, _) = resolve_nearest_live_folder(call, write_scope, base, path).await?;
+) -> Result<(FolderSnapshot, String), PortError> {
+    let (anchor, tail) = resolve_nearest_live_folder(call, write_scope, base, path).await?;
     admit_folder_write(
         call,
         read_scope,
@@ -890,7 +859,7 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
-    Ok(())
+    Ok((anchor, tail))
 }
 
 #[cfg(test)]

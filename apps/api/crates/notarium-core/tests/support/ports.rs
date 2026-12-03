@@ -312,6 +312,14 @@ impl ControlPort for RejectingPorts {
             ctx: AccountContext,
             record: McpDedupRecord,
         ) -> PortFuture<'_, McpDedupHit>;
+    fn abort_tentative_mcp_dedup(
+            &self,
+            ctx: MaintenanceContext,
+            owner: PrincipalId,
+            actor: String,
+            keys: Vec<CommandKey>,
+            owner_call: RequestId,
+        ) -> PortFuture<'_, ()>;
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,

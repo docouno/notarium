@@ -1551,10 +1551,12 @@ async fn exact_causal_graph_and_control_replay_seams(
                         request_key: CommandKey::from_bytes([134; 16]),
                         request_hash: ContentDigest::from_bytes([134; 32]),
                         operation: "invocation".into(),
+                        caller: None,
                     },
                     safe_result: "true".into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
+                    tentative: false,
                 },
             )
             .await
@@ -1604,6 +1606,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 request_key: CommandKey::from_bytes([134; 16]),
                 request_hash: ContentDigest::from_bytes([134; 32]),
                 operation: "invocation".into(),
+                caller: None,
             },
         )
         .await

@@ -134,6 +134,14 @@ pub async fn keeper(
     }
     let reader = Reader::new(registry, primary, selection)?;
     validate_ref_list(skills)?;
+    let mutes = registry
+        .control
+        .list_ability_mutes(reader.account())
+        .await?;
+    if mutes.contains(&role.identity) || skills.iter().any(|skill| mutes.contains(&skill.identity))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let role_summary = reader.approved(role, AbilityKind::Role).await?;
     let mut skill_summaries = Vec::with_capacity(skills.len());
     for approved in skills {

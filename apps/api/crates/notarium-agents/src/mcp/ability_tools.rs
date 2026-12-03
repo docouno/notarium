@@ -514,9 +514,6 @@ async fn collect_candidates_in_scope(
     }
     if system_only {
         let items = if in_app_allows_system_abilities(call) {
-            if call.auth.can_view_any_system_ability() {
-                call.record_external_any_system_ability();
-            }
             list_system_abilities(&call.account())
         } else {
             Vec::new()
@@ -565,11 +562,7 @@ async fn collect_candidates_in_scope(
 
     let mut out = Vec::new();
     if in_app_allows_system_abilities(call) {
-        let system_items = list_system_abilities(&call.account());
-        if !system_items.is_empty() {
-            call.record_external_any_system_ability();
-            out.extend(system_items);
-        }
+        out.extend(list_system_abilities(&call.account()));
     }
 
     if let Some(instance_id) = call.auth.instance_space().cloned() {
@@ -1004,7 +997,6 @@ async fn parse_explicit_identity_scoped(
                 .await
             {
                 Ok(found) if found.facts.class == DocClass::Skill => {
-                    call.record_external_resource_facts(found.facts);
                     return Ok(Some(AbilityIdentity::Note {
                         note: found.reference,
                     }));
@@ -1029,7 +1021,6 @@ async fn parse_explicit_identity_scoped(
                     .await
                 {
                     Ok(found) if found.facts.class == DocClass::Skill => {
-                        call.record_external_resource_facts(found.facts);
                         return Ok(Some(AbilityIdentity::Note {
                             note: found.reference,
                         }));
@@ -1048,7 +1039,6 @@ async fn parse_explicit_identity_scoped(
             .await
         {
             Ok(located) if located.facts.class == DocClass::Skill => {
-                call.record_external_resource_facts(located.facts);
                 return Ok(Some(AbilityIdentity::Note {
                     note: located.reference,
                 }));
@@ -1193,11 +1183,6 @@ async fn resolve_ability(
         })
         .collect();
     let best = unique_best_precedence(matches)?.ok_or(DomainError::ResourceNotFound)?;
-    if let Some(meta) = &best.metadata {
-        call.record_external_note_metadata(meta.clone());
-    } else if let Some(note) = best.reference.note_ref() {
-        call.record_external_space(note.space_id.clone());
-    }
     let muted = mutes.contains(&best.reference.identity);
     Ok(ResolvedAbility {
         summary: best,
@@ -1780,9 +1765,6 @@ async fn replay_bind_episode_role(
     if call.auth.taint().is_tainted() {
         return Err(DomainError::CrossSpaceTainted.into());
     }
-    if let Some(project) = &plan.project_hint {
-        call.record_external_space(project.space_id.clone());
-    }
     if plan.already_active {
         let _ = call
             .registry
@@ -1913,11 +1895,6 @@ async fn load_pinned_role_snapshot(
                     return Err(err);
                 }
             };
-            if let Some(meta) = &live.metadata {
-                call.record_external_note_metadata(meta.clone());
-            } else {
-                call.record_external_space(note.space_id.clone());
-            }
             if live.kind != AbilityKind::Role
                 || live.reference.scope != role.scope
                 || live.lifecycle != Lifecycle::Active
@@ -1998,14 +1975,6 @@ async fn replay_pinned_role_payload(
     budget_override: Option<usize>,
     allow_degrade_none: bool,
 ) -> Result<Option<Value>, PortError> {
-    if !allow_degrade_none {
-        if let Some(note) = saved.role.note_ref() {
-            call.record_external_space(note.space_id.clone());
-        }
-        if let Some(project) = &saved.project_hint {
-            call.record_external_space(project.space_id.clone());
-        }
-    }
     let mut foreign_observed = !allow_degrade_none
         && (saved
             .project_hint

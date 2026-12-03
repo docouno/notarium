@@ -1458,6 +1458,19 @@ impl CanonicalStore {
                             }
                         }
 
+                        if info.title_fold != head.title_fold {
+                            crate::domain::common::insert_note_alias_tx(
+                                tx,
+                                &scope_cl.space_id,
+                                &head.parent_folder_id,
+                                &head.slug_fold,
+                                &head.title_fold,
+                                &input.note,
+                                visibility_seq,
+                            )
+                            .await?;
+                        }
+
                         let eval_fields = evaluate_fields_with_schema(
                             info.raw_fields.as_ref(),
                             info.diagnostics.first(),

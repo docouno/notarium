@@ -6,7 +6,7 @@ use notarium_core::{
     classes::DocClass,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{CommandKey, ContentDigest, FolderId, NoteId},
-    model::{FolderRef, HistoryScope, Lifecycle},
+    model::{FolderRef, HistoryScope, Lifecycle, PathTarget},
     patch::CarrierEditOrigin,
     ports::{Committed, EditNote, LinkTarget, Mutation, NoteRevision, Preconditions, SpaceContext},
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
@@ -108,17 +108,23 @@ pub(super) async fn observe_project(
     })
 }
 
+struct CreatePrecheck<'a> {
+    draft_path: Option<&'a str>,
+    folder_page: bool,
+    links: &'a [organize::LinkArgs],
+}
+
 async fn placement(
     call: &ToolCallContext<'_>,
     handle: &str,
-    draft_path: Option<&str>,
+    precheck: Option<CreatePrecheck<'_>>,
 ) -> Result<CreatePlacement, PortError> {
     let (project, replayed): (CreateProject, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
             let read_scope = call.space(project.scope.clone())?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
-            let suffix = if let Some(raw) = draft_path {
+            let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
                 let project_path = folder_base(call, &write_scope, &project.reference.folder_id)
                     .await?
@@ -131,7 +137,7 @@ async fn placement(
             } else {
                 String::new()
             };
-            corpus::authorize_nearest_folder_write(
+            let (anchor, tail) = corpus::authorize_nearest_folder_write(
                 call,
                 &read_scope,
                 &write_scope,
@@ -140,6 +146,30 @@ async fn placement(
                 DocClass::UserDoc,
             )
             .await?;
+            if let Some(pre) = &precheck {
+                if pre.folder_page && tail.is_empty() && anchor.cover_note.is_some() {
+                    return Err(DomainError::PathConflict {
+                        target: PathTarget {
+                            space_id: project.scope.space_id.clone(),
+                            parent: Some(anchor.reference.folder_id),
+                            component: "index".to_owned(),
+                        },
+                    }
+                    .into());
+                }
+                for link in pre.links {
+                    let _ = organize::resolve_target(
+                        call,
+                        None,
+                        &read_scope,
+                        DocClass::UserDoc,
+                        Some(&project.reference.folder_id),
+                        link.to.as_deref(),
+                        link.to_title.as_deref(),
+                    )
+                    .await?;
+                }
+            }
             Ok(project)
         })
         .await?;
@@ -154,7 +184,6 @@ async fn project_placement(
     if project.scope.space_id != project.reference.space_id {
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
-    call.record_external_space(project.scope.space_id.clone());
     let read_scope = call.space(project.scope.clone())?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
@@ -630,15 +659,9 @@ async fn prepare_links_journaled(
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             created_meta.metadata.listing(scope.auth())?;
-                            call.record_external_trashed_replay_read_note_metadata(
-                                created_meta.metadata.clone(),
-                            );
                             corpus::admit_note_metadata_write(call, scope, &created_meta.metadata)
                                 .await?;
                             super::authorize_metadata_note_write(scope, &created_meta.metadata)?;
-                            call.record_external_trashed_replay_write_note_metadata(
-                                created_meta.metadata.clone(),
-                            );
                             let observed = super::metadata_snapshot(
                                 call,
                                 scope,
@@ -651,9 +674,6 @@ async fn prepare_links_journaled(
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             observed.metadata.listing(scope.auth())?;
-                            call.record_external_trashed_replay_read_note_metadata(
-                                observed.metadata.clone(),
-                            );
                             corpus::admit_note_metadata_write(call, scope, &observed.metadata)
                                 .await?;
                             LinkTarget::Note(note)
@@ -816,7 +836,16 @@ pub(super) async fn create_one(
 ) -> Result<Value, PortError> {
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
-    let placement = placement(call, &input.project, input.draft.path.as_deref()).await?;
+    let placement = placement(
+        call,
+        &input.project,
+        Some(CreatePrecheck {
+            draft_path: input.draft.path.as_deref(),
+            folder_page: input.folder_page,
+            links: &input.draft.links,
+        }),
+    )
+    .await?;
     let prepared = PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
     let carrier = prepare_carrier(call, None, &placement, &prepared).await?;
     let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;

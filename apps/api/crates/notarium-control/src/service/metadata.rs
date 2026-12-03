@@ -207,9 +207,6 @@ impl ControlService {
             .spaces()
             .get(&space)
             .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         if let MemoryTarget::Project { folder } = target
             && grant
                 .project_root
@@ -274,9 +271,6 @@ impl ControlService {
             .spaces()
             .get(space)
             .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         let value = self
             .catalog
             .space(ctx.budget.clone(), space.clone())
@@ -302,11 +296,10 @@ impl ControlService {
             .spaces()
             .get(&project.space_id)
             .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty()
-            || grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| root != &project.folder_id)
+        if grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| root != &project.folder_id)
         {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -343,12 +336,7 @@ impl ControlService {
     ) -> Result<std::collections::BTreeSet<NoteRef>, PortError> {
         let requested: std::collections::BTreeSet<NoteRef> = notes
             .into_iter()
-            .filter(|note| {
-                ctx.auth()
-                    .spaces()
-                    .get(&note.space_id)
-                    .is_some_and(|grant| !grant.read_classes.is_empty())
-            })
+            .filter(|note| ctx.auth().spaces().contains_key(&note.space_id))
             .collect();
         if requested.is_empty() {
             return Ok(std::collections::BTreeSet::new());
@@ -369,12 +357,7 @@ impl ControlService {
     ) -> Result<std::collections::BTreeSet<FolderRef>, PortError> {
         let requested: std::collections::BTreeSet<FolderRef> = folders
             .into_iter()
-            .filter(|folder| {
-                ctx.auth()
-                    .spaces()
-                    .get(&folder.space_id)
-                    .is_some_and(|grant| !grant.read_classes.is_empty())
-            })
+            .filter(|folder| ctx.auth().spaces().contains_key(&folder.space_id))
             .collect();
         if requested.is_empty() {
             return Ok(std::collections::BTreeSet::new());
@@ -405,6 +388,7 @@ impl ControlService {
         if cursor.as_ref().is_some_and(|cursor| {
             cursor.version != 1
                 || cursor.scope != scope
+                || current.auth().is_instance_space(&cursor.space)
                 || !current.auth().spaces().contains_key(&cursor.space)
         }) {
             return Err(invalid(ValidationReason::CursorStale));
@@ -462,12 +446,30 @@ impl ControlService {
             }
             let req_limit = u16::try_from(remaining).unwrap_or(page.limit());
             let space = &spaces[idx];
-            let catalog = budget
+            let catalog = match budget
                 .run(
                     self.catalog_space(&current, space),
                     CommitEffect::NotCommitted,
                 )
-                .await?;
+                .await
+            {
+                Ok(catalog) => catalog,
+                Err(error) if hidden(&error) => {
+                    inner = None;
+                    checked_spaces += 1;
+                    if checked_spaces >= MAX_SPACES_PER_CALL {
+                        next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
+                            version: 1,
+                            scope,
+                            space: next_space.clone(),
+                            inner: None,
+                        });
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let current_inner = inner.take();
             let result = budget
                 .run(

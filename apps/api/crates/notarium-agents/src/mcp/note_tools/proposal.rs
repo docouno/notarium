@@ -1223,7 +1223,6 @@ pub(in crate::mcp) async fn apply_proposal(
             super::authorize_proposal_note_class(before_meta.class())?;
             super::authorize_proposal_note_class(before_meta.current_class())?;
             authorize_metadata_note_write(&fenced, &before_meta)?;
-            owner.record_external_trashed_replay_write_note_metadata(before_meta);
             let original = before.document.explicit_read(fenced.auth())?;
             if before.document.digest() != plan.base_content_hash {
                 return Err(DomainError::RevisionConflict {

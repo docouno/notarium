@@ -536,7 +536,6 @@ pub(super) async fn edit_note(
     let (scope, observed) = route_snapshot(call, &route).await?;
     let source = if trashed_replay {
         let metadata = observed.document.metadata();
-        call.record_external_trashed_replay_write_note_metadata(metadata.clone());
         corpus::admit_note_metadata_write(call, &scope, &metadata).await?;
         observed.document.explicit_read(scope.auth())?.to_owned()
     } else {

@@ -100,8 +100,8 @@ pub(super) async fn ensure_space_wide_episode_admitted(
     if !call
         .auth
         .spaces()
-        .iter()
-        .any(|(id, grant)| !call.auth.is_instance_space(id) && !grant.read_classes.is_empty())
+        .keys()
+        .any(|id| !call.auth.is_instance_space(id))
         || call.auth.is_explicitly_project_pinned()
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -117,7 +117,7 @@ pub(super) async fn ensure_space_wide_episode_admitted(
             call.auth
                 .spaces()
                 .get(ps)
-                .is_some_and(|grant| !grant.read_classes.is_empty() && grant.project_root.is_none())
+                .is_some_and(|grant| grant.project_root.is_none())
         });
         if !admitted_personal {
             return Err(DomainError::ResourceNotFound.into());
@@ -337,7 +337,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let collected: Result<(), PortError> = async {
         match call.target.clone() {
             EgressTarget::ExternalMcp => {
-                for card in visible_projects(call).await? {
+                for card in visible_projects(call, &spaces).await? {
                     let Some(space) = spaces.get(&card.folder.space_id) else {
                         continue;
                     };
@@ -1021,10 +1021,7 @@ async fn bootstrap_note_metadata(
     match ClassEgressFence::mcp_note_metadata(&snapshot.metadata, scope.auth())
         .map_err(PortError::from)
     {
-        Ok(_) => {
-            call.record_external_note_metadata(snapshot.metadata.clone());
-            Ok(Some(snapshot))
-        }
+        Ok(_) => Ok(Some(snapshot)),
         Err(error) if corpus::hidden(&error) => Ok(None),
         Err(error) => Err(error),
     }
@@ -1058,10 +1055,7 @@ async fn bootstrap_note(
     match ClassEgressFence::mcp_note_metadata(&snapshot.document.metadata(), scope.auth())
         .map_err(PortError::from)
     {
-        Ok(_) => {
-            call.record_external_note_metadata(snapshot.document.metadata());
-            Ok(Some(snapshot))
-        }
+        Ok(_) => Ok(Some(snapshot)),
         Err(error) if corpus::hidden(&error) => Ok(None),
         Err(error) => Err(error),
     }

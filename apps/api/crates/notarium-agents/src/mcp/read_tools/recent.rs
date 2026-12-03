@@ -271,15 +271,12 @@ pub(super) async fn recent(
                             }
                         }
                     }
-                    read_scope = read_scope.restrict_read_classes(&sel.policy.allowed_classes)?;
-                    if read_scope
-                        .auth()
-                        .spaces()
-                        .get(&target.scope.space_id)
-                        .is_none_or(|grant| grant.read_classes.is_empty())
+                    read_scope = match read_scope.restrict_read_classes(&sel.policy.allowed_classes)
                     {
-                        continue;
-                    }
+                        Ok(narrowed) => narrowed,
+                        Err(DomainError::ResourceNotFound) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
                     prepared.allowed_classes = Some(sel.policy.allowed_classes);
                 }
             }
@@ -612,7 +609,11 @@ pub(super) async fn recent(
                     };
                     let mut scope = call.space(targets[idx].scope.clone())?;
                     if let Some(classes) = &prep.allowed_classes {
-                        scope = scope.restrict_read_classes(classes)?;
+                        scope = match scope.restrict_read_classes(classes) {
+                            Ok(narrowed) => narrowed,
+                            Err(DomainError::ResourceNotFound) => return Ok(false),
+                            Err(error) => return Err(error.into()),
+                        };
                     }
                     if let Some(project) = &prep.project_only {
                         match scope.restrict_to_project(project) {

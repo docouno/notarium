@@ -40,19 +40,13 @@ pub(in super::super) async fn readable_spaces(
             if item.history.space_id != *id || item.space.lifecycle != SpaceLifecycle::Active {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            if account
-                .auth()
-                .spaces()
-                .get(id)
-                .is_none_or(|grant| grant.read_classes.is_empty())
-            {
+            if !account.auth().spaces().contains_key(id) {
                 continue;
             }
             let space_id = id.clone();
-            if spaces.insert(space_id.clone(), item).is_some() {
+            if spaces.insert(space_id, item).is_some() {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            call.record_external_space(space_id);
         }
         if spaces.len() > MAX_SPACES {
             return Err(invalid(ValidationReason::BudgetExceeded));
@@ -70,6 +64,7 @@ pub(in super::super) async fn readable_spaces(
 
 pub(super) async fn visible_projects(
     call: &ToolCallContext<'_>,
+    _spaces: &BTreeMap<SpaceId, AccessibleSpace>,
 ) -> Result<Vec<ProjectInfo>, PortError> {
     let mut projects = Vec::new();
     let mut next = None;
@@ -84,9 +79,6 @@ pub(super) async fn visible_projects(
             .await?;
         if page.items.len() > usize::from(CONTROL_PAGE) {
             return Err(invalid(ValidationReason::InvalidState));
-        }
-        for project in &page.items {
-            call.record_external_space(project.folder.space_id.clone());
         }
         projects.extend(page.items);
         if projects.len() > MAX_PROJECTS {
@@ -115,12 +107,7 @@ pub(in super::super) async fn readable_space(
     id: &SpaceId,
 ) -> Result<CatalogSpace, PortError> {
     let account = call.account();
-    if account
-        .auth()
-        .spaces()
-        .get(id)
-        .is_none_or(|grant| grant.read_classes.is_empty())
-    {
+    if !account.auth().spaces().contains_key(id) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let space = call
@@ -134,7 +121,6 @@ pub(in super::super) async fn readable_space(
     if space.space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.record_external_space(id.clone());
     Ok(space)
 }
 
@@ -199,22 +185,27 @@ pub(in super::super) async fn resolve_space_for_project(
     Ok(scope)
 }
 
+async fn accessible_space_by_slug(
+    call: &ToolCallContext<'_>,
+    slug: &str,
+) -> Result<AccessibleSpace, PortError> {
+    let key = lookup_key(slug);
+    let spaces = readable_spaces(call).await?;
+    let mut candidates = spaces
+        .into_values()
+        .filter(|item| lookup_key(&item.slug) == key);
+    let found = candidates.next().ok_or(DomainError::ResourceNotFound)?;
+    if candidates.next().is_some() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(found)
+}
+
 pub(in super::super) async fn space_by_slug(
     call: &ToolCallContext<'_>,
     slug: &str,
 ) -> Result<SpaceContext, PortError> {
-    let key = lookup_key(slug);
-    let spaces = readable_spaces(call).await?;
-    let mut candidates = spaces.values().filter(|item| lookup_key(&item.slug) == key);
-    let scope = candidates
-        .next()
-        .ok_or(DomainError::ResourceNotFound)?
-        .history
-        .clone();
-    if candidates.next().is_some() {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
-    call.space(scope)
+    call.space(accessible_space_by_slug(call, slug).await?.history)
 }
 
 pub(in super::super) async fn resolve_project_for_direct_write(
@@ -247,7 +238,8 @@ pub(in super::super) async fn resolve_project(
     handle: &str,
 ) -> Result<ProjectInfo, PortError> {
     let (space, slug) = project_handle(handle)?;
-    let scope = space_by_slug(call, space).await?;
+    let entry = accessible_space_by_slug(call, space).await?;
+    let scope = call.space(entry.history)?;
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -286,7 +278,8 @@ pub(in super::super) async fn project_for_folder(
     call: &ToolCallContext<'_>,
     project: &FolderRef,
 ) -> Result<ProjectInfo, PortError> {
-    let scope = space(call, &project.space_id).await?;
+    let live_space = readable_space(call, &project.space_id).await?;
+    let scope = call.space(live_space.history)?;
     admit_in_app_address(call, &scope, Some(project)).await?;
     let item = call
         .registry

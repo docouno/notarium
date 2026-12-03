@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak},
 };
 
 use notarium_canonical::{
@@ -358,6 +358,9 @@ impl EventStream {
             let Some(engine) = self.engine.upgrade() else {
                 return Ok(None);
             };
+            if engine.admissions_permanently_closed() {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             if engine.generation.load().store.generation() != self.generation {
                 let history_ended = self.history_ended.clone();
                 return tokio::select! {
@@ -456,6 +459,9 @@ impl EventStream {
             let Some(engine) = self.engine.upgrade() else {
                 return Ok(None);
             };
+            if engine.admissions_permanently_closed() {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             if engine.generation.load().store.generation() != self.generation {
                 continue;
             }
@@ -584,6 +590,9 @@ impl EventStream {
             }
             result = tokio::time::timeout(budget.remaining, async {
                 loop {
+                    if engine.admissions_permanently_closed() {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
                     let scope = self.ctx.scope();
                     if let Err(error) = engine.canonical.live_visibility_fence().space(scope)
                         && apply::is_history_mismatch(&error)
@@ -595,7 +604,7 @@ impl EventStream {
                         let slot_added = target.slot_added.notified();
                         tokio::pin!(slot_added);
                         slot_added.as_mut().enable();
-                        engine.discovery.notify_one();
+                        engine.notify_discovery();
                         if target.slot(&scope.space_id).is_some() {
                             continue;
                         }
@@ -1025,13 +1034,19 @@ async fn wait_event_publication(
 ) -> Result<bool, PortError> {
     let mut activation = engine.activation.subscribe();
     loop {
+        if engine.admissions_permanently_closed() {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         // An aborted handoff can reopen the same generation. Do not hold a
         // canonical permit while waiting for the publication lock or activation.
         let publication = engine.publication.read().await;
+        if engine.admissions_permanently_closed() {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
         if engine.generation.load().store.generation() != generation {
             return Ok(false);
         }
-        if !engine.publication_closed.load(Ordering::Acquire) {
+        if engine.is_publication_serving() {
             return Ok(true);
         }
         drop(publication);

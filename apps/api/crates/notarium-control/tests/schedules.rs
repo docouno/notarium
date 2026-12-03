@@ -2762,31 +2762,25 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
     let empty_read = auth
         .restrict_read_classes(&personal.space.id, &BTreeSet::new())
         .unwrap();
+    assert!(
+        !empty_read.spaces().contains_key(&personal.space.id) && empty_read.is_space_narrowed(),
+        "pg={pg}: empty read_classes must drop the Space and mark spaces_narrowed"
+    );
     let empty_ctx = AccountContext::new(empty_read.clone(), budget());
-    let matching_scope =
-        SpaceContext::new(empty_read.clone(), personal.history.clone(), budget()).unwrap();
-    let wrong_epoch_scope = SpaceContext::new(
-        empty_read,
-        HistoryScope {
-            space_id: personal.space.id.clone(),
-            incarnation: HistoryIncarnation::from_bytes([0xAA; 16]),
-        },
-        budget(),
-    )
-    .unwrap();
-    for (label, sp_ctx) in [
-        ("matching_epoch", matching_scope),
-        ("wrong_epoch", wrong_epoch_scope),
+    for (label, scope) in [
+        ("matching_epoch", personal.history.clone()),
+        (
+            "wrong_epoch",
+            HistoryScope {
+                space_id: personal.space.id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0xAA; 16]),
+            },
+        ),
     ] {
-        let list_err = service
-            .list_schedules(sp_ctx, ControlPageRequest::new(10, None).unwrap())
-            .await;
+        let ctx_err = SpaceContext::new(empty_read.clone(), scope, budget());
         assert!(
-            matches!(
-                list_err,
-                Err(PortError::Domain(DomainError::ResourceNotFound))
-            ),
-            "pg={pg} {label}: empty read_classes list_schedules must return ResourceNotFound, got {list_err:?}"
+            matches!(ctx_err, Err(DomainError::ResourceNotFound)),
+            "pg={pg} {label}: SpaceContext::new must reject dropped empty-read_classes Space, got {ctx_err:?}"
         );
     }
     let inactive_err = service

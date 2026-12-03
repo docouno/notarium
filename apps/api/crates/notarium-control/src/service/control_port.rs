@@ -180,6 +180,19 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, McpDedupHit> {
         Box::pin(self.control.record_mcp_dedup(ctx, record))
     }
+    fn abort_tentative_mcp_dedup(
+        &self,
+        ctx: MaintenanceContext,
+        owner: PrincipalId,
+        actor: String,
+        keys: Vec<CommandKey>,
+        owner_call: RequestId,
+    ) -> PortFuture<'_, ()> {
+        Box::pin(
+            self.control
+                .abort_tentative_mcp_dedup(ctx, owner, actor, keys, owner_call),
+        )
+    }
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,

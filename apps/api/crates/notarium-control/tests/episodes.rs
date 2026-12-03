@@ -272,25 +272,18 @@ async fn exercise(pg: bool) {
     );
     assert!(projected.active_role.is_none());
 
-    // An owned episode does not broaden a narrowed credential's read authority.
+    // An owned episode does not broaden a narrowed credential's read authority,
+    // and empty `read_classes` on the thread Space is rejected at auth construction.
     let mut zero_read_grants = auth.spaces().clone();
     zero_read_grants.get_mut(&personal).unwrap().read_classes = BTreeSet::new();
-    let zero_read = auth
-        .for_agent_run(
+    assert!(matches!(
+        auth.for_agent_run(
             AgentRunId::from_bytes([8; 16]),
             personal.clone(),
             ChatAudience::Personal,
             zero_read_grants,
-        )
-        .unwrap();
-    assert!(matches!(
-        service
-            .get_episode(
-                AccountContext::new(zero_read, budget()),
-                original.id.clone()
-            )
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        Err(DomainError::ResourceNotFound)
     ));
     let mut narrow_grants = auth.spaces().clone();
     narrow_grants.get_mut(&personal).unwrap().read_classes =

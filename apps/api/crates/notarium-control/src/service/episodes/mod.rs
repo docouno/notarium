@@ -465,6 +465,9 @@ impl ControlService {
         budget: &OperationBudget,
         role: &AbilityRef,
     ) -> Result<AbilitySummary, PortError> {
+        if !super::abilities::role_admitted_by_auth(current.auth(), role) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         match budget
             .run(
                 self.catalog
@@ -702,7 +705,10 @@ impl ControlService {
                                     Some(Err(error)) => return Err(error),
                                 }
                             }
-                            if !super::abilities::role_scope_matches_project(
+                            if !super::abilities::role_admitted_by_auth(
+                                current.auth(),
+                                &summary.reference,
+                            ) || !super::abilities::role_scope_matches_project(
                                 &summary.reference.scope,
                                 old_project.as_ref(),
                             ) || super::abilities::is_ability_muted_db(
@@ -755,7 +761,10 @@ impl ControlService {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let active_role_id = if let Some(summary) = prechecked_role? {
-                            if !super::abilities::role_scope_matches_project(
+                            if !super::abilities::role_admitted_by_auth(
+                                current.auth(),
+                                &summary.reference,
+                            ) || !super::abilities::role_scope_matches_project(
                                 &summary.reference.scope,
                                 request.input.project_hint.as_ref(),
                             ) || super::abilities::is_ability_muted_db(
@@ -1085,7 +1094,10 @@ impl ControlService {
                         return Err(invalid(ValidationReason::DuplicateKey));
                     }
                     if let Some(summary) = prechecked_role
-                        && (!super::abilities::role_scope_matches_project(
+                        && (!super::abilities::role_admitted_by_auth(
+                            current.auth(),
+                            &summary.reference,
+                        ) || !super::abilities::role_scope_matches_project(
                             &summary.reference.scope,
                             effective_project.as_ref(),
                         ) || super::abilities::is_ability_muted_db(

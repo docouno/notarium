@@ -93,24 +93,12 @@ where
 }
 
 fn require_skill_write(call: &ToolCallContext<'_>, space: &SpaceId) -> Result<(), PortError> {
-    call.record_external_space(space.clone());
-    if call
-        .auth
-        .spaces()
-        .get(space)
-        .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
-    {
-        call.record_external_space_class(space.clone(), DocClass::Skill);
-    }
     call.auth.authorize_ability_mutation()?;
     let grant = call
         .auth
         .spaces()
         .get(space)
         .ok_or(DomainError::ResourceNotFound)?;
-    if grant.read_classes.is_empty() {
-        return Err(DomainError::ResourceNotFound.into());
-    }
     if grant.role == SpaceRole::Viewer || !grant.write_classes.contains(&DocClass::Skill) {
         return Err(DomainError::SpaceReadOnly.into());
     }
@@ -201,10 +189,10 @@ async fn resolve_target_scope(
             if call.auth.is_instance_space(&ctx.scope().space_id) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            require_skill_write(call, &ctx.scope().space_id)?;
             if !call.auth.can_access_space_wide(&ctx.scope().space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            require_skill_write(call, &ctx.scope().space_id)?;
             corpus::authorize_nearest_folder_write(
                 call,
                 &ctx,
@@ -261,9 +249,6 @@ async fn resolve_role_skill_refs(
                 Some(pool) => pool,
                 None => {
                     let mut loaded = crate::abilities::list_system_abilities(&call.account());
-                    if !loaded.is_empty() {
-                        call.record_external_any_system_ability();
-                    }
                     if let Some(instance_id) = call.auth.instance_space().cloned() {
                         match session::space(call, &instance_id).await {
                             Ok(ctx) => {
@@ -321,16 +306,7 @@ async fn resolve_role_skill_refs(
                 .filter(|item| item.name == wanted)
                 .cloned()
                 .collect();
-            let chosen =
-                super::unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?;
-            if let Some(meta) = &chosen.metadata {
-                call.record_external_note_metadata(meta.clone());
-            } else if let AbilityIdentity::Note { note } = &chosen.reference.identity {
-                call.record_external_space(note.space_id.clone());
-            } else if let AbilityIdentity::System { name } = &chosen.reference.identity {
-                call.record_external_system_ability(name);
-            }
-            chosen
+            super::unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?
         };
         validate_summary(&summary, AbilityKind::Skill)?;
         if !role_scope.can_attach(&summary.reference.scope) {
@@ -393,7 +369,6 @@ async fn verify_ability_replay_write(
     observed
         .metadata
         .authorize_current_write(space_ctx.auth())?;
-    call.record_external_trashed_replay_write_note_metadata(observed.metadata);
     Ok(true)
 }
 
@@ -649,7 +624,6 @@ async fn load_saved_edit_source(
         return Err(DomainError::ResourceNotFound.into());
     }
     metadata.authorize_current_write(space_ctx.auth())?;
-    call.record_external_trashed_replay_write_note_metadata(metadata);
     let source = snapshot
         .document
         .explicit_read(space_ctx.auth())?
@@ -727,12 +701,7 @@ async fn load_mute_only_metadata(
                 return Ok((String::new(), None, Vec::new()));
             }
             let source = match snapshot.document.explicit_read(space_ctx.auth()) {
-                Ok(text) => {
-                    call.record_external_trashed_replay_read_note_metadata(
-                        snapshot.document.metadata(),
-                    );
-                    text
-                }
+                Ok(text) => text,
                 Err(err) => {
                     let port_err: PortError = err.into();
                     if corpus::hidden(&port_err) {
@@ -818,9 +787,6 @@ fn authorize_ability_mute(
             let Some(grant) = auth.spaces().get(&note.space_id) else {
                 return Err(DomainError::ResourceNotFound.into());
             };
-            if grant.read_classes.is_empty() {
-                return Err(DomainError::ResourceNotFound.into());
-            }
             if !grant.read_classes.contains(&DocClass::Skill)
                 || grant.project_root.is_some()
                 || (auth.is_instance_space(&note.space_id)
@@ -849,22 +815,6 @@ async fn edit_mute(
             let identity = parse_explicit_identity(call, &args.reference)
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
-            match &identity {
-                AbilityIdentity::Note { note } => {
-                    call.record_external_space(note.space_id.clone());
-                    if call
-                        .auth
-                        .spaces()
-                        .get(&note.space_id)
-                        .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
-                    {
-                        call.record_external_space_class(note.space_id.clone(), DocClass::Skill);
-                    }
-                }
-                AbilityIdentity::System { name } => {
-                    call.record_external_system_ability(name);
-                }
-            }
             authorize_ability_mute(&call.auth, &identity)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(expected) = &args.version_token
@@ -893,6 +843,7 @@ async fn edit_mute(
             })
         })
         .await?;
+    authorize_ability_mute(&call.auth, &plan.identity)?;
     let (final_name, final_description, final_skills) = if replayed {
         load_mute_only_metadata(call, &plan).await?
     } else {
@@ -993,7 +944,6 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 )
                 .await?;
             let metadata = snapshot.document.metadata();
-            call.record_external_note_metadata(metadata.clone());
             metadata.authorize_current_write(space_ctx.auth())?;
             let scope = summary.reference.scope;
             let live_dir = snapshot

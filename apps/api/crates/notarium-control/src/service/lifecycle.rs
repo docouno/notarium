@@ -3,7 +3,7 @@ use super::{
     authority::*,
     commands::{Command, SavedResult},
     provisioning::save_space_receipt,
-    spaces::{admission, expect_space, require_owner},
+    spaces::{admission, expect_space, require_owner_for_lifecycle},
 };
 use crate::{
     auth::token,
@@ -78,14 +78,21 @@ impl ControlService {
                 async {
                     let actor = user_read(rtx.inner_mut(), ctx.auth().principal().as_str()).await?;
                     self.live_human(rtx.inner_mut(), ctx.auth(), &actor).await?;
+                    let observed = admission(rtx.inner_mut(), &ctx.scope().space_id, false).await?;
                     if command
                         .replay::<ResultOperation>(rtx.inner_mut())
                         .await?
                         .is_none()
                     {
-                        require_owner(rtx.inner_mut(), ctx.auth(), &ctx.scope().space_id).await?;
+                        require_owner_for_lifecycle(
+                            rtx.inner_mut(),
+                            ctx.auth(),
+                            &ctx.scope().space_id,
+                            &observed.state,
+                        )
+                        .await?;
                     }
-                    admission(rtx.inner_mut(), &ctx.scope().space_id, false).await
+                    Ok(observed)
                 },
                 CommitEffect::NotCommitted,
             )
@@ -119,7 +126,7 @@ impl ControlService {
             if let Some((revision,saved))=command.replay::<ResultOperation>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
             let current=admission(tx.inner_mut(),&ctx.scope().space_id,true).await?;
             expect_space(&current,request.expected)?;
-            require_owner(tx.inner_mut(),ctx.auth(),&ctx.scope().space_id).await?;
+            require_owner_for_lifecycle(tx.inner_mut(),ctx.auth(),&ctx.scope().space_id,&current.state).await?;
             if current.admission_epoch!=observed.admission_epoch || !matches!(current.state.as_str(),"active"|"archived") {return Err(invalid(ValidationReason::InvalidState));}
             let now=self.clock.now_ms()?;
             let revision=next(current.revision)?;

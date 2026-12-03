@@ -128,7 +128,7 @@ async fn observed_digest_matches_content_on_no_change_and_replay() {
                 owner.clone(),
                 SpaceGrant {
                     role: SpaceRole::Editor,
-                    read_classes: BTreeSet::new(),
+                    read_classes: BTreeSet::from([DocClass::AgentMemory]),
                     write_classes: DocClass::all(),
                     project_root: None,
                 },

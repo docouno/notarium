@@ -5519,6 +5519,19 @@ fn build_link_item_intent(
                     }
                 }
 
+                if info.title_fold != head.title_fold {
+                    insert_note_alias_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &head.parent_folder_id,
+                        &head.slug_fold,
+                        &head.title_fold,
+                        &source_id,
+                        seq,
+                    )
+                    .await?;
+                }
+
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = evaluate_fields_with_schema(
                     info.raw_fields.as_ref(),
@@ -6441,6 +6454,19 @@ fn build_observation_intent(
                     }
                 }
 
+                if info.title_fold != head.title_fold {
+                    insert_note_alias_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &head.parent_folder_id,
+                        &head.slug_fold,
+                        &head.title_fold,
+                        &obs_input.note,
+                        seq,
+                    )
+                    .await?;
+                }
+
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = if head.doc_class == DocClass::EncryptedNote {
                     BTreeMap::new()
@@ -6956,8 +6982,25 @@ pub(crate) async fn update_space_schema_impl(
                             })?;
                         }
                     }
+                    if parent_id != ex.parent_folder_id
+                        || slug_fold != ex.slug_fold
+                        || info.title_fold != ex.title_fold
+                    {
+                        insert_note_alias_tx(
+                            tx,
+                            &scope_cl.space_id,
+                            &ex.parent_folder_id,
+                            &ex.slug_fold,
+                            &ex.title_fold,
+                            &input.schema_note,
+                            seq,
+                        )
+                        .await?;
+                    }
                     if ex.parent_folder_id != parent_id {
                         "move"
+                    } else if ex.slug_fold != slug_fold {
+                        "rename"
                     } else {
                         "edit"
                     }
@@ -7128,7 +7171,7 @@ pub(crate) async fn update_space_schema_impl(
                         title: info.title,
                         doc_class: DocClass::UserDoc,
                         lifecycle: Lifecycle::Active,
-                        visibility_mask: 0,
+                        visibility_mask: existing_note.as_ref().map_or(0, |ex| ex.visibility_mask),
                         byte_size: info.byte_size,
                         content_digest: Some(digest),
                         schema_revision: Some(schema_rev.clone()),

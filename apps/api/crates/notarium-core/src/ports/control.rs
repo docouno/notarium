@@ -335,6 +335,7 @@ pub struct McpDedupKey {
     pub request_key: CommandKey,
     pub request_hash: ContentDigest,
     pub operation: String,
+    pub caller: Option<RequestId>,
 }
 #[derive(Clone, Debug)]
 pub struct McpDedupRecord {
@@ -342,6 +343,7 @@ pub struct McpDedupRecord {
     pub safe_result: String,
     pub effect: super::telemetry::AgentEffect,
     pub ttl_ms: u64,
+    pub tentative: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpDedupHit {
@@ -501,6 +503,14 @@ pub trait ControlPort: Send + Sync {
         ctx: AccountContext,
         record: McpDedupRecord,
     ) -> PortFuture<'_, McpDedupHit>;
+    fn abort_tentative_mcp_dedup(
+        &self,
+        ctx: MaintenanceContext,
+        owner: PrincipalId,
+        actor: String,
+        keys: Vec<CommandKey>,
+        owner_call: RequestId,
+    ) -> PortFuture<'_, ()>;
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,

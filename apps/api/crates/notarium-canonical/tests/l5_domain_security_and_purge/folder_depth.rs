@@ -250,96 +250,26 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
             project_root: None,
         },
     )]);
-    let write_only_ctx = notarium_core::ports::SpaceContext::new(
-        notarium_core::auth::EngineAuthContext::for_human(
-            notarium_core::auth::VerifiedHuman::attest(
-                owner.clone(),
-                notarium_core::ids::GrantId::from_bytes([0xEF; 16]),
-                write_only_grants,
-                false,
-            ),
+    let write_only_auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            owner.clone(),
+            notarium_core::ids::GrantId::from_bytes([0xEF; 16]),
+            write_only_grants,
+            false,
         ),
-        scope.clone(),
-        make_budget(),
-    )
-    .unwrap();
+    );
     assert!(
-        matches!(
-            store
-                .accept_batch(write_only_ctx.clone(), AcceptBatch { items: Vec::new() })
-                .await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "empty accept_batch by write-only grant must fail ResourceNotFound"
+        write_only_auth.spaces().is_empty(),
+        "empty read_classes Space grant must be dropped by auth normalization"
     );
     assert!(
         matches!(
-            store
-                .link_many(write_only_ctx.clone(), LinkBatch { items: Vec::new() })
-                .await,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            notarium_core::ports::SpaceContext::new(write_only_auth, scope.clone(), make_budget()),
+            Err(DomainError::ResourceNotFound)
         ),
-        "empty link_many by write-only grant must fail ResourceNotFound"
+        "empty read_classes grant must be rejected at SpaceContext construction"
     );
-    // Write-only grants (`read_classes.is_empty()`) must also be rejected on read_changes
-    // (both Log and Seed) and recent_activity without disclosing last_seq or command boundaries.
-    let wo_log_err = store
-        .read_changes(
-            write_only_ctx.clone(),
-            notarium_core::ports::ChangeRead::Log {
-                after: notarium_core::receipt::ChangeCursor {
-                    scope: scope.clone(),
-                    after: SpaceSeq::ZERO,
-                },
-                through: sqlite_cut,
-                limit: notarium_core::ports::PageLimit::new(10).unwrap(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            wo_log_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "write-only read_changes(Log) must fail ResourceNotFound, got {wo_log_err:?}"
-    );
-    let wo_seed_err = store
-        .read_changes(
-            write_only_ctx.clone(),
-            notarium_core::ports::ChangeRead::Seed {
-                scope: scope.clone(),
-                cutoff: None,
-                limit: notarium_core::ports::PageLimit::new(10).unwrap(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            wo_seed_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "write-only read_changes(Seed) must fail ResourceNotFound, got {wo_seed_err:?}"
-    );
-    let wo_act_err = store
-        .recent_activity(
-            write_only_ctx,
-            notarium_core::ports::ChangeRead::Log {
-                after: notarium_core::receipt::ChangeCursor {
-                    scope: scope.clone(),
-                    after: SpaceSeq::ZERO,
-                },
-                through: sqlite_cut,
-                limit: notarium_core::ports::PageLimit::new(10).unwrap(),
-            },
-        )
-        .await;
-    assert!(
-        matches!(
-            wo_act_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "write-only recent_activity must fail ResourceNotFound, got {wo_act_err:?}"
-    );
+    let _ = sqlite_cut;
 
     // Hard-purged EncryptedNote must NOT leak pre-purge Create/Update rows in recent_activity
     // even for a full-Space caller (`all_notes_visible == true`).

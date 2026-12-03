@@ -406,9 +406,13 @@ CREATE TABLE v1_control.mcp_dedup (
     request_hash BYTEA NOT NULL CHECK (length(request_hash)=32), operation TEXT COLLATE "C" NOT NULL,
     safe_result TEXT COLLATE "C" NOT NULL CHECK (octet_length(safe_result)<=65536),
     effect TEXT COLLATE "C" NOT NULL CHECK (effect IN ('none','read','write','external')), expires_at BIGINT NOT NULL,
+    state TEXT COLLATE "C" NOT NULL DEFAULT 'committed' CHECK (state IN ('tentative','shared','committed')),
+    owner_call TEXT COLLATE "C",
     PRIMARY KEY(owner,actor,request_key),
     CHECK (octet_length(actor) BETWEEN 1 AND 512),
     CHECK (octet_length(operation) BETWEEN 1 AND 128),
+    CHECK (owner_call IS NULL OR octet_length(owner_call) BETWEEN 1 AND 256),
+    CHECK ((state='tentative' AND owner_call IS NOT NULL) OR (state<>'tentative' AND owner_call IS NULL)),
     CHECK (coalesce(octet_length(owner),0) + coalesce(octet_length(actor),0) + coalesce(octet_length(request_key),0) <= 2048)
 );
 CREATE INDEX dedup_expiry ON v1_control.mcp_dedup(expires_at);

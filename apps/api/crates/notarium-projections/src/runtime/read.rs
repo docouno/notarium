@@ -3143,6 +3143,9 @@ impl StructuralReadPort for ProjectionEngine {
                 let head = {
                     let permit = live.read(&ctx.budget).await?;
                     authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
+                    if snapshot.projected_seq < permit.required_erasure_seq() {
+                        return Err(stale());
+                    }
                     permit.head()
                 };
                 if let Ok(current) = self.published_cut(ctx.scope())
@@ -3200,12 +3203,20 @@ impl StructuralReadPort for ProjectionEngine {
                     match hydrated {
                         Ok(cards) => return Ok(cards),
                         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                            if diagnostic.reason == ValidationReason::CursorStale => {}
+                            if diagnostic.reason == ValidationReason::CursorStale =>
+                        {
+                            // Never fall back to canonical hydration if the snapshot cut
+                            // predates a hard-purge erasure fence.
+                            let permit = live.read(&ctx.budget).await?;
+                            if snapshot.projected_seq < permit.required_erasure_seq() {
+                                return Err(stale());
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
                 // The fallback reads the projected command cut. The current
-                // admission is rechecked after the canonical call returns.
+                // admission and erasure fence are rechecked after the canonical call returns.
                 let mut historical = snapshot;
                 historical.canonical_seq = historical.projected_seq;
                 let mut cards = Vec::with_capacity(notes.len());
@@ -3220,6 +3231,9 @@ impl StructuralReadPort for ProjectionEngine {
                 let _admission = self.current_admission(self.active_generation())?;
                 if permit.space().lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
+                }
+                if historical.projected_seq < permit.required_erasure_seq() {
+                    return Err(stale());
                 }
                 if permit.head() != head {
                     authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;

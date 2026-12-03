@@ -769,9 +769,8 @@ async fn rbac(pg: bool) {
         .await
         .unwrap();
     assert!(
-        management.auth().spaces()[&shared.value.space.id]
-            .read_classes
-            .is_empty()
+        management.auth().spaces().is_empty()
+            && management.auth().inactive_management_space() == Some(&shared.value.space.id)
     );
     let archived = recovered
         .change_space_lifecycle(management.clone(), archive)

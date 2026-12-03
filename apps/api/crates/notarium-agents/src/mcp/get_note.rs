@@ -253,9 +253,25 @@ async fn describe_view(
         match call.provider_selection(&query_scope).await {
             Ok(Some(selection)) => {
                 query_scope =
-                    query_scope.restrict_read_classes(&selection.policy.allowed_classes)?;
+                    match query_scope.restrict_read_classes(&selection.policy.allowed_classes) {
+                        Ok(narrowed) => narrowed,
+                        Err(DomainError::ResourceNotFound) => {
+                            item["status"] = json!("ready");
+                            item["rows"] = Value::Array(Vec::new());
+                            return Ok(item);
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                 if let Some(required) = selection.project_only {
-                    query_scope = query_scope.restrict_to_project(&required)?;
+                    query_scope = match query_scope.restrict_to_project(&required) {
+                        Ok(narrowed) => narrowed,
+                        Err(DomainError::ResourceNotFound) => {
+                            item["status"] = json!("ready");
+                            item["rows"] = Value::Array(Vec::new());
+                            return Ok(item);
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                 }
             }
             Ok(None) => {}
@@ -376,9 +392,21 @@ async fn graph(
         match call.provider_selection(&query_scope).await {
             Ok(Some(selection)) => {
                 query_scope =
-                    query_scope.restrict_read_classes(&selection.policy.allowed_classes)?;
+                    match query_scope.restrict_read_classes(&selection.policy.allowed_classes) {
+                        Ok(narrowed) => narrowed,
+                        Err(DomainError::ResourceNotFound) => {
+                            return Ok(json!({"status": "ready", "edges": []}));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                 if let Some(required) = selection.project_only {
-                    query_scope = query_scope.restrict_to_project(&required)?;
+                    query_scope = match query_scope.restrict_to_project(&required) {
+                        Ok(narrowed) => narrowed,
+                        Err(DomainError::ResourceNotFound) => {
+                            return Ok(json!({"status": "ready", "edges": []}));
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                 }
             }
             Ok(None) => {}

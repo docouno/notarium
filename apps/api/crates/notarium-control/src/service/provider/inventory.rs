@@ -38,8 +38,9 @@ pub(super) async fn resource_visible(
     }
     let candidate_spaces: Vec<String> = auth
         .spaces()
-        .keys()
-        .map(|space_id| space_id.as_str().to_owned())
+        .iter()
+        .filter(|(_, grant)| !grant.read_classes.is_empty())
+        .map(|(space_id, _)| space_id.as_str().to_owned())
         .collect();
     if candidate_spaces.is_empty() {
         return Err(DomainError::ResourceNotFound.into());
@@ -244,11 +245,11 @@ impl ProviderService {
                             if scanned > MAX_SCAN {
                                 return Err(invalid(ValidationReason::BudgetExceeded));
                             }
-                            if !owns_resource || ctx.auth().is_space_narrowed() {
-                                let space = SpaceId::parse(&row.target_space)?;
-                                if !ctx.auth().spaces().contains_key(&space) {
-                                    continue;
-                                }
+                            let space = SpaceId::parse(&row.target_space)?;
+                            if (!owns_resource || ctx.auth().is_space_narrowed())
+                                && !ctx.auth().spaces().contains_key(&space)
+                            {
+                                continue;
                             }
                             if collected.len() == limit {
                                 has_more = true;

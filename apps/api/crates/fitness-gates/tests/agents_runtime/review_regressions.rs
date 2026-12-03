@@ -14681,7 +14681,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .unwrap();
     fixture
         .canonical
-        .set_folder_write_lock(shared_owner_ctx.clone(), lock_child_id, true)
+        .set_folder_write_lock(shared_owner_ctx.clone(), lock_child_id.clone(), true)
         .await
         .unwrap();
     let rename_f_plans_before = fixture
@@ -14831,6 +14831,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         move_n_plans_before,
         "pg={pg}: rejected move_note into write-locked subfolder must NOT journal note_route"
     );
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_owner_ctx.clone(), lock_child_id, false)
+        .await
+        .unwrap();
     })
     .await;
 
@@ -14882,7 +14887,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             ctx: AccountContext,
             access: ProposalHumanAccess,
         ) -> PortFuture<'_, EngineAuthContext> {
-            self.inner.revalidate_proposal_human(ctx, access)
+            if access == ProposalHumanAccess::Write
+                && let Some(next) = self
+                    .revalidate_seq
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+            {
+                Box::pin(async move { Ok(next) })
+            } else {
+                self.inner.revalidate_proposal_human(ctx, access)
+            }
         }
         fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo> {
             self.inner.whoami(ctx)
@@ -14932,10 +14947,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         fn start_or_resume_episode(
             &self,
-            _: AccountContext,
-            _: AccountMutation<StartEpisode>,
+            ctx: AccountContext,
+            request: AccountMutation<StartEpisode>,
         ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.start_or_resume_episode(ctx, request)
         }
         fn get_episode(
             &self,
@@ -14957,19 +14972,19 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         fn update_episode(
             &self,
-            _: AccountContext,
-            _: AccountMutation<EpisodeMutation>,
+            ctx: AccountContext,
+            request: AccountMutation<EpisodeMutation>,
         ) -> PortFuture<'_, ControlCommit<AgentEpisode>> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.update_episode(ctx, request)
         }
         fn bootstrap_context(
             &self,
-            _: AccountContext,
-            _: EpisodeId,
-            _: Option<SpaceId>,
-            _: ControlPageRequest,
+            ctx: AccountContext,
+            episode: EpisodeId,
+            space: Option<SpaceId>,
+            page: ControlPageRequest,
         ) -> PortFuture<'_, BootstrapContext> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.bootstrap_context(ctx, episode, space, page)
         }
         fn list_ability_mutes(
             &self,
@@ -14979,10 +14994,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         fn set_ability_mute(
             &self,
-            _: AccountContext,
-            _: AccountMutation<SetAbilityMute>,
+            ctx: AccountContext,
+            request: AccountMutation<SetAbilityMute>,
         ) -> PortFuture<'_, ControlCommit<SetAbilityMute>> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.set_ability_mute(ctx, request)
         }
         fn narrow_auth_for_provider(
             &self,
@@ -15004,6 +15019,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             record: McpDedupRecord,
         ) -> PortFuture<'_, McpDedupHit> {
             self.inner.record_mcp_dedup(ctx, record)
+        }
+        fn abort_tentative_mcp_dedup(
+            &self,
+            ctx: MaintenanceContext,
+            owner: PrincipalId,
+            actor: String,
+            keys: Vec<CommandKey>,
+            owner_call: RequestId,
+        ) -> PortFuture<'_, ()> {
+            self.inner
+                .abort_tentative_mcp_dedup(ctx, owner, actor, keys, owner_call)
         }
         fn inspect_memory_target(
             &self,
@@ -16524,6 +16550,1209 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             ),
             "pg={pg}: live Skill link proposal must fail with AbilityWriteForbidden (not SpaceReadOnly), got {:?}",
             skill_link_err.err()
+        );
+    })
+    .await;
+
+    // ExternalMcp mid-call narrowing/revocation & pre-journal hygiene regressions:
+    // (1) `whoami`, `get_my_projects`, `start_session` (`project_bundle` counts & `index.cut`),
+    //     `recent_activity` (Space-wide cursor), `use_role` replay (`project_hint`);
+    // (2) `organize/folders` replay & locked-subtree `move_folder`/`rename_project` narrowing;
+    // (3) `create_notes` replay `path_conflict` mid-call narrowing;
+    // (4) pre-journal `PathConflict` / invalid target checks in `move_folder`, `rename_folder`,
+    //     `rename_project`, `create_note` (`folderPage` & `links.to`) without `mcp_dedup` poisoning;
+    // (5) `edit_ability(muted: true)` replay narrowing & `proposals::preview` for `Memory`.
+    Box::pin(async {
+        let make_revoking_registry = |seq: Vec<EngineAuthContext>| {
+            ToolRegistry::new(
+                Arc::new(StaleEpisodeControl {
+                    inner: real_control.clone(),
+                    pinned_episode: None,
+                    revalidate_seq: std::sync::Mutex::new(seq.into()),
+                }),
+                real_catalog.clone(),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                fixture.control.clone(),
+            )
+        };
+        let other_proj_id =
+            FolderId::from_bytes([0xEC, 40, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: shared_s.history.clone(),
+                active_epoch: shared_rec.active_epoch,
+                folder_id: other_proj_id.clone(),
+                parent: None,
+                slug: "other-proj".into(),
+                display_name: "Other Proj".into(),
+                is_project: true,
+                project_slug: Some("other-proj".into()),
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let pin_space = |space_id: &SpaceId, root: &FolderId| {
+            let mut grants = human.auth().spaces().clone();
+            grants.get_mut(space_id).unwrap().project_root = Some(root.clone());
+            EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    owner_id.clone(),
+                    human.auth().grant().clone(),
+                    grants,
+                    human.auth().has_cap(notarium_core::auth::Cap::AbilityWrite),
+                )
+                .with_human_management(true)
+                .with_instance_space(human.auth().instance_space().cloned())
+                .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+            )
+        };
+        let drop_class = |space_id: &SpaceId, dropped: DocClass| {
+            let mut grants = human.auth().spaces().clone();
+            grants
+                .get_mut(space_id)
+                .unwrap()
+                .read_classes
+                .remove(&dropped);
+            grants
+                .get_mut(space_id)
+                .unwrap()
+                .write_classes
+                .remove(&dropped);
+            EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    owner_id.clone(),
+                    human.auth().grant().clone(),
+                    grants,
+                    human.auth().has_cap(notarium_core::auth::Cap::AbilityWrite),
+                )
+                .with_human_management(true)
+                .with_instance_space(human.auth().instance_space().cloned())
+                .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+            )
+        };
+
+        let shared_pinned_other = pin_space(&shared_s.history.space_id, &other_proj_id);
+        let shared_pinned_team = pin_space(&shared_s.history.space_id, &shared_proj_id);
+        let personal_pinned_home = pin_space(
+            &personal_scope.scope().space_id,
+            &FolderId::from_bytes([0xEC, 40, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        );
+        let shared_no_userdoc = drop_class(&shared_s.history.space_id, DocClass::UserDoc);
+        let shared_no_skill = drop_class(&shared_s.history.space_id, DocClass::Skill);
+        let shared_no_memory = drop_class(&shared_s.history.space_id, DocClass::AgentMemory);
+
+        // 1a. `whoami` emitting `personalSpace` must reject mid-call `project_root` on personal Space.
+        let whoami_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            personal_pinned_home.clone(),
+        ]);
+        let whoami_err = whoami_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "whoami",
+                json!({}),
+            )
+            .await;
+        assert!(
+            matches!(
+                whoami_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: whoami must fail ResourceNotFound when personalSpace becomes project-pinned mid-call, got {:?}",
+            whoami_err.err()
+        );
+
+        // 1b. `get_my_projects` must reject mid-call `project_root` hiding another emitted project.
+        let projects_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_pinned_other.clone(),
+        ]);
+        let projects_err = projects_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 41, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "get_my_projects",
+                json!({}),
+            )
+            .await;
+        assert!(
+            matches!(
+                projects_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: get_my_projects must fail ResourceNotFound on mid-call project_root narrowing, got {:?}",
+            projects_err.err()
+        );
+
+        // 1c. `start_session` with `project` (`project_bundle` counts + `index.cut`) must reject
+        //     mid-call `UserDoc` removal AND mid-call `project_root` narrowing on the same project.
+        for (idx, fresh_after) in [
+            (3u8, shared_no_userdoc.clone()),
+            (4u8, shared_pinned_team.clone()),
+        ] {
+            let sess_rev = make_revoking_registry(vec![human.auth().clone(), fresh_after]);
+            let sess_err = sess_rev
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([
+                            0xEC, 41, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "start_session",
+                    json!({ "project": shared_proj_handle }),
+                )
+                .await;
+            assert!(
+                matches!(
+                    sess_err,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ),
+                "pg={pg}: start_session({idx}) must fail ResourceNotFound on mid-call class/space-wide narrowing, got {:?}",
+                sess_err.err()
+            );
+        }
+
+        // 1d. `recent_activity` emitting Space-wide cursor must reject mid-call `project_root`.
+        let recent_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_pinned_team.clone(),
+        ]);
+        let recent_err = recent_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 41, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "recent_activity",
+                json!({ "limit": 5 }),
+            )
+            .await;
+        assert!(
+            matches!(
+                recent_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: recent_activity Space-wide cursor must fail ResourceNotFound on mid-call project_root, got {:?}",
+            recent_err.err()
+        );
+
+        // 1e. `use_role` replay with `project_hint` must reject mid-call `project_root` to other project.
+        let use_role_ep = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 41, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "start_session",
+                json!({ "project": shared_proj_handle }),
+            )
+            .await
+            .unwrap()
+            .structured_content["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let use_role_key =
+            CommandKey::from_bytes([0xEC, 41, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: use_role_key.clone(),
+                },
+                "use_role",
+                json!({
+                    "name": "research",
+                    "session": use_role_ep,
+                    "project": shared_proj_handle,
+                }),
+            )
+            .await
+            .unwrap();
+        let use_role_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_pinned_other.clone(),
+        ]);
+        let use_role_replay_err = use_role_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: use_role_key,
+                },
+                "use_role",
+                json!({
+                    "name": "research",
+                    "session": use_role_ep,
+                    "project": shared_proj_handle,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                use_role_replay_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: use_role replay with project_hint must fail ResourceNotFound on mid-call project_root narrowing, got {:?}",
+            use_role_replay_err.err()
+        );
+
+        // 2. `organize/folders`: replay narrowing (`move_folder`, `rename_project`) & locked source.
+        let mv_src = FolderId::from_bytes([0xEC, 42, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mv_dst = FolderId::from_bytes([0xEC, 42, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mv_conflict_child =
+            FolderId::from_bytes([0xEC, 42, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        for (fid, parent, slug) in [
+            (&mv_src, shared_proj_id.clone(), "mv-audit-src"),
+            (&mv_dst, shared_proj_id.clone(), "mv-audit-dst"),
+            (&mv_conflict_child, mv_dst.clone(), "mv-audit-src"),
+        ] {
+            fixture
+                .canonical
+                .create_folder(CreateFolderSpec {
+                    scope: shared_s.history.clone(),
+                    active_epoch: shared_rec.active_epoch,
+                    folder_id: fid.clone(),
+                    parent: Some(parent),
+                    slug: slug.into(),
+                    display_name: slug.into(),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner_id.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        }
+        // 2a. Pre-journal `PathConflict` on `move_folder`, `rename_folder`, `rename_project` (no `mcp_dedup` poison).
+        let mv_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+            .await;
+        let mv_conflict_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 42, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "move_folder",
+                json!({
+                    "project": shared_proj_handle,
+                    "folder": "mv-audit-src",
+                    "toFolder": "mv-audit-dst",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                mv_conflict_err,
+                Err(PortError::Domain(DomainError::PathConflict { .. }))
+            ),
+            "pg={pg}: move_folder into folder with colliding sibling must fail PathConflict, got {:?}",
+            mv_conflict_err.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
+                .await,
+            mv_plans_before,
+            "pg={pg}: move_folder PathConflict must not journal folder-route"
+        );
+        let rn_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+            .await;
+        let rn_conflict_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 42, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "rename_folder",
+                json!({
+                    "project": shared_proj_handle,
+                    "folder": "mv-audit-src",
+                    "name": "mv-audit-dst",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                rn_conflict_err,
+                Err(PortError::Domain(DomainError::PathConflict { .. }))
+            ),
+            "pg={pg}: rename_folder onto existing sibling must fail PathConflict, got {:?}",
+            rn_conflict_err.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+                .await,
+            rn_plans_before,
+            "pg={pg}: rename_folder PathConflict must not journal folder-route"
+        );
+        let rp_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_project' AND safe_result<>'true'")
+            .await;
+        let rp_abilities_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 42, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "rename_project",
+                json!({
+                    "project": shared_proj_handle,
+                    "slug": ".abilities",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                rp_abilities_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidPathComponent
+            ),
+            "pg={pg}: rename_project to .abilities must fail InvalidPathComponent, got {:?}",
+            rp_abilities_err.err()
+        );
+        let rp_conflict_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 42, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "rename_project",
+                json!({
+                    "project": shared_proj_handle,
+                    "slug": "other-proj",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                rp_conflict_err,
+                Err(PortError::Domain(DomainError::PathConflict { .. }))
+            ),
+            "pg={pg}: rename_project onto existing project slug must fail PathConflict, got {:?}",
+            rp_conflict_err.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_project' AND safe_result<>'true'")
+                .await,
+            rp_plans_before,
+            "pg={pg}: rejected rename_project must not journal folder-route"
+        );
+
+        // 2b. `move_folder` replay mid-call `project_root` narrowing & `rename_project` mid-call
+        //     `project_root` narrowing onto the SAME project (violating `space_wide`).
+        let mv_replay_key =
+            CommandKey::from_bytes([0xEC, 42, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mv_replay_key.clone(),
+                },
+                "move_folder",
+                json!({
+                    "project": shared_proj_handle,
+                    "folder": "mv-audit-src",
+                    "toFolder": "",
+                }),
+            )
+            .await
+            .unwrap();
+        let mv_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_pinned_other.clone(),
+        ]);
+        let mv_replay_err = mv_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mv_replay_key,
+                },
+                "move_folder",
+                json!({
+                    "project": shared_proj_handle,
+                    "folder": "mv-audit-src",
+                    "toFolder": "",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                mv_replay_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: move_folder replay must fail ResourceNotFound on mid-call project_root narrowing, got {:?}",
+            mv_replay_err.err()
+        );
+        let rp_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_pinned_team.clone(),
+        ]);
+        let rp_narrow_err = rp_rev
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 42, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "rename_project",
+                json!({
+                    "project": shared_proj_handle,
+                    "slug": "team-proj",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                rp_narrow_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: rename_project must fail ResourceNotFound when narrowed to project_root mid-call, got {:?}",
+            rp_narrow_err.err()
+        );
+
+        // 3. `create_notes` replay returning `Ok({ results: [{ ok: false, error: "path_conflict" }] })`
+        //    must reject mid-call `project_root` narrowing AND `UserDoc` removal.
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 43, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "title": "Existing Batch Target",
+                    "fileName": "dup-batch.md",
+                    "body": "Existing.\n",
+                }),
+            )
+            .await
+            .unwrap();
+        let batch_conflict_key =
+            CommandKey::from_bytes([0xEC, 43, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let batch_first = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: batch_conflict_key.clone(),
+                },
+                "create_notes",
+                json!({
+                    "project": shared_proj_handle,
+                    "notes": [{
+                        "title": "Colliding Batch Item",
+                        "fileName": "dup-batch.md",
+                        "body": "Conflict.\n",
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_first.structured_content["results"][0]["ok"], false);
+        assert_eq!(
+            batch_first.structured_content["results"][0]["error"],
+            "path_conflict"
+        );
+        for (idx, fresh_after) in [
+            (1u8, shared_pinned_other.clone()),
+            (2u8, shared_no_userdoc.clone()),
+        ] {
+            let batch_rev = make_revoking_registry(vec![human.auth().clone(), fresh_after]);
+            let batch_replay_err = batch_rev
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: batch_conflict_key.clone(),
+                    },
+                    "create_notes",
+                    json!({
+                        "project": shared_proj_handle,
+                        "notes": [{
+                            "title": "Colliding Batch Item",
+                            "fileName": "dup-batch.md",
+                            "body": "Conflict.\n",
+                        }],
+                    }),
+                )
+                .await;
+            assert!(
+                matches!(
+                    batch_replay_err,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ),
+                "pg={pg}: create_notes path_conflict replay ({idx}) must fail ResourceNotFound on mid-call narrowing, got {:?}",
+                batch_replay_err.err()
+            );
+        }
+
+        // 4. `create_note` pre-journal checks: existing `folderPage` cover note and bad `links.to`
+        //    must fail before journaling `create_project`.
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "path": "mv-audit-src",
+                    "folderPage": true,
+                    "title": "Folder Cover",
+                    "body": "Cover.\n",
+                }),
+            )
+            .await
+            .unwrap();
+        let cn_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .await;
+        let dup_cover_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 44, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "path": "mv-audit-src",
+                    "folderPage": true,
+                    "title": "Second Cover",
+                    "body": "Conflict.\n",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                dup_cover_err,
+                Err(PortError::Domain(DomainError::PathConflict { .. }))
+            ),
+            "pg={pg}: duplicate folderPage create_note must fail PathConflict, got {:?}",
+            dup_cover_err.err()
+        );
+        let bad_link_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 44, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "title": "Bad Link Target",
+                    "body": "Link.\n",
+                    "links": [{
+                        "relation": "relates_to",
+                        "to": NoteId::from_bytes([0xFE; 16]).as_str(),
+                    }],
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                bad_link_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: create_note with missing links.to must fail ResourceNotFound, got {:?}",
+            bad_link_err.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+                .await,
+            cn_plans_before,
+            "pg={pg}: rejected folderPage conflict and missing links.to must not journal create_project"
+        );
+
+        // 5a. `edit_ability(muted: true)` replay must audit `Skill` and `space_wide`.
+        let canonical_skill_ref = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": "mute-replay-skill",
+                    "scope": { "kind": "space", "space": shared_rec.slug },
+                    "instructions": "Skill used to test mute replay revalidation.",
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mute_replay_key =
+            CommandKey::from_bytes([0xEC, 45, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mute_replay_key.clone(),
+                },
+                "edit_ability",
+                json!({ "ref": canonical_skill_ref, "muted": true }),
+            )
+            .await
+            .unwrap();
+        for (idx, fresh_after) in [
+            (1u8, shared_no_skill.clone()),
+            (2u8, shared_pinned_team.clone()),
+        ] {
+            let mute_rev = make_revoking_registry(vec![human.auth().clone(), fresh_after]);
+            let mute_replay_err = mute_rev
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: mute_replay_key.clone(),
+                    },
+                    "edit_ability",
+                    json!({ "ref": canonical_skill_ref, "muted": true }),
+                )
+                .await;
+            assert!(
+                matches!(
+                    mute_replay_err,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ),
+                "pg={pg}: edit_ability(muted) replay ({idx}) must fail ResourceNotFound on mid-call Skill/space_wide removal, got {:?}",
+                mute_replay_err.err()
+            );
+        }
+        // Clean up mute so later tests stay unaffected.
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 45, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "edit_ability",
+                json!({ "ref": canonical_skill_ref, "muted": false }),
+            )
+            .await
+            .unwrap();
+
+        // 5b. `preview_proposed_diff` for `ProposedAction::Memory` must audit `AgentMemory`
+        //     on the detached human context and fail closed if `AgentMemory` is removed mid-call.
+        let mem_head = fixture
+            .canonical
+            .read_chat(
+                personal_scope.clone(),
+                ChatRead {
+                    thread: prop_thread.clone(),
+                    leaf: link_tool_entry.value.seq,
+                    before: None,
+                    max_entries: PageLimit::new(1).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+            .thread
+            .head;
+        let mem_call_key =
+            CommandKey::from_bytes([0xEC, 46, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mem_args = json!({
+            "project": shared_proj_handle,
+            "category": "decisions",
+            "observation": "Prefers concise diffs.",
+        });
+        let mem_run_ctx = SpaceContext::new(
+            prop_run_auth.clone(),
+            personal_scope.scope().clone(),
+            budget(),
+        )
+        .unwrap();
+        let mem_model = fixture
+            .canonical
+            .append_chat(
+                mem_run_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEC, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xE8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: prop_thread.clone(),
+                        parent: mem_head,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text("Proposing memory".into()),
+                        tool_calls: vec![ProviderToolCall {
+                            id: ProviderToolCallId::new(mem_call_key.as_str().into()).unwrap(),
+                            name: "remember_about_project".into(),
+                            arguments: mem_args
+                                .as_object()
+                                .unwrap()
+                                .clone()
+                                .into_iter()
+                                .collect(),
+                        }],
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        tainted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mem_prep = local
+            .registry
+            .call_personal_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(prop_run_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: mem_call_key.clone(),
+                },
+                PersonalToolInvocation {
+                    source: personal_scope.scope().clone(),
+                    thread: prop_thread.clone(),
+                    leaf: mem_model.value.seq,
+                    owner: human.clone(),
+                },
+                "remember_about_project",
+                mem_args,
+            )
+            .await
+            .unwrap();
+        let mem_proposal = mem_prep.proposal().expect("memory tool produces proposal");
+        let mem_entry = fixture
+            .canonical
+            .append_chat(
+                mem_run_ctx,
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xEC, 46, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xE9; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: prop_thread.clone(),
+                        parent: mem_model.value.seq,
+                        kind: ChatEntryKind::Tool {
+                            call_id: mem_call_key,
+                        },
+                        body: ChatInputBody::Text(mem_prep.content[0].text.clone()),
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: Some(mem_prep.egress.clone()),
+                        interruption: None,
+                        proposed_diff: Some(mem_proposal.envelope().to_owned()),
+                        proposed_effect: Some(mem_proposal.effect()),
+                        referenced_notes: Vec::new(),
+                        tainted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mem_confirm_req = ConfirmProposedDiff {
+            source: personal_scope.scope().clone(),
+            thread: prop_thread.clone(),
+            entry: mem_entry.value.seq,
+            proposal: mem_proposal.id(),
+        };
+        local
+            .registry
+            .preview_proposed_diff(human.clone(), mem_confirm_req.clone())
+            .await
+            .expect("memory proposal preview must succeed when AgentMemory is readable");
+        let mem_preview_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_no_memory,
+        ]);
+        let mem_preview_err = mem_preview_rev
+            .preview_proposed_diff(human.clone(), mem_confirm_req.clone())
+            .await;
+        assert!(
+            matches!(
+                mem_preview_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: preview_proposed_diff(Memory) must fail ResourceNotFound when AgentMemory is removed mid-call, got {:?}",
+            mem_preview_err.err()
+        );
+
+        // 5c. `preview_proposed_diff(Memory)` must fail `SpaceReadOnly` when `write_classes`
+        //     lacks `AgentMemory` (even when `AgentMemory` remains readable and role is Editor/Owner).
+        let shared_no_memory_write = {
+            let mut grants = human.auth().spaces().clone();
+            grants
+                .get_mut(&shared_s.history.space_id)
+                .unwrap()
+                .write_classes
+                .remove(&DocClass::AgentMemory);
+            EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    owner_id.clone(),
+                    human.auth().grant().clone(),
+                    grants,
+                    human.auth().has_cap(notarium_core::auth::Cap::AbilityWrite),
+                )
+                .with_human_management(true)
+                .with_instance_space(human.auth().instance_space().cloned())
+                .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+            )
+        };
+        let mem_preview_ro_rev = make_revoking_registry(vec![
+            human.auth().clone(),
+            shared_no_memory_write,
+        ]);
+        let mem_preview_ro_err = mem_preview_ro_rev
+            .preview_proposed_diff(human.clone(), mem_confirm_req)
+            .await;
+        assert!(
+            matches!(
+                mem_preview_ro_err,
+                Err(PortError::Domain(DomainError::SpaceReadOnly))
+            ),
+            "pg={pg}: preview_proposed_diff(Memory) must fail SpaceReadOnly when AgentMemory write_class is removed, got {:?}",
+            mem_preview_ro_err.err()
+        );
+
+        // 6. Linearizable `mcp_dedup` tentative plan lifecycle:
+        //    (a) deterministic pre-commit `DomainError` aborts tentative plans while preserving `"invocation"`;
+        //    (b) solo tentative plan can only be aborted by its creator `owner_call`;
+        //    (c) concurrent reader (`caller != owner_call`) promotes `'tentative' -> 'shared'`
+        //        so creator abort never deletes a plan another caller has already observed.
+        let edit_target = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "title": "Tentative Abort Target",
+                    "body": "Original content.\n",
+                }),
+            )
+            .await
+            .unwrap();
+        let edit_target_id = edit_target.structured_content["noteId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let edit_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+            .await;
+        let bad_edit_key =
+            CommandKey::from_bytes([0xEC, 47, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let bad_edit_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: bad_edit_key.clone(),
+                },
+                "edit_note",
+                json!({
+                    "ref": edit_target_id,
+                    "operation": "findReplace",
+                    "find": "nonexistent-needle",
+                    "content": "x",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                bad_edit_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: unmatched findReplace must fail ResourceNotFound, got {:?}",
+            bad_edit_err.err()
+        );
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_note' AND safe_result<>'true'")
+                .await,
+            edit_plans_before,
+            "pg={pg}: deterministic pre-commit edit_note failure must leave zero tentative plan rows"
+        );
+        let reused_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: bad_edit_key,
+                },
+                "edit_note",
+                json!({
+                    "ref": edit_target_id,
+                    "operation": "append",
+                    "content": "Different payload on same request key.\n",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                reused_err,
+                Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+            ),
+            "pg={pg}: committed invocation row must survive tentative plan abort and enforce IdempotencyKeyReused, got {:?}",
+            reused_err.err()
+        );
+
+        let call_a = RequestId::from_bytes([0xEC, 47, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let call_b = RequestId::from_bytes([0xEC, 47, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let dedup_actor = human.auth().grant().as_str().to_owned();
+        let dedup_hash = ContentDigest::from_bytes([0x7A; 32]);
+        let k_solo = CommandKey::from_bytes([0xEC, 47, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let k_shared =
+            CommandKey::from_bytes([0xEC, 47, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let maint = || MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+            budget: budget(),
+        };
+        for key in [&k_solo, &k_shared] {
+            let rec = real_control
+                .record_mcp_dedup(
+                    human.clone(),
+                    notarium_core::ports::McpDedupRecord {
+                        key: notarium_core::ports::McpDedupKey {
+                            actor: dedup_actor.clone(),
+                            request_key: key.clone(),
+                            request_hash: dedup_hash,
+                            operation: "tentative_lifecycle".into(),
+                            caller: Some(call_a.clone()),
+                        },
+                        safe_result: "{\"ok\":true}".into(),
+                        effect: notarium_core::ports::AgentEffect::None,
+                        ttl_ms: 60_000,
+                        tentative: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!rec.replayed);
+        }
+        // Wrong caller abort must NOT delete `k_solo`.
+        real_control
+            .abort_tentative_mcp_dedup(
+                maint(),
+                owner_id.clone(),
+                dedup_actor.clone(),
+                vec![k_solo.clone()],
+                call_b.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            real_control
+                .lookup_mcp_dedup(
+                    human.clone(),
+                    notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor.clone(),
+                        request_key: k_solo.clone(),
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_a.clone()),
+                    },
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "pg={pg}: abort from a different call_id must not delete creator's tentative plan"
+        );
+        // Creator abort deletes unshared `k_solo`.
+        real_control
+            .abort_tentative_mcp_dedup(
+                maint(),
+                owner_id.clone(),
+                dedup_actor.clone(),
+                vec![k_solo.clone()],
+                call_a.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            real_control
+                .lookup_mcp_dedup(
+                    human.clone(),
+                    notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor.clone(),
+                        request_key: k_solo,
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_a.clone()),
+                    },
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "pg={pg}: creator abort must delete unshared tentative plan"
+        );
+        // Concurrent reader `call_b` promotes `k_shared` from `'tentative'` -> `'shared'`;
+        // subsequent creator abort by `call_a` must leave `k_shared` intact.
+        let shared_hit = real_control
+            .lookup_mcp_dedup(
+                human.clone(),
+                notarium_core::ports::McpDedupKey {
+                    actor: dedup_actor.clone(),
+                    request_key: k_shared.clone(),
+                    request_hash: dedup_hash,
+                    operation: "tentative_lifecycle".into(),
+                    caller: Some(call_b.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(shared_hit.is_some());
+        real_control
+            .abort_tentative_mcp_dedup(
+                maint(),
+                owner_id.clone(),
+                dedup_actor.clone(),
+                vec![k_shared.clone()],
+                call_a,
+            )
+            .await
+            .unwrap();
+        assert!(
+            real_control
+                .lookup_mcp_dedup(
+                    human.clone(),
+                    notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor,
+                        request_key: k_shared,
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_b),
+                    },
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "pg={pg}: creator abort must never delete a tentative plan already promoted to shared"
         );
     })
     .await;

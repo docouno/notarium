@@ -585,6 +585,8 @@ CREATE TABLE mcp_dedup (
     request_hash BLOB NOT NULL CHECK (length(request_hash)=32), operation TEXT NOT NULL,
     safe_result TEXT NOT NULL CHECK (length(CAST(safe_result AS BLOB))<=65536),
     effect TEXT NOT NULL CHECK (effect IN ('none','read','write','external')), expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'committed' CHECK (state IN ('tentative','shared','committed')),
+    owner_call TEXT,
     PRIMARY KEY(owner,actor,request_key),
     CHECK (instr(owner,char(0))=0),
     CHECK (instr(actor,char(0))=0 AND length(CAST(actor AS BLOB)) BETWEEN 1 AND 512),
@@ -592,6 +594,9 @@ CREATE TABLE mcp_dedup (
     CHECK (instr(operation,char(0))=0 AND length(CAST(operation AS BLOB)) BETWEEN 1 AND 128),
     CHECK (instr(safe_result,char(0))=0),
     CHECK (instr(effect,char(0))=0),
+    CHECK (instr(state,char(0))=0),
+    CHECK (owner_call IS NULL OR (instr(owner_call,char(0))=0 AND length(CAST(owner_call AS BLOB)) BETWEEN 1 AND 256)),
+    CHECK ((state='tentative' AND owner_call IS NOT NULL) OR (state<>'tentative' AND owner_call IS NULL)),
     CHECK (coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(request_key AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX dedup_expiry ON mcp_dedup(expires_at);

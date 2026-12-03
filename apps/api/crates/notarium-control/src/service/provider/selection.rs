@@ -1012,93 +1012,118 @@ impl ProviderService {
                 return Err(DomainError::AccessDenied.into());
             }
             let now=self.control.clock.now_ms()?;
-            let (id,model_id)=if let Some(id)=request.resource { (id,request.model) }
-            else if let Some(model)=request.model {
+            let admit_candidate = async |tx: &mut Transaction, id: ProviderResourceId, model_id: Option<ModelProfileId>| -> Result<ProviderSelection, PortError> {
+                let resource=resource_read(tx,id.as_str()).await.map_err(|_| unavailable())?;
+                let owner_auth_version = rows!(tx,(i64,),fetch_optional,"SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.ok_or_else(unavailable)?.0;
+                let credential=credential_for_selection(tx,&resource).await.map_err(|_| unavailable())?;
+                let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
+                let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
+                if request.kind == PreferenceModelKind::Completion
+                    && let Some(iap) = auth.in_app_provider()
+                    && (id != iap.provider || model_id != iap.model)
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                let loaded=model_info(&model_read(tx,&resource.id,model_id.as_str()).await.map_err(|_| unavailable())?)?;
+                if !matches_preference_kind(&loaded.model.kind, request.kind) {
+                    return Err(unavailable());
+                }
+                let mut admission=policy(tx,&auth,&resource,credential_epoch,&space.space,request.project.as_ref(),now,false).await?;
+                if request.kind == PreferenceModelKind::Completion
+                    && let Some(iap) = auth.in_app_provider()
+                {
+                    let Some(grant) = auth.spaces().get(&space.space.id) else {
+                        return Err(invalid(ValidationReason::ProviderConsentRequired));
+                    };
+                    if space.space.id == iap.primary_space {
+                        if request.project != iap.primary_project {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        admission
+                            .policy
+                            .allowed_classes
+                            .retain(|class| {
+                                iap.primary_classes.contains(class)
+                                    && grant.read_classes.contains(class)
+                            });
+                        if admission.policy.allowed_classes.is_empty() {
+                            return Err(invalid(ValidationReason::ProviderConsentRequired));
+                        }
+                    } else {
+                        if request.project.is_some()
+                            || admission.project_only.is_some()
+                            || grant.project_root.is_some()
+                        {
+                            return Err(DomainError::AccessDenied.into());
+                        }
+                        admission
+                            .policy
+                            .allowed_classes
+                            .retain(|class| grant.read_classes.contains(class));
+                        if admission.policy.allowed_classes.is_empty() {
+                            return Err(invalid(ValidationReason::ProviderConsentRequired));
+                        }
+                    }
+                }
+                let completion = (loaded.model.kind == ProviderModelKind::Completion).then_some(CompletionModelLimits {
+                    max_input_tokens: loaded.model.max_input_tokens,
+                    max_output_tokens: loaded.model.max_output_tokens,
+                    supports_tools: loaded.model.tools,
+                });
+                let revocation_scope = ProviderRevocationScope {
+                    owner: PrincipalId::parse(&resource.owner_id)?,
+                    owner_version: owner_auth_version as u64,
+                    resource_version: resource.revision as u64,
+                    credential: resource.credential_id.as_deref().map(CredentialId::parse).transpose()?,
+                    credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
+                };
+                Ok(ProviderSelection{
+                    provider:id,
+                    model:model_id,
+                    runtime_epochs: runtime_epochs(&resource, credential.as_ref())?,
+                    project:request.project.clone(),
+                    project_only:admission.project_only,
+                    policy:admission.policy,
+                    completion,
+                    revocation_scope,
+                })
+            };
+            if let Some(id)=request.resource {
+                admit_candidate(tx.inner_mut(), id, request.model).await
+            } else if let Some(model)=request.model {
                 let project_id = request.project.as_ref().map(|p| p.folder_id.as_str());
                 let is_shared = if space.space.kind == SpaceKind::Shared { 1_i64 } else { 0_i64 };
                 let candidates=rows!(tx.inner_mut(),(String,),fetch_all,
-                    "SELECT r.id FROM provider_resources r JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id JOIN provider_attachments a ON a.resource_id=r.id WHERE m.model_id=$1 AND m.kind=$2 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) AND ($6=0 OR EXISTS (SELECT 1 FROM provider_attachments sa WHERE sa.resource_id=r.id AND sa.target_space=$4 AND (sa.target_kind='space' OR (sa.target_kind='project' AND sa.target_project=$7)) AND sa.state='approved' AND sa.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND sa.credential_epoch IS NULL) OR sa.credential_epoch=c.consent_epoch) AND (sa.expires_at IS NULL OR sa.expires_at>$5))) ORDER BY r.id LIMIT 2",
-                    "SELECT r.id FROM v1_control.provider_resources r JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id JOIN v1_control.provider_attachments a ON a.resource_id=r.id WHERE m.model_id=$1 AND m.kind=$2 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) AND ($6=0 OR EXISTS (SELECT 1 FROM v1_control.provider_attachments sa WHERE sa.resource_id=r.id AND sa.target_space=$4 AND (sa.target_kind='space' OR (sa.target_kind='project' AND sa.target_project=$7)) AND sa.state='approved' AND sa.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND sa.credential_epoch IS NULL) OR sa.credential_epoch=c.consent_epoch) AND (sa.expires_at IS NULL OR sa.expires_at>$5))) ORDER BY r.id LIMIT 2";model.as_str(),wanted_kind,auth.principal().as_str(),space.space.id.as_str(),now,is_shared,project_id)?;
-                if candidates.len()!=1 {return Err(unavailable());}
-                (ProviderResourceId::parse(&candidates[0].0)?,Some(model))
-            } else {
-                let preferred=self.preference(tx.inner_mut(),&auth,&space.space.id,request.project.as_ref(),wanted_kind).await?;
-                (ProviderResourceId::parse(&preferred.resource_id)?,Some(ModelProfileId::parse(&preferred.model_id)?))
-            };
-            let resource=resource_read(tx.inner_mut(),id.as_str()).await.map_err(|_| unavailable())?;
-            let owner_auth_version = rows!(tx.inner_mut(),(i64,),fetch_optional,"SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.ok_or_else(unavailable)?.0;
-            let credential=credential_for_selection(tx.inner_mut(),&resource).await.map_err(|_| unavailable())?;
-            let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
-            let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
-            if request.kind == PreferenceModelKind::Completion
-                && let Some(iap) = auth.in_app_provider()
-                && (id != iap.provider || model_id != iap.model)
-            {
-                return Err(DomainError::AccessDenied.into());
-            }
-            let loaded=model_info(&model_read(tx.inner_mut(),&resource.id,model_id.as_str()).await.map_err(|_| unavailable())?)?;
-            if !matches_preference_kind(&loaded.model.kind, request.kind) {
-                return Err(unavailable());
-            }
-            let mut admission=policy(tx.inner_mut(),&auth,&resource,credential_epoch,&space.space,request.project.as_ref(),now,false).await?;
-            if request.kind == PreferenceModelKind::Completion
-                && let Some(iap) = auth.in_app_provider()
-            {
-                let Some(grant) = auth.spaces().get(&space.space.id) else {
-                    return Err(invalid(ValidationReason::ProviderConsentRequired));
-                };
-                if space.space.id == iap.primary_space {
-                    if request.project != iap.primary_project {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    admission
-                        .policy
-                        .allowed_classes
-                        .retain(|class| {
-                            iap.primary_classes.contains(class)
-                                && grant.read_classes.contains(class)
-                        });
-                    if admission.policy.allowed_classes.is_empty() {
-                        return Err(invalid(ValidationReason::ProviderConsentRequired));
-                    }
-                } else {
-                    if request.project.is_some()
-                        || admission.project_only.is_some()
-                        || grant.project_root.is_some()
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    admission
-                        .policy
-                        .allowed_classes
-                        .retain(|class| grant.read_classes.contains(class));
-                    if admission.policy.allowed_classes.is_empty() {
-                        return Err(invalid(ValidationReason::ProviderConsentRequired));
+                    "SELECT DISTINCT r.id FROM provider_resources r JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id JOIN provider_attachments a ON a.resource_id=r.id WHERE m.model_id=$1 AND m.kind=$2 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) AND ($6=0 OR EXISTS (SELECT 1 FROM provider_attachments sa WHERE sa.resource_id=r.id AND sa.target_space=$4 AND (sa.target_kind='space' OR (sa.target_kind='project' AND sa.target_project=$7)) AND sa.state='approved' AND sa.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND sa.credential_epoch IS NULL) OR sa.credential_epoch=c.consent_epoch) AND (sa.expires_at IS NULL OR sa.expires_at>$5))) ORDER BY r.id",
+                    "SELECT DISTINCT r.id FROM v1_control.provider_resources r JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id JOIN v1_control.provider_attachments a ON a.resource_id=r.id WHERE m.model_id=$1 AND m.kind=$2 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) AND ($6=0 OR EXISTS (SELECT 1 FROM v1_control.provider_attachments sa WHERE sa.resource_id=r.id AND sa.target_space=$4 AND (sa.target_kind='space' OR (sa.target_kind='project' AND sa.target_project=$7)) AND sa.state='approved' AND sa.resource_epoch=r.consent_epoch AND ((r.credential_id IS NULL AND sa.credential_epoch IS NULL) OR sa.credential_epoch=c.consent_epoch) AND (sa.expires_at IS NULL OR sa.expires_at>$5))) ORDER BY r.id";model.as_str(),wanted_kind,auth.principal().as_str(),space.space.id.as_str(),now,is_shared,project_id)?;
+                if candidates.is_empty() {
+                    return Err(unavailable());
+                }
+                if candidates.len() == 1 {
+                    let id = ProviderResourceId::parse(&candidates[0].0)?;
+                    return admit_candidate(tx.inner_mut(), id, Some(model)).await;
+                }
+                let mut admitted: Option<ProviderSelection> = None;
+                for (raw_id,) in candidates {
+                    let id = ProviderResourceId::parse(&raw_id)?;
+                    match admit_candidate(tx.inner_mut(), id, Some(model.clone())).await {
+                        Ok(selection) => {
+                            if admitted.is_some() {
+                                return Err(unavailable());
+                            }
+                            admitted = Some(selection);
+                        }
+                        Err(PortError::Domain(_)) => continue,
+                        Err(err) => return Err(err),
                     }
                 }
+                admitted.ok_or_else(unavailable)
+            } else {
+                let preferred=self.preference(tx.inner_mut(),&auth,&space.space.id,request.project.as_ref(),wanted_kind).await?;
+                let id = ProviderResourceId::parse(&preferred.resource_id)?;
+                let model_id = ModelProfileId::parse(&preferred.model_id)?;
+                admit_candidate(tx.inner_mut(), id, Some(model_id)).await
             }
-            let completion = (loaded.model.kind == ProviderModelKind::Completion).then_some(CompletionModelLimits {
-                max_input_tokens: loaded.model.max_input_tokens,
-                max_output_tokens: loaded.model.max_output_tokens,
-                supports_tools: loaded.model.tools,
-            });
-            let revocation_scope = ProviderRevocationScope {
-                owner: PrincipalId::parse(&resource.owner_id)?,
-                owner_version: owner_auth_version as u64,
-                resource_version: resource.revision as u64,
-                credential: resource.credential_id.as_deref().map(CredentialId::parse).transpose()?,
-                credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
-            };
-            Ok(ProviderSelection{
-                provider:id,
-                model:model_id,
-                runtime_epochs: runtime_epochs(&resource, credential.as_ref())?,
-                project:request.project,
-                project_only:admission.project_only,
-                policy:admission.policy,
-                completion,
-                revocation_scope,
-            })
         },CommitEffect::NotCommitted).await?;
         budget
             .run(tx.rollback(), CommitEffect::NotCommitted)

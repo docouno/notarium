@@ -22,11 +22,12 @@ impl ControlService {
         key: McpDedupKey,
     ) -> Result<Option<McpDedupHit>, PortError> {
         validate_dedup_key(&key)?;
+        let caller = key.caller.as_ref().map(|id| id.as_str());
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
-        let hit = budget
+        let fast = budget
             .run(
                 async {
                     if !dedup_actor_allowed(&auth, &key.actor) {
@@ -60,6 +61,81 @@ impl ControlService {
                     {
                         return Err(DomainError::IdempotencyKeyReused.into());
                     }
+                    let needs_share =
+                        row.state == "tentative" && row.owner_call.as_deref() != caller;
+                    let effect: AgentEffect = serde_json::from_value(serde_json::Value::String(
+                        row.effect,
+                    ))
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                    Ok(Some((
+                        needs_share,
+                        McpDedupHit {
+                            operation: row.operation,
+                            safe_result: row.safe_result,
+                            effect,
+                            replayed: true,
+                        },
+                    )))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget
+            .run(rtx.rollback(), CommitEffect::NotCommitted)
+            .await?;
+        let Some((needs_share, hit)) = fast else {
+            return Ok(None);
+        };
+        if !needs_share {
+            return Ok(Some(hit));
+        }
+        // Promote another caller's tentative plan to `shared` before returning it,
+        // so the original creator cannot abort a plan that a concurrent caller adopted.
+        let keeper = self
+            .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
+            .await?;
+        let mut tx = self.store.write(budget.clone()).await?;
+        let shared = budget
+            .run(
+                async {
+                    let auth = self
+                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .await?;
+                    if !dedup_actor_allowed(&auth, &key.actor) {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    let owner = auth.principal().as_str();
+                    let row = rows!(
+                        tx.inner_mut(),
+                        McpDedupRow,
+                        fetch_optional,
+                        "SELECT * FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3",
+                        "SELECT * FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 FOR UPDATE";
+                        owner,
+                        &key.actor,
+                        key.request_key.as_str()
+                    )?;
+                    let Some(row) = row else {
+                        return Ok(None);
+                    };
+                    if row.expires_at <= self.clock.now_ms()? {
+                        return Ok(None);
+                    }
+                    if row.request_hash != key.request_hash.as_bytes()
+                        || row.operation != key.operation
+                    {
+                        return Err(DomainError::IdempotencyKeyReused.into());
+                    }
+                    if row.state == "tentative" && row.owner_call.as_deref() != caller {
+                        execute!(
+                            tx.inner_mut(),
+                            "UPDATE mcp_dedup SET state='shared', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative'",
+                            "UPDATE v1_control.mcp_dedup SET state='shared', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative'";
+                            owner,
+                            &key.actor,
+                            key.request_key.as_str()
+                        )?;
+                    }
                     let effect: AgentEffect = serde_json::from_value(serde_json::Value::String(
                         row.effect,
                     ))
@@ -74,10 +150,14 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget
-            .run(rtx.rollback(), CommitEffect::NotCommitted)
-            .await?;
-        Ok(hit)
+        if shared.is_some() {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget
+                .run(tx.rollback(), CommitEffect::NotCommitted)
+                .await?;
+        }
+        Ok(shared)
     }
 
     pub async fn record_mcp_dedup(
@@ -86,6 +166,9 @@ impl ControlService {
         record: McpDedupRecord,
     ) -> Result<McpDedupHit, PortError> {
         validate_dedup_key(&record.key)?;
+        if record.tentative && record.key.caller.is_none() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         if ctx.auth().taint().is_tainted() {
             return Err(DomainError::CrossSpaceTainted.into());
         }
@@ -107,6 +190,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
+        let caller = record.key.caller.as_ref().map(|id| id.as_str());
         let hit = budget
             .run(
                 async {
@@ -136,106 +220,150 @@ impl ControlService {
                     let expires_at = now
                         .checked_add(record.ttl_ms as i64)
                         .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
-                    let existing = rows!(
-                        tx.inner_mut(),
-                        McpDedupRow,
-                        fetch_optional,
-                        "SELECT * FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3",
-                        "SELECT * FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 FOR UPDATE";
-                        owner,
-                        &record.key.actor,
-                        record.key.request_key.as_str()
-                    )?;
-                    if let Some(existing) = existing {
-                        if existing.expires_at > now {
-                            if existing.request_hash != record.key.request_hash.as_bytes()
-                                || existing.operation != record.key.operation
-                            {
-                                return Err(DomainError::IdempotencyKeyReused.into());
-                            }
-                            let effect: AgentEffect = serde_json::from_value(
-                                serde_json::Value::String(existing.effect),
-                            )
-                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                            return Ok(McpDedupHit {
-                                operation: existing.operation,
-                                safe_result: existing.safe_result,
-                                effect,
-                                replayed: true,
-                            });
-                        }
-                        execute!(
-                            tx.inner_mut(),
-                            "DELETE FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3",
-                            "DELETE FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3";
-                            owner,
-                            &record.key.actor,
-                            record.key.request_key.as_str()
-                        )?;
-                    }
+                    let state = if record.tentative {
+                        "tentative"
+                    } else {
+                        "committed"
+                    };
+                    let owner_call = if record.tentative {
+                        record.key.caller.as_ref().map(|id| id.to_string())
+                    } else {
+                        None
+                    };
                     let raw_row = McpDedupRow {
                         owner: owner.to_owned(),
                         actor: record.key.actor.clone(),
                         request_key: record.key.request_key.to_string(),
                         request_hash: record.key.request_hash.as_bytes().to_vec(),
                         operation: record.key.operation.clone(),
-                        safe_result: record.safe_result,
-                        effect,
+                        safe_result: record.safe_result.clone(),
+                        effect: effect.clone(),
                         expires_at,
+                        state: state.to_owned(),
+                        owner_call,
                     };
                     TargetRecord::from(raw_row.clone()).validate()?;
-                    let inserted = execute!(
-                        tx.inner_mut(),
-                        "INSERT INTO mcp_dedup(owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner,actor,request_key) DO NOTHING",
-                        "INSERT INTO v1_control.mcp_dedup(owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(owner,actor,request_key) DO NOTHING";
-                        &raw_row.owner,
-                        &raw_row.actor,
-                        &raw_row.request_key,
-                        &raw_row.request_hash,
-                        &raw_row.operation,
-                        &raw_row.safe_result,
-                        &raw_row.effect,
-                        raw_row.expires_at
-                    )?;
-                    if inserted == 0 {
-                        let raced = rows!(
+                    for _ in 0..3 {
+                        let existing = rows!(
                             tx.inner_mut(),
                             McpDedupRow,
                             fetch_optional,
                             "SELECT * FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3",
-                            "SELECT * FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3";
+                            "SELECT * FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 FOR UPDATE";
                             owner,
                             &record.key.actor,
                             record.key.request_key.as_str()
-                        )?
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                        if raced.request_hash != record.key.request_hash.as_bytes()
-                            || raced.operation != record.key.operation
-                        {
-                            return Err(DomainError::IdempotencyKeyReused.into());
-                        }
-                        let effect: AgentEffect =
-                            serde_json::from_value(serde_json::Value::String(raced.effect))
+                        )?;
+                        if let Some(existing) = existing {
+                            if existing.expires_at > now {
+                                if existing.request_hash != record.key.request_hash.as_bytes()
+                                    || existing.operation != record.key.operation
+                                {
+                                    return Err(DomainError::IdempotencyKeyReused.into());
+                                }
+                                if existing.state == "tentative"
+                                    && existing.owner_call.as_deref() != caller
+                                {
+                                    execute!(
+                                        tx.inner_mut(),
+                                        "UPDATE mcp_dedup SET state='shared', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative'",
+                                        "UPDATE v1_control.mcp_dedup SET state='shared', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative'";
+                                        owner,
+                                        &record.key.actor,
+                                        record.key.request_key.as_str()
+                                    )?;
+                                }
+                                let effect: AgentEffect = serde_json::from_value(
+                                    serde_json::Value::String(existing.effect),
+                                )
                                 .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                        return Ok(McpDedupHit {
-                            operation: raced.operation,
-                            safe_result: raced.safe_result,
-                            effect,
-                            replayed: true,
-                        });
+                                return Ok(McpDedupHit {
+                                    operation: existing.operation,
+                                    safe_result: existing.safe_result,
+                                    effect,
+                                    replayed: true,
+                                });
+                            }
+                            execute!(
+                                tx.inner_mut(),
+                                "DELETE FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3",
+                                "DELETE FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3";
+                                owner,
+                                &record.key.actor,
+                                record.key.request_key.as_str()
+                            )?;
+                        }
+                        let inserted = execute!(
+                            tx.inner_mut(),
+                            "INSERT INTO mcp_dedup(owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at,state,owner_call) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,actor,request_key) DO NOTHING",
+                            "INSERT INTO v1_control.mcp_dedup(owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at,state,owner_call) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(owner,actor,request_key) DO NOTHING";
+                            &raw_row.owner,
+                            &raw_row.actor,
+                            &raw_row.request_key,
+                            &raw_row.request_hash,
+                            &raw_row.operation,
+                            &raw_row.safe_result,
+                            &raw_row.effect,
+                            raw_row.expires_at,
+                            &raw_row.state,
+                            raw_row.owner_call.as_deref()
+                        )?;
+                        if inserted > 0 {
+                            return Ok(McpDedupHit {
+                                operation: raw_row.operation,
+                                safe_result: raw_row.safe_result,
+                                effect: record.effect,
+                                replayed: false,
+                            });
+                        }
                     }
-                    Ok(McpDedupHit {
-                        operation: raw_row.operation,
-                        safe_result: raw_row.safe_result,
-                        effect: record.effect,
-                        replayed: false,
-                    })
+                    Err(invalid(ValidationReason::InvalidState))
                 },
                 CommitEffect::NotCommitted,
             )
             .await?;
         budget.commit_tx(tx).await?;
         Ok(hit)
+    }
+
+    pub async fn abort_tentative_mcp_dedup(
+        &self,
+        ctx: MaintenanceContext,
+        owner: notarium_core::ids::PrincipalId,
+        actor: String,
+        keys: Vec<notarium_core::ids::CommandKey>,
+        owner_call: notarium_core::ids::RequestId,
+    ) -> Result<(), PortError> {
+        ctx.authority.require(ServicePurpose::Telemetry)?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if actor.is_empty() || actor.len() > 512 || actor.contains('\0') || keys.len() > 256 {
+            return Err(invalid(ValidationReason::InvalidLimit));
+        }
+        let budget = OperationBudget::new(ctx.budget);
+        let mut tx = self.store.write(budget.clone()).await?;
+        budget
+            .run(
+                async {
+                    for key in &keys {
+                        execute!(
+                            tx.inner_mut(),
+                            "DELETE FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4",
+                            "DELETE FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4";
+                            owner.as_str(),
+                            &actor,
+                            key.as_str(),
+                            owner_call.as_str()
+                        )?;
+                    }
+                    Ok::<_, PortError>(())
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget.commit_tx(tx).await?;
+        Ok(())
     }
 }
 

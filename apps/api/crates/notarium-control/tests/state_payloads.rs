@@ -449,6 +449,8 @@ async fn payloads(pg: bool) {
             safe_result: "{}".into(),
             effect: "write".into(),
             expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
         },
         TargetRecord::McpDedup {
             owner: valid_owner.clone(),
@@ -459,6 +461,8 @@ async fn payloads(pg: bool) {
             safe_result: "{}".into(),
             effect: "bogus".into(),
             expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
         },
         TargetRecord::McpDedup {
             owner: valid_owner.clone(),
@@ -469,6 +473,8 @@ async fn payloads(pg: bool) {
             safe_result: "{}".into(),
             effect: "write".into(),
             expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
         },
         TargetRecord::McpDedup {
             owner: valid_owner.clone(),
@@ -479,6 +485,8 @@ async fn payloads(pg: bool) {
             safe_result: "{}".into(),
             effect: "write".into(),
             expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
         },
         TargetRecord::McpDedup {
             owner: valid_owner.clone(),
@@ -489,6 +497,32 @@ async fn payloads(pg: bool) {
             safe_result: "{}".into(),
             effect: "write".into(),
             expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "tentative".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "shared".into(),
+            owner_call: Some(RequestId::from_bytes([0x53; 16]).to_string()),
         },
     ];
     f.observer
@@ -515,6 +549,8 @@ async fn payloads(pg: bool) {
         safe_result: "{}".into(),
         effect: "write".into(),
         expires_at: 1000,
+        state: "committed".into(),
+        owner_call: None,
     };
     let mut import = f
         .store

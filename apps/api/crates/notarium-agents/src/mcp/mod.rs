@@ -572,8 +572,8 @@ impl ToolRegistry {
             deadline,
             cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         };
@@ -670,7 +670,9 @@ impl ToolRegistry {
                 }
                 // Reserve the digest before any effect. Canonical receipts own
                 // replay, including concurrent calls that share the same plan.
-                call.reserve_invocation().await?;
+                call.reserve_invocation().await.map_err(|error| {
+                    note_tools::batch_operational_error(tool.name(), error, false)
+                })?;
             }
             let mut display = None;
             let payload_result: Result<Value, PortError> = match tool {
@@ -764,6 +766,12 @@ impl ToolRegistry {
             Ok(output)
         }
         .await;
+        if let Err(ref error) = result
+            && !call.has_committed()
+            && should_abort_tentative_plans(error)
+        {
+            call.abort_tentative_plans().await;
+        }
         if result.is_ok() && call.auth.taint().is_tainted() {
             caller_taint.mark_external_read();
         }
@@ -860,35 +868,6 @@ fn command_actor(auth: &EngineAuthContext) -> &str {
     }
 }
 
-struct AuditedNote {
-    meta: notarium_core::classes::ClassifiedMetadata,
-    require_active: bool,
-    require_write: bool,
-}
-
-#[derive(Default)]
-struct ExternalMcpAudit {
-    spaces: std::collections::BTreeSet<SpaceId>,
-    space_classes: std::collections::BTreeSet<(SpaceId, notarium_core::classes::DocClass)>,
-    folder_visibilities: std::collections::BTreeMap<
-        notarium_core::model::FolderRef,
-        (
-            notarium_core::auth::Space,
-            Vec<notarium_core::ids::FolderId>,
-        ),
-    >,
-    resource_facts: Vec<notarium_core::auth::ResourceFacts>,
-    notes: std::collections::BTreeMap<(notarium_core::model::NoteRef, RevisionId), AuditedNote>,
-    folders: std::collections::BTreeMap<
-        notarium_core::model::FolderRef,
-        notarium_core::classes::ProviderCurrentContent,
-    >,
-    space_meta:
-        std::collections::BTreeMap<(SpaceId, bool), notarium_core::classes::ProviderCurrentContent>,
-    system_abilities: std::collections::BTreeSet<String>,
-    any_system_ability: bool,
-}
-
 const MAX_SELECTION_CACHE: usize = 4096;
 type SelectionCacheKey = SpaceId;
 type SelectionCache =
@@ -907,8 +886,8 @@ struct ToolCallContext<'a> {
     deadline: Instant,
     cancellation: Cancellation,
     egress: std::sync::Mutex<BranchEgressScope>,
-    external_audit: std::sync::Mutex<ExternalMcpAudit>,
     selection_cache: SelectionCache,
+    tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     committed: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
 }
@@ -930,194 +909,18 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
-    fn record_external_note(
-        &self,
-        metadata: notarium_core::classes::ClassifiedMetadata,
-        require_active: bool,
-        require_write: bool,
-    ) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            let key = (metadata.reference().clone(), metadata.revision().clone());
-            let mut guard = self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard
-                .notes
-                .entry(key)
-                .and_modify(|entry| {
-                    entry.require_active |= require_active;
-                    entry.require_write |= require_write;
-                })
-                .or_insert(AuditedNote {
-                    meta: metadata,
-                    require_active,
-                    require_write,
-                });
-        }
-    }
-
-    pub(super) fn record_external_note_metadata(
-        &self,
-        metadata: notarium_core::classes::ClassifiedMetadata,
-    ) {
-        self.record_external_note(metadata, true, false);
-    }
-
-    pub(super) fn record_external_resource_facts(&self, facts: notarium_core::auth::ResourceFacts) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            let mut guard = self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.spaces.insert(facts.space.id.clone());
-            if !guard.resource_facts.contains(&facts) {
-                guard.resource_facts.push(facts);
-            }
-        }
-    }
-
-    pub(super) fn record_external_space_class(
-        &self,
-        space_id: SpaceId,
-        class: notarium_core::classes::DocClass,
-    ) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            let mut guard = self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.spaces.insert(space_id.clone());
-            guard.space_classes.insert((space_id, class));
-        }
-    }
-
-    pub(super) fn record_external_folder(
-        &self,
-        folder: notarium_core::model::FolderRef,
-        space: notarium_core::auth::Space,
-        ancestors: Vec<notarium_core::ids::FolderId>,
-    ) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            let mut guard = self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.spaces.insert(space.id.clone());
-            guard.folder_visibilities.insert(folder, (space, ancestors));
-        }
-    }
-
-    pub(super) fn record_external_canonical_metadata(
-        &self,
-        metadata: notarium_core::classes::CanonicalMetadataContent,
-    ) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            let current = metadata.into_current();
-            let mut guard = self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match &current {
-                notarium_core::classes::ProviderCurrentContent::Folder { reference, .. } => {
-                    guard.folders.insert(reference.clone(), current);
-                }
-                notarium_core::classes::ProviderCurrentContent::Space { space, .. } => {
-                    guard.space_meta.insert((space.id.clone(), false), current);
-                }
-                notarium_core::classes::ProviderCurrentContent::SpaceProjects { space, .. } => {
-                    guard.space_meta.insert((space.id.clone(), true), current);
-                }
-                notarium_core::classes::ProviderCurrentContent::Note(meta) => {
-                    let key = (meta.reference().clone(), meta.revision().clone());
-                    guard
-                        .notes
-                        .entry(key)
-                        .and_modify(|entry| {
-                            entry.require_active = true;
-                        })
-                        .or_insert_with(|| AuditedNote {
-                            meta: meta.clone(),
-                            require_active: true,
-                            require_write: false,
-                        });
-                }
-                notarium_core::classes::ProviderCurrentContent::Chat { space, .. } => {
-                    guard.spaces.insert(space.id.clone());
-                }
-                notarium_core::classes::ProviderCurrentContent::SystemAbility {
-                    ability, ..
-                } => {
-                    guard.system_abilities.insert(ability.clone());
-                }
-            }
-        }
-    }
-
-    pub(super) fn record_external_trashed_replay_read_note_metadata(
-        &self,
-        metadata: notarium_core::classes::ClassifiedMetadata,
-    ) {
-        self.record_external_note(metadata, false, false);
-    }
-
-    pub(super) fn record_external_trashed_replay_write_note_metadata(
-        &self,
-        metadata: notarium_core::classes::ClassifiedMetadata,
-    ) {
-        self.record_external_note(metadata, false, true);
-    }
-
-    pub(super) fn record_external_space(&self, space_id: SpaceId) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            self.external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .spaces
-                .insert(space_id);
-        }
-    }
-
-    pub(super) fn record_external_system_ability(&self, ability: &str) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            self.external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .system_abilities
-                .insert(ability.to_owned());
-        }
-    }
-
-    pub(super) fn record_external_any_system_ability(&self) {
-        if matches!(self.target, EgressTarget::ExternalMcp) {
-            self.external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .any_system_ability = true;
-        }
-    }
-
     pub(super) async fn ability_summary(
         &self,
         identity: AbilityIdentity,
     ) -> Result<notarium_core::ports::catalog::AbilitySummary, PortError> {
-        let summary = self
-            .registry
+        self.registry
             .catalog
             .ability_summary(self.account(), identity)
-            .await?;
-        if let Some(meta) = &summary.metadata {
-            self.record_external_note_metadata(meta.clone());
-        } else if let Some(note) = summary.reference.note_ref() {
-            self.record_external_space(note.space_id.clone());
-        } else if let AbilityIdentity::System { name } = &summary.reference.identity {
-            self.record_external_system_ability(name);
-        }
-        Ok(summary)
+            .await
     }
 
-    /// Re-check every recorded external MCP read against an already-revalidated
-    /// live `EngineAuthContext`.
+    /// Verify that the live `EngineAuthContext` has not been narrowed relative
+    /// to this call's admitted baseline (`fresh ≽ self.auth`).
     pub(super) fn revalidate_external_reads_with(
         &self,
         fresh: &EngineAuthContext,
@@ -1125,74 +928,12 @@ impl<'a> ToolCallContext<'a> {
         if !matches!(self.target, EgressTarget::ExternalMcp) {
             return Ok(());
         }
-        let audit = std::mem::take(
-            &mut *self
-                .external_audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        for space_id in audit.spaces {
-            if fresh
-                .spaces()
-                .get(&space_id)
-                .is_none_or(|grant| grant.read_classes.is_empty())
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+        self.auth.check_external_read_not_narrowed(fresh)?;
+        if !allowed(fresh, self.tool) {
+            return Err(DomainError::AccessDenied.into());
         }
-        for (space_id, class) in audit.space_classes {
-            if fresh
-                .spaces()
-                .get(&space_id)
-                .is_none_or(|grant| !grant.read_classes.contains(&class))
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        }
-        for (folder, (space, ancestors)) in audit.folder_visibilities {
-            fresh.can_view_folder(&space, &folder.folder_id, &ancestors)?;
-        }
-        for facts in audit.resource_facts {
-            fresh.can_view_resource(&facts)?;
-        }
-        for entry in audit.notes.into_values() {
-            if entry.require_active {
-                let _ = notarium_core::classes::ClassEgressFence::mcp_note_metadata(
-                    &entry.meta,
-                    fresh,
-                )?;
-            } else {
-                if entry.meta.class() == notarium_core::classes::DocClass::EncryptedNote
-                    || entry.meta.current_class() == notarium_core::classes::DocClass::EncryptedNote
-                {
-                    return Err(invalid(ValidationReason::ClassEgressForbidden));
-                }
-                let _ = entry.meta.listing(fresh)?;
-            }
-            if entry.require_write {
-                if !self.tool.ability_write()
-                    && (entry.meta.class() == notarium_core::classes::DocClass::Skill
-                        || entry.meta.current_class() == notarium_core::classes::DocClass::Skill)
-                {
-                    return Err(DomainError::AbilityWriteForbidden.into());
-                }
-                entry.meta.authorize_current_write(fresh)?;
-            }
-        }
-        for current in audit.folders.into_values() {
-            notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;
-        }
-        for current in audit.space_meta.into_values() {
-            notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;
-        }
-        if audit.any_system_ability && !fresh.can_view_any_system_ability() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        for name in audit.system_abilities {
-            if !fresh.can_view_system_ability(&name) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        }
+        self.auth
+            .check_external_not_narrowed(fresh, self.tool.ability_write())?;
         Ok(())
     }
 
@@ -1208,12 +949,6 @@ impl<'a> ToolCallContext<'a> {
             .control
             .revalidate_auth(self.account())
             .await?;
-        if !allowed(&fresh, self.tool) {
-            return Err(DomainError::AccessDenied.into());
-        }
-        if self.tool.ability_write() {
-            fresh.authorize_ability_mutation()?;
-        }
         self.revalidate_external_reads_with(&fresh)
     }
 
@@ -1239,8 +974,8 @@ impl<'a> ToolCallContext<'a> {
             deadline: self.deadline,
             cancellation: self.cancellation.clone(),
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         }
@@ -1267,8 +1002,8 @@ impl<'a> ToolCallContext<'a> {
             deadline: deadline_from(budget.remaining),
             cancellation: budget.cancellation,
             egress: std::sync::Mutex::new(BranchEgressScope::default()),
-            external_audit: std::sync::Mutex::new(ExternalMcpAudit::default()),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: true,
         })
@@ -1279,10 +1014,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     fn space(&self, scope: HistoryScope) -> Result<SpaceContext, PortError> {
-        let space_id = scope.space_id.clone();
-        let ctx = SpaceContext::new(self.auth.clone(), scope, self.budget())?;
-        self.record_external_space(space_id);
-        Ok(ctx)
+        SpaceContext::new(self.auth.clone(), scope, self.budget()).map_err(Into::into)
     }
 
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
@@ -1335,7 +1067,13 @@ impl<'a> ToolCallContext<'a> {
 
     async fn reserve_invocation(&self) -> Result<(), PortError> {
         let _ = self
-            .record_journal_with_key("invocation", &self.request_key, self.request_hash, &true)
+            .record_journal_entry(
+                "invocation",
+                &self.request_key,
+                self.request_hash,
+                &true,
+                false,
+            )
             .await?;
         Ok(())
     }
@@ -1359,6 +1097,7 @@ impl<'a> ToolCallContext<'a> {
             request_key: subcommand_key(request_key, label, 0),
             request_hash,
             operation: self.tool.name().to_owned(),
+            caller: Some(self.call_id.clone()),
         };
         let Some(hit) = self
             .registry
@@ -1380,11 +1119,25 @@ impl<'a> ToolCallContext<'a> {
         request_hash: ContentDigest,
         plan: &T,
     ) -> Result<(T, bool), PortError> {
+        self.record_journal_entry(label, request_key, request_hash, plan, true)
+            .await
+    }
+
+    async fn record_journal_entry<T: Serialize + DeserializeOwned>(
+        &self,
+        label: &str,
+        request_key: &CommandKey,
+        request_hash: ContentDigest,
+        plan: &T,
+        tentative: bool,
+    ) -> Result<(T, bool), PortError> {
+        let dedup_key = subcommand_key(request_key, label, 0);
         let key = McpDedupKey {
             actor: self.journal_actor().to_owned(),
-            request_key: subcommand_key(request_key, label, 0),
+            request_key: dedup_key.clone(),
             request_hash,
             operation: self.tool.name().to_owned(),
+            caller: Some(self.call_id.clone()),
         };
         let safe_result =
             serde_json::to_string(plan).map_err(|_| invalid(ValidationReason::InvalidState))?;
@@ -1398,12 +1151,83 @@ impl<'a> ToolCallContext<'a> {
                     safe_result,
                     effect: AgentEffect::None,
                     ttl_ms: JOURNAL_TTL_MS,
+                    tentative,
                 },
             )
             .await?;
+        if tentative && !hit.replayed {
+            let mut plans = self
+                .tentative_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !plans.contains(&dedup_key) {
+                plans.push(dedup_key);
+            }
+        }
         let parsed = serde_json::from_str(&hit.safe_result)
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         Ok((parsed, hit.replayed))
+    }
+
+    pub(super) async fn abort_tentative_plans(&self) {
+        if self.has_committed() {
+            return;
+        }
+        let keys = std::mem::take(
+            &mut *self
+                .tentative_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.abort_tentative_keys(keys).await;
+    }
+
+    pub(super) async fn abort_tentative_key(&self, key: CommandKey) {
+        let removed = {
+            let mut plans = self
+                .tentative_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = plans.iter().position(|item| item == &key) {
+                plans.swap_remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.abort_tentative_keys(vec![key]).await;
+        }
+    }
+
+    async fn abort_tentative_keys(&self, keys: Vec<CommandKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        let res = self
+            .registry
+            .control
+            .abort_tentative_mcp_dedup(
+                MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                    budget: CallBudget {
+                        request: self.request.clone(),
+                        cancellation: Cancellation::default(),
+                        remaining: Duration::from_secs(2),
+                    },
+                },
+                self.auth.principal().clone(),
+                self.journal_actor().to_owned(),
+                keys,
+                self.call_id.clone(),
+            )
+            .await;
+        if let Err(error) = res {
+            tracing::warn!(
+                code = error.code(),
+                "tentative mcp_dedup abort cleanup failed"
+            );
+        }
     }
 
     async fn journal_plan<
@@ -1435,7 +1259,30 @@ impl<'a> ToolCallContext<'a> {
             self.mark_committed();
             return Ok((hit, true));
         }
-        let plan = build().await?;
+        let plan = match build().await {
+            Ok(plan) => plan,
+            Err(error)
+                if matches!(
+                    error,
+                    PortError::Domain(
+                        DomainError::ResourceNotFound
+                            | DomainError::RevisionConflict { .. }
+                            | DomainError::PathConflict { .. }
+                            | DomainError::ValidationFailed { .. }
+                    )
+                ) =>
+            {
+                if let Some(hit) = self
+                    .lookup_journal_with_key::<T>(label, request_key, request_hash)
+                    .await?
+                {
+                    self.mark_committed();
+                    return Ok((hit, true));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let (saved, replayed) = self
             .record_journal_with_key(label, request_key, request_hash, &plan)
             .await?;
@@ -1705,12 +1552,20 @@ impl<'a> ToolCallContext<'a> {
         })
     }
 
-    fn record_system_ability(&self, ability: &str) -> Result<(), PortError> {
-        self.record_external_system_ability(ability);
+    fn record_system_ability(&self, _ability: &str) -> Result<(), PortError> {
         self.record_egress_with(None, |scope| {
             scope.system_ability = true;
         })
     }
+}
+
+/// Returns `true` when an uncommitted tool failure is a deterministic domain
+/// rejection whose tentative `mcp_dedup` plans should be aborted so they do not
+/// poison the dedup table. Transient operational errors preserve tentative
+/// plans so an idempotent retry with the same `request_key` retains any
+/// already-resolved target identity across concurrent renames.
+pub(super) fn should_abort_tentative_plans(error: &PortError) -> bool {
+    matches!(error, PortError::Domain(_))
 }
 
 fn subcommand_key(request: &CommandKey, label: &str, ordinal: u16) -> CommandKey {

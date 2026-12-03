@@ -494,10 +494,8 @@ async fn authorize_trashed_replay_source(
         return Err(DomainError::ResourceNotFound.into());
     }
     observed.metadata.listing(scope.auth())?;
-    call.record_external_trashed_replay_read_note_metadata(observed.metadata.clone());
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     super::super::note_tools::authorize_metadata_note_write(scope, &observed.metadata)?;
-    call.record_external_trashed_replay_write_note_metadata(observed.metadata.clone());
     Ok(observed.metadata.class())
 }
 
@@ -507,7 +505,6 @@ async fn authorize(
     plan: &LinkPlan,
     allow_trashed_replay: bool,
 ) -> Result<DocClass, PortError> {
-    call.record_external_space(scope.scope().space_id.clone());
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
@@ -546,7 +543,6 @@ async fn authorize(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 live.metadata.listing(scope.auth())?;
-                call.record_external_trashed_replay_read_note_metadata(live.metadata.clone());
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
                 target_trashed = true;
             }
@@ -562,11 +558,6 @@ async fn authorize(
                 allow_trashed_replay,
             )
             .await?;
-            if target_trashed {
-                call.record_external_trashed_replay_read_note_metadata(current.metadata.clone());
-            } else {
-                call.record_external_note_metadata(current.metadata.clone());
-            }
             let title = current
                 .provenance
                 .as_ref()
@@ -634,9 +625,6 @@ async fn hydrate_journaled(
                         true,
                     )
                     .await?;
-                    call.record_external_trashed_replay_read_note_metadata(
-                        current.metadata.clone(),
-                    );
                     let title = current
                         .provenance
                         .as_ref()
@@ -725,7 +713,6 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             Ok(plan.to_journaled())
         })
         .await?;
-    call.record_external_space(journaled.scope.space_id.clone());
     let scope = call.space(journaled.scope.clone())?;
     let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
     authorize(call, &scope, &plan, replayed).await?;
@@ -763,7 +750,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 })
                 .await?;
             let scope = call.space(journaled.scope.clone())?;
-            call.record_external_space(journaled.scope.space_id.clone());
             let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
             authorize(call, &scope, &plan, replayed).await?;
             Ok::<_, PortError>(plan)
@@ -780,6 +766,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                 ) =>
             {
+                call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {

@@ -235,7 +235,9 @@ impl SpaceContext {
         scope: HistoryScope,
         budget: CallBudget,
     ) -> DomainResult<Self> {
-        if !auth.spaces().contains_key(&scope.space_id) {
+        if !auth.spaces().contains_key(&scope.space_id)
+            && auth.inactive_management_space() != Some(&scope.space_id)
+        {
             return Err(DomainError::ResourceNotFound);
         }
         Ok(Self {
@@ -318,6 +320,9 @@ impl SpaceContext {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
         }
         self.auth = self.auth.restrict_to_project(project)?;
+        if !self.auth.spaces().contains_key(&self.scope.space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
         Ok(self)
     }
     pub fn restrict_read_classes(
@@ -327,6 +332,9 @@ impl SpaceContext {
         self.auth = self
             .auth
             .restrict_read_classes(&self.scope.space_id, allowed)?;
+        if !self.auth.spaces().contains_key(&self.scope.space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
         Ok(self)
     }
     pub fn with_preflight_taint(&self) -> Self {

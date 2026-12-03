@@ -2,13 +2,13 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, RevisionId},
-    model::{FolderRef, HistoryScope},
+    model::{FolderRef, HistoryScope, PathTarget},
     ports::{
         FolderSnapshot, MoveFolder, Mutation, Preconditions, RenameFolder, RenameProject,
         SpaceContext,
     },
 };
-use notarium_syntax::unicode::validate_component;
+use notarium_syntax::unicode::{lookup_key, validate_component};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -100,6 +100,9 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
         ToolName::RenameProject => {
             let args: RenameProjectArgs = decode(args)?;
             validate_component(&args.slug)?;
+            if lookup_key(&args.slug) == notarium_syntax::ability::ABILITIES_FOLDER_SLUG {
+                return Err(invalid(ValidationReason::InvalidPathComponent));
+            }
             if let Some(display_name) = &args.display_name
                 && (display_name.trim().is_empty() || display_name.chars().any(char::is_control))
             {
@@ -459,6 +462,7 @@ async fn plan(
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
+            authorize_folder_direct_write(call, &address.scope, &source).await?;
             call.registry
                 .catalog
                 .authorize_folder_subtree_write(
@@ -472,12 +476,40 @@ async fn plan(
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
             if dest.reference.folder_id == source.reference.folder_id
                 || dest.ancestor_folders.contains(&source.reference.folder_id)
+                || dest.ancestor_folders.len() > 256
                 || (source.project.as_ref() == Some(&source.reference.folder_id)
                     && dest.parent.is_some())
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             let parent = dest.reference.folder_id.clone();
+            if source.parent.as_ref() != Some(&parent) {
+                let source_leaf = source.path.rsplit('/').next().unwrap_or("");
+                if !source_leaf.is_empty()
+                    && let Some(existing) = call
+                        .registry
+                        .engine
+                        .resolve_folder_path(
+                            address.scope.with_preflight_taint(),
+                            Some(parent.clone()),
+                            source_leaf.to_owned(),
+                        )
+                        .await?
+                    && corpus::same_folder_path(
+                        &existing.path,
+                        &corpus::join_folder_path(&dest.path, source_leaf),
+                    )
+                {
+                    return Err(DomainError::PathConflict {
+                        target: PathTarget {
+                            space_id: address.scope.scope().space_id.clone(),
+                            parent: Some(parent.clone()),
+                            component: source_leaf.to_owned(),
+                        },
+                    }
+                    .into());
+                }
+            }
             let (operation, ancestor_revisions) = if source.parent.as_ref() == Some(&parent) {
                 let revs = capture_ancestor_revisions(
                     call,
@@ -518,6 +550,37 @@ async fn plan(
                     source.revision.clone(),
                 )
                 .await?;
+            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
+            if lookup_key(source_leaf) != lookup_key(&args.name)
+                && let Some(parent_id) = source.parent.as_ref()
+                && let Some(existing) = call
+                    .registry
+                    .engine
+                    .resolve_folder_path(
+                        address.scope.with_preflight_taint(),
+                        Some(parent_id.clone()),
+                        args.name.clone(),
+                    )
+                    .await?
+            {
+                let parent_path = source
+                    .path
+                    .rsplit_once('/')
+                    .map_or("", |(prefix, _)| prefix);
+                if corpus::same_folder_path(
+                    &existing.path,
+                    &corpus::join_folder_path(parent_path, &args.name),
+                ) {
+                    return Err(DomainError::PathConflict {
+                        target: PathTarget {
+                            space_id: address.scope.scope().space_id.clone(),
+                            parent: Some(parent_id.clone()),
+                            component: args.name.clone(),
+                        },
+                    }
+                    .into());
+                }
+            }
             let ancestor_revisions = capture_ancestor_revisions(
                 call,
                 &address.scope,
@@ -546,6 +609,7 @@ async fn plan(
             authorize_space_wide_rename_project(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             admit_folder_snapshot(call, &scope, &source).await?;
+            authorize_folder_direct_write(call, &scope, &source).await?;
             call.registry
                 .catalog
                 .authorize_folder_subtree_write(
@@ -557,6 +621,46 @@ async fn plan(
             let display_name = args.display_name.as_deref().unwrap_or(&source.name);
             if display_name.trim().is_empty() || display_name.chars().any(char::is_control) {
                 return Err(invalid(ValidationReason::InvalidPathComponent));
+            }
+            if lookup_key(&project.project_slug) != lookup_key(&args.slug) {
+                match call
+                    .registry
+                    .catalog
+                    .project_by_slug(scope.clone(), args.slug.clone())
+                    .await
+                {
+                    Ok(existing) if existing.folder != project.folder => {
+                        return Err(DomainError::PathConflict {
+                            target: PathTarget {
+                                space_id: scope.scope().space_id.clone(),
+                                parent: None,
+                                component: args.slug.clone(),
+                            },
+                        }
+                        .into());
+                    }
+                    Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
+            if lookup_key(source_leaf) != lookup_key(&args.slug)
+                && let Some(existing) = call
+                    .registry
+                    .engine
+                    .resolve_folder_path(scope.with_preflight_taint(), None, args.slug.clone())
+                    .await?
+                && existing.reference != source.reference
+                && corpus::same_folder_path(&existing.path, &args.slug)
+            {
+                return Err(DomainError::PathConflict {
+                    target: PathTarget {
+                        space_id: scope.scope().space_id.clone(),
+                        parent: None,
+                        component: args.slug.clone(),
+                    },
+                }
+                .into());
             }
             let ancestor_revisions = capture_ancestor_revisions(
                 call,
@@ -686,7 +790,6 @@ pub(super) async fn handle(
     let (route, replayed) = call
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
-    call.record_external_space(route.scope.space_id.clone());
     let scope = call.space(route.scope.clone())?;
     if name == ToolName::RenameProject {
         authorize_space_wide_rename_project(call, &scope).await?;

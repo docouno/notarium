@@ -324,7 +324,6 @@ pub(in crate::mcp) async fn describe_links(
             }
         };
         let checked = async {
-            call.record_external_space(plan.scope.space_id.clone());
             let scope = call.space(plan.scope.clone())?;
             super::super::super::note_tools::authorize_proposal_note_class(
                 authorize(call, &scope, plan, false).await?,

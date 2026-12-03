@@ -3985,6 +3985,19 @@ async fn settle_and_update_collab_session(
                     }
                 }
 
+                if info.title_fold != head.title_fold {
+                    crate::domain::common::insert_note_alias_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &head.parent_folder_id,
+                        &head.slug_fold,
+                        &head.title_fold,
+                        &note,
+                        seq,
+                    )
+                    .await?;
+                }
+
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = evaluate_fields_with_schema(
                     info.raw_fields.as_ref(),

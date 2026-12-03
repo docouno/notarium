@@ -1185,7 +1185,7 @@ target_tables! {
         })
     },
     McpDedup (McpDedupRow, "mcp_dedup") {
-        cols("owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at", "$1,$2,$3,$4,$5,$6,$7,$8"): [
+        cols("owner,actor,request_key,request_hash,operation,safe_result,effect,expires_at,state,owner_call", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10"): [
             owner: String => id(PrincipalId),
             actor: String => text,
             request_key: String => text,
@@ -1194,6 +1194,8 @@ target_tables! {
             safe_result: String => text,
             effect: String => text,
             expires_at: i64 => num,
+            state: String => text,
+            owner_call: Option<String> => opt_text,
         ]
         pk(sqlite_order: "owner,actor,request_key", pg_order: "owner COLLATE \"C\",actor COLLATE \"C\",request_key COLLATE \"C\"", sqlite_gt: "(owner,actor,request_key) > ($1,$2,$3)", pg_gt: "(owner COLLATE \"C\",actor COLLATE \"C\",request_key COLLATE \"C\") > ($1,$2,$3)", limit_param: "$4"): [
             owner: String,

@@ -134,6 +134,9 @@ pub(crate) enum CandidateAction {
         current_lifecycle: Lifecycle,
         doc_class: DocClass,
         parent_folder_id: FolderId,
+        prev_parent_folder_id: FolderId,
+        prev_slug_fold: String,
+        prev_title_fold: String,
         content_digest: Option<ContentDigest>,
         needs_destination_auth: bool,
     },
@@ -142,6 +145,9 @@ pub(crate) enum CandidateAction {
         pre_rev_id: RevisionId,
         pre_meta: Box<NoteRevisionMetadata>,
         pre_updated_at: Option<Timestamp>,
+        prev_parent_folder_id: FolderId,
+        prev_slug_fold: String,
+        prev_title_fold: String,
         needs_note_mutation: bool,
         head_unchanged_placement: bool,
         current_cover_parent: Option<FolderId>,
@@ -829,6 +835,9 @@ async fn execute_unified_rollback_tx(
                     current_lifecycle: head.lifecycle,
                     doc_class: head.doc_class,
                     parent_folder_id,
+                    prev_parent_folder_id: head.parent_folder_id,
+                    prev_slug_fold: head.slug_fold,
+                    prev_title_fold: head.title_fold,
                     content_digest: head.content_digest,
                     needs_destination_auth,
                 }
@@ -847,6 +856,9 @@ async fn execute_unified_rollback_tx(
                     pre_rev_id,
                     pre_meta: Box::new(pre_meta),
                     pre_updated_at,
+                    prev_parent_folder_id: head.parent_folder_id,
+                    prev_slug_fold: head.slug_fold,
+                    prev_title_fold: head.title_fold,
                     needs_note_mutation,
                     head_unchanged_placement,
                     current_cover_parent,
@@ -1115,6 +1127,9 @@ async fn execute_unified_rollback_tx(
             current_lifecycle,
             doc_class,
             parent_folder_id,
+            prev_parent_folder_id,
+            prev_slug_fold,
+            prev_title_fold,
             content_digest,
             ..
         } = action
@@ -1137,6 +1152,21 @@ async fn execute_unified_rollback_tx(
         let anc = folder_cache
             .load_ancestry_tx(tx, &scope_cl.space_id, parent_folder_id, false)
             .await?;
+
+        if metadata.parent_folder_id != *prev_parent_folder_id
+            || metadata.slug_fold != *prev_slug_fold
+        {
+            crate::domain::common::insert_note_alias_tx(
+                tx,
+                &scope_cl.space_id,
+                prev_parent_folder_id,
+                prev_slug_fold,
+                prev_title_fold,
+                nid,
+                tseq,
+            )
+            .await?;
+        }
 
         pending_trash_heads.push(TrashedHeadUpdateItem {
             note_id: nid,
@@ -1200,6 +1230,9 @@ async fn execute_unified_rollback_tx(
             pre_rev_id,
             pre_meta,
             pre_updated_at,
+            prev_parent_folder_id,
+            prev_slug_fold,
+            prev_title_fold,
             needs_note_mutation,
             ..
         } = action
@@ -1221,6 +1254,21 @@ async fn execute_unified_rollback_tx(
         } else {
             normalize_title_key(&pre_meta.title)
         };
+        if pre_meta.parent_folder_id != *prev_parent_folder_id
+            || pre_meta.slug_fold != *prev_slug_fold
+            || title_fold != *prev_title_fold
+        {
+            crate::domain::common::insert_note_alias_tx(
+                tx,
+                &scope_cl.space_id,
+                prev_parent_folder_id,
+                prev_slug_fold,
+                prev_title_fold,
+                nid,
+                rseq,
+            )
+            .await?;
+        }
         let (head_updated_sec, head_updated_nsec) = pre_updated_at
             .map(encode_timestamp_parts)
             .unwrap_or((sec, nsec));

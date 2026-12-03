@@ -3689,3 +3689,233 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         Ok(())
     );
 }
+
+#[test]
+fn normalize_invariants_and_external_narrowing_tiers() {
+    let s1 = SpaceId::from_bytes([0xD1; 16]);
+    let s2 = SpaceId::from_bytes([0xD2; 16]);
+    let s3 = SpaceId::from_bytes([0xD3; 16]);
+    let inst = SpaceId::from_bytes([0xD4; 16]);
+    let proj_a = FolderId::from_bytes([0xD5; 16]);
+    let principal = PrincipalId::from_bytes([0xD6; 16]);
+    let grant_id = GrantId::from_bytes([0xD7; 16]);
+
+    let full_grant = || SpaceGrant {
+        role: SpaceRole::Editor,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+
+    // 1. normalize() invariants:
+    //    - empty read_classes dropped and marks spaces_narrowed
+    //    - Viewer clears write_classes
+    //    - Instance Space clamped to {Skill}-only + project_root: None
+    let mut dirty = BTreeMap::new();
+    dirty.insert(
+        s1.clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: BTreeSet::from([DocClass::UserDoc]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    );
+    dirty.insert(
+        s2.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::new(),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        },
+    );
+    dirty.insert(
+        inst.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: Some(proj_a.clone()),
+        },
+    );
+    let normalized = EngineAuthContext::for_human(
+        VerifiedHuman::attest(principal.clone(), grant_id.clone(), dirty, true)
+            .with_instance_space(Some(inst.clone())),
+    );
+    assert!(
+        !normalized.spaces().contains_key(&s2),
+        "empty read_classes Space must be dropped by normalize()"
+    );
+    assert!(
+        normalized.is_space_narrowed(),
+        "dropping an empty-read_classes Space must mark spaces_narrowed"
+    );
+    assert!(
+        normalized.spaces()[&s1].write_classes.is_empty(),
+        "Viewer grant must have empty write_classes"
+    );
+    assert_eq!(
+        normalized.spaces()[&inst].read_classes,
+        BTreeSet::from([DocClass::Skill])
+    );
+    assert_eq!(
+        normalized.spaces()[&inst].write_classes,
+        BTreeSet::from([DocClass::Skill])
+    );
+    assert_eq!(normalized.spaces()[&inst].project_root, None);
+
+    // 2. Keeper readonly ability pins are pruned when Skill read grant is removed.
+    let s1_skill_note = NoteRef {
+        space_id: s1.clone(),
+        note_id: NoteId::from_bytes([0xD8; 16]),
+    };
+    let owner_s1 = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(s1.clone(), full_grant())]),
+        true,
+    ));
+    let keeper = owner_s1
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0xD9; 16]),
+            s1.clone(),
+            None,
+            BTreeSet::from([s1_skill_note.clone()]),
+            BTreeSet::from(["research".to_owned()]),
+        )
+        .unwrap();
+    assert!(keeper.readonly_abilities().contains(&s1_skill_note));
+    assert!(keeper.readonly_system_abilities().contains("research"));
+    let keeper_no_skill = keeper
+        .restrict_read_classes(&s1, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    assert!(
+        keeper_no_skill.readonly_abilities().is_empty(),
+        "Keeper readonly_abilities must be pruned when Skill read grant is narrowed away"
+    );
+    assert!(
+        keeper_no_skill.readonly_system_abilities().is_empty(),
+        "Keeper readonly_system_abilities must be cleared when no live Skill read grant remains"
+    );
+
+    // 3. for_inactive_space_management carries zero readable Spaces, permits SpaceContext
+    //    only for the inactive Space being managed, rejects all other Spaces, and denies reads.
+    let inactive = EngineAuthContext::for_inactive_space_management(
+        principal.clone(),
+        grant_id.clone(),
+        s1.clone(),
+        AuthenticatedCredential::TrustedNone,
+        1,
+        (1, 1),
+    );
+    assert!(inactive.spaces().is_empty());
+    assert!(inactive.is_space_narrowed());
+    assert!(!inactive.has_cap(Cap::AbilityWrite));
+    assert_eq!(inactive.inactive_management_space(), Some(&s1));
+    let test_budget = || notarium_core::ports::CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([0xDB; 16]),
+        cancellation: notarium_core::ports::Cancellation::default(),
+        remaining: std::time::Duration::from_secs(5),
+    };
+    assert!(
+        notarium_core::ports::SpaceContext::new(
+            inactive.clone(),
+            HistoryScope {
+                space_id: s1.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0xDA; 16]),
+            },
+            test_budget(),
+        )
+        .is_ok(),
+        "SpaceContext::new must permit the exact inactive_management_space for lifecycle transitions"
+    );
+    assert!(matches!(
+        notarium_core::ports::SpaceContext::new(
+            inactive.clone(),
+            HistoryScope {
+                space_id: s2.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0xDA; 16]),
+            },
+            test_budget(),
+        ),
+        Err(DomainError::ResourceNotFound)
+    ));
+    let s1_facts = notarium_core::auth::ResourceFacts {
+        space: Space {
+            id: s1.clone(),
+            kind: SpaceKind::Shared,
+            lifecycle: SpaceLifecycle::Active,
+        },
+        class: DocClass::UserDoc,
+        project: None,
+        ancestor_folders: vec![],
+        folder_write_locked: false,
+        note: None,
+    };
+    assert_eq!(
+        inactive.authorize_read(&s1_facts),
+        Err(DomainError::ResourceNotFound),
+        "inactive management context must deny content reads even on its own Space"
+    );
+
+    // 4. check_external_not_narrowed tier precedence & benign expansion:
+    let base = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(s1.clone(), full_grant())]),
+        true,
+    ));
+    let expanded_with_new_space = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(s1.clone(), full_grant()), (s3.clone(), full_grant())]),
+        true,
+    ))
+    .mark_spaces_narrowed();
+    assert_eq!(
+        base.check_external_not_narrowed(&expanded_with_new_space, false),
+        Ok(()),
+        "adding a brand-new Space mid-call (even with spaces_narrowed=true) must not fail"
+    );
+
+    // Editor -> Viewer on the only writable Space clears ability_write via normalize();
+    // non-ability write tools must still report SpaceReadOnly, while ability-write tools
+    // report AbilityWriteForbidden.
+    let mut viewer_only_map = BTreeMap::from([(s1.clone(), full_grant())]);
+    viewer_only_map.get_mut(&s1).unwrap().role = SpaceRole::Viewer;
+    let viewer_only = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        viewer_only_map,
+        true,
+    ));
+    assert!(!viewer_only.has_cap(Cap::AbilityWrite));
+    assert_eq!(
+        base.check_external_not_narrowed(&viewer_only, false),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        base.check_external_not_narrowed(&viewer_only, true),
+        Err(DomainError::AbilityWriteForbidden)
+    );
+
+    // Tier-2 read loss (ResourceNotFound) must precede Tier-3 write/role/cap loss.
+    let mut read_and_write_lost_map = BTreeMap::from([(s1.clone(), full_grant())]);
+    read_and_write_lost_map.get_mut(&s1).unwrap().role = SpaceRole::Viewer;
+    read_and_write_lost_map
+        .get_mut(&s1)
+        .unwrap()
+        .read_classes
+        .remove(&DocClass::UserDoc);
+    let read_and_write_lost = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal,
+        grant_id,
+        read_and_write_lost_map,
+        false,
+    ));
+    assert_eq!(
+        base.check_external_not_narrowed(&read_and_write_lost, true),
+        Err(DomainError::ResourceNotFound)
+    );
+}

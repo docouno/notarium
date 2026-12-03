@@ -7008,3 +7008,325 @@ async fn postgres_compaction_cas_human_and_egress_bucket_collapse_fail_closed() 
     run_compaction_cas_human_and_egress_bucket_collapse_suite(&store).await;
     runtime.shutdown().await.unwrap();
 }
+
+async fn run_title_alias_recording_suite(store: &CanonicalStore) {
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x88),
+        incarnation: sample_incarnation(0x88),
+    };
+    let owner = sample_principal_id(0x88);
+    let root_folder = sample_folder_id(0x88);
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: root_folder.clone(),
+            slug: "alias-paths".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ctx = owner_ctx(&scope, owner.clone());
+    let note_id = sample_note_id(0x89);
+    let created = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: note_id.clone(),
+                    parent: None,
+                    slug: "alias-slug".to_owned(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\ntitle: Original Collab Title\n---\n# Original Collab Title\n"
+                        .to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Collab carrier flush changing title must record `Original Collab Title` alias.
+    let budget = make_budget();
+    let active = store
+        .open_collab_session(
+            &budget,
+            OpenCollabSession {
+                scope: scope.clone(),
+                note: note_id.clone(),
+                owner_id: "alias-writer".to_owned(),
+                expected_carrier_rev: created.value.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: None,
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .append_collab_update(
+            &budget,
+            AppendCollabUpdate {
+                scope: scope.clone(),
+                note: note_id.clone(),
+                owner_id: "alias-writer".to_owned(),
+                expected_lease: active.lease_epoch,
+                expected_lineage: active.lineage_epoch,
+                update_seq: 1,
+                update_bytes: vec![1, 2, 3],
+            },
+        )
+        .await
+        .unwrap();
+    let flushed_carrier = "---\ntitle: Flushed Collab Title\n---\n# Flushed Collab Title\n";
+    let checkpointed = store
+        .checkpoint_collab_session(
+            &budget,
+            CheckpointCollabSession {
+                scope: scope.clone(),
+                note: note_id.clone(),
+                owner_id: "alias-writer".to_owned(),
+                expected_lease: active.lease_epoch,
+                expected_lineage: active.lineage_epoch,
+                yrs_snapshot: vec![9, 9],
+                compacted_through_update_seq: Some(1),
+                carrier_settlement: Some(notarium_canonical::CollabCarrierSettlement {
+                    actor: notarium_canonical::CollabSettlementActor::writer(ctx.auth().clone()),
+                    carrier: flushed_carrier.to_owned(),
+                }),
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .close_collab_session(
+            &budget,
+            CloseCollabSession {
+                scope: scope.clone(),
+                note: note_id.clone(),
+                owner_id: Some("alias-writer".to_owned()),
+                expected_lease: checkpointed.lease_epoch,
+                expected_lineage: checkpointed.lineage_epoch,
+                final_yrs_snapshot: None,
+                compacted_through_update_seq: None,
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_note_alias(ctx.clone(), None, "Original Collab Title")
+            .await
+            .unwrap(),
+        Some(NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: note_id.clone(),
+        }),
+        "collab carrier flush must record prior title alias"
+    );
+
+    // 2. External observation changing title must record `Flushed Collab Title` alias.
+    let obs_carrier = "---\ntitle: Observed External Title\n---\n# Observed External Title\n";
+    let obs_res = store
+        .accept_external_observation(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::ExternalObservation {
+                    note: note_id.clone(),
+                    observed_digest: notarium_syntax::content_digest(obs_carrier),
+                    base_revision: checkpointed.carrier_rev_id.clone(),
+                    disk_identity: ContentDigest::from_bytes([0x89; 32]),
+                    content: notarium_core::ports::ObservedContent::Carrier(obs_carrier.to_owned()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        obs_res,
+        notarium_core::ports::ExternalObservationResult::Committed(_)
+    ));
+    assert_eq!(
+        store
+            .resolve_note_alias(ctx.clone(), None, "Flushed Collab Title")
+            .await
+            .unwrap(),
+        Some(NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: note_id.clone(),
+        }),
+        "external observation must record prior title alias"
+    );
+
+    // 3. `update_space_schema` moving & retitling existing schema note must record old aliases.
+    let dir_a = sample_folder_id(0x8A);
+    let dir_b = sample_folder_id(0x8B);
+    for (fid, slug) in [(&dir_a, "schema-a"), (&dir_b, "schema-b")] {
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: fid.clone(),
+                parent: None,
+                slug: slug.to_owned(),
+                display_name: slug.to_owned(),
+                is_project: false,
+                project_slug: None,
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let schema_note = sample_note_id(0x8C);
+    let mut schema_map = std::collections::BTreeMap::new();
+    schema_map.insert(
+        "status".to_owned(),
+        notarium_core::query::FieldSchema {
+            kind: notarium_core::query::FieldType::Scalar(notarium_core::query::ScalarType::String),
+            nullable: true,
+        },
+    );
+    let schema_v1 = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_canonical::UpdateSpaceSchema {
+                    schema_note: schema_note.clone(),
+                    parent: Some(dir_a.clone()),
+                    slug: "schema-v1".to_owned(),
+                    carrier: "---\ntitle: Old Schema Title\n---\n# Old Schema Title\n".to_owned(),
+                    schema: schema_map.clone(),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let schema_v2 = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_canonical::UpdateSpaceSchema {
+                    schema_note: schema_note.clone(),
+                    parent: Some(dir_b.clone()),
+                    slug: "schema-v2".to_owned(),
+                    carrier: "---\ntitle: New Schema Title\n---\n# New Schema Title\n".to_owned(),
+                    schema: schema_map.clone(),
+                    expected_schema_revision: Some(schema_v1.value.schema_revision),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    for old_key in ["schema-v1", "Old Schema Title"] {
+        assert_eq!(
+            store
+                .resolve_note_alias(ctx.clone(), Some(dir_a.clone()), old_key)
+                .await
+                .unwrap(),
+            Some(NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: schema_note.clone(),
+            }),
+            "update_space_schema must record prior slug/title/parent alias for {old_key}"
+        );
+    }
+    // Same-parent slug change via `update_space_schema` must record prior slug alias and emit `"rename"`.
+    let schema_v3 = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_canonical::UpdateSpaceSchema {
+                    schema_note: schema_note.clone(),
+                    parent: Some(dir_b.clone()),
+                    slug: "schema-v3".to_owned(),
+                    carrier: "---\ntitle: Renamed Schema Title\n---\n# Renamed Schema Title\n"
+                        .to_owned(),
+                    schema: schema_map,
+                    expected_schema_revision: Some(schema_v2.value.schema_revision),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_note_alias(ctx.clone(), Some(dir_b.clone()), "schema-v2")
+            .await
+            .unwrap(),
+        Some(NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: schema_note.clone(),
+        }),
+        "same-parent update_space_schema rename must record old slug alias"
+    );
+    let changes = store
+        .read_changes(
+            ctx.clone(),
+            notarium_core::ports::ChangeRead::Log {
+                after: notarium_core::receipt::ChangeCursor {
+                    scope: scope.clone(),
+                    after: schema_v2.receipt.seq(),
+                },
+                through: schema_v3.receipt.seq(),
+                limit: notarium_core::ports::PageLimit::new(10).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let ChangeReadResult::Log(page) = changes else {
+        panic!("expected change log page");
+    };
+    assert!(
+        page.changes.iter().any(|change| {
+            change.cursor.after == schema_v3.receipt.seq()
+                && matches!(change.kind, notarium_core::ports::ChangeKind::Rename)
+        }),
+        "same-parent update_space_schema slug change must emit ChangeKind::Rename, got {:?}",
+        page.changes
+    );
+}
+
+#[tokio::test]
+async fn sqlite_title_aliases_recorded_on_collab_observation_and_schema() {
+    let root = TempDataRoot::new("l7_aliases_sqlite");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(0x88),
+        root.data_root(),
+    ))
+    .await
+    .unwrap();
+    run_title_alias_recording_suite(&store).await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(0x89), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    run_title_alias_recording_suite(&store).await;
+    runtime.shutdown().await.unwrap();
+}

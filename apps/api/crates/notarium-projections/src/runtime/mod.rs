@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -382,11 +382,14 @@ impl ProjectorRuntime {
                 )])),
                 generation_cleanup,
                 publication: Arc::new(tokio::sync::RwLock::new(())),
-                publication_closed: AtomicBool::new(recovery.is_some()),
-                startup_recovery: AtomicBool::new(recovery.is_some()),
+                publication_state: AtomicU8::new(if recovery.is_some() {
+                    PublicationState::Recovering as u8
+                } else {
+                    PublicationState::Serving as u8
+                }),
                 stopped: Cancellation::default(),
                 activation: watch::channel(0).0,
-                discovery: Notify::new(),
+                discovery: watch::channel(0).0,
                 backlink_owners,
                 space_events: RwLock::new(BTreeMap::new()),
                 reads: read::RetainedReads::new(
@@ -412,10 +415,19 @@ impl ProjectorRuntime {
         let worker_stop = shutdown.clone();
         let worker_owner = local_owner.clone();
         let worker_pg_guard = postgres_runtime_guard.clone();
+        let worker_discovery = engine.discovery.subscribe();
         let worker = tokio::spawn(async move {
             let _owner = worker_owner;
             let _pg_guard = worker_pg_guard;
-            worker::supervise(worker_engine, generation, spaces, catalog, worker_stop).await
+            worker::supervise(
+                worker_engine,
+                generation,
+                spaces,
+                catalog,
+                worker_discovery,
+                worker_stop,
+            )
+            .await
         });
         let mut runtime = Self {
             engine,
@@ -451,24 +463,15 @@ impl ProjectorRuntime {
                     let _pg_guard_hold = runtime.postgres_runtime_guard.clone();
                     let _ = runtime.shutdown().await;
                     candidate_guard.disarm();
-                    let _ = coordinator.cancel_candidate(&candidate).await;
+                    if !rotation::commit_unknown(&error) {
+                        let _ = coordinator.cancel_candidate(&candidate).await;
+                    }
                     return Err(error);
                 }
             };
             candidate_guard.disarm();
             runtime.descriptor = recovered;
-            runtime
-                .engine
-                .startup_recovery
-                .store(false, Ordering::Release);
-            runtime
-                .engine
-                .publication_closed
-                .store(false, Ordering::Release);
-            runtime
-                .engine
-                .activation
-                .send_modify(|value| *value = value.wrapping_add(1));
+            runtime.engine.finish_startup_recovery();
         } else {
             candidate_guard.disarm();
         }
@@ -534,6 +537,14 @@ impl Drop for ProjectorRuntime {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PublicationState {
+    Recovering = 0,
+    Serving = 1,
+    Closed = 2,
+}
+
 /// Structural, note listing, graph and board reads over the published cut.
 pub struct ProjectionEngine {
     canonical: CanonicalStore,
@@ -547,11 +558,10 @@ pub struct ProjectionEngine {
     known_generations: RwLock<BTreeMap<ProjectionGeneration, Arc<Generation>>>,
     generation_cleanup: Arc<GenerationCleanup>,
     publication: Arc<tokio::sync::RwLock<()>>,
-    publication_closed: AtomicBool,
-    startup_recovery: AtomicBool,
+    publication_state: AtomicU8,
     stopped: Cancellation,
     activation: watch::Sender<u64>,
-    discovery: Notify,
+    discovery: watch::Sender<u64>,
     backlink_owners: OnceLock<Arc<dyn BacklinkOwnerResolver>>,
     space_events: RwLock<BTreeMap<SpaceId, SpaceEventChannel>>,
     reads: read::RetainedReads,
@@ -834,11 +844,53 @@ impl SpaceEventChannel {
 }
 
 impl ProjectionEngine {
-    fn close_admissions(&self) {
-        self.publication_closed.store(true, Ordering::Release);
-        self.startup_recovery.store(false, Ordering::Release);
-        self.stopped.cancel();
+    pub(super) fn notify_discovery(&self) {
+        self.discovery
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
+    pub(super) fn publication_state(&self) -> PublicationState {
+        match self.publication_state.load(Ordering::Acquire) {
+            0 => PublicationState::Recovering,
+            1 => PublicationState::Serving,
+            _ => PublicationState::Closed,
+        }
+    }
+
+    pub(super) fn is_publication_serving(&self) -> bool {
+        !self.stopped.is_cancelled() && self.publication_state() == PublicationState::Serving
+    }
+
+    pub(super) fn is_publication_open_for_workers(&self) -> bool {
+        !self.stopped.is_cancelled() && self.publication_state() != PublicationState::Closed
+    }
+
+    pub(super) fn finish_startup_recovery(&self) {
+        let _ = self.publication_state.compare_exchange(
+            PublicationState::Recovering as u8,
+            PublicationState::Serving as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.activation
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
+    pub(super) fn close_publication_permanently(&self) {
+        self.publication_state
+            .store(PublicationState::Closed as u8, Ordering::Release);
         self.reads.clear();
+        self.activation
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
+    pub(super) fn admissions_permanently_closed(&self) -> bool {
+        self.stopped.is_cancelled() || self.publication_state() == PublicationState::Closed
+    }
+
+    fn close_admissions(&self) {
+        self.close_publication_permanently();
+        self.stopped.cancel();
     }
 
     pub(super) fn checkpoint_path(
@@ -1038,7 +1090,7 @@ impl ProjectionEngine {
             .publication
             .try_read()
             .map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
-        if self.publication_closed.load(Ordering::Acquire) {
+        if !self.is_publication_serving() {
             return Err(DomainError::validation(ValidationReason::NotReady).into());
         }
         let generation = self.generation.load();
@@ -1046,7 +1098,7 @@ impl ProjectionEngine {
             .slot(&scope.space_id)
             .and_then(|slot| slot.admitted_cut())
             .ok_or_else(|| {
-                self.discovery.notify_one();
+                self.notify_discovery();
                 DomainError::validation(ValidationReason::NotReady)
             })?;
         scope.check(&cut.cut.scope)?;
@@ -1110,8 +1162,7 @@ impl ProjectionEngine {
             .publication
             .try_read()
             .map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
-        if self.publication_closed.load(Ordering::Acquire)
-            || self.generation.load().store.generation() != generation
+        if !self.is_publication_serving() || self.generation.load().store.generation() != generation
         {
             return Err(DomainError::validation(ValidationReason::NotReady).into());
         }
@@ -1155,6 +1206,9 @@ impl ProjectionEngine {
                     "caller cancelled",
                 ));
             }
+            if self.admissions_permanently_closed() {
+                return Err(DomainError::validation(ValidationReason::NotReady).into());
+            }
             let required = seq.max(
                 self.canonical
                     .live_visibility_fence()
@@ -1167,18 +1221,8 @@ impl ProjectionEngine {
                 let slot_added = generation.slot_added.notified();
                 tokio::pin!(slot_added);
                 slot_added.as_mut().enable();
-                self.discovery.notify_one();
-                if let Some(slot) = generation.slot(&scope.space_id) {
-                    if !slot.is_detached()
-                        && self.publication.try_read().is_ok()
-                        && !self.publication_closed.load(Ordering::Acquire)
-                        && let Some(cut) = slot.admitted_cut()
-                    {
-                        scope.check(&cut.cut.scope)?;
-                        if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
-                            return Ok(cut);
-                        }
-                    }
+                self.notify_discovery();
+                if generation.slot(&scope.space_id).is_some() {
                     continue;
                 }
                 let remaining = maximum
@@ -1194,6 +1238,9 @@ impl ProjectionEngine {
                     _ = budget.cancellation.cancelled() => {
                         return Err(cancelled_not_committed("projection_wait", "caller cancelled"));
                     }
+                    _ = self.stopped.cancelled() => {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
                     _ = tokio::time::sleep(remaining) => {
                         return Err(deadline_not_committed("projection_wait", "projected cut unavailable"));
                     }
@@ -1208,7 +1255,10 @@ impl ProjectionEngine {
             }
             let publication_contended = match self.publication.try_read() {
                 Ok(_admission) => {
-                    if !self.publication_closed.load(Ordering::Acquire) {
+                    if self.admissions_permanently_closed() {
+                        return Err(DomainError::validation(ValidationReason::NotReady).into());
+                    }
+                    if self.is_publication_serving() {
                         if generation.store.generation()
                             != self.generation.load().store.generation()
                         {
@@ -1238,9 +1288,13 @@ impl ProjectionEngine {
                 _ = budget.cancellation.cancelled() => {
                     return Err(cancelled_not_committed("projection_wait", "caller cancelled"));
                 }
+                _ = self.stopped.cancelled() => {
+                    return Err(DomainError::validation(ValidationReason::NotReady).into());
+                }
                 _ = tokio::time::sleep(remaining) => {
                     return Err(deadline_not_committed("projection_wait", "projected cut unavailable"));
                 }
+                _ = slot.history_ended.cancelled() => {}
                 _ = self.publication.read(), if publication_contended => {}
                 result = progress.changed() => {
                     result.map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
@@ -2223,6 +2277,163 @@ mod event_scrub_tests {
         );
 
         runtime.shutdown().await.unwrap();
+        canonical_rt.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn wait_for_cut_fails_fast_on_shutdown_and_permanent_close_and_discovery_broadcasts() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::SpaceKind,
+            epoch::DataRoot,
+            ports::{
+                CallBudget, Cancellation, MaintenanceContext, ServiceAuthority, ServicePurpose,
+            },
+        };
+
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("notarium-wait-for-cut-close-{}", hex::encode(raw)));
+        std::fs::create_dir_all(&path).unwrap();
+        let root = DataRoot::new(&path);
+        let (canonical, canonical_rt) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes(raw),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+        let make_budget = || CallBudget {
+            request: RequestId::from_bytes([0xE1; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        };
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0xE2; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xE3; 16]),
+        };
+        let actor = PrincipalId::from_bytes([0xE4; 16]);
+        canonical
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([0xE5; 16]),
+                slug: "close-fast".into(),
+                kind: SpaceKind::Personal,
+                owner: actor,
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+
+        let runtime = ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: make_budget(),
+            },
+            root.clone(),
+            ProjectionGeneration::new(1).unwrap(),
+            ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let engine = runtime.engine();
+
+        // 1. Multi-subscriber discovery watch broadcasts to every active supervisor.
+        let mut rx_active = engine.discovery.subscribe();
+        let mut rx_candidate = engine.discovery.subscribe();
+        engine.notify_discovery();
+        tokio::time::timeout(Duration::from_millis(200), rx_active.changed())
+            .await
+            .expect("active supervisor must wake on discovery broadcast")
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(200), rx_candidate.changed())
+            .await
+            .expect("candidate supervisor must also wake on discovery broadcast")
+            .unwrap();
+        assert_eq!(*rx_active.borrow(), *rx_candidate.borrow());
+
+        // 2. Permanent publication closure fails `wait_for_cut` fast with `NotReady`
+        //    instead of stalling for the full 5s wait budget.
+        let unreachable_seq = SpaceSeq::new(999).unwrap();
+        let wait_budget = make_budget();
+        let started = Instant::now();
+        let (closed_res, ()) = tokio::join!(
+            engine.wait_for_cut(
+                &scope,
+                unreachable_seq,
+                &wait_budget,
+                Duration::from_secs(5)
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                engine.close_publication_permanently();
+            }
+        );
+        let close_elapsed = started.elapsed();
+        assert!(
+            matches!(
+                closed_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::NotReady
+            ),
+            "permanent publication closure must fail wait_for_cut with NotReady, got {:?}",
+            closed_res.err()
+        );
+        assert!(
+            close_elapsed < Duration::from_secs(1),
+            "wait_for_cut must fail fast after close_publication_permanently, elapsed={close_elapsed:?}"
+        );
+        runtime.shutdown().await.unwrap();
+
+        // 3. `runtime.shutdown()` fails in-flight `wait_for_cut` fast with `NotReady`.
+        let runtime2 = ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: make_budget(),
+            },
+            root,
+            ProjectionGeneration::new(2).unwrap(),
+            ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let engine2 = runtime2.engine();
+        let wait_budget2 = make_budget();
+        let started2 = Instant::now();
+        let (stop_res, shutdown_res) = tokio::join!(
+            engine2.wait_for_cut(
+                &scope,
+                unreachable_seq,
+                &wait_budget2,
+                Duration::from_secs(5)
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                runtime2.shutdown().await
+            }
+        );
+        let stop_elapsed = started2.elapsed();
+        shutdown_res.unwrap();
+        assert!(
+            matches!(
+                stop_res,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::NotReady
+            ),
+            "runtime.shutdown() must fail wait_for_cut fast with NotReady, got {:?}",
+            stop_res.err()
+        );
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "wait_for_cut must fail fast on runtime shutdown, elapsed={stop_elapsed:?}"
+        );
+
         canonical_rt.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&path);
     }

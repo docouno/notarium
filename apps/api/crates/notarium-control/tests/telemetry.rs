@@ -193,17 +193,23 @@ async fn exercise(pg: bool) {
             notarium_core::DomainError::AccessDenied
         ))
     ));
-    // An un-narrowed PAT whose Space grants lack read_classes still filters hidden resources.
+    // A PAT whose Space grants all lack read_classes drops those Spaces,
+    // marks spaces_narrowed, and is rejected from account-wide call inspection.
     let mut no_read_grants = ctx.auth().spaces().clone();
     for grant in no_read_grants.values_mut() {
         grant.read_classes.clear();
     }
-    let unreadable = AccountContext::new(ctx.auth().for_pat(no_read_grants).unwrap(), budget());
-    let limited = service
-        .get_agent_call(unreadable, RequestId::from_bytes([2; 16]))
-        .await
-        .unwrap();
-    assert!(limited.detail.unwrap().resources.is_empty());
+    let unreadable_auth = ctx.auth().for_pat(no_read_grants).unwrap();
+    assert!(unreadable_auth.spaces().is_empty() && unreadable_auth.is_space_narrowed());
+    let unreadable = AccountContext::new(unreadable_auth, budget());
+    assert!(matches!(
+        service
+            .get_agent_call(unreadable, RequestId::from_bytes([2; 16]))
+            .await,
+        Err(notarium_core::error::PortError::Domain(
+            notarium_core::DomainError::AccessDenied
+        ))
+    ));
 
     // Verify keyset pagination across calls with limit=1 (exercises tuple cursor `(started_at, call_id)`).
     let mut seen_calls = Vec::new();
@@ -719,6 +725,8 @@ async fn cleanup_operational_tables(pg: bool) {
                     safe_result: "{}".into(),
                     effect: "read".into(),
                     expires_at: old + 1000,
+                    state: "committed".into(),
+                    owner_call: None,
                 },
                 TargetRecord::ProviderBudgetBuckets {
                     budget_kind: "space".into(),

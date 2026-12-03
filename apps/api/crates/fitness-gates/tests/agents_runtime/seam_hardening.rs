@@ -12428,6 +12428,7 @@ async fn authority_narrowing_chat_and_replay_seams(
         request_key: CommandKey::from_bytes([0xD2, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         request_hash: ContentDigest::from_bytes([0xD2; 32]),
         operation: "create_note".into(),
+        caller: None,
     };
     fixture
         .control
@@ -12438,6 +12439,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                 safe_result: "{\"ok\":true}".into(),
                 effect: AgentEffect::Write,
                 ttl_ms: 60_000,
+                tentative: false,
             },
         )
         .await
@@ -12472,6 +12474,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                         safe_result: "{\"forged\":true}".into(),
                         effect: AgentEffect::None,
                         ttl_ms: 60_000,
+                        tentative: false,
                     },
                 )
                 .await,
@@ -12491,10 +12494,12 @@ async fn authority_narrowing_chat_and_replay_seams(
                         ]),
                         request_hash: ContentDigest::from_bytes([0xD2; 32]),
                         operation: "create_note".into(),
+                        caller: None,
                     },
                     safe_result: "{\"ok\":true}".into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
+                    tentative: false,
                 },
             )
             .await,
@@ -22259,43 +22264,24 @@ async fn verify_part_i_locks_and_rollback(
     if let Some(g) = write_only_grants.get_mut(&s2.history.space_id) {
         g.read_classes.clear();
     }
-    let write_only_sc = SpaceContext::new(
-        notarium_core::auth::EngineAuthContext::for_human(
-            notarium_core::auth::VerifiedHuman::attest(
-                actor.clone(),
-                GrantId::from_bytes([0xF0, 9, 11, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
-                write_only_grants,
-                true,
-            ),
+    let write_only_auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes([0xF0, 9, 11, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+            write_only_grants,
+            true,
         ),
-        s2.history.clone(),
-        budget(),
-    )
-    .unwrap();
-    let rb_view_err = fixture
-        .canonical
-        .rollback_agent_run_by_id(
-            write_only_sc,
-            Mutation {
-                identity: CommandIdentity {
-                    scope: s2.history.clone(),
-                    actor: actor.clone(),
-                    key: CommandKey::from_bytes([
-                        0xF0, 9, 11, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
-                    ]),
-                    hash: ContentDigest::from_bytes([0xF0; 32]),
-                },
-                preconditions: Preconditions::default(),
-                input: AgentRunId::from_bytes([0xF0, 9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            },
-        )
-        .await;
+    );
+    assert!(
+        !write_only_auth.spaces().contains_key(&s2.history.space_id),
+        "empty read_classes Space must be dropped from auth.spaces()"
+    );
     assert!(
         matches!(
-            rb_view_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            SpaceContext::new(write_only_auth, s2.history.clone(), budget()),
+            Err(DomainError::ResourceNotFound)
         ),
-        "write-only caller without read permission must not roll back note-only run, got {rb_view_err:?}"
+        "write-only caller without read permission must be rejected at SpaceContext construction"
     );
 }
 
@@ -22908,30 +22894,16 @@ async fn verify_part_i_contract_and_chat_hardening(
         .unwrap()
         .read_classes
         .clear();
-    let wo_sc = SpaceContext::new(
-        owner.auth().for_pat(wo_grants).unwrap(),
-        s2_history.clone(),
-        budget(),
-    )
-    .unwrap();
-    let wo_chat_err = fixture
-        .canonical
-        .read_chat(
-            wo_sc,
-            ChatRead {
-                thread: chat_tid.clone(),
-                leaf: appended.seq,
-                before: None,
-                max_entries: PageLimit::new(10).unwrap(),
-            },
-        )
-        .await;
     assert!(
         matches!(
-            wo_chat_err,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
+            SpaceContext::new(
+                owner.auth().for_pat(wo_grants).unwrap(),
+                s2_history.clone(),
+                budget(),
+            ),
+            Err(DomainError::ResourceNotFound)
         ),
-        "write-only grant must not read chat thread, got {wo_chat_err:?}"
+        "write-only grant must be rejected at SpaceContext construction before reading chat"
     );
     let mut userdoc_only = owner.auth().spaces().clone();
     userdoc_only

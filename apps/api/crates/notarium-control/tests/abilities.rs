@@ -1281,7 +1281,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
             AccountMutation {
                 identity: command(&owner_id, &owner_id, 16, c_s2_req.revision),
                 input: ApproveProviderAttachment {
-                    id: s2_att_id,
+                    id: s2_att_id.clone(),
                     expected: c_s2_req.value.revision,
                     resource_consent_epoch: consent_epoch,
                     credential_consent_epoch: None,
@@ -1362,12 +1362,12 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         matches!(
             provider
                 .select_provider(
-                    SpaceContext::new(s2_pinned_secondary, s2_scope, budget()).unwrap(),
+                    SpaceContext::new(s2_pinned_secondary, s2_scope.clone(), budget()).unwrap(),
                     SelectProvider {
                         kind: PreferenceModelKind::Completion,
                         resource: Some(res_id.clone()),
                         model: Some(model_id.clone()),
-                        project: Some(s2_proj),
+                        project: Some(s2_proj.clone()),
                     },
                 )
                 .await,
@@ -1529,6 +1529,471 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         ),
         "query_disclosure must reject SearchIndexing before probing catalog.folder"
     );
+    // Empty `read_classes` Space hiding across `list_projects`, `provider/*`, and `set_ability_mute`,
+    // plus skipping concurrently hidden Spaces in `list_projects`.
+    {
+        let mut projects = fixture.catalog.project_entries.lock().unwrap();
+        projects.insert(
+            (proj_a.space_id.clone(), proj_a.folder_id.clone()),
+            ProjectInfo {
+                folder: proj_a.clone(),
+                name: "ProjA".into(),
+                project_slug: "proj-a".into(),
+            },
+        );
+        projects.insert(
+            (s2_proj.space_id.clone(), s2_proj.folder_id.clone()),
+            ProjectInfo {
+                folder: s2_proj.clone(),
+                name: "ProjS2".into(),
+                project_slug: "proj-s2".into(),
+            },
+        );
+    }
+    let empty_s2_auth = owner_ctx
+        .auth()
+        .restrict_read_classes(&s2.value.space.id, &BTreeSet::new())
+        .unwrap();
+    let empty_s2_ctx = AccountContext::new(empty_s2_auth.clone(), budget());
+    let listed = service
+        .list_projects(
+            empty_s2_ctx.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .expect("list_projects must skip empty-read_classes Space instead of failing");
+    assert!(
+        listed.items.iter().any(|p| p.folder == proj_a),
+        "list_projects must still return projects from readable Spaces"
+    );
+    assert!(
+        !listed
+            .items
+            .iter()
+            .any(|p| p.folder.space_id == s2.value.space.id),
+        "list_projects must omit projects from empty-read_classes Spaces"
+    );
+    // Concurrently archived Space in catalog must be skipped by `list_projects`, not abort listing.
+    {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        entries
+            .get_mut(&s1.value.space.id)
+            .unwrap()
+            .2
+            .space
+            .lifecycle = SpaceLifecycle::Archived;
+    }
+    let skipped_archived = service
+        .list_projects(
+            owner_ctx.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .expect("list_projects must skip concurrently archived Space");
+    assert!(
+        skipped_archived.items.iter().any(|p| p.folder == s2_proj),
+        "list_projects must continue past hidden Space to return remaining active projects"
+    );
+    assert!(
+        !skipped_archived
+            .items
+            .iter()
+            .any(|p| p.folder.space_id == s1.value.space.id)
+    );
+    {
+        let mut entries = fixture.catalog.entries.lock().unwrap();
+        entries
+            .get_mut(&s1.value.space.id)
+            .unwrap()
+            .2
+            .space
+            .lifecycle = SpaceLifecycle::Active;
+    }
+    // `EngineAuthContext::restrict_read_classes(..., empty)` drops the Space from
+    // `auth.spaces()` and marks `spaces_narrowed`, so `SpaceContext::new` rejects it
+    // directly and `provider/*` hides it uniformly.
+    assert!(
+        !empty_s2_auth.spaces().contains_key(&s2.value.space.id)
+            && empty_s2_auth.is_space_narrowed(),
+        "empty read_classes must drop the Space from auth.spaces() and mark spaces_narrowed"
+    );
+    assert!(
+        matches!(
+            SpaceContext::new(empty_s2_auth.clone(), s2_scope, budget()),
+            Err(DomainError::ResourceNotFound)
+        ),
+        "SpaceContext::new must reject dropped empty-read_classes Space"
+    );
+    assert!(
+        matches!(
+            provider
+                .list_attachments(
+                    empty_s2_ctx.clone(),
+                    res_id.clone(),
+                    ControlPageRequest::new(20, None).unwrap(),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "list_attachments must reject space-narrowed empty-read_classes context"
+    );
+    assert!(
+        matches!(
+            provider
+                .inspect_attachment(empty_s2_ctx.clone(), s2_att_id)
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "inspect_attachment must reject space-narrowed empty-read_classes context"
+    );
+    assert!(
+        matches!(
+            provider
+                .set_preference(
+                    empty_s2_ctx.clone(),
+                    AccountMutation {
+                        identity: command(&owner_id, &owner_id, 21, c_ep.revision),
+                        input: SetProviderPreference {
+                            kind: PreferenceModelKind::Completion,
+                            scope: ProviderPreferenceScope::Space(s2.value.space.id.clone()),
+                            resource: res_id.clone(),
+                            model: model_id.clone(),
+                        },
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "set_preference must reject space-narrowed empty-read_classes context"
+    );
+    // `set_ability_mute` on empty-`read_classes` Space returns `ResourceNotFound` for human
+    // management and `AccessDenied` for `PAT(AbilityWrite)` (never `AbilityWriteForbidden`).
+    let s2_ability = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: s2.value.space.id.clone(),
+            note_id: NoteId::from_bytes([0xC1; 16]),
+        },
+    };
+    assert!(
+        matches!(
+            service
+                .set_ability_mute(
+                    empty_s2_ctx,
+                    AccountMutation {
+                        identity: command(&owner_id, &owner_id, 22, c_ep.revision),
+                        input: SetAbilityMute {
+                            ability: s2_ability.clone(),
+                            muted: true,
+                        },
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "human set_ability_mute on empty-read_classes Space must return ResourceNotFound"
+    );
+    let mut owner_aw_ev = evidence(AuthEvidenceKind::Session, token.expose());
+    owner_aw_ev.evidence = owner_aw_ev.evidence.with_ability_write();
+    let owner_ab_auth = service.resolve(owner_aw_ev).await.unwrap();
+    let owner_ab_ctx = AccountContext::new(owner_ab_auth, budget());
+    let pat_ab_rev = service
+        .account(owner_ab_ctx.clone(), owner_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let ab_pat = service
+        .create_pat(
+            owner_ab_ctx,
+            CreatePat {
+                name: "empty-rc-ab-pat".into(),
+                scope: BearerScope::Write,
+                ability_write: true,
+                selected_spaces: None,
+                expires_at_ms: None,
+                expected: pat_ab_rev,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let ab_pat_empty_s2 = service
+        .resolve(evidence(AuthEvidenceKind::Pat, ab_pat.token.expose()))
+        .await
+        .unwrap()
+        .restrict_read_classes(&s2.value.space.id, &BTreeSet::new())
+        .unwrap();
+    assert!(
+        matches!(
+            service
+                .set_ability_mute(
+                    AccountContext::new(ab_pat_empty_s2, budget()),
+                    AccountMutation {
+                        identity: command(&owner_id, &owner_id, 23, ControlRevision::ZERO),
+                        input: SetAbilityMute {
+                            ability: s2_ability,
+                            muted: true,
+                        },
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "PAT(AbilityWrite) set_ability_mute on empty-read_classes Space must return AccessDenied"
+    );
+
+    // Model-only `select_provider(resource: None, model: Some(shared_model))` must
+    // evaluate full consent admission across all matching resources rather than
+    // failing on an unconsented candidate or truncating at `LIMIT 2`.
+    let shared_model_id = ModelProfileId::from_bytes([85; 16]);
+    let cand_res_a = ProviderResourceId::from_bytes([86; 16]);
+    let cand_res_b = ProviderResourceId::from_bytes([87; 16]);
+    let cand_res_c = ProviderResourceId::from_bytes([88; 16]);
+    let mut acc_rev = service
+        .account(owner_ctx.clone(), owner_id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let mut cand_epochs = std::collections::BTreeMap::new();
+    for (idx, (rid, name)) in [
+        (&cand_res_a, "cand-a"),
+        (&cand_res_b, "cand-b"),
+        (&cand_res_c, "cand-c"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = provider
+            .create_resource(
+                owner_ctx.clone(),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, 140 + (idx as u8) * 2, acc_rev),
+                    input: ProviderResourceSpec {
+                        id: rid.clone(),
+                        name: name.into(),
+                        wire: ProviderWireKind::OpenaiCompatible,
+                        base_url: format!("https://{name}.example/v1"),
+                        credential: None,
+                        headers: vec![],
+                        limits: ProviderLimits::default(),
+                        timeout_ms: 10_000,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let added = provider
+            .put_model(
+                owner_ctx.clone(),
+                AccountMutation {
+                    identity: command(
+                        &owner_id,
+                        &owner_id,
+                        141 + (idx as u8) * 2,
+                        created.revision,
+                    ),
+                    input: PutProviderModel {
+                        resource: rid.clone(),
+                        expected: created.value.revision,
+                        model: ProviderModelSpec {
+                            id: shared_model_id.clone(),
+                            wire_name: "shared-wire-model".into(),
+                            kind: ProviderModelKind::Completion,
+                            accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                            max_input_tokens: 8192,
+                            max_output_tokens: 1024,
+                            tools: true,
+                        },
+                        default: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        acc_rev = added.revision;
+        cand_epochs.insert(rid.clone(), created.value.consent_epoch + 1);
+    }
+    // Consent ONLY `cand_res_c` (the third resource by ID order) on `s2`;
+    // `cand_res_a` and `cand_res_b` share the model ID but lack consent on `s2`.
+    let c_p_req = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 150, acc_rev),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([150; 16]),
+                    expected: None,
+                    resource: cand_res_c.clone(),
+                    resource_consent_epoch: cand_epochs[&cand_res_c],
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: s2.value.space.id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let c_s2_att_id = RequestId::from_bytes([151; 16]);
+    let c_s2_req = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 151, c_p_req.revision),
+                input: RequestProviderAttachment {
+                    id: c_s2_att_id.clone(),
+                    expected: None,
+                    resource: cand_res_c.clone(),
+                    resource_consent_epoch: cand_epochs[&cand_res_c],
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Space(s2.value.space.id.clone()),
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let c_s2_app = provider
+        .approve_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 152, c_s2_req.revision),
+                input: ApproveProviderAttachment {
+                    id: c_s2_att_id,
+                    expected: c_s2_req.value.revision,
+                    resource_consent_epoch: cand_epochs[&cand_res_c],
+                    credential_consent_epoch: None,
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let s2_history_for_sel = fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get(&s2.value.space.id)
+        .unwrap()
+        .2
+        .history
+        .clone();
+    let owner_s2_ctx =
+        SpaceContext::new(owner_ctx.auth().clone(), s2_history_for_sel, budget()).unwrap();
+    let unique_sel = provider
+        .select_provider(
+            owner_s2_ctx.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: None,
+                model: Some(shared_model_id.clone()),
+                project: None,
+            },
+        )
+        .await
+        .expect(
+            "model-only select_provider must skip inadmissible candidates beyond LIMIT 2 and pick the unique admitted resource",
+        );
+    assert_eq!(unique_sel.provider, cand_res_c);
+    assert_eq!(unique_sel.model, shared_model_id);
+
+    // Once a second candidate (`cand_res_a`) is also consented on `s2`, model-only selection
+    // becomes genuinely ambiguous and must fail with `ProviderUnavailable`.
+    let a_p_req = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 153, c_s2_app.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([153; 16]),
+                    expected: None,
+                    resource: cand_res_a.clone(),
+                    resource_consent_epoch: cand_epochs[&cand_res_a],
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: s2.value.space.id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let a_s2_att_id = RequestId::from_bytes([154; 16]);
+    let a_s2_req = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 154, a_p_req.revision),
+                input: RequestProviderAttachment {
+                    id: a_s2_att_id.clone(),
+                    expected: None,
+                    resource: cand_res_a.clone(),
+                    resource_consent_epoch: cand_epochs[&cand_res_a],
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Space(s2.value.space.id.clone()),
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let _a_s2_app = provider
+        .approve_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 155, a_s2_req.revision),
+                input: ApproveProviderAttachment {
+                    id: a_s2_att_id,
+                    expected: a_s2_req.value.revision,
+                    resource_consent_epoch: cand_epochs[&cand_res_a],
+                    credential_consent_epoch: None,
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ambiguous_sel = provider
+        .select_provider(
+            owner_s2_ctx,
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: None,
+                model: Some(shared_model_id),
+                project: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            ambiguous_sel,
+            Err(PortError::Domain(DomainError::Provider {
+                error: notarium_core::ports::ProviderErrorCode::Unavailable
+            }))
+        ),
+        "model-only select_provider must reject genuine multi-provider ambiguity, got {ambiguous_sel:?}"
+    );
+
     let stale_owner_s1 = SpaceContext::new(owner_ctx.auth().clone(), s1_scope, budget()).unwrap();
     service
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))
@@ -1571,4 +2036,384 @@ async fn sqlite_narrow_auth_for_provider() {
 #[tokio::test]
 async fn postgres_narrow_auth_for_provider() {
     narrow_auth_for_provider_enforces_single_tx_ceilings(true).await;
+}
+
+async fn episode_role_revalidation_inside_write_tx(pg: bool) {
+    use std::sync::atomic::Ordering;
+    let _guard = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(pg, "episode_role_reval").await;
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+
+    let boot = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: Some(SecretString::new("owner-pass-123".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let owner_token = boot.session.unwrap().token;
+    let owner_auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, owner_token.expose()))
+        .await
+        .unwrap();
+    let owner_id = owner_auth.principal().clone();
+    let owner_ctx = AccountContext::new(owner_auth.clone(), budget());
+
+    let created_member = service
+        .create_account(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 1, ControlRevision::ZERO),
+                input: NewAccount {
+                    username: "member".into(),
+                    email: None,
+                    display_name: "Member".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let member_id = created_member.value.id.clone();
+    let member_invite = service
+        .issue_one_time(
+            owner_ctx.clone(),
+            IssueOneTime {
+                account: member_id.clone(),
+                purpose: OneTimePurpose::Invite,
+                expected: created_member.value.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let member_token = service
+        .consume_one_time(
+            budget(),
+            ConsumeOneTime {
+                token: member_invite.value.token,
+                purpose: OneTimePurpose::Invite,
+                password: SecretString::new("member-pass-123".into()),
+            },
+        )
+        .await
+        .unwrap()
+        .token;
+
+    let s1_space_id = SpaceId::from_bytes([0xD0; 16]);
+    let s1 = service
+        .create_space(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 2, created_member.revision),
+                input: CreateSpace {
+                    id: s1_space_id,
+                    kind: SpaceKind::Shared,
+                    name: "Role Race Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let s1_id = s1.value.space.id.clone();
+    let s1_history = fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get(&s1_id)
+        .unwrap()
+        .2
+        .history
+        .clone();
+
+    let mut s1_rev = ControlRevision::ZERO;
+    let s1_role = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: s1_id.clone(),
+                note_id: NoteId::from_bytes([0xD1; 16]),
+            },
+        },
+        scope: AbilityScope::Space(s1_id.clone()),
+        revision: RevisionId::from_bytes([0xD2; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: s1_role.clone(),
+            kind: notarium_core::classes::AbilityKind::Role,
+            name: "shared-race-role".into(),
+            description: None,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            healthy: true,
+            skill_links: vec![],
+            metadata: None,
+        });
+
+    let add_member = |rev: ControlRevision, key_byte: u8| {
+        let service = service.clone();
+        let owner_token = owner_token.expose().to_owned();
+        let s1_history = s1_history.clone();
+        let member_id = member_id.clone();
+        async move {
+            let fresh_owner = service
+                .resolve(evidence(AuthEvidenceKind::Session, &owner_token))
+                .await
+                .unwrap();
+            let space_ctx = SpaceContext::new(fresh_owner, s1_history, budget()).unwrap();
+            service
+                .change_membership(
+                    space_ctx,
+                    MembershipChange {
+                        command: CommandKey::from_bytes([key_byte; 16]),
+                        member: member_id,
+                        role: Some(SpaceRole::Editor),
+                        expected: rev,
+                    },
+                )
+                .await
+                .unwrap()
+                .revision
+        }
+    };
+    let remove_member = |rev: ControlRevision, key_byte: u8| {
+        let service = service.clone();
+        let owner_token = owner_token.expose().to_owned();
+        let s1_history = s1_history.clone();
+        let member_id = member_id.clone();
+        async move {
+            let fresh_owner = service
+                .resolve(evidence(AuthEvidenceKind::Session, &owner_token))
+                .await
+                .unwrap();
+            let space_ctx = SpaceContext::new(fresh_owner, s1_history, budget()).unwrap();
+            service
+                .change_membership(
+                    space_ctx,
+                    MembershipChange {
+                        command: CommandKey::from_bytes([key_byte; 16]),
+                        member: member_id,
+                        role: None,
+                        expected: rev,
+                    },
+                )
+                .await
+                .unwrap()
+                .revision
+        }
+    };
+
+    // 1. StartEpisode::New race: member loses `s1` between `precheck_episode_role` and write tx.
+    s1_rev = add_member(s1_rev, 10).await;
+    let member_ctx_1 = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Session, member_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let new_ep_id = EpisodeId::parse("ses_RaceNew00001").unwrap();
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (new_res, next_rev) = tokio::join!(
+        service.start_or_resume_episode(
+            member_ctx_1,
+            AccountMutation {
+                identity: command(&member_id, &member_id, 11, ControlRevision::ZERO),
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: new_ep_id.clone(),
+                        name: Some("race-new-ep".into()),
+                    },
+                    project_hint: None,
+                    active_role: Some(s1_role.clone()),
+                },
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .ability_tip_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            let rev = remove_member(s1_rev, 12).await;
+            fixture.catalog.ability_tip_gate.release.add_permits(1);
+            rev
+        }
+    );
+    s1_rev = next_rev;
+    assert!(
+        matches!(
+            new_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "StartEpisode::New must reject revoked Space role inside write tx, got {new_res:?}"
+    );
+    let member_check_ctx = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Session, member_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    assert!(matches!(
+        service.get_episode(member_check_ctx, new_ep_id).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // 2. Create a clean episode, then race `update_episode(BindRole)` and `StartEpisode::Id` (Resumed).
+    s1_rev = add_member(s1_rev, 13).await;
+    let member_ctx_2 = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Session, member_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let clean_ep_id = EpisodeId::parse("ses_RaceUpd00001").unwrap();
+    let created_ep = service
+        .start_or_resume_episode(
+            member_ctx_2.clone(),
+            AccountMutation {
+                identity: command(&member_id, &member_id, 14, ControlRevision::ZERO),
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: clean_ep_id.clone(),
+                        name: Some("race-upd-ep".into()),
+                    },
+                    project_hint: None,
+                    active_role: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let _ = created_ep;
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (upd_res, next_rev) = tokio::join!(
+        service.update_episode(
+            member_ctx_2,
+            AccountMutation {
+                identity: command(&member_id, &member_id, 15, ControlRevision::ZERO),
+                input: EpisodeMutation::BindRole(BindEpisodeRole {
+                    episode: clean_ep_id.clone(),
+                    active_role: s1_role.clone(),
+                    project_hint: None,
+                    clear_project_hint: false,
+                }),
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .ability_tip_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            let rev = remove_member(s1_rev, 16).await;
+            fixture.catalog.ability_tip_gate.release.add_permits(1);
+            rev
+        }
+    );
+    s1_rev = next_rev;
+    assert!(
+        matches!(
+            upd_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "update_episode(BindRole) must reject revoked Space role inside write tx, got {upd_res:?}"
+    );
+
+    s1_rev = add_member(s1_rev, 17).await;
+    let member_ctx_3 = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Session, member_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let (resume_res, _next_rev) = tokio::join!(
+        service.start_or_resume_episode(
+            member_ctx_3,
+            AccountMutation {
+                identity: command(&member_id, &member_id, 18, ControlRevision::ZERO),
+                input: StartEpisode {
+                    selector: EpisodeSelector::Id(clean_ep_id.clone()),
+                    project_hint: None,
+                    active_role: Some(s1_role),
+                },
+            },
+        ),
+        async {
+            fixture
+                .catalog
+                .ability_tip_gate
+                .entered
+                .acquire()
+                .await
+                .unwrap()
+                .forget();
+            let rev = remove_member(s1_rev, 19).await;
+            fixture.catalog.ability_tip_gate.release.add_permits(1);
+            rev
+        }
+    );
+    assert!(
+        matches!(
+            resume_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "StartEpisode::Id(Resumed) must reject revoked Space role inside write tx, got {resume_res:?}"
+    );
+    let member_after = AccountContext::new(
+        service
+            .resolve(evidence(AuthEvidenceKind::Session, member_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let ep_after = service
+        .get_episode(member_after, clean_ep_id)
+        .await
+        .unwrap();
+    assert!(
+        ep_after.active_role.is_none(),
+        "revoked Space role must never be persisted onto episode"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_episode_role_revalidation_inside_write_tx() {
+    episode_role_revalidation_inside_write_tx(false).await;
+}
+
+#[tokio::test]
+async fn postgres_episode_role_revalidation_inside_write_tx() {
+    episode_role_revalidation_inside_write_tx(true).await;
 }

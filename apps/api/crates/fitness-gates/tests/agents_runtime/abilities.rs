@@ -950,6 +950,85 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     assert_eq!(keeper_loaded.parts.len(), 2);
     assert!(!keeper_ctx.auth().taint().is_tainted());
 
+    // Muting either an approved attached skill or the approved role mid-run must
+    // immediately block `runtime_abilities::keeper` (live control-plane Keeper
+    // revalidation fails closed with `AuthenticationFailed`).
+    for (idx, muted_target) in [
+        (51u8, approval.approved_skills[0].identity.clone()),
+        (53u8, approval.approved_role.identity.clone()),
+    ] {
+        fixture
+            .control
+            .set_ability_mute(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: notarium_core::receipt::AccountCommandIdentity {
+                        actor: admin_refreshed.auth().principal().clone(),
+                        owner: admin_refreshed.auth().principal().clone(),
+                        key: CommandKey::from_bytes([idx; 16]),
+                        hash: ContentDigest::from_bytes([idx; 32]),
+                        expected: ControlRevision::ZERO,
+                    },
+                    input: SetAbilityMute {
+                        ability: muted_target.clone(),
+                        muted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let muted_err = runtime_abilities::keeper(
+            &local.registry,
+            &keeper_ctx,
+            &keeper_sel,
+            &approval.approved_role,
+            &approval.approved_skills,
+        )
+        .await;
+        assert!(
+            matches!(
+                muted_err,
+                Err(PortError::Domain(DomainError::AuthenticationFailed))
+            ),
+            "runtime_abilities::keeper must reject muted role/skill during an active run with AuthenticationFailed, got {:?}",
+            muted_err.err()
+        );
+        fixture
+            .control
+            .set_ability_mute(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: notarium_core::receipt::AccountCommandIdentity {
+                        actor: admin_refreshed.auth().principal().clone(),
+                        owner: admin_refreshed.auth().principal().clone(),
+                        key: CommandKey::from_bytes([idx + 1; 16]),
+                        hash: ContentDigest::from_bytes([idx + 1; 32]),
+                        expected: ControlRevision::ZERO,
+                    },
+                    input: SetAbilityMute {
+                        ability: muted_target,
+                        muted: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime_abilities::keeper(
+                &local.registry,
+                &keeper_ctx,
+                &keeper_sel,
+                &approval.approved_role,
+                &approval.approved_skills,
+            )
+            .await
+            .expect("unmuting role/skill must restore runtime_abilities::keeper")
+            .parts
+            .len(),
+            2
+        );
+    }
+
     // 1. Author a Space role linking the Instance skill by bare NoteId (no space prefix) and
     //    verify schedule_ability_candidate resolves and pins it cleanly via Instance fallback.
     let inst_skill_note_id = inst_skill.structured_content["noteId"]

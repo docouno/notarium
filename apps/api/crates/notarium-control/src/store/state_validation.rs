@@ -372,6 +372,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             operation,
             safe_result,
             effect,
+            state,
+            owner_call,
             ..
         } => {
             notarium_core::ids::CommandKey::parse(request_key)?;
@@ -382,8 +384,19 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || request_hash.len() != 32
                 || safe_result.len() > 65_536
                 || !matches!(effect.as_str(), "none" | "read" | "write" | "external")
+                || !matches!(state.as_str(), "tentative" | "shared" | "committed")
             {
                 return Err(invalid(ValidationReason::InvalidState));
+            }
+            match (state.as_str(), owner_call.as_deref()) {
+                ("tentative", Some(call_id)) => {
+                    if call_id.len() > 256 {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    notarium_core::ids::RequestId::parse(call_id)?;
+                }
+                ("shared" | "committed", None) => {}
+                _ => return Err(invalid(ValidationReason::InvalidState)),
             }
         }
         TargetRecord::AgentScheduleRuns {

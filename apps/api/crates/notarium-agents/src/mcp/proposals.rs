@@ -450,6 +450,12 @@ pub(super) async fn confirm(
         }
         ProposedAction::Memory(memory) => commit_memory(&owner, authority, memory).await,
     };
+    if let Err(ref error) = outcome
+        && !owner.has_committed()
+        && super::should_abort_tentative_plans(error)
+    {
+        owner.abort_tentative_plans().await;
+    }
     let result = outcome.map_err(|error| {
         note_tools::batch_operational_error(tool.name(), error, owner.has_committed())
     })?;
@@ -466,23 +472,17 @@ pub(super) async fn preview(
     request: ConfirmProposedDiff,
 ) -> Result<ProposedDiffPreview, PortError> {
     let (_, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
-    owner.record_external_space(request.source.space_id.clone());
     let mut target_spaces = std::collections::BTreeSet::new();
     match &envelope.action {
         ProposedAction::Notes(notes) => {
-            let space_id = notes.target_space().clone();
-            owner.record_external_space(space_id.clone());
-            target_spaces.insert(space_id);
+            target_spaces.insert(notes.target_space().clone());
         }
         ProposedAction::Memory(plan) => {
-            let space_id = plan.scope.space_id.clone();
-            owner.record_external_space(space_id.clone());
-            target_spaces.insert(space_id);
+            target_spaces.insert(plan.scope.space_id.clone());
         }
         ProposedAction::Links(links) => {
             for item in links {
                 if let Some(space_id) = item.target_space() {
-                    owner.record_external_space(space_id.clone());
                     target_spaces.insert(space_id.clone());
                 }
             }
@@ -551,7 +551,13 @@ pub(super) async fn preview(
                 .spaces()
                 .get(space_id)
                 .ok_or(DomainError::ResourceNotFound)?;
-            if grant.role == notarium_core::auth::SpaceRole::Viewer {
+            if grant.role == notarium_core::auth::SpaceRole::Viewer
+                || grant.write_classes.is_empty()
+                || (matches!(envelope.action, ProposedAction::Memory(_))
+                    && !grant
+                        .write_classes
+                        .contains(&notarium_core::classes::DocClass::AgentMemory))
+            {
                 return Err(DomainError::SpaceReadOnly.into());
             }
         }
@@ -603,7 +609,7 @@ async fn resolve_for_human<'a>(
         )
     };
     let read_auth = verify(ProposalHumanAccess::ReadOnly).await?;
-    let read_scope = SpaceContext::new(read_auth, request.source.clone(), budget())?;
+    let read_scope = SpaceContext::new(read_auth.clone(), request.source.clone(), budget())?;
     let source = registry
         .engine
         .read_chat_proposal(
@@ -639,6 +645,7 @@ async fn resolve_for_human<'a>(
     }
 
     let write_auth = verify(ProposalHumanAccess::Write).await?;
+    read_auth.check_external_read_not_narrowed(&write_auth)?;
     let owner = ToolCallContext::confirmed(registry, write_auth, budget(), tool, request.proposal)?;
     Ok((source, envelope, owner))
 }
@@ -851,18 +858,19 @@ pub(super) async fn needs_proposal(
                     Ok((scope, located)) if external(&scope.scope().space_id) => {
                         match corpus::admit_provider_note_read(call, &scope, &located).await {
                             Ok(_) => {
-                                let writable = matches!(
-                                    located.facts.class,
-                                    notarium_core::classes::DocClass::UserDoc
-                                        | notarium_core::classes::DocClass::AgentMemory
-                                ) && scope
-                                    .auth()
-                                    .spaces()
-                                    .get(&scope.scope().space_id)
-                                    .is_some_and(|grant| {
-                                        grant.role != notarium_core::auth::SpaceRole::Viewer
-                                            && grant.write_classes.contains(&located.facts.class)
-                                    });
+                                let writable =
+                                    note_tools::authorize_proposal_note_class(located.facts.class)
+                                        .is_ok()
+                                        && scope
+                                            .auth()
+                                            .spaces()
+                                            .get(&scope.scope().space_id)
+                                            .is_some_and(|grant| {
+                                                grant.role != notarium_core::auth::SpaceRole::Viewer
+                                                    && grant
+                                                        .write_classes
+                                                        .contains(&located.facts.class)
+                                            });
                                 if writable {
                                     return Ok(true);
                                 }

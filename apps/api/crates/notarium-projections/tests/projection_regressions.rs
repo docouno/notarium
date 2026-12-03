@@ -543,6 +543,14 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                     requested,
                 )
                 .unwrap();
+            if !allowed {
+                assert!(matches!(
+                    SpaceContext::new(auth.clone(), scope_b.clone(), budget()),
+                    Err(DomainError::ResourceNotFound)
+                ));
+                assert!(!auth.taint().is_tainted());
+                continue;
+            }
             let ctx = SpaceContext::new(auth, scope_b.clone(), budget()).unwrap();
             let filter = FieldFilterAstV1 {
                 version: 1,
@@ -4068,6 +4076,112 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
     );
 
     runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let keep = create_note(
+        &store,
+        &owner,
+        None,
+        "keep-note",
+        DocClass::UserDoc,
+        "# Keep\n".into(),
+    )
+    .await;
+    let purge_me = create_note(
+        &store,
+        &owner,
+        None,
+        "purge-me",
+        DocClass::UserDoc,
+        "# Purge Me\n".into(),
+    )
+    .await;
+
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+
+    // 1. Snapshot taken before a hard purge must fail `hydrate` with `CursorStale`
+    //    instead of falling back to canonical and returning cards across the erasure fence.
+    let pre_purge_snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::default()),
+        )
+        .await
+        .unwrap();
+    let descriptor = pre_purge_snapshot.cut().clone();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: purge_me.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let hydrate_err = engine
+        .hydrate(owner.clone(), descriptor, vec![keep.note.clone()])
+        .await;
+    assert!(
+        matches!(
+            hydrate_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "hydrate across a hard-purge erasure fence must fail CursorStale, got {:?}",
+        hydrate_err.err()
+    );
+
+    // 2. Permanent publication close (`shutdown()`) must terminate live EventStreams
+    //    promptly instead of waiting for caller budget timeout.
+    let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let bus = engine.event_bus();
+    let mut stream = bus
+        .subscribe(
+            owner.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: head,
+            },
+        )
+        .await
+        .unwrap();
+    let shutdown_task = tokio::spawn(async move { runtime.shutdown().await });
+    let next_outcome = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("EventStream::next must not hang after shutdown closes publication");
+    assert!(
+        matches!(next_outcome, Ok(None) | Err(_)),
+        "closed EventStream must terminate with Ok(None) or NotReady error, got {next_outcome:?}"
+    );
+    drop(stream);
+    shutdown_task.await.unwrap().unwrap();
     canonical.shutdown().await.unwrap();
 }
 

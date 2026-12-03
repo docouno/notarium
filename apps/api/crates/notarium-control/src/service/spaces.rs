@@ -116,13 +116,38 @@ pub(super) async fn require_owner(
     auth.authorize_human_management()?;
     require_owner_read(tx, auth, space).await
 }
+pub(super) async fn require_owner_for_lifecycle(
+    tx: &mut Transaction,
+    auth: &EngineAuthContext,
+    space: &SpaceId,
+    state: &str,
+) -> Result<(), PortError> {
+    auth.authorize_human_management()?;
+    if state != "active" && auth.inactive_management_space() == Some(space) {
+        if auth.in_app_provider().is_some() || auth.is_proposal_read() {
+            return Err(access_denied());
+        }
+        if auth.taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
+        let member = rows!(tx,SpaceMembersRow,fetch_optional,"SELECT * FROM space_members WHERE space_id=$1 AND user_id=$2","SELECT * FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),auth.principal().as_str())?;
+        if member.is_none_or(|member| member.role != "owner" || member.admission != "active") {
+            return Err(access_denied());
+        }
+        return Ok(());
+    }
+    require_owner_read(tx, auth, space).await
+}
 impl ControlService {
     pub async fn admit_space_management(
         &self,
         ctx: AccountContext,
         scope: notarium_core::model::HistoryScope,
     ) -> Result<SpaceContext, PortError> {
-        if ctx.auth().in_app_provider().is_some() {
+        if ctx.auth().in_app_provider().is_some()
+            || ctx.auth().is_instance_space(&scope.space_id)
+            || ctx.auth().inactive_management_space().is_some()
+        {
             return Err(access_denied());
         }
         ctx.auth().authorize_human_management()?;
@@ -174,7 +199,8 @@ impl ControlService {
                     if !matches!(space.state.as_str(), "active" | "closing" | "archived") {
                         return Err(access_denied());
                     }
-                    let (read_classes, write_classes) = if space.state == "active" {
+                    let credential = ctx.auth().credential().cloned().ok_or_else(denied)?;
+                    if space.state == "active" {
                         let existing = ctx
                             .auth()
                             .spaces()
@@ -183,10 +209,34 @@ impl ControlService {
                         if existing.role != SpaceRole::Owner || existing.project_root.is_some() {
                             return Err(access_denied());
                         }
-                        (
-                            existing.read_classes.clone(),
-                            existing.write_classes.clone(),
+                        let mut spaces = std::collections::BTreeMap::new();
+                        spaces.insert(
+                            scope.space_id.clone(),
+                            SpaceGrant {
+                                role: SpaceRole::Owner,
+                                read_classes: existing.read_classes.clone(),
+                                write_classes: existing.write_classes.clone(),
+                                project_root: None,
+                            },
+                        );
+                        Ok(EngineAuthContext::for_human(
+                            VerifiedHuman::attest(
+                                ctx.auth().principal().clone(),
+                                ctx.auth().grant().clone(),
+                                spaces,
+                                ctx.auth().has_cap(Cap::AbilityWrite),
+                            )
+                            .with_human_management(ctx.auth().human_management())
+                            .with_credential(credential)
+                            .with_principal_version(current.auth_version as u64)
+                            .with_space_versions(
+                                std::collections::BTreeMap::from([(
+                                    scope.space_id.clone(),
+                                    (space.admission_epoch as u64, space.revision as u64),
+                                )]),
+                            ),
                         )
+                        .mark_spaces_narrowed())
                     } else {
                         if ctx.auth().is_space_narrowed()
                             || ctx
@@ -197,37 +247,15 @@ impl ControlService {
                         {
                             return Err(access_denied());
                         }
-                        (Default::default(), Default::default())
-                    };
-                    let credential = ctx.auth().credential().cloned().ok_or_else(denied)?;
-                    let mut spaces = std::collections::BTreeMap::new();
-                    spaces.insert(
-                        scope.space_id.clone(),
-                        SpaceGrant {
-                            role: SpaceRole::Owner,
-                            read_classes,
-                            write_classes,
-                            project_root: None,
-                        },
-                    );
-                    Ok(EngineAuthContext::for_human(
-                        VerifiedHuman::attest(
+                        Ok(EngineAuthContext::for_inactive_space_management(
                             ctx.auth().principal().clone(),
                             ctx.auth().grant().clone(),
-                            spaces,
-                            ctx.auth().has_cap(Cap::AbilityWrite),
-                        )
-                        .with_human_management(ctx.auth().human_management())
-                        .with_credential(credential)
-                        .with_principal_version(current.auth_version as u64)
-                        .with_space_versions(
-                            std::collections::BTreeMap::from([(
-                                scope.space_id.clone(),
-                                (space.admission_epoch as u64, space.revision as u64),
-                            )]),
-                        ),
-                    )
-                    .mark_spaces_narrowed())
+                            scope.space_id.clone(),
+                            credential,
+                            current.auth_version as u64,
+                            (space.admission_epoch as u64, space.revision as u64),
+                        ))
+                    }
                 },
                 CommitEffect::NotCommitted,
             )
@@ -257,9 +285,9 @@ impl ControlService {
                         &user_read(rtx.inner_mut(), auth.principal().as_str()).await?,
                     )?;
                     let personal_space = account.personal_space.filter(|space| {
-                        auth.spaces().get(space).is_some_and(|grant| {
-                            grant.project_root.is_none() && !grant.read_classes.is_empty()
-                        })
+                        auth.spaces()
+                            .get(space)
+                            .is_some_and(|grant| grant.project_root.is_none())
                     });
                     // A configuration hint for the caller's visible Personal Space.
                     // Model selection still performs disclosure and live admission checks.
@@ -314,10 +342,11 @@ impl ControlService {
         }
         let mut items = Vec::new();
         let mut continuation = None;
-        for (id, grant) in auth.spaces().iter().filter(|(id, grant)| {
-            !grant.read_classes.is_empty()
-                && cursor.as_ref().is_none_or(|cursor| *id > &cursor.last)
-        }) {
+        for (id, grant) in auth
+            .spaces()
+            .iter()
+            .filter(|(id, _)| cursor.as_ref().is_none_or(|cursor| *id > &cursor.last))
+        {
             if items.len() == usize::from(page.limit()) {
                 let last: &AccessibleSpace = items.last().expect("positive page limit");
                 continuation = Some(

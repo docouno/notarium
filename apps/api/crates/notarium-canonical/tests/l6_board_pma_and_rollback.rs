@@ -798,6 +798,68 @@ async fn run_move_board_card_suite(store: &CanonicalStore) -> BoardEffects {
             .expect("read")
             .contains("status: doing")
     );
+    // Retitling a card via `move_board_card` must record the prior title in `note_aliases`.
+    let retitled_1 = store
+        .move_board_card(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                MoveBoardCard {
+                    view: view.clone(),
+                    note: card_3.clone(),
+                    group: doing_grp.clone(),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "title".to_owned(),
+                        Some(YamlValue::String("Board Interim Title".to_owned())),
+                    )]),
+                    expected_note: cross_col.value.revision.revision.clone(),
+                    expected_view: view_created.value.revision.clone(),
+                    expected_rank: RankExpectation::Existing(cross_col.value.rank_revision.clone()),
+                },
+            ),
+        )
+        .await
+        .expect("board_move retitle step 1");
+    let _retitled_2 = store
+        .move_board_card(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                MoveBoardCard {
+                    view: view.clone(),
+                    note: card_3.clone(),
+                    group: doing_grp.clone(),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "title".to_owned(),
+                        Some(YamlValue::String("Board Final Title".to_owned())),
+                    )]),
+                    expected_note: retitled_1.value.revision.revision.clone(),
+                    expected_view: view_created.value.revision.clone(),
+                    expected_rank: RankExpectation::Existing(
+                        retitled_1.value.rank_revision.clone(),
+                    ),
+                },
+            ),
+        )
+        .await
+        .expect("board_move retitle step 2");
+    assert_eq!(
+        store
+            .resolve_note_alias(ctx.clone(), Some(project.clone()), "Board Interim Title")
+            .await
+            .expect("resolve_note_alias after board_move retitle"),
+        Some(notarium_core::model::NoteRef {
+            space_id: scope.space_id.clone(),
+            note_id: card_3.clone(),
+        }),
+        "move_board_card title change must record previous title in note_aliases"
+    );
     // A group of nine unranked cards exceeds the exact-overlay bound on its first move.
     let mut large_cards = Vec::new();
     for id in 112..121 {
@@ -1448,29 +1510,18 @@ async fn run_rollback_agent_run_suite(store: &CanonicalStore) {
         .unwrap()
         .read_classes
         .clear();
-    let write_only = SpaceContext::new(
-        human_ctx.auth().for_pat(grants).unwrap(),
-        scope.clone(),
-        make_budget(),
-    )
-    .unwrap();
     assert!(matches!(
-        store
-            .rollback_agent_run_by_id(write_only.clone(), board_rollback.clone())
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
+        SpaceContext::new(
+            human_ctx.auth().for_pat(grants).unwrap(),
+            scope.clone(),
+            make_budget(),
+        ),
+        Err(DomainError::ResourceNotFound)
     ));
     let rollback_committed = store
         .rollback_agent_run_by_id(human_ctx.clone(), board_rollback.clone())
         .await
         .expect("rollback_agent_run_by_id");
-
-    assert!(matches!(
-        store
-            .rollback_agent_run_by_id(write_only, board_rollback)
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
-    ));
     let rb = rollback_committed.value;
     assert_eq!(rb.trashed.len(), 1);
     assert_eq!(rb.trashed[0].note, n_created);
@@ -2399,20 +2450,23 @@ async fn check_zero_note_run_rollback_isolation(
         .await
         .unwrap();
 
-    // Write-only caller (`read_classes = {}`) and project-pinned caller (`project_root = Some(proj_a)`)
-    // must receive ResourceNotFound without advancing last_seq (no existence oracle, no cross-project noop write).
+    // Write-only caller (`read_classes = {}`) is rejected at SpaceContext construction,
+    // and project-pinned caller (`project_root = Some(proj_a)`) must receive
+    // ResourceNotFound without advancing last_seq (no existence oracle, no cross-project noop write).
     let mut wo_grants = human.auth().spaces().clone();
     wo_grants
         .get_mut(&scope.space_id)
         .unwrap()
         .read_classes
         .clear();
-    let write_only = SpaceContext::new(
-        human.auth().for_pat(wo_grants).unwrap(),
-        scope.clone(),
-        make_budget(),
-    )
-    .unwrap();
+    assert!(matches!(
+        SpaceContext::new(
+            human.auth().for_pat(wo_grants).unwrap(),
+            scope.clone(),
+            make_budget(),
+        ),
+        Err(DomainError::ResourceNotFound)
+    ));
 
     let mut pinned_grants = human.auth().spaces().clone();
     pinned_grants.get_mut(&scope.space_id).unwrap().project_root = Some(proj_a);
@@ -2457,12 +2511,6 @@ async fn check_zero_note_run_rollback_isolation(
     let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
     assert!(matches!(
         store
-            .rollback_agent_run_by_id(write_only.clone(), cmd.clone())
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
-    ));
-    assert!(matches!(
-        store
             .rollback_agent_run_by_id(pinned.clone(), cmd.clone())
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -2504,12 +2552,6 @@ async fn check_zero_note_run_rollback_isolation(
         .await
         .expect("space-wide owner rolls back zero-note run");
     assert!(committed.value.restored.is_empty() && committed.value.trashed.is_empty());
-    assert!(matches!(
-        store
-            .rollback_agent_run_by_id(write_only, cmd.clone())
-            .await,
-        Err(PortError::Domain(DomainError::ResourceNotFound))
-    ));
     assert!(matches!(
         store.rollback_agent_run_by_id(pinned, cmd.clone()).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -3337,6 +3379,70 @@ async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
         assert_eq!(e_after.lifecycle, Lifecycle::Active);
         assert_eq!(e_after.slug, "reuse-slug");
         assert_eq!(f_after.lifecycle, Lifecycle::Trashed);
+
+        // Scenario 4: Rollback restoring a pre-existing title must record the
+        // rolled-back title in `note_aliases` on both SQLite and PostgreSQL.
+        let alias_note = sample_note_id(base + 40);
+        let orig_carrier = "---\ntitle: Rollback Alias Original\n---\n# Rollback Alias Original\n";
+        store
+            .create_note(
+                human_ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: alias_note.clone(),
+                        parent: parent.clone(),
+                        slug: "rb-alias-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: orig_carrier.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let alias_run = sample_run_id(base + 41);
+        let alias_ctx = agent_run_ctx(&human_ctx, alias_run.clone());
+        let alias_edit_plan = extract::finalize_document(
+            orig_carrier,
+            DocClass::UserDoc,
+            &alias_note,
+            &[FieldEdit::Set {
+                key: "title".to_owned(),
+                value: YamlValue::String("Rollback Alias Mutated".to_owned()),
+            }],
+        )
+        .expect("alias_edit_plan");
+        store
+            .edit_note(
+                alias_ctx,
+                next_mutation(
+                    &scope,
+                    &owner,
+                    EditNote {
+                        note: alias_note.clone(),
+                        plan: alias_edit_plan,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .rollback_agent_run_by_id(human_ctx.clone(), next_mutation(&scope, &owner, alias_run))
+            .await
+            .expect("title-edit rollback must succeed");
+        assert_eq!(
+            store
+                .resolve_note_alias(human_ctx.clone(), parent.clone(), "Rollback Alias Mutated")
+                .await
+                .unwrap(),
+            Some(notarium_core::model::NoteRef {
+                space_id: scope.space_id.clone(),
+                note_id: alias_note,
+            }),
+            "RestorePreExisting rollback must record the overwritten title as a note alias"
+        );
     }
 }
 

@@ -527,10 +527,12 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                                 request_key: CommandKey::from_bytes([100 + i; 16]),
                                 request_hash: ContentDigest::from_bytes([100 + i; 32]),
                                 operation: "create_note".into(),
+                                caller: None,
                             },
                             safe_result: "{\"ok\":true}".into(),
                             effect: AgentEffect::Write,
                             ttl_ms: 60_000,
+                            tentative: false,
                         },
                     )
                     .await?;
@@ -581,6 +583,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 request_key: CommandKey::from_bytes([102; 16]),
                 request_hash: ContentDigest::from_bytes([102; 32]),
                 operation: "create_note".into(),
+                caller: None,
             },
         )
         .await
@@ -734,10 +737,12 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                         request_key: CommandKey::from_bytes([88; 16]),
                         request_hash: ContentDigest::from_bytes([89; 32]),
                         operation: "create_note".into(),
+                        caller: None,
                     },
                     safe_result: "{\"ok\":true}".into(),
                     effect: AgentEffect::Write,
                     ttl_ms: 60_000,
+                    tentative: false,
                 },
             )
             .await

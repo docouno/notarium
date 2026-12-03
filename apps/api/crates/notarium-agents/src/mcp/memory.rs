@@ -185,174 +185,6 @@ pub(super) async fn admit_project_boundary(
     Ok(scope)
 }
 
-async fn find_personal_space(
-    call: &ToolCallContext<'_>,
-) -> Result<Option<notarium_core::auth::Space>, PortError> {
-    let whoami = call.registry.control.whoami(call.account()).await?;
-    if let Some(space_id) = whoami.personal_space {
-        if let Ok(found) = call
-            .registry
-            .catalog
-            .space(call.account().budget, space_id.clone())
-            .await
-            && found.space.id == space_id
-            && found.space.lifecycle == notarium_core::auth::SpaceLifecycle::Active
-        {
-            return Ok(Some(found.space));
-        }
-        return Ok(None);
-    }
-    if !call
-        .auth
-        .spaces()
-        .values()
-        .any(|grant| grant.project_root.is_some() && !grant.read_classes.is_empty())
-    {
-        return Ok(None);
-    }
-    const MAX_PAGES: usize = 4096;
-    const CONTROL_PAGE: u16 = 128;
-    let mut next = None;
-    for _ in 0..=MAX_PAGES {
-        let page = call
-            .registry
-            .control
-            .list_spaces(
-                call.account(),
-                notarium_core::ports::ControlPageRequest::new(CONTROL_PAGE, next.clone())?,
-            )
-            .await?;
-        for item in page.items {
-            if item.space.kind == notarium_core::auth::SpaceKind::Personal
-                && item.space.lifecycle == notarium_core::auth::SpaceLifecycle::Active
-                && call
-                    .auth
-                    .spaces()
-                    .get(&item.space.id)
-                    .is_some_and(|grant| !grant.read_classes.is_empty())
-            {
-                return Ok(Some(item.space));
-            }
-        }
-        let Some(cursor) = page.continuation else {
-            break;
-        };
-        next = Some(cursor);
-    }
-    Ok(None)
-}
-
-async fn audit_external_memory_target(
-    call: &ToolCallContext<'_>,
-    target: &MemoryTarget,
-    snapshot: Option<&MemoryTargetSnapshot>,
-) -> Result<(), PortError> {
-    if !matches!(call.target, EgressTarget::ExternalMcp) {
-        return Ok(());
-    }
-    match target {
-        MemoryTarget::User { .. } => {
-            if let Some(snap) = snapshot {
-                let space_id = snap.scope.space_id.clone();
-                call.record_external_space(space_id.clone());
-                let folder_ref = notarium_core::model::FolderRef {
-                    space_id: space_id.clone(),
-                    folder_id: snap.parent.clone(),
-                };
-                if let Ok(info) = call
-                    .registry
-                    .catalog
-                    .folder(call.account(), folder_ref.clone())
-                    .await
-                    && info.reference == folder_ref
-                    && info.lifecycle == notarium_core::model::Lifecycle::Active
-                {
-                    call.record_external_folder(
-                        info.reference,
-                        info.space.clone(),
-                        info.ancestor_folders.clone(),
-                    );
-                    let facts = notarium_core::auth::ResourceFacts {
-                        space: info.space,
-                        class: DocClass::AgentMemory,
-                        project: None,
-                        ancestor_folders: info.ancestor_folders,
-                        folder_write_locked: info.write_locked,
-                        note: None,
-                    };
-                    if call.auth.can_view_resource(&facts).is_ok() {
-                        call.record_external_resource_facts(facts);
-                    }
-                } else if call
-                    .auth
-                    .spaces()
-                    .get(&space_id)
-                    .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory))
-                {
-                    call.record_external_space_class(space_id, DocClass::AgentMemory);
-                }
-            } else if let Some(space) = find_personal_space(call).await? {
-                let space_id = space.id.clone();
-                call.record_external_space(space_id.clone());
-                let facts = notarium_core::auth::ResourceFacts {
-                    space,
-                    class: DocClass::AgentMemory,
-                    project: None,
-                    ancestor_folders: Vec::new(),
-                    folder_write_locked: false,
-                    note: None,
-                };
-                if call.auth.can_view_resource(&facts).is_ok() {
-                    call.record_external_resource_facts(facts);
-                } else if call
-                    .auth
-                    .spaces()
-                    .get(&space_id)
-                    .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory))
-                {
-                    call.record_external_space_class(space_id, DocClass::AgentMemory);
-                }
-            }
-        }
-        MemoryTarget::Project { folder } => {
-            call.record_external_space(folder.space_id.clone());
-            if let Ok(info) = call
-                .registry
-                .catalog
-                .folder(call.account(), folder.clone())
-                .await
-                && info.reference == *folder
-                && info.lifecycle == notarium_core::model::Lifecycle::Active
-            {
-                call.record_external_folder(
-                    info.reference,
-                    info.space.clone(),
-                    info.ancestor_folders.clone(),
-                );
-                let facts = notarium_core::auth::ResourceFacts {
-                    space: info.space,
-                    class: DocClass::AgentMemory,
-                    project: Some(folder.folder_id.clone()),
-                    ancestor_folders: info.ancestor_folders,
-                    folder_write_locked: info.write_locked,
-                    note: None,
-                };
-                if call.auth.can_view_resource(&facts).is_ok() {
-                    call.record_external_resource_facts(facts);
-                }
-            } else if call
-                .auth
-                .spaces()
-                .get(&folder.space_id)
-                .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory))
-            {
-                call.record_external_space_class(folder.space_id.clone(), DocClass::AgentMemory);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
     name: ToolName,
@@ -362,10 +194,9 @@ pub(super) async fn handle(
     let has_version_token = args.version_token.is_some();
     // A retry must follow the authorized identity even if a project handle
     // has been reassigned since the original call.
-    let (route, _): (MemoryRoute, bool) = call
+    let (route, _replayed): (MemoryRoute, bool) = call
         .journal_plan("memory_route", || async {
             let target = args.resolve_target_for_direct_write(call, name).await?;
-            audit_external_memory_target(call, &target, None).await?;
             if matches!(call.target, EgressTarget::InAppProvider { .. })
                 && let MemoryTarget::Project { folder } = &target
             {
@@ -379,6 +210,14 @@ pub(super) async fn handle(
             if matches!(call.target, EgressTarget::InAppProvider { .. })
                 && matches!(target, MemoryTarget::User { .. })
             {
+                if call
+                    .auth
+                    .spaces()
+                    .get(&snapshot.scope.space_id)
+                    .is_some_and(|grant| grant.project_root.is_some())
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let scope = call.space(snapshot.scope.clone())?;
                 let folder_ref = notarium_core::model::FolderRef {
                     space_id: snapshot.scope.space_id.clone(),
@@ -405,12 +244,10 @@ pub(super) async fn handle(
         admit_project_boundary(call, folder, has_version_token).await?;
     }
     let input = args.into_input(route.target);
-    audit_external_memory_target(call, &input.target, None).await?;
     let snapshot = input
         .inspect(call.registry.control.as_ref(), call.account())
         .await?;
     route.scope.check(&snapshot.scope)?;
-    audit_external_memory_target(call, &snapshot.resolved.target, Some(&snapshot)).await?;
     let scope = call.space(snapshot.scope.clone())?;
     let target = snapshot.resolved.target.clone();
     let category = snapshot.resolved.category.clone();
