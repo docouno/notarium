@@ -869,6 +869,14 @@ struct AuditedNote {
 #[derive(Default)]
 struct ExternalMcpAudit {
     spaces: std::collections::BTreeSet<SpaceId>,
+    space_classes: std::collections::BTreeSet<(SpaceId, notarium_core::classes::DocClass)>,
+    folder_visibilities: std::collections::BTreeMap<
+        notarium_core::model::FolderRef,
+        (
+            notarium_core::auth::Space,
+            Vec<notarium_core::ids::FolderId>,
+        ),
+    >,
     resource_facts: Vec<notarium_core::auth::ResourceFacts>,
     notes: std::collections::BTreeMap<(notarium_core::model::NoteRef, RevisionId), AuditedNote>,
     folders: std::collections::BTreeMap<
@@ -963,7 +971,40 @@ impl<'a> ToolCallContext<'a> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.spaces.insert(facts.space.id.clone());
-            guard.resource_facts.push(facts);
+            if !guard.resource_facts.contains(&facts) {
+                guard.resource_facts.push(facts);
+            }
+        }
+    }
+
+    pub(super) fn record_external_space_class(
+        &self,
+        space_id: SpaceId,
+        class: notarium_core::classes::DocClass,
+    ) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            let mut guard = self
+                .external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.spaces.insert(space_id.clone());
+            guard.space_classes.insert((space_id, class));
+        }
+    }
+
+    pub(super) fn record_external_folder(
+        &self,
+        folder: notarium_core::model::FolderRef,
+        space: notarium_core::auth::Space,
+        ancestors: Vec<notarium_core::ids::FolderId>,
+    ) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            let mut guard = self
+                .external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.spaces.insert(space.id.clone());
+            guard.folder_visibilities.insert(folder, (space, ancestors));
         }
     }
 
@@ -1098,6 +1139,18 @@ impl<'a> ToolCallContext<'a> {
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+        }
+        for (space_id, class) in audit.space_classes {
+            if fresh
+                .spaces()
+                .get(&space_id)
+                .is_none_or(|grant| !grant.read_classes.contains(&class))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+        for (folder, (space, ancestors)) in audit.folder_visibilities {
+            fresh.can_view_folder(&space, &folder.folder_id, &ancestors)?;
         }
         for facts in audit.resource_facts {
             fresh.can_view_resource(&facts)?;

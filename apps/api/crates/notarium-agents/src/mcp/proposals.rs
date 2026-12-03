@@ -205,17 +205,14 @@ async fn admit_proposal_targets(
                     .map_err(collapse)?;
                 let owner_scope = planning.space(scope.scope().clone())?;
                 let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
-                let facts = notarium_core::auth::ResourceFacts {
-                    space: folder.space,
-                    class: notarium_core::classes::DocClass::UserDoc,
-                    project: Some(project.folder.folder_id.clone()),
-                    ancestor_folders: folder.ancestor_folders,
-                    folder_write_locked: folder.write_locked,
-                    note: None,
-                };
-                owner_write_scope
-                    .auth()
-                    .authorize_direct_write(&facts, &facts)?;
+                let _ = corpus::authorize_folder_direct_write(
+                    planning,
+                    &owner_write_scope,
+                    &project.folder,
+                    Some(project.folder.folder_id.clone()),
+                    notarium_core::classes::DocClass::UserDoc,
+                )
+                .await?;
                 Ok(())
             }
             .await;
@@ -313,20 +310,14 @@ async fn admit_proposal_targets(
                         .await
                         .map_err(collapse)?;
                 let owner_scope = planning.space(scope.scope().clone())?;
-                let info = call
-                    .registry
-                    .catalog
-                    .folder(planning.account(), folder.clone())
-                    .await?;
-                let facts = notarium_core::auth::ResourceFacts {
-                    space: info.space,
-                    class: notarium_core::classes::DocClass::AgentMemory,
-                    project: Some(folder.folder_id.clone()),
-                    ancestor_folders: info.ancestor_folders,
-                    folder_write_locked: info.write_locked,
-                    note: None,
-                };
-                owner_scope.auth().authorize_direct_write(&facts, &facts)?;
+                let _ = corpus::authorize_folder_direct_write(
+                    planning,
+                    &owner_scope,
+                    folder,
+                    Some(folder.folder_id.clone()),
+                    notarium_core::classes::DocClass::AgentMemory,
+                )
+                .await?;
                 Ok(())
             }
             .await;

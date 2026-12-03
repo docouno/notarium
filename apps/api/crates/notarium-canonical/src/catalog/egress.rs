@@ -1258,7 +1258,92 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             .push(entry);
     }
     const REDACTED_PAGE_LIMIT: i64 = 256;
-    for ((space_id, thread_id), entries) in by_thread {
+    const MAX_CHAIN_COLLAPSE_PASSES: usize = 16;
+    const MAX_JUMP_CHECKS_PER_BATCH: usize = 256;
+
+    struct DerivedChain<'a> {
+        tip: &'a DerivedChatEntryMeta,
+        members: Vec<&'a DerivedChatEntryMeta>,
+        min_created: i64,
+        max_entry_seq: notarium_core::ids::ThreadEntrySeq,
+        max_branch_depth: i32,
+    }
+
+    impl<'a> DerivedChain<'a> {
+        fn from_members(
+            tip: &'a DerivedChatEntryMeta,
+            members: Vec<&'a DerivedChatEntryMeta>,
+        ) -> Self {
+            let min_created = members
+                .iter()
+                .map(|e| e.created_space_seq)
+                .min()
+                .unwrap_or(i64::MAX);
+            let max_entry_seq = members
+                .iter()
+                .map(|e| e.entry_seq)
+                .max()
+                .unwrap_or(tip.entry_seq);
+            let max_branch_depth = members
+                .iter()
+                .map(|e| e.branch_depth)
+                .max()
+                .unwrap_or(tip.branch_depth);
+            Self {
+                tip,
+                members,
+                min_created,
+                max_entry_seq,
+                max_branch_depth,
+            }
+        }
+    }
+
+    async fn flush_redacted_ancestor_checks_tx(
+        tx: &mut BackendConn<'_>,
+        space_id: &SpaceId,
+        thread_id: &notarium_core::ids::ChatThreadId,
+        checks: &mut Vec<(
+            notarium_core::ids::ChatThreadId,
+            notarium_core::ids::ThreadEntrySeq,
+            u32,
+        )>,
+        expected: &mut BTreeMap<
+            (notarium_core::ids::ThreadEntrySeq, u32),
+            BTreeSet<notarium_core::ids::ThreadEntrySeq>,
+        >,
+    ) -> Result<(), PortError> {
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let jumped =
+            crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, checks).await?;
+        for ((start_seq, depth_u32), forbidden_seqs) in std::mem::take(expected) {
+            if let Some(landed) = jumped.get(&(thread_id.clone(), start_seq, depth_u32))
+                && forbidden_seqs.contains(landed)
+            {
+                return Err(DomainError::validation(ValidationReason::SourceMismatch).into());
+            }
+        }
+        checks.clear();
+        Ok(())
+    }
+
+    for ((space_id, thread_id), raw_entries) in by_thread {
+        let mut by_seq: BTreeMap<notarium_core::ids::ThreadEntrySeq, &DerivedChatEntryMeta> =
+            BTreeMap::new();
+        for entry in raw_entries {
+            by_seq
+                .entry(entry.entry_seq)
+                .and_modify(|existing| {
+                    if entry.created_space_seq < existing.created_space_seq {
+                        *existing = entry;
+                    }
+                })
+                .or_insert(entry);
+        }
+        let mut entries: Vec<&DerivedChatEntryMeta> = by_seq.into_values().collect();
+        entries.sort_by_key(|e| std::cmp::Reverse((e.branch_depth, e.entry_seq)));
         let min_created = entries
             .iter()
             .map(|e| e.created_space_seq)
@@ -1270,12 +1355,7 @@ async fn verify_derived_chat_redacted_ancestors_tx(
             .max()
             .unwrap_or(0);
         let max_branch_depth = entries.iter().map(|e| e.branch_depth).max().unwrap_or(0);
-        let tip = entries
-            .iter()
-            .copied()
-            .max_by_key(|e| (e.branch_depth, e.entry_seq))
-            .expect("non-empty derived entries");
-        let mut single_chain: Option<bool> = None;
+        let mut chains: Option<Vec<DerivedChain<'_>>> = None;
         let mut cursor: Option<(i64, i64)> = None;
 
         loop {
@@ -1382,100 +1462,146 @@ async fn verify_derived_chat_redacted_ancestors_tx(
                 .last()
                 .map(|(entry_seq, _, redacted_at)| (*redacted_at, *entry_seq));
 
-            let is_single_chain = match single_chain {
-                Some(v) => v,
+            let chains = match chains.as_ref() {
+                Some(c) => c,
                 None => {
-                    let chain_reqs: Vec<(
-                        notarium_core::ids::ChatThreadId,
-                        notarium_core::ids::ThreadEntrySeq,
-                        u32,
-                    )> = entries
-                        .iter()
-                        .filter(|e| e.entry_seq != tip.entry_seq && e.branch_depth >= 0)
-                        .map(|e| (thread_id.clone(), tip.entry_seq, e.branch_depth as u32))
-                        .collect();
-                    let v = if chain_reqs.is_empty() {
-                        true
-                    } else {
-                        let resolved = crate::chats::jump_to_ancestors_at_depth_batch_tx(
-                            tx,
-                            space_id,
-                            &chain_reqs,
-                        )
-                        .await?;
-                        entries.iter().all(|e| {
-                            e.entry_seq == tip.entry_seq
-                                || (e.branch_depth >= 0
+                    let mut built: Vec<DerivedChain<'_>> = Vec::new();
+                    let mut remaining = entries.clone();
+                    for _ in 0..MAX_CHAIN_COLLAPSE_PASSES {
+                        let Some(&tip) = remaining.first() else {
+                            break;
+                        };
+                        if remaining.len() == 1 {
+                            built.push(DerivedChain::from_members(tip, remaining));
+                            remaining = Vec::new();
+                            break;
+                        }
+                        let distinct_depths: BTreeSet<u32> = remaining[1..]
+                            .iter()
+                            .filter(|e| e.branch_depth >= 0 && e.branch_depth < tip.branch_depth)
+                            .map(|e| e.branch_depth as u32)
+                            .collect();
+                        let mut resolved: BTreeMap<
+                            (
+                                notarium_core::ids::ChatThreadId,
+                                notarium_core::ids::ThreadEntrySeq,
+                                u32,
+                            ),
+                            notarium_core::ids::ThreadEntrySeq,
+                        > = BTreeMap::new();
+                        let depth_vec: Vec<u32> = distinct_depths.into_iter().collect();
+                        for chunk in depth_vec.chunks(MAX_JUMP_CHECKS_PER_BATCH) {
+                            let reqs: Vec<_> = chunk
+                                .iter()
+                                .map(|&d| (thread_id.clone(), tip.entry_seq, d))
+                                .collect();
+                            let part = crate::chats::jump_to_ancestors_at_depth_batch_tx(
+                                tx, space_id, &reqs,
+                            )
+                            .await?;
+                            resolved.extend(part);
+                        }
+                        let mut on_chain = Vec::new();
+                        let mut off_chain = Vec::new();
+                        for entry in remaining {
+                            let is_ancestor = entry.entry_seq == tip.entry_seq
+                                || (entry.branch_depth >= 0
+                                    && entry.branch_depth < tip.branch_depth
                                     && resolved.get(&(
                                         thread_id.clone(),
                                         tip.entry_seq,
-                                        e.branch_depth as u32,
-                                    )) == Some(&e.entry_seq))
-                        })
-                    };
-                    single_chain = Some(v);
-                    v
+                                        entry.branch_depth as u32,
+                                    )) == Some(&entry.entry_seq));
+                            if is_ancestor {
+                                on_chain.push(entry);
+                            } else {
+                                off_chain.push(entry);
+                            }
+                        }
+                        built.push(DerivedChain::from_members(tip, on_chain));
+                        remaining = off_chain;
+                    }
+                    for entry in remaining {
+                        built.push(DerivedChain::from_members(entry, vec![entry]));
+                    }
+                    built.sort_by_key(|a| std::cmp::Reverse(a.max_branch_depth));
+                    chains.insert(built)
                 }
             };
 
-            let mut checks: BTreeSet<(
-                notarium_core::ids::ChatThreadId,
-                notarium_core::ids::ThreadEntrySeq,
-                u32,
-            )> = BTreeSet::new();
-            let mut expected_by_depth_and_start: BTreeMap<
-                (notarium_core::ids::ThreadEntrySeq, u32),
-                BTreeSet<notarium_core::ids::ThreadEntrySeq>,
+            let mut redacted_by_depth: BTreeMap<
+                i32,
+                Vec<(notarium_core::ids::ThreadEntrySeq, i64)>,
             > = BTreeMap::new();
             for (r_seq_raw, r_depth, r_redacted_at) in redacted {
                 if r_depth < 0 || r_seq_raw <= 0 {
                     continue;
                 }
                 let r_seq = notarium_core::ids::ThreadEntrySeq::new(r_seq_raw as u64)?;
+                redacted_by_depth
+                    .entry(r_depth)
+                    .or_default()
+                    .push((r_seq, r_redacted_at));
+            }
+            let mut checks: Vec<(
+                notarium_core::ids::ChatThreadId,
+                notarium_core::ids::ThreadEntrySeq,
+                u32,
+            )> = Vec::with_capacity(MAX_JUMP_CHECKS_PER_BATCH);
+            let mut expected: BTreeMap<
+                (notarium_core::ids::ThreadEntrySeq, u32),
+                BTreeSet<notarium_core::ids::ThreadEntrySeq>,
+            > = BTreeMap::new();
+            let mut inspected: usize = 0;
+
+            for (r_depth, r_entries) in redacted_by_depth {
                 let depth_u32 = r_depth as u32;
-                if is_single_chain {
-                    let any_affected = entries.iter().any(|derived| {
-                        r_seq < derived.entry_seq
-                            && r_redacted_at > derived.created_space_seq
-                            && r_depth < derived.branch_depth
-                    });
-                    if any_affected {
-                        checks.insert((thread_id.clone(), tip.entry_seq, depth_u32));
-                        expected_by_depth_and_start
-                            .entry((tip.entry_seq, depth_u32))
-                            .or_default()
-                            .insert(r_seq);
+                let min_r_seq = r_entries.iter().map(|(s, _)| *s).min().expect("non-empty");
+                let max_r_redacted_at = r_entries.iter().map(|(_, t)| *t).max().expect("non-empty");
+                for chain in chains {
+                    if chain.max_branch_depth <= r_depth {
+                        break;
                     }
-                } else {
-                    for derived in &entries {
-                        if r_seq < derived.entry_seq
-                            && r_redacted_at > derived.created_space_seq
-                            && r_depth < derived.branch_depth
-                        {
-                            checks.insert((thread_id.clone(), derived.entry_seq, depth_u32));
-                            expected_by_depth_and_start
-                                .entry((derived.entry_seq, depth_u32))
-                                .or_default()
-                                .insert(r_seq);
+                    inspected += 1;
+                    if inspected >= 4096 {
+                        inspected = 0;
+                        tokio::task::yield_now().await;
+                    }
+                    if min_r_seq >= chain.max_entry_seq || max_r_redacted_at <= chain.min_created {
+                        continue;
+                    }
+                    let mut forbidden: BTreeSet<notarium_core::ids::ThreadEntrySeq> =
+                        BTreeSet::new();
+                    for &(r_seq, r_redacted_at) in &r_entries {
+                        if r_seq >= chain.max_entry_seq || r_redacted_at <= chain.min_created {
+                            continue;
+                        }
+                        if chain.members.iter().any(|derived| {
+                            r_seq < derived.entry_seq
+                                && r_redacted_at > derived.created_space_seq
+                                && r_depth < derived.branch_depth
+                        }) {
+                            forbidden.insert(r_seq);
+                        }
+                    }
+                    if !forbidden.is_empty() {
+                        checks.push((thread_id.clone(), chain.tip.entry_seq, depth_u32));
+                        expected.insert((chain.tip.entry_seq, depth_u32), forbidden);
+                        if checks.len() >= MAX_JUMP_CHECKS_PER_BATCH {
+                            flush_redacted_ancestor_checks_tx(
+                                tx,
+                                space_id,
+                                thread_id,
+                                &mut checks,
+                                &mut expected,
+                            )
+                            .await?;
                         }
                     }
                 }
             }
-            if !checks.is_empty() {
-                let check_vec: Vec<_> = checks.into_iter().collect();
-                let jumped =
-                    crate::chats::jump_to_ancestors_at_depth_batch_tx(tx, space_id, &check_vec)
-                        .await?;
-                for ((start_seq, depth_u32), forbidden_seqs) in expected_by_depth_and_start {
-                    if let Some(landed) = jumped.get(&(thread_id.clone(), start_seq, depth_u32))
-                        && forbidden_seqs.contains(landed)
-                    {
-                        return Err(
-                            DomainError::validation(ValidationReason::SourceMismatch).into()
-                        );
-                    }
-                }
-            }
+            flush_redacted_ancestor_checks_tx(tx, space_id, thread_id, &mut checks, &mut expected)
+                .await?;
             if !full_page {
                 break;
             }

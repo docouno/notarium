@@ -2567,3 +2567,291 @@ async fn sqlite_pinned_schedule_cursors_and_control_next_slot() {
 async fn postgres_pinned_schedule_cursors_and_control_next_slot() {
     pinned_schedule_cursors_and_control_next_slot(true).await;
 }
+
+async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(pg, "schedules_instance_and_empty_read").await;
+    let t0 = 1_767_225_600_000_i64;
+    fixture.clock.0.store(t0, Ordering::SeqCst);
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "inst-guard-owner".into(),
+                email: None,
+                display_name: "Inst Guard Owner".into(),
+                password: Some(SecretString::new("inst guard password".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let token = bootstrap.session.unwrap().token;
+    let auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    let inst_id = auth
+        .instance_space()
+        .cloned()
+        .expect("bootstrap fixture provisions active Instance space");
+    let ctx = AccountContext::new(auth.clone(), budget());
+    let personal = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "inst-guard-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x61; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: role.clone(),
+            kind: AbilityKind::Role,
+            name: "inst-guard-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+
+    let base_def = ScheduleDefinition {
+        space: personal.space.id.clone(),
+        project: None,
+        title: "Guarded".into(),
+        init_prompt: "Check".into(),
+        cron: "0 */10 * * * * *".into(),
+        timezone: "UTC".into(),
+        approved_role: role.clone(),
+        limits: RunLimits::default(),
+    };
+    let existing = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 230).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x62; 16]),
+                    definition: base_def.clone(),
+                    approved_skills: vec![],
+                    next_slot: tick(t0),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 1. Caller stripped of Instance Skill read cannot mint/update schedules that spawn Keepers.
+    let no_inst_empty = auth
+        .restrict_read_classes(&inst_id, &BTreeSet::new())
+        .unwrap();
+    let no_inst_spaces = auth.restrict_to_spaces(&BTreeSet::from([personal.space.id.clone()]));
+    for (label, narrowed, key_offset) in [
+        ("empty_inst_read", no_inst_empty, 0u8),
+        ("excluded_inst_space", no_inst_spaces, 10u8),
+    ] {
+        let n_ctx = AccountContext::new(narrowed, budget());
+        let create_err = service
+            .create_schedule(
+                n_ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 231 + key_offset).await,
+                    input: CreateSchedule {
+                        id: ScheduleId::from_bytes([0x63 + key_offset; 16]),
+                        definition: base_def.clone(),
+                        approved_skills: vec![],
+                        next_slot: tick(t0 + 600_000),
+                        paused: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                create_err,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "pg={pg} {label}: create_schedule without Instance Skill read must fail AccessDenied, got {create_err:?}"
+        );
+        let mut edited_def = base_def.clone();
+        edited_def.title = format!("Edited {label}");
+        let update_err = service
+            .update_schedule(
+                n_ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 232 + key_offset).await,
+                    input: UpdateSchedule {
+                        schedule: existing.id.clone(),
+                        expected: existing.revision,
+                        definition: edited_def,
+                        approved_skills: None,
+                        next_slot: existing.next_slot,
+                        paused: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                update_err,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "pg={pg} {label}: non-pause update_schedule without Instance Skill read must fail AccessDenied, got {update_err:?}"
+        );
+    }
+
+    // Positive control: `restrict_to_space` preserves readonly Instance grant and may mint.
+    let space_only = auth.restrict_to_space(&personal.space.id).unwrap();
+    let space_only_ctx = AccountContext::new(space_only, budget());
+    let created_ok = service
+        .create_schedule(
+            space_only_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 245).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x6F; 16]),
+                    definition: base_def.clone(),
+                    approved_skills: vec![],
+                    next_slot: tick(t0 + 600_000),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        created_ok.is_ok(),
+        "pg={pg}: restrict_to_space preserving readonly Instance grant must succeed, got {created_ok:?}"
+    );
+
+    // 2. Claim a live run on `existing`, then verify empty-read_classes hides Space across
+    //    list_schedules (matching & wrong epoch), ensure_run_inactive, pause_only update, and delete.
+    let ScheduleClaim::Claimed {
+        run,
+        schedule: after_claim,
+        ..
+    } = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: existing.id.clone(),
+                slot: tick(t0),
+                current_role: role.clone(),
+                expected: existing.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Claimed");
+    };
+    let empty_read = auth
+        .restrict_read_classes(&personal.space.id, &BTreeSet::new())
+        .unwrap();
+    let empty_ctx = AccountContext::new(empty_read.clone(), budget());
+    let matching_scope =
+        SpaceContext::new(empty_read.clone(), personal.history.clone(), budget()).unwrap();
+    let wrong_epoch_scope = SpaceContext::new(
+        empty_read,
+        HistoryScope {
+            space_id: personal.space.id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0xAA; 16]),
+        },
+        budget(),
+    )
+    .unwrap();
+    for (label, sp_ctx) in [
+        ("matching_epoch", matching_scope),
+        ("wrong_epoch", wrong_epoch_scope),
+    ] {
+        let list_err = service
+            .list_schedules(sp_ctx, ControlPageRequest::new(10, None).unwrap())
+            .await;
+        assert!(
+            matches!(
+                list_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg} {label}: empty read_classes list_schedules must return ResourceNotFound, got {list_err:?}"
+        );
+    }
+    let inactive_err = service
+        .ensure_run_inactive(empty_ctx.clone(), personal.space.id.clone(), run)
+        .await;
+    assert!(
+        matches!(
+            inactive_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes ensure_run_inactive must return ResourceNotFound, got {inactive_err:?}"
+    );
+    let pause_err = service
+        .update_schedule(
+            empty_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 246).await,
+                input: UpdateSchedule {
+                    schedule: after_claim.id.clone(),
+                    expected: after_claim.revision,
+                    definition: after_claim.definition.clone(),
+                    approved_skills: None,
+                    next_slot: after_claim.next_slot,
+                    paused: true,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pause_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes pause_only update_schedule must return ResourceNotFound, got {pause_err:?}"
+    );
+    let del_err = service
+        .delete_schedule(
+            empty_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 247).await,
+                input: DeleteSchedule {
+                    schedule: after_claim.id.clone(),
+                    expected: after_claim.revision,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            del_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes delete_schedule must return ResourceNotFound, got {del_err:?}"
+    );
+
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_schedule_instance_mint_and_empty_read_hiding() {
+    schedule_instance_mint_and_empty_read_hiding(false).await;
+}
+
+#[tokio::test]
+async fn postgres_schedule_instance_mint_and_empty_read_hiding() {
+    schedule_instance_mint_and_empty_read_hiding(true).await;
+}

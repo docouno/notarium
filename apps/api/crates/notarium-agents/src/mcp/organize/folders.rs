@@ -470,6 +470,13 @@ async fn plan(
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
+            if dest.reference.folder_id == source.reference.folder_id
+                || dest.ancestor_folders.contains(&source.reference.folder_id)
+                || (source.project.as_ref() == Some(&source.reference.folder_id)
+                    && dest.parent.is_some())
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
             let parent = dest.reference.folder_id.clone();
             let (operation, ancestor_revisions) = if source.parent.as_ref() == Some(&parent) {
                 let revs = capture_ancestor_revisions(

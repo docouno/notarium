@@ -16,9 +16,7 @@ use super::{
 };
 use crate::mcp::{
     ToolName, corpus,
-    note_tools::proposal::{
-        ConfirmedStep, Destination, assert_absent_id, authorize_folder, resolve_destination,
-    },
+    note_tools::proposal::{ConfirmedStep, Destination, assert_absent_id, resolve_destination},
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -223,10 +221,11 @@ pub(in crate::mcp::note_tools) async fn prepare(
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
                 .map_err(collapse)?;
-            authorize_folder(
+            let _ = corpus::authorize_folder_direct_write(
                 owner,
                 &place.write_scope,
                 &destination.anchor,
+                None,
                 DocClass::UserDoc,
             )
             .await?;

@@ -45,6 +45,7 @@ async fn catalog_note(
         return Err(DomainError::ResourceNotFound.into());
     }
     call.auth.can_view_resource(&note.facts)?;
+    call.record_external_resource_facts(note.facts.clone());
     Ok(note)
 }
 
@@ -101,6 +102,7 @@ pub(super) async fn locate_note_preflight(
         return Err(DomainError::ResourceNotFound.into());
     }
     call.auth.can_view_resource(&note.facts)?;
+    call.record_external_resource_facts(note.facts.clone());
     let scope = session::space(call, &note.reference.space_id).await?;
     admit_provider_note_read(call, &scope, &note).await?;
     Ok((scope, note))
@@ -743,7 +745,19 @@ pub(super) async fn authorize_folder_direct_write(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.record_external_space(folder.space.id.clone());
+    call.record_external_folder(
+        folder.reference.clone(),
+        folder.space.clone(),
+        folder.ancestor_folders.clone(),
+    );
+    if call
+        .auth
+        .spaces()
+        .get(&folder.space.id)
+        .is_some_and(|grant| grant.read_classes.contains(&class))
+    {
+        call.record_external_space_class(folder.space.id.clone(), class);
+    }
     let facts = notarium_core::auth::ResourceFacts {
         space: folder.space.clone(),
         class,
@@ -756,7 +770,7 @@ pub(super) async fn authorize_folder_direct_write(
     Ok(folder)
 }
 
-fn join_path_segments(base: &str, rel: &str) -> String {
+pub(super) fn join_folder_path(base: &str, rel: &str) -> String {
     let b = base.trim_matches('/');
     let r = rel.trim_matches('/');
     match (b.is_empty(), r.is_empty()) {
@@ -767,7 +781,7 @@ fn join_path_segments(base: &str, rel: &str) -> String {
     }
 }
 
-fn same_path_segments(actual: &str, expected: &str) -> bool {
+pub(super) fn same_folder_path(actual: &str, expected: &str) -> bool {
     let mut a = actual
         .trim_matches('/')
         .split('/')
@@ -792,6 +806,63 @@ fn same_path_segments(actual: &str, expected: &str) -> bool {
 }
 
 /// Resolve the nearest existing live folder along `(base, path)` (ignoring
+/// historical folder aliases whose canonical path differs from the requested
+/// prefix), returning `(anchor, missing_tail)`.
+pub(super) async fn resolve_nearest_live_folder(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    base: Option<FolderId>,
+    path: &str,
+) -> Result<(FolderSnapshot, String), PortError> {
+    let resolve = |rel: String| {
+        call.registry
+            .engine
+            .resolve_folder_path(scope.clone(), base.clone(), rel)
+    };
+    let base_snap = resolve(String::new())
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    let base_path = base_snap.path.clone();
+    let trimmed = path.trim_matches('/');
+    let expected_exact = join_folder_path(&base_path, trimmed);
+    let (anchor, tail) = if trimmed.is_empty() {
+        (base_snap, String::new())
+    } else if let Some(exact) = resolve(trimmed.to_owned()).await?
+        && same_folder_path(&exact.path, &expected_exact)
+    {
+        (exact, String::new())
+    } else {
+        let mut nearest = base_snap;
+        let mut edges = vec![0];
+        edges.extend(trimmed.match_indices('/').map(|(offset, _)| offset));
+        edges.push(trimmed.len());
+        let (mut present, mut absent) = (0, edges.len() - 1);
+        while absent - present > 1 {
+            let probe = present + (absent - present) / 2;
+            let prefix = &trimmed[..edges[probe]];
+            let expected_prefix = join_folder_path(&base_path, prefix);
+            if let Some(found) = resolve(prefix.to_owned()).await?
+                && same_folder_path(&found.path, &expected_prefix)
+            {
+                present = probe;
+                nearest = found;
+            } else {
+                absent = probe;
+            }
+        }
+        (
+            nearest,
+            trimmed[edges[present]..].trim_start_matches('/').to_owned(),
+        )
+    };
+    scope.scope().check(&anchor.history)?;
+    if anchor.reference.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    Ok((anchor, tail))
+}
+
+/// Resolve the nearest existing live folder along `(base, path)` (ignoring
 /// historical folder aliases) and enforce both provider folder write admission
 /// (`read_scope`) and direct write/lock authorization (`write_scope`).
 pub(super) async fn authorize_nearest_folder_write(
@@ -802,48 +873,7 @@ pub(super) async fn authorize_nearest_folder_write(
     path: &str,
     class: DocClass,
 ) -> Result<(), PortError> {
-    let resolve = |rel: String| {
-        call.registry
-            .engine
-            .resolve_folder_path(write_scope.clone(), base.clone(), rel)
-    };
-    let base_snap = resolve(String::new())
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    let base_path = base_snap.path.clone();
-    let trimmed = path.trim_matches('/');
-    let expected_exact = join_path_segments(&base_path, trimmed);
-    let anchor = if trimmed.is_empty() {
-        base_snap
-    } else if let Some(exact) = resolve(trimmed.to_owned()).await?
-        && same_path_segments(&exact.path, &expected_exact)
-    {
-        exact
-    } else {
-        let mut nearest = base_snap;
-        let mut edges = vec![0];
-        edges.extend(trimmed.match_indices('/').map(|(offset, _)| offset));
-        edges.push(trimmed.len());
-        let (mut present, mut absent) = (0, edges.len() - 1);
-        while absent - present > 1 {
-            let probe = present + (absent - present) / 2;
-            let prefix = &trimmed[..edges[probe]];
-            let expected_prefix = join_path_segments(&base_path, prefix);
-            if let Some(found) = resolve(prefix.to_owned()).await?
-                && same_path_segments(&found.path, &expected_prefix)
-            {
-                present = probe;
-                nearest = found;
-            } else {
-                absent = probe;
-            }
-        }
-        nearest
-    };
-    write_scope.scope().check(&anchor.history)?;
-    if anchor.reference.space_id != write_scope.scope().space_id {
-        return Err(invalid(ValidationReason::ScopeMismatch));
-    }
+    let (anchor, _) = resolve_nearest_live_folder(call, write_scope, base, path).await?;
     admit_folder_write(
         call,
         read_scope,

@@ -30,6 +30,7 @@ impl ScheduleScope<'_> {
         self,
         auth: &EngineAuthContext,
         owner_personal_space: Option<&str>,
+        active_instance: Option<&SpaceId>,
     ) -> Result<(), PortError> {
         self.check_inner(auth, false)?;
         let grant = auth
@@ -44,6 +45,14 @@ impl ScheduleScope<'_> {
         if !required.is_subset(&grant.read_classes) {
             return Err(access_denied());
         }
+        if let Some(inst) = active_instance
+            && !auth.spaces().get(inst).is_some_and(|inst_grant| {
+                inst_grant.read_classes.contains(&DocClass::Skill)
+                    && inst_grant.project_root.is_none()
+            })
+        {
+            return Err(access_denied());
+        }
         Ok(())
     }
 
@@ -52,13 +61,16 @@ impl ScheduleScope<'_> {
         auth: &EngineAuthContext,
         hide_project_mismatch: bool,
     ) -> Result<(), PortError> {
-        if auth.is_instance_space(self.space) {
-            return Err(access_denied());
-        }
         let grant = auth
             .spaces()
             .get(self.space)
             .ok_or(DomainError::ResourceNotFound)?;
+        if grant.read_classes.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if auth.is_instance_space(self.space) {
+            return Err(access_denied());
+        }
         if self
             .project
             .is_some_and(|project| &project.space_id != self.space)

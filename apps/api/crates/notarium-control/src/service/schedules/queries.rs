@@ -132,8 +132,13 @@ impl ControlService {
                 schedule_read(tx.inner_mut(), &id),
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        if let Err(error) = row {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(error);
+        }
         budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+        let row = row?;
         budget
             .run(
                 self.readable_schedule_with_space(
@@ -172,7 +177,7 @@ impl ControlService {
             let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
             return Err(err);
         }
-        let (current, scope, items, has_more) = budget
+        let query_result = budget
             .run(
                 async {
                     let current =
@@ -185,12 +190,13 @@ impl ControlService {
                     let mut items = Vec::with_capacity(target);
                     let mut has_more = false;
                     let mut scanned = 0usize;
-                    let Some(space_grant) = current.auth().spaces().get(&ctx.scope().space_id)
-                    else {
-                        return Ok((current, scope, items, has_more));
-                    };
+                    let space_grant = current
+                        .auth()
+                        .spaces()
+                        .get(&ctx.scope().space_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
                     if space_grant.read_classes.is_empty() {
-                        return Ok((current, scope, items, has_more));
+                        return Err(DomainError::ResourceNotFound.into());
                     }
                     let keeper_schedule_filter = match current.auth().kind() {
                         PrincipalKind::AgentRun(_) | PrincipalKind::SearchIndexing => {
@@ -286,8 +292,13 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        if let Err(error) = query_result {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(error);
+        }
         budget.run(tx.finish(), CommitEffect::NotCommitted).await?;
+        let (current, scope, items, has_more) = query_result?;
         budget
             .run(
                 async {
@@ -531,6 +542,9 @@ impl ControlService {
                         .spaces()
                         .get(&space)
                         .ok_or(DomainError::ResourceNotFound)?;
+                    if grant.read_classes.is_empty() {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     if grant.role == SpaceRole::Viewer || grant.project_root.is_some() {
                         return Err(DomainError::AccessDenied.into());
                     }

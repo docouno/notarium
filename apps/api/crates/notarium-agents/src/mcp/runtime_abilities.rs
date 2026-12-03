@@ -197,7 +197,10 @@ fn role_scope_matches_interactive(
 ) -> bool {
     match scope {
         AbilityScope::System | AbilityScope::Instance => true,
-        AbilityScope::Space(space) => !is_shared || space == primary_space,
+        AbilityScope::Space(space) => {
+            (!is_shared || space == primary_space)
+                && project.is_none_or(|folder| &folder.space_id == space)
+        }
         AbilityScope::Project(folder) => {
             (!is_shared || &folder.space_id == primary_space) && project == Some(folder)
         }
@@ -489,4 +492,49 @@ fn check_selection(
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role_scope_matches_interactive;
+    use notarium_core::{
+        ids::{FolderId, SpaceId},
+        model::FolderRef,
+        ports::AbilityScope,
+    };
+
+    #[test]
+    fn space_role_scope_enforces_project_space_match() {
+        let s1 = SpaceId::from_bytes([1; 16]);
+        let s2 = SpaceId::from_bytes([2; 16]);
+        let p1 = FolderRef {
+            space_id: s1.clone(),
+            folder_id: FolderId::from_bytes([10; 16]),
+        };
+        assert!(
+            !role_scope_matches_interactive(
+                &AbilityScope::Space(s2.clone()),
+                &s1,
+                false,
+                Some(&p1)
+            ),
+            "Personal run with project hint in S1 must reject Space(S2) role"
+        );
+        assert!(
+            role_scope_matches_interactive(&AbilityScope::Space(s1.clone()), &s1, false, Some(&p1)),
+            "Personal run with project hint in S1 must accept Space(S1) role"
+        );
+        assert!(
+            role_scope_matches_interactive(&AbilityScope::Space(s2.clone()), &s1, false, None),
+            "Personal run without project hint may bind Space(S2) role"
+        );
+        assert!(
+            !role_scope_matches_interactive(&AbilityScope::Space(s2), &s1, true, None),
+            "Shared run must still reject foreign Space(S2) role"
+        );
+        assert!(
+            role_scope_matches_interactive(&AbilityScope::Space(s1.clone()), &s1, true, Some(&p1)),
+            "Shared run must accept matching primary Space(S1) role"
+        );
+    }
 }

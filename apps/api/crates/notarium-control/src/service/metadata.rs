@@ -4,7 +4,8 @@ use crate::{error::invalid, store::lease::OperationBudget};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, SpaceLifecycle},
+    auth::{EngineAuthContext, SpaceKind, SpaceLifecycle},
+    classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
     model::{FolderRef, Lifecycle, NoteRef},
@@ -206,6 +207,9 @@ impl ControlService {
             .spaces()
             .get(&space)
             .ok_or(DomainError::ResourceNotFound)?;
+        if grant.read_classes.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         if let MemoryTarget::Project { folder } = target
             && grant
                 .project_root
@@ -265,7 +269,12 @@ impl ControlService {
         ctx: &AccountContext,
         space: &SpaceId,
     ) -> Result<CatalogSpace, PortError> {
-        if !ctx.auth().spaces().contains_key(space) {
+        let grant = ctx
+            .auth()
+            .spaces()
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if grant.read_classes.is_empty() {
             return Err(DomainError::ResourceNotFound.into());
         }
         let value = self
@@ -275,7 +284,10 @@ impl ControlService {
         if value.space.id != *space || value.history.space_id != *space {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        if value.space.lifecycle != SpaceLifecycle::Active {
+        if value.space.lifecycle != SpaceLifecycle::Active
+            || (value.space.kind == SpaceKind::Instance
+                && !grant.read_classes.contains(&DocClass::Skill))
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         Ok(value)

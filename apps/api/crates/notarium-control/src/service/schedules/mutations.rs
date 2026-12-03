@@ -133,6 +133,9 @@ impl ControlService {
             let (revision, committed_value, events, enqueued) = budget.run(async {
             let (owner,_) = self.scoped_manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             let auth = self.revalidate(tx.inner_mut(),ctx.auth()).await?;
+            let active_instance = Self::active_instance_space(tx.inner_mut(), false)
+                .await?
+                .map(|(id, _, _)| id);
             let current = AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
             let locked_row = match &change {
                 Change::Create(input) => {
@@ -223,7 +226,11 @@ impl ControlService {
                 Change::Create(input) => {
                     validate(&input.definition,Some(input.next_slot),self.config.schedule_limits)?;
                     let scope = ScheduleScope::from(&input.definition);
-                    scope.check_mint(current.auth(), owner.personal_space_id.as_deref())?;
+                    scope.check_mint(
+                        current.auth(),
+                        owner.personal_space_id.as_deref(),
+                        active_instance.as_ref(),
+                    )?;
                     let descriptors = approved
                         .as_ref()
                         .map_err(Clone::clone)?
@@ -291,7 +298,11 @@ impl ControlService {
                     let calendar_unchanged = input.definition.cron == previous.definition.cron
                         && input.definition.timezone == previous.definition.timezone;
                     if !pause_only(&input, &previous) {
-                        scope.check_mint(current.auth(), owner.personal_space_id.as_deref())?;
+                        scope.check_mint(
+                        current.auth(),
+                        owner.personal_space_id.as_deref(),
+                        active_instance.as_ref(),
+                    )?;
                         // Only a claim can exhaust a calendar. Ordinary
                         // updates may preserve its already exhausted state.
                         if input.next_slot.is_none() && (previous.next_slot.is_some() || !calendar_unchanged) {

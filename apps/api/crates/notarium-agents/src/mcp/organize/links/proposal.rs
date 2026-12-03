@@ -38,20 +38,12 @@ fn human(call: &ToolCallContext<'_>) -> Result<(), PortError> {
     Ok(())
 }
 
-fn proposal_class(class: DocClass) -> Result<(), PortError> {
-    if matches!(class, DocClass::UserDoc | DocClass::AgentMemory) {
-        Ok(())
-    } else {
-        Err(DomainError::SpaceReadOnly.into())
-    }
-}
-
 pub(in crate::mcp) fn authorize_link_source_owner(
     scope: &SpaceContext,
     facts: &notarium_core::auth::ResourceFacts,
 ) -> Result<(), PortError> {
-    scope.auth().authorize_direct_write(facts, facts)?;
-    proposal_class(facts.class)
+    super::super::super::note_tools::authorize_proposal_note_class(facts.class)?;
+    super::super::super::note_tools::authorize_note_write(scope, facts)
 }
 
 fn validate_single_link_input(input: &LinkInput) -> Result<(), PortError> {
@@ -103,15 +95,13 @@ async fn authorize_confirmed_link(
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
-            scope
-                .auth()
-                .authorize_direct_write(&source.facts, &source.facts)?;
-            proposal_class(source.facts.class)?;
+            super::super::super::note_tools::authorize_proposal_note_class(source.facts.class)?;
+            super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
             source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
             let class = authorize_trashed_replay_source(call, scope, &plan.source).await?;
-            proposal_class(class)?;
+            super::super::super::note_tools::authorize_proposal_note_class(class)?;
             class
         }
         Err(error) => return Err(error),
@@ -194,10 +184,10 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(collapse)?;
-            scope
-                .auth()
-                .authorize_direct_write(&source_note.facts, &source_note.facts)?;
-            proposal_class(source_note.facts.class)?;
+            super::super::super::note_tools::authorize_proposal_note_class(
+                source_note.facts.class,
+            )?;
+            super::super::super::note_tools::authorize_note_write(&scope, &source_note.facts)?;
             let plan =
                 plan_link_located(call, Some(provider), scope, source_note, &link.edge, true)
                     .await?;
@@ -336,7 +326,9 @@ pub(in crate::mcp) async fn describe_links(
         let checked = async {
             call.record_external_space(plan.scope.space_id.clone());
             let scope = call.space(plan.scope.clone())?;
-            proposal_class(authorize(call, &scope, plan, false).await?)
+            super::super::super::note_tools::authorize_proposal_note_class(
+                authorize(call, &scope, plan, false).await?,
+            )
         }
         .await;
         match checked {

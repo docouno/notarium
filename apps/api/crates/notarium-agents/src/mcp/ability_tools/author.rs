@@ -92,15 +92,25 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
-fn require_skill_write(
-    auth: &notarium_core::auth::EngineAuthContext,
-    space: &SpaceId,
-) -> Result<(), PortError> {
-    auth.authorize_ability_mutation()?;
-    let grant = auth
+fn require_skill_write(call: &ToolCallContext<'_>, space: &SpaceId) -> Result<(), PortError> {
+    call.record_external_space(space.clone());
+    if call
+        .auth
+        .spaces()
+        .get(space)
+        .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
+    {
+        call.record_external_space_class(space.clone(), DocClass::Skill);
+    }
+    call.auth.authorize_ability_mutation()?;
+    let grant = call
+        .auth
         .spaces()
         .get(space)
         .ok_or(DomainError::ResourceNotFound)?;
+    if grant.read_classes.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     if grant.role == SpaceRole::Viewer || !grant.write_classes.contains(&DocClass::Skill) {
         return Err(DomainError::SpaceReadOnly.into());
     }
@@ -164,7 +174,7 @@ async fn resolve_target_scope(
                 .instance_space()
                 .cloned()
                 .ok_or(DomainError::ResourceNotFound)?;
-            require_skill_write(&call.auth, &instance_id)?;
+            require_skill_write(call, &instance_id)?;
             let ctx = session::space(call, &instance_id).await?;
             corpus::authorize_nearest_folder_write(
                 call,
@@ -191,7 +201,7 @@ async fn resolve_target_scope(
             if call.auth.is_instance_space(&ctx.scope().space_id) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            require_skill_write(&call.auth, &ctx.scope().space_id)?;
+            require_skill_write(call, &ctx.scope().space_id)?;
             if !call.auth.can_access_space_wide(&ctx.scope().space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -212,7 +222,7 @@ async fn resolve_target_scope(
             if call.auth.is_instance_space(&info.folder.space_id) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            require_skill_write(&call.auth, &info.folder.space_id)?;
+            require_skill_write(call, &info.folder.space_id)?;
             let ctx = session::space(call, &info.folder.space_id).await?;
             let folder_id = info.folder.folder_id.clone();
             corpus::authorize_nearest_folder_write(
@@ -240,64 +250,76 @@ async fn resolve_role_skill_refs(
     }
     let mut out = Vec::with_capacity(raw_skills.len());
     let mut seen = BTreeSet::new();
+    let mut slug_pool: Option<Vec<AbilitySummary>> = None;
     for raw in raw_skills {
         let trimmed = raw.trim();
         let summary = if let Some(identity) = parse_explicit_identity(call, trimmed).await? {
             call.ability_summary(identity).await?
         } else {
             let wanted = normalize_ability_name(trimmed)?;
-            let mut candidates = crate::abilities::list_system_abilities(&call.account());
-            if !candidates.is_empty() {
-                call.record_external_any_system_ability();
-            }
-            if let Some(instance_id) = call.auth.instance_space().cloned() {
-                match session::space(call, &instance_id).await {
-                    Ok(ctx) => match call.registry.catalog.list_space_abilities(ctx, None).await {
-                        Ok(items) => candidates.extend(items),
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
-                    },
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            match role_scope {
-                AbilityScope::Space(space) => match session::space(call, space).await {
-                    Ok(ctx) => match call.registry.catalog.list_space_abilities(ctx, None).await {
-                        Ok(items) => candidates.extend(items),
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
-                    },
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                },
-                AbilityScope::Project(project) => {
-                    match session::space(call, &project.space_id).await {
-                        Ok(ctx) => match call
-                            .registry
-                            .catalog
-                            .list_space_abilities(ctx, Some(project.folder_id.clone()))
-                            .await
-                        {
-                            Ok(items) => candidates.extend(items),
+            let candidates = match slug_pool.as_ref() {
+                Some(pool) => pool,
+                None => {
+                    let mut loaded = crate::abilities::list_system_abilities(&call.account());
+                    if !loaded.is_empty() {
+                        call.record_external_any_system_ability();
+                    }
+                    if let Some(instance_id) = call.auth.instance_space().cloned() {
+                        match session::space(call, &instance_id).await {
+                            Ok(ctx) => {
+                                match call.registry.catalog.list_space_abilities(ctx, None).await {
+                                    Ok(items) => loaded.extend(items),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    match role_scope {
+                        AbilityScope::Space(space) => match session::space(call, space).await {
+                            Ok(ctx) => {
+                                match call.registry.catalog.list_space_abilities(ctx, None).await {
+                                    Ok(items) => loaded.extend(items),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
                             Err(err) if corpus::hidden(&err) => {}
                             Err(err) => return Err(err),
                         },
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
+                        AbilityScope::Project(project) => {
+                            match session::space(call, &project.space_id).await {
+                                Ok(ctx) => match call
+                                    .registry
+                                    .catalog
+                                    .list_space_abilities(ctx, Some(project.folder_id.clone()))
+                                    .await
+                                {
+                                    Ok(items) => loaded.extend(items),
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                },
+                                Err(err) if corpus::hidden(&err) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        AbilityScope::Instance | AbilityScope::System => {}
                     }
+                    loaded.retain(|item| {
+                        item.kind == AbilityKind::Skill
+                            && item.healthy
+                            && item.lifecycle == Lifecycle::Active
+                            && role_scope.can_attach(&item.reference.scope)
+                    });
+                    slug_pool.insert(loaded)
                 }
-                AbilityScope::Instance | AbilityScope::System => {}
-            }
+            };
             let matching: Vec<AbilitySummary> = candidates
-                .into_iter()
-                .filter(|item| {
-                    item.kind == AbilityKind::Skill
-                        && item.name == wanted
-                        && item.healthy
-                        && item.lifecycle == Lifecycle::Active
-                        && role_scope.can_attach(&item.reference.scope)
-                })
+                .iter()
+                .filter(|item| item.name == wanted)
+                .cloned()
                 .collect();
             let chosen =
                 super::unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?;
@@ -442,7 +464,7 @@ pub(super) async fn create(
         })
         .await?;
 
-    require_skill_write(&call.auth, &plan.space_id)?;
+    require_skill_write(call, &plan.space_id)?;
     if let Some(grant) = call.auth.spaces().get(&plan.space_id)
         && let Some(root) = &grant.project_root
         && plan.base_folder.as_ref() != Some(root)
@@ -796,6 +818,9 @@ fn authorize_ability_mute(
             let Some(grant) = auth.spaces().get(&note.space_id) else {
                 return Err(DomainError::ResourceNotFound.into());
             };
+            if grant.read_classes.is_empty() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             if !grant.read_classes.contains(&DocClass::Skill)
                 || grant.project_root.is_some()
                 || (auth.is_instance_space(&note.space_id)
@@ -824,6 +849,22 @@ async fn edit_mute(
             let identity = parse_explicit_identity(call, &args.reference)
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
+            match &identity {
+                AbilityIdentity::Note { note } => {
+                    call.record_external_space(note.space_id.clone());
+                    if call
+                        .auth
+                        .spaces()
+                        .get(&note.space_id)
+                        .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
+                    {
+                        call.record_external_space_class(note.space_id.clone(), DocClass::Skill);
+                    }
+                }
+                AbilityIdentity::System { name } => {
+                    call.record_external_system_ability(name);
+                }
+            }
             authorize_ability_mute(&call.auth, &identity)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(expected) = &args.version_token
@@ -924,7 +965,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             let AbilityIdentity::Note { note } = &identity else {
                 return Err(DomainError::AbilityWriteForbidden.into());
             };
-            require_skill_write(&call.auth, &note.space_id)?;
+            require_skill_write(call, &note.space_id)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(meta) = &summary.metadata {
                 meta.authorize_current_write(&call.auth)?;
@@ -954,17 +995,35 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             let metadata = snapshot.document.metadata();
             call.record_external_note_metadata(metadata.clone());
             metadata.authorize_current_write(space_ctx.auth())?;
-            let in_abilities_dir = snapshot
+            let scope = summary.reference.scope;
+            let live_dir = snapshot
                 .provenance
                 .as_ref()
                 .and_then(|p| p.path.rsplit_once('/'))
-                .is_some_and(|(dir, _)| {
-                    dir == ABILITIES_FOLDER_SLUG
-                        || dir.ends_with(&format!("/{ABILITIES_FOLDER_SLUG}"))
-                });
+                .map(|(dir, _)| dir);
+            let live_scope_matches = match (&scope, live_dir) {
+                (AbilityScope::Instance | AbilityScope::Space(_), Some(dir)) => {
+                    let mut segs = dir.split('/');
+                    matches!(
+                        (segs.next(), segs.next()),
+                        (Some(ab), None)
+                            if notarium_syntax::unicode::lookup_key(ab) == ABILITIES_FOLDER_SLUG
+                    ) && metadata.current_project().is_none()
+                }
+                (AbilityScope::Project(project), Some(dir)) => {
+                    let mut segs = dir.split('/');
+                    matches!(
+                        (segs.next(), segs.next(), segs.next()),
+                        (Some(proj), Some(ab), None)
+                            if !proj.is_empty()
+                                && notarium_syntax::unicode::lookup_key(ab) == ABILITIES_FOLDER_SLUG
+                    ) && metadata.current_project().as_ref() == Some(project)
+                }
+                _ => false,
+            };
             if snapshot.document.class() != DocClass::Skill
                 || snapshot.document.lifecycle() != Lifecycle::Active
-                || !in_abilities_dir
+                || !live_scope_matches
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -983,12 +1042,17 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 .explicit_read(space_ctx.auth())?
                 .to_owned();
             let header = frontmatter::analyze(&source, DocClass::Skill)?;
-            let parsed = parse_ability_frontmatter(header.fields.as_ref(), &summary.name)?;
-            let scope = summary.reference.scope;
-            let mut final_name = summary.name;
-            let mut final_description = summary.description;
-            let mut final_skills: Vec<String> = summary
-                .skill_links
+            let current_slug = snapshot
+                .provenance
+                .as_ref()
+                .and_then(|p| p.path.rsplit('/').next())
+                .and_then(|file| file.strip_suffix(".md"));
+            let fallback_slug = current_slug.unwrap_or(note.note_id.as_str());
+            let parsed = parse_ability_frontmatter(header.fields.as_ref(), fallback_slug)?;
+            let mut final_name = parsed.name;
+            let mut final_description = parsed.description;
+            let mut final_skills: Vec<String> = parsed
+                .skills
                 .iter()
                 .map(super::format_skill_link_json)
                 .collect();
@@ -1014,11 +1078,6 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 }
                 final_name = normalized.clone();
             }
-            let current_slug = snapshot
-                .provenance
-                .as_ref()
-                .and_then(|p| p.path.rsplit('/').next())
-                .and_then(|file| file.strip_suffix(".md"));
             let rename_file = validated_name
                 .as_ref()
                 .is_some_and(|next| current_slug != Some(next.as_str()));
@@ -1060,7 +1119,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let AbilityIdentity::Note { note } = &saved.identity else {
         return Err(DomainError::AbilityWriteForbidden.into());
     };
-    require_skill_write(&call.auth, &note.space_id)?;
+    require_skill_write(call, &note.space_id)?;
     let space_ctx = session::space(call, &note.space_id).await?;
     let (source, final_name, final_description, final_skills) = if replayed {
         load_saved_edit_source(
@@ -1186,7 +1245,7 @@ pub(super) async fn delete(
             let AbilityIdentity::Note { note } = &identity else {
                 return Err(DomainError::AbilityWriteForbidden.into());
             };
-            require_skill_write(&call.auth, &note.space_id)?;
+            require_skill_write(call, &note.space_id)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(meta) = &summary.metadata {
                 meta.authorize_current_write(&call.auth)?;
@@ -1198,7 +1257,7 @@ pub(super) async fn delete(
             })
         })
         .await?;
-    require_skill_write(&call.auth, &plan.space_id)?;
+    require_skill_write(call, &plan.space_id)?;
     let space_ctx = session::space(call, &plan.space_id).await?;
     if plan_replayed {
         verify_ability_replay_write(

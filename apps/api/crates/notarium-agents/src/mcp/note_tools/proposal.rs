@@ -3,7 +3,7 @@ use std::fmt;
 
 use notarium_core::{
     DomainError,
-    auth::{PrincipalKind, ResourceFacts},
+    auth::PrincipalKind,
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, RevisionId},
@@ -753,88 +753,13 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
     assert!(ins_preview.diff.contains("\n+aaaa"));
 }
 
-pub(super) async fn authorize_folder(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    target: &FolderRef,
-    class: DocClass,
-) -> Result<(), PortError> {
-    let live = call
-        .registry
-        .catalog
-        .folder(call.account(), target.clone())
-        .await?;
-    if live.reference != *target
-        || live.space.id != scope.scope().space_id
-        || live.lifecycle != Lifecycle::Active
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let facts = ResourceFacts {
-        space: live.space,
-        class,
-        project: None,
-        ancestor_folders: live.ancestor_folders,
-        folder_write_locked: live.write_locked,
-        note: None,
-    };
-    scope.auth().authorize_direct_write(&facts, &facts)?;
-    Ok(())
-}
-
 pub(super) async fn resolve_destination(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     base: Option<FolderId>,
     path: &str,
 ) -> Result<Destination, PortError> {
-    let resolve = |path: String| {
-        call.registry
-            .engine
-            .resolve_folder_path(scope.clone(), base.clone(), path)
-    };
-    let base_snap = resolve(String::new())
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    let base_path = base_snap.path.clone();
-    let expected_exact = super::join_folder_path(&base_path, path);
-    let (anchor, tail) = if path.is_empty() {
-        (base_snap, String::new())
-    } else if let Some(exact) = resolve(path.to_owned()).await?
-        && super::same_folder_path(&exact.path, &expected_exact)
-    {
-        (exact, String::new())
-    } else {
-        // Find the nearest existing live ancestor with read operations only (ignoring
-        // historical folder aliases whose canonical path differs from the requested prefix).
-        // Its write permission must cover the creation of the missing suffix.
-        let mut nearest = base_snap;
-        let mut edges = vec![0];
-        edges.extend(path.match_indices('/').map(|(offset, _)| offset));
-        edges.push(path.len());
-        let (mut present, mut absent) = (0, edges.len() - 1);
-        while absent - present > 1 {
-            let probe = present + (absent - present) / 2;
-            let prefix = &path[..edges[probe]];
-            let expected_prefix = super::join_folder_path(&base_path, prefix);
-            if let Some(found) = resolve(prefix.to_owned()).await?
-                && super::same_folder_path(&found.path, &expected_prefix)
-            {
-                present = probe;
-                nearest = found;
-            } else {
-                absent = probe;
-            }
-        }
-        (
-            nearest,
-            path[edges[present]..].trim_start_matches('/').to_owned(),
-        )
-    };
-    scope.scope().check(&anchor.history)?;
-    if anchor.reference.space_id != scope.scope().space_id {
-        return Err(invalid(ValidationReason::ScopeMismatch));
-    }
+    let (anchor, tail) = corpus::resolve_nearest_live_folder(call, scope, base, path).await?;
     Ok(Destination {
         anchor: anchor.reference,
         revision: anchor.revision,
@@ -859,7 +784,8 @@ impl Destination {
         if current.reference != self.anchor {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
-        authorize_folder(call, scope, &self.anchor, class).await?;
+        let _ =
+            corpus::authorize_folder_direct_write(call, scope, &self.anchor, None, class).await?;
         if current.revision != self.revision
             || current.path != self.path
             || current.ancestor_folders != self.ancestors
@@ -1009,7 +935,14 @@ pub(in crate::mcp) async fn preflight_proposal(
         .await
         .map_err(collapse)?;
     super::authorize_proposal_note_class(note.facts.class)?;
-    authorize_folder(owner, &owner_scope, &destination.anchor, note.facts.class).await?;
+    let _ = corpus::authorize_folder_direct_write(
+        owner,
+        &owner_scope,
+        &destination.anchor,
+        None,
+        note.facts.class,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1191,7 +1124,14 @@ pub(in crate::mcp) async fn plan_proposal(
                 .await
                 .map_err(collapse)?;
             super::authorize_proposal_note_class(class)?;
-            authorize_folder(owner, &scope, &destination.anchor, class).await?;
+            let _ = corpus::authorize_folder_direct_write(
+                owner,
+                &scope,
+                &destination.anchor,
+                None,
+                class,
+            )
+            .await?;
             PreparedNoteAction::Move {
                 route,
                 destination,

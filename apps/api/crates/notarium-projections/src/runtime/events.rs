@@ -593,13 +593,15 @@ impl EventStream {
                     let target = engine.generation.load_full();
                     let Some(slot) = target.slot(&scope.space_id) else {
                         let slot_added = target.slot_added.notified();
+                        tokio::pin!(slot_added);
+                        slot_added.as_mut().enable();
                         engine.discovery.notify_one();
                         if target.slot(&scope.space_id).is_some() {
                             continue;
                         }
                         tokio::select! {
                             biased;
-                            _ = slot_added => {}
+                            _ = &mut slot_added => {}
                             _ = activation.changed() => {}
                         }
                         continue;

@@ -1165,6 +1165,8 @@ impl ProjectionEngine {
                 // Do not materialize phantom `SpaceSlot` entries for arbitrary or
                 // unauthorized Space IDs; wait for catalog discovery instead.
                 let slot_added = generation.slot_added.notified();
+                tokio::pin!(slot_added);
+                slot_added.as_mut().enable();
                 self.discovery.notify_one();
                 if let Some(slot) = generation.slot(&scope.space_id) {
                     if !slot.is_detached()
@@ -1195,7 +1197,7 @@ impl ProjectionEngine {
                     _ = tokio::time::sleep(remaining) => {
                         return Err(deadline_not_committed("projection_wait", "projected cut unavailable"));
                     }
-                    _ = slot_added => {}
+                    _ = &mut slot_added => {}
                     _ = activation.changed() => {}
                 }
                 continue;
@@ -1204,19 +1206,25 @@ impl ProjectionEngine {
             if slot.is_detached() {
                 continue;
             }
-            if let Ok(_admission) = self.publication.try_read()
-                && !self.publication_closed.load(Ordering::Acquire)
-            {
-                if generation.store.generation() != self.generation.load().store.generation() {
-                    continue;
-                }
-                if let Some(cut) = slot.admitted_cut() {
-                    scope.check(&cut.cut.scope)?;
-                    if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
-                        return Ok(cut);
+            let publication_contended = match self.publication.try_read() {
+                Ok(_admission) => {
+                    if !self.publication_closed.load(Ordering::Acquire) {
+                        if generation.store.generation()
+                            != self.generation.load().store.generation()
+                        {
+                            continue;
+                        }
+                        if let Some(cut) = slot.admitted_cut() {
+                            scope.check(&cut.cut.scope)?;
+                            if cut.cut.projected_seq >= required && !cut.base.repair_pending() {
+                                return Ok(cut);
+                            }
+                        }
                     }
+                    false
                 }
-            }
+                Err(_) => true,
+            };
             let remaining = maximum
                 .min(budget.remaining)
                 .saturating_sub(started.elapsed());
@@ -1233,6 +1241,7 @@ impl ProjectionEngine {
                 _ = tokio::time::sleep(remaining) => {
                     return Err(deadline_not_committed("projection_wait", "projected cut unavailable"));
                 }
+                _ = self.publication.read(), if publication_contended => {}
                 result = progress.changed() => {
                     result.map_err(|_| DomainError::validation(ValidationReason::NotReady))?;
                 }
@@ -2059,6 +2068,158 @@ mod event_scrub_tests {
         assert!(
             post_cont.is_ok(),
             "hydrate_erasure must preserve RetainedReads cursors captured at or after the purge cutoff, got {post_cont:?}"
+        );
+
+        runtime.shutdown().await.unwrap();
+        canonical_rt.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn wait_for_cut_wakes_on_slot_added_and_non_activating_publication_release() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            classes::DocClass,
+            epoch::DataRoot,
+            ports::{
+                CallBudget, Cancellation, CreateNote, MaintenanceContext, Mutation, NoteWritePort,
+                Preconditions, ServiceAuthority, ServicePurpose, SpaceContext,
+            },
+            receipt::CommandIdentity,
+        };
+        use std::collections::BTreeMap;
+
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("notarium-wait-for-cut-wakeup-{}", hex::encode(raw)));
+        std::fs::create_dir_all(&path).unwrap();
+        let root = DataRoot::new(&path);
+        let (canonical, canonical_rt) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes(raw),
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+        let make_budget = || CallBudget {
+            request: RequestId::from_bytes([0xD7; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        };
+        let runtime = ProjectorRuntime::start_sqlite(
+            canonical.clone(),
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: make_budget(),
+            },
+            root,
+            ProjectionGeneration::new(1).unwrap(),
+            ProjectionConfig::default(),
+        )
+        .await
+        .unwrap();
+        let engine = runtime.engine();
+
+        // 1. Slot-added wakeup: register an enabled `slot_added` waiter before `ensure_slot`
+        //    fires `notify_waiters()` and verify it resolves immediately without polling first.
+        let unmaterialized = SpaceId::from_bytes([0xD8; 16]);
+        let generation = engine.generation.load_full();
+        assert!(generation.slot(&unmaterialized).is_none());
+        let slot_added = generation.slot_added.notified();
+        tokio::pin!(slot_added);
+        slot_added.as_mut().enable();
+        let _ = generation.ensure_slot(&unmaterialized);
+        tokio::time::timeout(Duration::from_millis(200), slot_added)
+            .await
+            .expect("enabled slot_added waiter must not lose notify_waiters()");
+
+        // 2. Non-activating `publication.write()` hold: `wait_for_cut` must wake promptly when
+        //    the write guard drops without bumping `activation` or `slot.progress`.
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0xD9; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xDA; 16]),
+        };
+        let actor = PrincipalId::from_bytes([0xDB; 16]);
+        canonical
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([0xDC; 16]),
+                slug: "pub-contend".into(),
+                kind: SpaceKind::Personal,
+                owner: actor.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let owner = SpaceContext::new(
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                actor.clone(),
+                GrantId::from_bytes([0xDD; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )),
+            scope.clone(),
+            make_budget(),
+        )
+        .unwrap();
+        let committed = canonical
+            .create_note(
+                owner,
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor,
+                        key: CommandKey::from_bytes([0xDE; 16]),
+                        hash: ContentDigest::from_bytes([0xDE; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: NoteId::from_bytes([0xDF; 16]),
+                        parent: None,
+                        slug: "wake-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Wake\nBody.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let seq = committed.receipt.seq();
+        engine
+            .wait_for_cut(&scope, seq, &make_budget(), Duration::from_secs(5))
+            .await
+            .expect("initial cut must catch up");
+
+        let write_guard = engine.publication.write().await;
+        let wait_budget = make_budget();
+        let started = Instant::now();
+        let (cut, ()) = tokio::join!(
+            engine.wait_for_cut(&scope, seq, &wait_budget, Duration::from_secs(3)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(write_guard);
+            }
+        );
+        let elapsed = started.elapsed();
+        let cut = cut
+            .expect("wait_for_cut must wake immediately after non-activating publication release");
+        assert!(cut.cut.projected_seq >= seq);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wait_for_cut must not stall until timeout on publication contention, elapsed={elapsed:?}"
         );
 
         runtime.shutdown().await.unwrap();

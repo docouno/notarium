@@ -573,14 +573,14 @@ async fn admit_destination_anchor(
         .resolve_folder_path(scope.clone(), base.clone(), String::new())
         .await?
         .ok_or(DomainError::ResourceNotFound)?;
-    let expected_path = join_folder_path(&base_snap.path, path);
+    let expected_path = corpus::join_folder_path(&base_snap.path, path);
     let anchor = if !path.is_empty()
         && let Some(exact) = call
             .registry
             .engine
             .resolve_folder_path(scope.clone(), base.clone(), path.to_owned())
             .await?
-        && same_folder_path(&exact.path, &expected_path)
+        && corpus::same_folder_path(&exact.path, &expected_path)
     {
         exact
     } else if base.is_none()
@@ -590,7 +590,7 @@ async fn admit_destination_anchor(
             .engine
             .resolve_folder_path(scope.clone(), None, first.to_owned())
             .await?
-        && same_folder_path(&top.path, first)
+        && corpus::same_folder_path(&top.path, first)
     {
         top
     } else {
@@ -605,41 +605,6 @@ async fn admit_destination_anchor(
     )
     .await?;
     corpus::record_folder_origin(call, scope, &anchor.reference).await
-}
-
-pub(super) fn join_folder_path(base: &str, rel: &str) -> String {
-    let b = base.trim_matches('/');
-    let r = rel.trim_matches('/');
-    match (b.is_empty(), r.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => r.to_owned(),
-        (false, true) => b.to_owned(),
-        (false, false) => format!("{b}/{r}"),
-    }
-}
-
-fn same_folder_path(actual: &str, expected: &str) -> bool {
-    let mut a = actual
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty());
-    let mut e = expected
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty());
-    loop {
-        match (a.next(), e.next()) {
-            (Some(x), Some(y)) => {
-                if notarium_syntax::unicode::lookup_key(x)
-                    != notarium_syntax::unicode::lookup_key(y)
-                {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
 }
 
 fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {

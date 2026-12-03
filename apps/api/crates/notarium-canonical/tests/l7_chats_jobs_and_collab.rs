@@ -6705,6 +6705,283 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
         .await
         .expect("acquire_egress for descendant E5 must stay valid after repeat redaction of E1");
     e5_lease.close().await.unwrap();
+
+    // 6. Multi-branch derived chat egress (`is_single_chain == false`):
+    //    Chain-collapsing + bounded-chunk redacted-ancestor checks must accept clean multi-branch
+    //    origins despite sibling redactions, reject any branch with an affected redacted ancestor,
+    //    and preserve per-member `created_space_seq` precision when an earlier member on a collapsed
+    //    chain predated the redaction while the tip postdated it.
+    let multi_thread = sample_thread_id(0x78);
+    store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: multi_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Multi-Branch Redacted Ancestors".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let root_e = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: multi_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Root prompt".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let append_human = |parent_seq: ThreadEntrySeq, tag: &str| {
+        let store = store.clone();
+        let ctx = ctx.clone();
+        let scope = scope.clone();
+        let owner = owner.clone();
+        let multi_thread = multi_thread.clone();
+        let tag = tag.to_owned();
+        async move {
+            store
+                .append_chat(
+                    ctx,
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        AppendChat {
+                            thread: multi_thread,
+                            parent: parent_seq,
+                            kind: ChatEntryKind::Human,
+                            body: ChatInputBody::Text(tag),
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            referenced_notes: Vec::new(),
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .value
+        }
+    };
+    let append_model = |parent_seq: ThreadEntrySeq, tag: &str, run_byte: u8| {
+        let store = store.clone();
+        let ctx = ctx.clone();
+        let scope = scope.clone();
+        let owner = owner.clone();
+        let multi_thread = multi_thread.clone();
+        let tag = tag.to_owned();
+        async move {
+            let run_id = sample_run_id(run_byte);
+            let agent = claim_run(
+                &store,
+                ctx,
+                ChatAudience::Personal,
+                &multi_thread,
+                &run_id,
+                parent_seq,
+            )
+            .await;
+            let entry = store
+                .append_chat(
+                    agent.clone(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        AppendChat {
+                            thread: multi_thread.clone(),
+                            parent: parent_seq,
+                            kind: ChatEntryKind::Model,
+                            body: ChatInputBody::Text(tag),
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: Some(BranchEgressScope::default()),
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            referenced_notes: Vec::new(),
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .value;
+            store
+                .finish_run_if_queue_empty(
+                    agent,
+                    ChatRunRequest {
+                        thread: multi_thread,
+                        expected_run: run_id,
+                    },
+                )
+                .await
+                .unwrap();
+            entry
+        }
+    };
+    // Branch A: root -> A1 -> A2 -> (H_A3) -> A3 (A1 will be redacted AFTER A2, BEFORE A3)
+    let a1 = append_model(root_e.seq, "A1 sensitive", 0x81).await;
+    let a2 = append_model(a1.seq, "A2 before redact", 0x82).await;
+    // Branch B: root -> H_B0 -> B1 -> B2 (clean sibling branch)
+    let h_b0 = append_human(root_e.seq, "Fork B").await;
+    let b1 = append_model(h_b0.seq, "B1 clean", 0x83).await;
+    let b2 = append_model(b1.seq, "B2 clean", 0x84).await;
+    // Branch C: root -> H_C0 -> C1 -> C2 (C2 redacted later; C1 stays clean)
+    let h_c0 = append_human(root_e.seq, "Fork C").await;
+    let c1 = append_model(h_c0.seq, "C1 clean", 0x85).await;
+    let c2 = append_model(c1.seq, "C2 sibling redact", 0x86).await;
+
+    // Redact A1 and C2 (after A2, B2, C1 were created).
+    for target in [a1.seq, c2.seq] {
+        let rev = store
+            .read_chat(
+                ctx.clone(),
+                ChatRead {
+                    thread: multi_thread.clone(),
+                    leaf: target,
+                    before: None,
+                    max_entries: PageLimit::new(1).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+            .thread
+            .revision;
+        store
+            .redact_chat_entry(
+                ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    RedactChatEntry {
+                        thread: multi_thread.clone(),
+                        entry: target,
+                        expected_thread_revision: rev,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    // Append H_A3 -> A3 on Branch A AFTER A1 was redacted (same chain as A2, created post-redaction).
+    let h_a3 = append_human(a2.seq, "Continue A post-redact").await;
+    let a3 = append_model(h_a3.seq, "A3 after redact", 0x87).await;
+
+    let read_origin = |leaf: ThreadEntrySeq, target: ThreadEntrySeq| {
+        let store = store.clone();
+        let ctx = ctx.clone();
+        let multi_thread = multi_thread.clone();
+        async move {
+            store
+                .read_chat_contents(
+                    ctx,
+                    notarium_core::ports::ChatContentRead {
+                        thread: multi_thread,
+                        leaf,
+                        entries: vec![target],
+                    },
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|item| item.content.entry == target)
+                .expect("entry readable")
+                .content
+                .origin()
+        }
+    };
+    let origin_b1 = read_origin(b2.seq, b1.seq).await;
+    let origin_b2 = read_origin(b2.seq, b2.seq).await;
+    let origin_c1 = read_origin(c1.seq, c1.seq).await;
+    let origin_a2 = read_origin(a3.seq, a2.seq).await;
+    let origin_a3 = read_origin(a3.seq, a3.seq).await;
+
+    // Clean multi-branch request (B1 + B2 + C1) passes despite redacted A1 & C2 on other branches.
+    let mut clean_multi = store
+        .acquire_egress(
+            AccountContext::new(ctx.auth().clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: vec![origin_b1.clone(), origin_b2.clone(), origin_c1.clone()],
+                primary: scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect("clean multi-branch origins must pass acquire_egress");
+    clean_multi.close().await.unwrap();
+
+    // Multi-branch request containing A2 (affected by redacted A1) + A3 (post-redaction tip on
+    // same chain) + B2 (other branch) must fail closed `SourceMismatch`.
+    let poisoned_multi = store
+        .acquire_egress(
+            AccountContext::new(ctx.auth().clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: vec![origin_a2, origin_a3.clone(), origin_b2.clone()],
+                primary: scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            Cancellation::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            poisoned_multi,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::SourceMismatch
+        ),
+        "multi-branch origins with affected member A2 under collapsed tip A3 must fail SourceMismatch, got {:?}",
+        poisoned_multi.err()
+    );
+
+    // Multi-branch request with ONLY post-redaction A3 + clean B2 passes (A1 was redacted before A3).
+    let mut post_redact_multi = store
+        .acquire_egress(
+            AccountContext::new(ctx.auth().clone(), make_budget()),
+            ProviderEgressRequest {
+                origins: vec![origin_a3, origin_b2],
+                primary: scope.clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            Cancellation::default(),
+        )
+        .await
+        .expect(
+            "multi-branch origins created strictly after A1 redaction must pass acquire_egress",
+        );
+    post_redact_multi.close().await.unwrap();
 }
 
 #[tokio::test]
