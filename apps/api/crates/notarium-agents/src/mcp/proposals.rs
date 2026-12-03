@@ -158,6 +158,7 @@ async fn admit_proposal_targets(
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
             corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
+            note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             note_tools::preflight_proposal(call, planning, call.tool, args)
                 .await

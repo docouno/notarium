@@ -9,8 +9,8 @@ use notarium_core::{
     ids::{FolderId, NoteId, SpaceId},
     model::{FolderRef, Lifecycle, NoteRef},
     ports::{
-        CatalogDisclosure, CatalogNote, FolderSnapshot, ProviderErrorCode, ProviderSelection,
-        SpaceContext,
+        CatalogDisclosure, CatalogFolder, CatalogNote, FolderSnapshot, ProviderErrorCode,
+        ProviderSelection, SpaceContext,
     },
 };
 use serde_json::Value;
@@ -723,6 +723,144 @@ pub(super) fn sanitize_activation(display: &mut Value) {
             (_, value) => sanitize_display(value),
         }
     }
+}
+
+pub(super) async fn authorize_folder_direct_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &FolderRef,
+    project: Option<FolderId>,
+    class: DocClass,
+) -> Result<CatalogFolder, PortError> {
+    let folder = call
+        .registry
+        .catalog
+        .folder(call.account(), target.clone())
+        .await?;
+    if folder.reference != *target
+        || folder.space.id != scope.scope().space_id
+        || folder.lifecycle != Lifecycle::Active
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    call.record_external_space(folder.space.id.clone());
+    let facts = notarium_core::auth::ResourceFacts {
+        space: folder.space.clone(),
+        class,
+        project,
+        ancestor_folders: folder.ancestor_folders.clone(),
+        folder_write_locked: folder.write_locked,
+        note: None,
+    };
+    scope.auth().authorize_direct_write(&facts, &facts)?;
+    Ok(folder)
+}
+
+fn join_path_segments(base: &str, rel: &str) -> String {
+    let b = base.trim_matches('/');
+    let r = rel.trim_matches('/');
+    match (b.is_empty(), r.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => r.to_owned(),
+        (false, true) => b.to_owned(),
+        (false, false) => format!("{b}/{r}"),
+    }
+}
+
+fn same_path_segments(actual: &str, expected: &str) -> bool {
+    let mut a = actual
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    let mut e = expected
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    loop {
+        match (a.next(), e.next()) {
+            (Some(x), Some(y)) => {
+                if notarium_syntax::unicode::lookup_key(x)
+                    != notarium_syntax::unicode::lookup_key(y)
+                {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Resolve the nearest existing live folder along `(base, path)` (ignoring
+/// historical folder aliases) and enforce both provider folder write admission
+/// (`read_scope`) and direct write/lock authorization (`write_scope`).
+pub(super) async fn authorize_nearest_folder_write(
+    call: &ToolCallContext<'_>,
+    read_scope: &SpaceContext,
+    write_scope: &SpaceContext,
+    base: Option<FolderId>,
+    path: &str,
+    class: DocClass,
+) -> Result<(), PortError> {
+    let resolve = |rel: String| {
+        call.registry
+            .engine
+            .resolve_folder_path(write_scope.clone(), base.clone(), rel)
+    };
+    let base_snap = resolve(String::new())
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    let base_path = base_snap.path.clone();
+    let trimmed = path.trim_matches('/');
+    let expected_exact = join_path_segments(&base_path, trimmed);
+    let anchor = if trimmed.is_empty() {
+        base_snap
+    } else if let Some(exact) = resolve(trimmed.to_owned()).await?
+        && same_path_segments(&exact.path, &expected_exact)
+    {
+        exact
+    } else {
+        let mut nearest = base_snap;
+        let mut edges = vec![0];
+        edges.extend(trimmed.match_indices('/').map(|(offset, _)| offset));
+        edges.push(trimmed.len());
+        let (mut present, mut absent) = (0, edges.len() - 1);
+        while absent - present > 1 {
+            let probe = present + (absent - present) / 2;
+            let prefix = &trimmed[..edges[probe]];
+            let expected_prefix = join_path_segments(&base_path, prefix);
+            if let Some(found) = resolve(prefix.to_owned()).await?
+                && same_path_segments(&found.path, &expected_prefix)
+            {
+                present = probe;
+                nearest = found;
+            } else {
+                absent = probe;
+            }
+        }
+        nearest
+    };
+    write_scope.scope().check(&anchor.history)?;
+    if anchor.reference.space_id != write_scope.scope().space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    admit_folder_write(
+        call,
+        read_scope,
+        &anchor.reference,
+        &anchor.ancestor_folders,
+        class,
+    )
+    .await?;
+    let _ = authorize_folder_direct_write(
+        call,
+        write_scope,
+        &anchor.reference,
+        anchor.project.clone(),
+        class,
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

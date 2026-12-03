@@ -1,6 +1,5 @@
 use notarium_core::{
     DomainError,
-    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, RevisionId},
     model::{FolderRef, HistoryScope},
@@ -360,12 +359,15 @@ async fn admit_folder_snapshot(
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<(), PortError> {
+    let class = scope
+        .auth()
+        .folder_mutation_class(&scope.scope().space_id)?;
     corpus::admit_folder_write(
         call,
         scope,
         &folder.reference,
         &folder.ancestor_folders,
-        DocClass::UserDoc,
+        class,
     )
     .await?;
     corpus::record_folder_origin(call, scope, &folder.reference).await
@@ -407,26 +409,17 @@ async fn authorize_folder_direct_write(
     scope: &SpaceContext,
     snapshot: &FolderSnapshot,
 ) -> Result<(), PortError> {
-    let folder = call
-        .registry
-        .catalog
-        .folder(call.account(), snapshot.reference.clone())
-        .await?;
-    if folder.reference != snapshot.reference
-        || folder.space.id != scope.scope().space_id
-        || folder.lifecycle != notarium_core::model::Lifecycle::Active
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let facts = notarium_core::auth::ResourceFacts {
-        space: folder.space,
-        class: DocClass::UserDoc,
-        project: snapshot.project.clone(),
-        ancestor_folders: folder.ancestor_folders,
-        folder_write_locked: folder.write_locked,
-        note: None,
-    };
-    scope.auth().authorize_direct_write(&facts, &facts)?;
+    let class = scope
+        .auth()
+        .folder_mutation_class(&scope.scope().space_id)?;
+    let _ = corpus::authorize_folder_direct_write(
+        call,
+        scope,
+        &snapshot.reference,
+        snapshot.project.clone(),
+        class,
+    )
+    .await?;
     Ok(())
 }
 
@@ -441,8 +434,13 @@ async fn authorize_space_wide_rename_project(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
     ) {
-        let Some(selection) = call.provider_selection(scope).await? else {
-            return Err(DomainError::ResourceNotFound.into());
+        let selection = match call.provider_selection(scope).await {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return Err(DomainError::ResourceNotFound.into()),
+            Err(error) if corpus::hidden(&error) => {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            Err(error) => return Err(error),
         };
         if selection.project_only.is_some() {
             return Err(DomainError::ResourceNotFound.into());
@@ -461,7 +459,14 @@ async fn plan(
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
-            authorize_folder_direct_write(call, &address.scope, &source).await?;
+            call.registry
+                .catalog
+                .authorize_folder_subtree_write(
+                    address.scope.clone(),
+                    source.reference.folder_id.clone(),
+                    source.revision.clone(),
+                )
+                .await?;
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
@@ -498,6 +503,14 @@ async fn plan(
             if source.project.as_ref() == Some(&source.reference.folder_id) {
                 return Err(invalid(ValidationReason::InvalidState));
             }
+            call.registry
+                .catalog
+                .authorize_folder_subtree_write(
+                    address.scope.clone(),
+                    source.reference.folder_id.clone(),
+                    source.revision.clone(),
+                )
+                .await?;
             let ancestor_revisions = capture_ancestor_revisions(
                 call,
                 &address.scope,
@@ -526,7 +539,14 @@ async fn plan(
             authorize_space_wide_rename_project(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             admit_folder_snapshot(call, &scope, &source).await?;
-            authorize_folder_direct_write(call, &scope, &source).await?;
+            call.registry
+                .catalog
+                .authorize_folder_subtree_write(
+                    scope.clone(),
+                    source.reference.folder_id.clone(),
+                    source.revision.clone(),
+                )
+                .await?;
             let display_name = args.display_name.as_deref().unwrap_or(&source.name);
             if display_name.trim().is_empty() || display_name.chars().any(char::is_control) {
                 return Err(invalid(ValidationReason::InvalidPathComponent));
@@ -572,7 +592,10 @@ async fn admit_trashed_replay_folder(
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
     }
-    corpus::admit_folder_write(call, scope, &reference, &live.ancestors, DocClass::UserDoc).await
+    let class = scope
+        .auth()
+        .folder_mutation_class(&scope.scope().space_id)?;
+    corpus::admit_folder_write(call, scope, &reference, &live.ancestors, class).await
 }
 
 async fn authorize_settled_unchanged_replay(
@@ -581,6 +604,7 @@ async fn authorize_settled_unchanged_replay(
     scope: &HistoryScope,
     folder: &FolderRef,
 ) -> Result<(), PortError> {
+    let class = fenced.auth().folder_mutation_class(&scope.space_id)?;
     let lookup_account = notarium_core::ports::AccountContext::new(
         fenced.auth().with_preflight_taint(),
         call.budget(),
@@ -605,7 +629,7 @@ async fn authorize_settled_unchanged_replay(
             )?;
             let facts = notarium_core::auth::ResourceFacts {
                 space: live.space,
-                class: DocClass::UserDoc,
+                class,
                 project: None,
                 ancestor_folders: live.ancestor_folders,
                 folder_write_locked: live.write_locked,
@@ -636,7 +660,7 @@ async fn authorize_settled_unchanged_replay(
         .can_view_folder(&space.space, &folder.folder_id, &trashed.ancestors)?;
     let facts = notarium_core::auth::ResourceFacts {
         space: space.space,
-        class: DocClass::UserDoc,
+        class,
         project: trashed.project,
         ancestor_folders: trashed.ancestors,
         folder_write_locked: trashed.write_locked,

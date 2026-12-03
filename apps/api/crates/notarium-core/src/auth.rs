@@ -1724,6 +1724,14 @@ impl EngineAuthContext {
                 grant.role = SpaceRole::Viewer;
                 grant.write_classes.clear();
             }
+        } else {
+            // Proposals act on behalf of an AgentRun and must never widen its
+            // write-class ceiling beyond UserDoc and AgentMemory.
+            for grant in fresh.spaces.values_mut() {
+                grant
+                    .write_classes
+                    .retain(|class| matches!(class, DocClass::UserDoc | DocClass::AgentMemory));
+            }
         }
         Ok(fresh)
     }
@@ -1781,6 +1789,108 @@ impl EngineAuthContext {
             Err(DomainError::AbilityWriteForbidden)
         }
     }
+    /// Shared Space-level metadata visibility guard (active lifecycle,
+    /// nonempty read classes, and `Skill`-only readability on `Instance`).
+    pub(crate) fn can_view_space_metadata(&self, space: &Space) -> DomainResult<&SpaceGrant> {
+        let grant = self
+            .spaces
+            .get(&space.id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if space.lifecycle != SpaceLifecycle::Active
+            || grant.read_classes.is_empty()
+            || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(grant)
+    }
+
+    /// Witness-level document-class visibility guard shared by `ClassEgressFence`
+    /// note, note-bucket, and skill-space witness validators.
+    pub(crate) fn can_view_class_in_space(
+        &self,
+        space: &Space,
+        class: DocClass,
+        note: Option<&NoteRef>,
+        project: Option<&FolderId>,
+    ) -> DomainResult<()> {
+        let grant = self.can_view_space_metadata(space)?;
+        if !grant.read_classes.contains(&class)
+            || (space.kind == SpaceKind::Instance && class != DocClass::Skill)
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        let is_pinned = note.is_some_and(|n| self.readonly_abilities().contains(n));
+        if matches!(self.kind, PrincipalKind::Keeper(_)) && class == DocClass::Skill && !is_pinned {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| project != Some(root))
+            && !(is_pinned && !self.readonly_abilities_in_project_only())
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    }
+
+    /// Witness-level folder/space visibility guard shared by `ClassEgressFence`
+    /// folder, folder-bucket, and space-wide witness validators.
+    pub(crate) fn can_view_folder_in_space(
+        &self,
+        space: &Space,
+        folder: Option<&FolderId>,
+        project: Option<&FolderId>,
+    ) -> DomainResult<()> {
+        let grant = self.can_view_space_metadata(space)?;
+        if grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| folder != Some(root) && project != Some(root))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    }
+
+    /// Memory and ability grants apply to those documents only. Neither grants
+    /// authority to change the containing folder or its write lock.
+    pub fn folder_mutation_class(&self, space: &SpaceId) -> DomainResult<DocClass> {
+        let grant = self
+            .spaces
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if self.is_instance_space(space) {
+            if grant.write_classes.contains(&DocClass::Skill)
+                && grant.read_classes.contains(&DocClass::Skill)
+                && self.authorize_ability_mutation().is_ok()
+            {
+                return Ok(DocClass::Skill);
+            }
+            return Err(DomainError::SpaceReadOnly);
+        }
+        if grant.write_classes.contains(&DocClass::UserDoc)
+            && grant.read_classes.contains(&DocClass::UserDoc)
+        {
+            return Ok(DocClass::UserDoc);
+        }
+        if let Some(class) = grant.write_classes.iter().copied().find(|class| {
+            !matches!(class, DocClass::AgentMemory | DocClass::Skill)
+                && grant.read_classes.contains(class)
+        }) {
+            return Ok(class);
+        }
+        if grant
+            .write_classes
+            .iter()
+            .any(|class| !matches!(class, DocClass::AgentMemory | DocClass::Skill))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Err(DomainError::SpaceReadOnly)
+    }
+
     /// Metadata visibility check that never mutates shared branch taint.
     /// Content reading and provider egress must still call `authorize_folder_read`.
     pub fn can_view_folder(
@@ -1789,17 +1899,11 @@ impl EngineAuthContext {
         folder: &FolderId,
         ancestors: &[FolderId],
     ) -> DomainResult<()> {
-        let grant = self
-            .spaces
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || grant.read_classes.is_empty()
-            || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
-            || grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| root != folder && !ancestors.contains(root))
+        let grant = self.can_view_space_metadata(space)?;
+        if grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| root != folder && !ancestors.contains(root))
         {
             return Err(DomainError::ResourceNotFound);
         }

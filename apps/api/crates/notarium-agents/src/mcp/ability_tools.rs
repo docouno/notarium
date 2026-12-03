@@ -1004,6 +1004,7 @@ async fn parse_explicit_identity_scoped(
                 .await
             {
                 Ok(found) if found.facts.class == DocClass::Skill => {
+                    call.record_external_resource_facts(found.facts);
                     return Ok(Some(AbilityIdentity::Note {
                         note: found.reference,
                     }));
@@ -1028,6 +1029,7 @@ async fn parse_explicit_identity_scoped(
                     .await
                 {
                     Ok(found) if found.facts.class == DocClass::Skill => {
+                        call.record_external_resource_facts(found.facts);
                         return Ok(Some(AbilityIdentity::Note {
                             note: found.reference,
                         }));
@@ -1046,6 +1048,7 @@ async fn parse_explicit_identity_scoped(
             .await
         {
             Ok(located) if located.facts.class == DocClass::Skill => {
+                call.record_external_resource_facts(located.facts);
                 return Ok(Some(AbilityIdentity::Note {
                     note: located.reference,
                 }));

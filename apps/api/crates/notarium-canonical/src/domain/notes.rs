@@ -6650,38 +6650,12 @@ pub(crate) async fn update_space_schema_impl(
     )
     .await?;
 
-    let admission = ctx.clone();
-    let schema_note = request.input.schema_note.clone();
-    let destination = request.input.parent.clone();
-    let read_placement = || {
-        store.with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let srec = load_space_record(tx, &admission.scope().space_id).await?;
-                srec.scope.check(admission.scope())?;
-                authorize_schema_placement_tx(
-                    tx,
-                    &srec,
-                    admission.auth(),
-                    &schema_note,
-                    destination.as_ref().unwrap_or(&srec.root_folder_id),
-                )
-                .await?;
-                Ok(srec)
-            })
-        })
-    };
-    let space_rec = deadline.prepare(&ctx.budget, read_placement).await?;
-
-    let ticket = deadline
+    let space_rec = deadline
         .prepare(&ctx.budget, || {
-            store.stage_blob_for_batch(
-                &space_rec.scope,
-                space_rec.active_epoch,
-                &info.prepared_blob,
-            )
+            store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
         })
         .await?;
-    let staged_bytes = ticket.compressed_size;
+    space_rec.scope.check(ctx.scope())?;
 
     let mut fp_hasher = blake3::Hasher::new();
     fp_hasher.update(request.input.schema_note.as_str().as_bytes());
@@ -6715,6 +6689,54 @@ pub(crate) async fn update_space_schema_impl(
             ),
         ]),
     );
+
+    if let Some(replayed) = deadline
+        .prepare(&ctx.budget, || {
+            try_replay_completed_receipt::<StoredCommittedSchemaRevV1>(
+                store,
+                &space_rec.scope,
+                &idemp,
+                Some(&ctx.budget),
+            )
+        })
+        .await?
+    {
+        deadline.remaining(&ctx.budget)?;
+        return Ok(replayed.into_committed());
+    }
+
+    let admission = ctx.clone();
+    let schema_note = request.input.schema_note.clone();
+    let destination = request.input.parent.clone();
+    let read_placement = || {
+        store.with_read_tx_budget(Some(&ctx.budget), |tx| {
+            Box::pin(async move {
+                let srec = load_space_record(tx, &admission.scope().space_id).await?;
+                srec.scope.check(admission.scope())?;
+                authorize_schema_placement_tx(
+                    tx,
+                    &srec,
+                    admission.auth(),
+                    &schema_note,
+                    destination.as_ref().unwrap_or(&srec.root_folder_id),
+                )
+                .await?;
+                Ok(srec)
+            })
+        })
+    };
+    let space_rec = deadline.prepare(&ctx.budget, read_placement).await?;
+
+    let ticket = deadline
+        .prepare(&ctx.budget, || {
+            store.stage_blob_for_batch(
+                &space_rec.scope,
+                space_rec.active_epoch,
+                &info.prepared_blob,
+            )
+        })
+        .await?;
+    let staged_bytes = ticket.compressed_size;
 
     let scope_cl = space_rec.scope.clone();
     let auth = ctx.auth().clone();

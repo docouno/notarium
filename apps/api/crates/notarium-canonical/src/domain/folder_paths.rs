@@ -950,6 +950,10 @@ async fn existing_prefix_tx(
     confirmation: Option<ContentDigest>,
 ) -> Result<(FolderId, usize), PortError> {
     let mut folders = FolderAncestryCache::default();
+    let base_ancestry = folders
+        .load_ancestry_tx(tx, &space.scope.space_id, &parent, true)
+        .await?;
+    auth.authorize_folder_read(&space.space, &parent, &base_ancestry.ancestors)?;
     for (index, (_, folded)) in parts.iter().enumerate() {
         let Some(found) =
             resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)

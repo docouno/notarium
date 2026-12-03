@@ -108,40 +108,38 @@ pub(super) async fn observe_project(
     })
 }
 
-async fn placement(call: &ToolCallContext<'_>, handle: &str) -> Result<CreatePlacement, PortError> {
+async fn placement(
+    call: &ToolCallContext<'_>,
+    handle: &str,
+    draft_path: Option<&str>,
+) -> Result<CreatePlacement, PortError> {
     let (project, replayed): (CreateProject, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
             let read_scope = call.space(project.scope.clone())?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
-            let folder = call
-                .registry
-                .catalog
-                .folder(call.account(), project.reference.clone())
-                .await?;
-            if folder.reference != project.reference
-                || folder.space.id != project.scope.space_id
-                || folder.lifecycle != Lifecycle::Active
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            corpus::admit_folder_write(
+            let suffix = if let Some(raw) = draft_path {
+                let cleaned = clean_path(raw)?;
+                let project_path = folder_base(call, &write_scope, &project.reference.folder_id)
+                    .await?
+                    .path;
+                super::strip_optional_project_prefix(
+                    &cleaned,
+                    &project_path,
+                    project.project_prefix_digest,
+                )?
+            } else {
+                String::new()
+            };
+            corpus::authorize_nearest_folder_write(
                 call,
                 &read_scope,
-                &project.reference,
-                &folder.ancestor_folders,
+                &write_scope,
+                Some(project.reference.folder_id.clone()),
+                &suffix,
                 DocClass::UserDoc,
             )
             .await?;
-            let facts = ResourceFacts {
-                space: folder.space,
-                class: DocClass::UserDoc,
-                project: Some(project.reference.folder_id.clone()),
-                ancestor_folders: folder.ancestor_folders,
-                folder_write_locked: folder.write_locked,
-                note: None,
-            };
-            write_scope.auth().authorize_direct_write(&facts, &facts)?;
             Ok(project)
         })
         .await?;
@@ -555,10 +553,11 @@ fn carrier_with_links(
 
 async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    source_project: Option<&FolderId>,
+    placement: &CreatePlacement,
     draft: &PreparedDraft,
 ) -> Result<Vec<PreparedLink>, PortError> {
+    let scope = &placement.read_scope;
+    let source_project = Some(&placement.project.reference.folder_id);
     if !draft.draft.links.iter().any(|link| link.to.is_some()) {
         return prepare_links(call, None, scope, source_project, draft).await;
     }
@@ -568,6 +567,20 @@ async fn prepare_links_journaled(
             &draft.command.key,
             draft.command.hash,
             || async {
+                let suffix = super::strip_optional_project_prefix(
+                    &draft.raw_path,
+                    &placement.path,
+                    placement.project.project_prefix_digest,
+                )?;
+                corpus::authorize_nearest_folder_write(
+                    call,
+                    &placement.read_scope,
+                    &placement.write_scope,
+                    Some(placement.project.reference.folder_id.clone()),
+                    &suffix,
+                    DocClass::UserDoc,
+                )
+                .await?;
                 let resolved = prepare_links(call, None, scope, source_project, draft).await?;
                 Ok(resolved
                     .into_iter()
@@ -680,14 +693,20 @@ async fn prepare_links_journaled(
 async fn prepare_carrier(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
-    scope: &SpaceContext,
-    source_project: Option<&FolderId>,
+    placement: &CreatePlacement,
     draft: &PreparedDraft,
 ) -> Result<String, PortError> {
     let links = if provider.is_none() {
-        prepare_links_journaled(call, scope, source_project, draft).await?
+        prepare_links_journaled(call, placement, draft).await?
     } else {
-        prepare_links(call, provider, scope, source_project, draft).await?
+        prepare_links(
+            call,
+            provider,
+            &placement.read_scope,
+            Some(&placement.project.reference.folder_id),
+            draft,
+        )
+        .await?
     };
     let (carrier, _) = carrier_with_links(&draft.carrier, link_lines(&links, &BTreeMap::new())?)?;
     Ok(carrier)
@@ -797,16 +816,9 @@ pub(super) async fn create_one(
 ) -> Result<Value, PortError> {
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
-    let placement = placement(call, &input.project).await?;
+    let placement = placement(call, &input.project, input.draft.path.as_deref()).await?;
     let prepared = PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-    let carrier = prepare_carrier(
-        call,
-        None,
-        &placement.read_scope,
-        Some(&placement.project.reference.folder_id),
-        &prepared,
-    )
-    .await?;
+    let carrier = prepare_carrier(call, None, &placement, &prepared).await?;
     let (committed, parent) = execute(call, &placement, &prepared, carrier).await?;
     result(call, &placement, &prepared, committed, parent).await
 }
@@ -829,13 +841,7 @@ async fn create_draft(
     let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
     let prepared = PreparedDraft::new(call, placement, decode(raw)?, false, index, Some(hash))?;
-    let links = prepare_links_journaled(
-        call,
-        &placement.read_scope,
-        Some(&placement.project.reference.folder_id),
-        &prepared,
-    )
-    .await?;
+    let links = prepare_links_journaled(call, placement, &prepared).await?;
     let (carrier, link_block) =
         carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
     let (committed, parent) = execute(call, placement, &prepared, carrier.clone()).await?;
@@ -1039,7 +1045,7 @@ pub(super) async fn create_many(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let placement = placement(call, &input.project).await?;
+    let placement = placement(call, &input.project, None).await?;
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
     let mut created = Vec::with_capacity(input.notes.len());
     // Commit independently before treating any generated ID as a valid target.

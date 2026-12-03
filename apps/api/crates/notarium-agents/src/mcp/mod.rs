@@ -869,6 +869,7 @@ struct AuditedNote {
 #[derive(Default)]
 struct ExternalMcpAudit {
     spaces: std::collections::BTreeSet<SpaceId>,
+    resource_facts: Vec<notarium_core::auth::ResourceFacts>,
     notes: std::collections::BTreeMap<(notarium_core::model::NoteRef, RevisionId), AuditedNote>,
     folders: std::collections::BTreeMap<
         notarium_core::model::FolderRef,
@@ -953,6 +954,17 @@ impl<'a> ToolCallContext<'a> {
         metadata: notarium_core::classes::ClassifiedMetadata,
     ) {
         self.record_external_note(metadata, true, false);
+    }
+
+    pub(super) fn record_external_resource_facts(&self, facts: notarium_core::auth::ResourceFacts) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            let mut guard = self
+                .external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.spaces.insert(facts.space.id.clone());
+            guard.resource_facts.push(facts);
+        }
     }
 
     pub(super) fn record_external_canonical_metadata(
@@ -1086,6 +1098,9 @@ impl<'a> ToolCallContext<'a> {
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+        }
+        for facts in audit.resource_facts {
+            fresh.can_view_resource(&facts)?;
         }
         for entry in audit.notes.into_values() {
             if entry.require_active {

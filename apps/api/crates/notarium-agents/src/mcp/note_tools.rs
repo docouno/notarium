@@ -70,13 +70,12 @@ struct RenameInput {
     title: String,
 }
 
-/// Resolve a fresh mutation target using live facts. Proposals can reuse this
-/// with a separately attested human scope, without creating an invocation journal.
-pub(super) async fn observe_note(
+/// Resolve a fresh mutation target using live facts.
+async fn observe_note_with_class(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     expected: Option<&RevisionId>,
-) -> Result<NoteRoute, PortError> {
+) -> Result<(NoteRoute, DocClass), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
@@ -112,11 +111,23 @@ pub(super) async fn observe_note(
         }
         .into());
     }
-    Ok(NoteRoute {
-        scope: scope.scope().clone(),
-        note: note.clone(),
-        revision,
-    })
+    Ok((
+        NoteRoute {
+            scope: scope.scope().clone(),
+            note: note.clone(),
+            revision,
+        },
+        current.metadata.class(),
+    ))
+}
+
+pub(in crate::mcp) fn authorize_proposal_note_class(class: DocClass) -> Result<(), PortError> {
+    match class {
+        DocClass::EncryptedNote => Err(DomainError::ResourceNotFound.into()),
+        DocClass::Skill => Err(DomainError::AbilityWriteForbidden.into()),
+        DocClass::UserDoc | DocClass::AgentMemory => Ok(()),
+        DocClass::Profile => Err(DomainError::SpaceReadOnly.into()),
+    }
 }
 
 pub(in crate::mcp) fn authorize_note_write(
@@ -167,6 +178,27 @@ pub(super) async fn verify_note_replay_write(
     allow_absent: bool,
     causal: CausalBasis,
 ) -> Result<bool, PortError> {
+    verify_note_replay_write_inner(call, scope, note, allow_absent, causal, false).await
+}
+
+pub(super) async fn verify_proposal_note_replay_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    allow_absent: bool,
+    causal: CausalBasis,
+) -> Result<bool, PortError> {
+    verify_note_replay_write_inner(call, scope, note, allow_absent, causal, true).await
+}
+
+async fn verify_note_replay_write_inner(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    allow_absent: bool,
+    causal: CausalBasis,
+    proposal_only: bool,
+) -> Result<bool, PortError> {
     let observed = match call
         .registry
         .engine
@@ -194,6 +226,10 @@ pub(super) async fn verify_note_replay_write(
     if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     }
+    if proposal_only {
+        authorize_proposal_note_class(observed.metadata.class())?;
+        authorize_proposal_note_class(observed.metadata.current_class())?;
+    }
     authorize_metadata_note_write(scope, &observed.metadata)?;
     call.record_external_trashed_replay_write_note_metadata(observed.metadata);
     Ok(true)
@@ -204,24 +240,50 @@ async fn route(
     note: &NoteId,
     expected: Option<&RevisionId>,
 ) -> Result<(NoteRoute, bool), PortError> {
-    route_inner(call, note, expected).await
+    route_inner(call, note, expected, None).await
 }
 
 async fn route_for_delete(
     call: &ToolCallContext<'_>,
     note: &NoteId,
 ) -> Result<NoteRoute, PortError> {
-    route_inner(call, note, None).await.map(|(route, _)| route)
+    route_inner(call, note, None, None)
+        .await
+        .map(|(route, _)| route)
 }
 
 async fn route_inner(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     expected: Option<&RevisionId>,
+    move_destination: Option<&str>,
 ) -> Result<(NoteRoute, bool), PortError> {
     let (route, replayed): (NoteRoute, bool) = call
         .journal_plan("note_route", || async {
-            observe_note(call, note, expected).await
+            let (route, class) = observe_note_with_class(call, note, expected).await?;
+            if let Some(folder) = move_destination {
+                let scope = call.space(route.scope.clone())?;
+                let base = scope
+                    .auth()
+                    .spaces()
+                    .get(&route.scope.space_id)
+                    .and_then(|grant| grant.project_root.clone());
+                let suffix = if let Some(root_id) = &base {
+                    let root = folder_base(call, &scope, root_id).await?;
+                    corpus::strip_folder_prefix(folder, &root.path).ok_or_else(|| {
+                        if matches!(call.target, EgressTarget::ExternalMcp) {
+                            PortError::from(DomainError::SpaceReadOnly)
+                        } else {
+                            PortError::from(DomainError::ResourceNotFound)
+                        }
+                    })?
+                } else {
+                    folder.to_owned()
+                };
+                corpus::authorize_nearest_folder_write(call, &scope, &scope, base, &suffix, class)
+                    .await?;
+            }
+            Ok(route)
         })
         .await?;
     if &route.note != note || expected.is_some_and(|revision| revision != &route.revision) {
@@ -693,7 +755,8 @@ struct MovePrefixPlan {
 async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
     let folder = clean_path(&input.to_folder)?;
-    let (route, trashed_replay) = route(call, &input.target.note, None).await?;
+    let (route, trashed_replay) =
+        route_inner(call, &input.target.note, None, Some(&folder)).await?;
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
     let slug = note_slug(before.provenance.as_ref())?;
     let class = before.metadata.class();

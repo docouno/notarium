@@ -1611,38 +1611,7 @@ pub(crate) fn folder_mutation_class(
     auth: &notarium_core::auth::EngineAuthContext,
     space: &notarium_core::ids::SpaceId,
 ) -> Result<DocClass, DomainError> {
-    let grant = auth
-        .spaces()
-        .get(space)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if auth.is_instance_space(space) {
-        if grant.write_classes.contains(&DocClass::Skill)
-            && grant.read_classes.contains(&DocClass::Skill)
-            && auth.authorize_ability_mutation().is_ok()
-        {
-            return Ok(DocClass::Skill);
-        }
-        return Err(DomainError::SpaceReadOnly);
-    }
-    if grant.write_classes.contains(&DocClass::UserDoc)
-        && grant.read_classes.contains(&DocClass::UserDoc)
-    {
-        return Ok(DocClass::UserDoc);
-    }
-    if let Some(class) = grant.write_classes.iter().copied().find(|class| {
-        !matches!(class, DocClass::AgentMemory | DocClass::Skill)
-            && grant.read_classes.contains(class)
-    }) {
-        return Ok(class);
-    }
-    if grant
-        .write_classes
-        .iter()
-        .any(|class| !matches!(class, DocClass::AgentMemory | DocClass::Skill))
-    {
-        return Err(DomainError::ResourceNotFound);
-    }
-    Err(DomainError::SpaceReadOnly)
+    auth.folder_mutation_class(space)
 }
 
 async fn is_folder_readable_tx(

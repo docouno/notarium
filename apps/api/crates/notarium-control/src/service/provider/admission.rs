@@ -561,11 +561,6 @@ impl ProviderService {
             }
             for witness in union_notes {
                 let space = lookup_space(&witness.reference.space_id)?;
-                if space.kind == notarium_core::auth::SpaceKind::Instance
-                    && witness.class != DocClass::Skill
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
                 let admitted = policy_for_space(Some(space))?;
                 if space.kind != notarium_core::auth::SpaceKind::Instance
                     && admitted
@@ -579,11 +574,6 @@ impl ProviderService {
             }
             for bucket in union_note_buckets {
                 let space = lookup_space(&bucket.space_id)?;
-                if space.kind == notarium_core::auth::SpaceKind::Instance
-                    && bucket.class != DocClass::Skill
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
                 let admitted = policy_for_space(Some(space))?;
                 if space.kind != notarium_core::auth::SpaceKind::Instance
                     && admitted

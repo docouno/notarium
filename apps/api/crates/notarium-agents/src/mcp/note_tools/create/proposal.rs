@@ -241,14 +241,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             let (draft, destination) = plan?;
             // Approval governs these exact create bytes. A title reference
             // stays authored until the target is known to exist.
-            let carrier = prepare_carrier(
-                owner,
-                Some(provider),
-                &place.read_scope,
-                Some(&place.project.reference.folder_id),
-                &draft,
-            )
-            .await?;
+            let carrier = prepare_carrier(owner, Some(provider), &place, &draft).await?;
             Ok::<_, PortError>(ProposedDraft {
                 note: draft.note,
                 destination,
@@ -303,7 +296,7 @@ async fn apply_one(
     let bound = draft.destination.bind(scope.clone(), None)?;
     let leased = owner.fence_confirmed_effect(bound).await?;
     let check_scope = leased.clone();
-    let checked_before = super::super::verify_note_replay_write(
+    let checked_before = super::super::verify_proposal_note_replay_write(
         owner,
         &check_scope,
         &draft.note,
@@ -332,7 +325,7 @@ async fn apply_one(
         .await?;
     owner.mark_committed();
     if !checked_before {
-        super::super::verify_note_replay_write(
+        super::super::verify_proposal_note_replay_write(
             owner,
             &check_scope,
             &draft.note,

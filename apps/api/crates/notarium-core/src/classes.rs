@@ -1,7 +1,7 @@
 //! Classified content cannot cross secondary surfaces through a raw-text port.
 use crate::{
     DomainError, DomainResult,
-    auth::{EngineAuthContext, PrincipalKind, ResourceFacts, Space, SpaceKind, SpaceLifecycle},
+    auth::{EngineAuthContext, ResourceFacts, Space, SpaceKind},
     document::{ChunkDescriptor, render_chunk},
     error::ValidationReason,
     ids::{
@@ -1609,43 +1609,34 @@ impl ClassEgressFence {
         Self::check_system_policy(policy)
     }
 
+    fn metadata_policy(space: &Space, policy: &ProviderPolicy) -> DomainResult<()> {
+        if space.kind == SpaceKind::Instance {
+            Self::check_system_policy(policy)
+        } else {
+            Self::authorize_audience(Some(space), &policy.audience)
+        }
+    }
+
     pub fn validate_note_witness(
         auth: &EngineAuthContext,
         space: &Space,
         witness: &crate::ports::NoteEgressWitness,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
+        if witness.reference.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
+        }
         if witness.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || !grant.read_classes.contains(&witness.class)
-            || (space.kind == SpaceKind::Instance && witness.class != DocClass::Skill)
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        let is_pinned = auth.readonly_abilities().contains(&witness.reference);
-        if matches!(auth.kind(), PrincipalKind::Keeper(_))
-            && witness.class == DocClass::Skill
-            && !is_pinned
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if space.kind != SpaceKind::Instance
-            && grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| witness.project.as_ref() != Some(root))
-            && !(is_pinned && !auth.readonly_abilities_in_project_only())
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
+        auth.can_view_class_in_space(
+            space,
+            witness.class,
+            Some(&witness.reference),
+            witness.project.as_ref(),
+        )?;
         Self::provider_policy(space, witness.class, policy)
     }
 
@@ -1655,30 +1646,15 @@ impl ClassEgressFence {
         bucket: &crate::ports::NoteBucketEgressWitness,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
+        if bucket.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
+        }
         if bucket.class == DocClass::EncryptedNote {
             return Err(DomainError::validation(
                 ValidationReason::ClassEgressForbidden,
             ));
         }
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || !grant.read_classes.contains(&bucket.class)
-            || (space.kind == SpaceKind::Instance && bucket.class != DocClass::Skill)
-            || (matches!(auth.kind(), PrincipalKind::Keeper(_)) && bucket.class == DocClass::Skill)
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if space.kind != SpaceKind::Instance
-            && grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| bucket.project.as_ref() != Some(root))
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
+        auth.can_view_class_in_space(space, bucket.class, None, bucket.project.as_ref())?;
         Self::provider_policy(space, bucket.class, policy)
     }
 
@@ -1688,25 +1664,15 @@ impl ClassEgressFence {
         witness: &crate::ports::FolderEgressWitness,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || grant.read_classes.is_empty()
-            || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
-            || (space.kind != SpaceKind::Instance
-                && grant.project_root.as_ref().is_some_and(|root| {
-                    &witness.reference.folder_id != root && witness.project.as_ref() != Some(root)
-                }))
-        {
-            return Err(DomainError::ResourceNotFound);
+        if witness.reference.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if space.kind == SpaceKind::Instance {
-            Self::check_system_policy(policy)
-        } else {
-            Self::authorize_audience(Some(space), &policy.audience)
-        }
+        auth.can_view_folder_in_space(
+            space,
+            Some(&witness.reference.folder_id),
+            witness.project.as_ref(),
+        )?;
+        Self::metadata_policy(space, policy)
     }
 
     pub fn validate_folder_bucket_witness(
@@ -1715,26 +1681,11 @@ impl ClassEgressFence {
         bucket: &crate::ports::FolderBucketEgressWitness,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || grant.read_classes.is_empty()
-            || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
-            || (space.kind != SpaceKind::Instance
-                && grant
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| bucket.project.as_ref() != Some(root)))
-        {
-            return Err(DomainError::ResourceNotFound);
+        if bucket.space_id != space.id {
+            return Err(DomainError::validation(ValidationReason::SourceMismatch));
         }
-        if space.kind == SpaceKind::Instance {
-            Self::check_system_policy(policy)
-        } else {
-            Self::authorize_audience(Some(space), &policy.audience)
-        }
+        auth.can_view_folder_in_space(space, None, bucket.project.as_ref())?;
+        Self::metadata_policy(space, policy)
     }
 
     pub fn validate_space_wide_witness(
@@ -1742,22 +1693,8 @@ impl ClassEgressFence {
         space: &Space,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || grant.read_classes.is_empty()
-            || (space.kind == SpaceKind::Instance && !grant.read_classes.contains(&DocClass::Skill))
-            || (space.kind != SpaceKind::Instance && grant.project_root.is_some())
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if space.kind == SpaceKind::Instance {
-            Self::check_system_policy(policy)
-        } else {
-            Self::authorize_audience(Some(space), &policy.audience)
-        }
+        auth.can_view_folder_in_space(space, None, None)?;
+        Self::metadata_policy(space, policy)
     }
 
     pub fn validate_skill_space_witness(
@@ -1765,17 +1702,7 @@ impl ClassEgressFence {
         space: &Space,
         policy: &ProviderPolicy,
     ) -> DomainResult<()> {
-        let grant = auth
-            .spaces()
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if space.lifecycle != SpaceLifecycle::Active
-            || !grant.read_classes.contains(&DocClass::Skill)
-            || matches!(auth.kind(), PrincipalKind::Keeper(_))
-            || (space.kind != SpaceKind::Instance && grant.project_root.is_some())
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
+        auth.can_view_class_in_space(space, DocClass::Skill, None, None)?;
         Self::provider_policy(space, DocClass::Skill, policy)
     }
 

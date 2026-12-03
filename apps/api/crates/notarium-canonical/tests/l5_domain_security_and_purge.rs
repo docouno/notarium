@@ -3568,12 +3568,12 @@ async fn run_purge_and_mint_suite(
                 &scope,
                 &owner,
                 UpdateSpaceSchema {
-                    schema_note: schema_note_id,
+                    schema_note: schema_note_id.clone(),
                     parent: Some(replay_folder),
                     slug: "occupied-schema-slug".into(),
                     carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
                     schema: BTreeMap::new(),
-                    expected_schema_revision: Some(schema_init.value.schema_revision),
+                    expected_schema_revision: Some(schema_init.value.schema_revision.clone()),
                 },
             ),
         )
@@ -3584,6 +3584,146 @@ async fn run_purge_and_mint_suite(
             Err(PortError::Domain(DomainError::PathConflict { .. }))
         ),
         "update_space_schema existing-note sibling collision must return PathConflict, got {schema_conflict:?}"
+    );
+
+    // 1. `existing_prefix_tx` must authorize `base` visibility: a project-pinned caller
+    //    calling `ensure_folder_path(base: None, path: "<proj>/sub")` must fail closed with
+    //    `ResourceNotFound`, whereas `base: Some(proj)` succeeds and replays cleanly.
+    let epoch = store
+        .read_space(&scope.space_id)
+        .await
+        .expect("read active epoch")
+        .active_epoch;
+    let pinned_proj_folder = sample_folder_id(83);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: pinned_proj_folder.clone(),
+            parent: None,
+            slug: "pinned-prefix-proj".into(),
+            display_name: "Pinned Prefix Proj".into(),
+            is_project: true,
+            project_slug: Some("pinned-prefix-proj".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create pinned_proj_folder");
+    let pinned_auth = ctx
+        .auth()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: pinned_proj_folder.clone(),
+        })
+        .expect("restrict_to_project");
+    let pinned_ctx = SpaceContext::new(pinned_auth, scope.clone(), make_budget()).unwrap();
+    let root_base_ensure = store
+        .ensure_folder_path(
+            pinned_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                notarium_core::ports::EnsureFolderPath {
+                    base: None,
+                    path: "pinned-prefix-proj/sub-via-root".into(),
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            root_base_ensure,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned ensure_folder_path(base: None) must fail closed on unreadable root, got {root_base_ensure:?}"
+    );
+    let pinned_base_mut = next_mutation(
+        &scope,
+        &owner,
+        notarium_core::ports::EnsureFolderPath {
+            base: Some(pinned_proj_folder),
+            path: "sub-via-proj".into(),
+        },
+    );
+    let pinned_ensured = store
+        .ensure_folder_path(pinned_ctx.clone(), pinned_base_mut.clone())
+        .await
+        .expect("project-pinned ensure_folder_path(base: Some(proj)) must succeed");
+    assert!(pinned_ensured.created);
+    let pinned_ensured_replay = store
+        .ensure_folder_path(pinned_ctx, pinned_base_mut)
+        .await
+        .expect("project-pinned ensure_folder_path(base: Some(proj)) must replay cleanly");
+    assert_eq!(pinned_ensured_replay.folder, pinned_ensured.folder);
+
+    // 2. `update_space_schema` must check `try_replay_completed_receipt` before active-folder
+    //    placement preflight so retries after trashing the folder replay cleanly (and mismatched
+    //    payloads return `IdempotencyKeyReused`, never `ResourceNotFound`).
+    let trash_schema_folder = sample_folder_id(84);
+    let (_, trash_schema_folder_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: trash_schema_folder.clone(),
+            parent: None,
+            slug: "trashable-schema-folder".into(),
+            display_name: "Trashable Schema Folder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create trash_schema_folder");
+    let schema_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        UpdateSpaceSchema {
+            schema_note: schema_note_id.clone(),
+            parent: Some(trash_schema_folder.clone()),
+            slug: "space-schema-in-trashable".into(),
+            carrier: "---\ntitle: Schema Moved\n---\n# Schema Moved\n".into(),
+            schema: BTreeMap::new(),
+            expected_schema_revision: Some(schema_init.value.schema_revision),
+        },
+    );
+    let schema_moved = store
+        .update_space_schema(ctx.clone(), schema_replay_mut.clone())
+        .await
+        .expect("move schema note into trash_schema_folder");
+    store
+        .set_folder_lifecycle(
+            &scope,
+            epoch,
+            &trash_schema_folder,
+            &trash_schema_folder_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            &owner,
+            None,
+        )
+        .await
+        .expect("trash trash_schema_folder");
+    let schema_replayed = store
+        .update_space_schema(ctx.clone(), schema_replay_mut.clone())
+        .await
+        .expect("update_space_schema replay after folder trash must succeed");
+    assert_eq!(schema_replayed.receipt, schema_moved.receipt);
+    assert_eq!(
+        schema_replayed.value.schema_revision,
+        schema_moved.value.schema_revision
+    );
+    let mut schema_key_reuse = schema_replay_mut;
+    schema_key_reuse.input.slug = "different-schema-slug".into();
+    let schema_reuse_err = store
+        .update_space_schema(ctx.clone(), schema_key_reuse)
+        .await;
+    assert!(
+        matches!(
+            schema_reuse_err,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "update_space_schema reusing key with different payload after folder trash must return IdempotencyKeyReused, got {schema_reuse_err:?}"
     );
 
     // Execute Step-1 SQL erasure of `note_crash` and simulate process crash right before Step-2/3 CAS retirement!

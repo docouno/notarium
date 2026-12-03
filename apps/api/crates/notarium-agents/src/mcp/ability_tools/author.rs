@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
-    auth::{Cap, EngineAuthContext, ResourceFacts, SpaceRole},
+    auth::{Cap, EngineAuthContext, SpaceRole},
     classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
@@ -166,6 +166,15 @@ async fn resolve_target_scope(
                 .ok_or(DomainError::ResourceNotFound)?;
             require_skill_write(&call.auth, &instance_id)?;
             let ctx = session::space(call, &instance_id).await?;
+            corpus::authorize_nearest_folder_write(
+                call,
+                &ctx,
+                &ctx,
+                None,
+                ABILITIES_FOLDER_SLUG,
+                DocClass::Skill,
+            )
+            .await?;
             Ok((ctx, AbilityScope::Instance, None))
         }
         ScopeTarget::Space { space } => {
@@ -186,6 +195,15 @@ async fn resolve_target_scope(
             if !call.auth.can_access_space_wide(&ctx.scope().space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            corpus::authorize_nearest_folder_write(
+                call,
+                &ctx,
+                &ctx,
+                None,
+                ABILITIES_FOLDER_SLUG,
+                DocClass::Skill,
+            )
+            .await?;
             let scope = AbilityScope::Space(ctx.scope().space_id.clone());
             Ok((ctx, scope, None))
         }
@@ -196,27 +214,16 @@ async fn resolve_target_scope(
             }
             require_skill_write(&call.auth, &info.folder.space_id)?;
             let ctx = session::space(call, &info.folder.space_id).await?;
-            let folder = call
-                .registry
-                .catalog
-                .folder(call.account(), info.folder.clone())
-                .await?;
-            if folder.reference != info.folder
-                || folder.space.id != info.folder.space_id
-                || folder.lifecycle != Lifecycle::Active
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let facts = ResourceFacts {
-                space: folder.space,
-                class: DocClass::Skill,
-                project: Some(info.folder.folder_id.clone()),
-                ancestor_folders: folder.ancestor_folders,
-                folder_write_locked: folder.write_locked,
-                note: None,
-            };
-            ctx.auth().authorize_direct_write(&facts, &facts)?;
             let folder_id = info.folder.folder_id.clone();
+            corpus::authorize_nearest_folder_write(
+                call,
+                &ctx,
+                &ctx,
+                Some(folder_id.clone()),
+                ABILITIES_FOLDER_SLUG,
+                DocClass::Skill,
+            )
+            .await?;
             Ok((ctx, AbilityScope::Project(info.folder), Some(folder_id)))
         }
     }
@@ -919,6 +926,9 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             };
             require_skill_write(&call.auth, &note.space_id)?;
             let summary = call.ability_summary(identity.clone()).await?;
+            if let Some(meta) = &summary.metadata {
+                meta.authorize_current_write(&call.auth)?;
+            }
             if let Some(expected) = &args.version_token
                 && expected != &summary.reference.revision
             {
@@ -1038,7 +1048,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 Some((source, final_name, final_description, final_skills));
             Ok(EditAbilityPlan {
                 identity,
-                kind: summary.kind,
+                kind: parsed.kind,
                 scope,
                 base_revision: current_rev,
                 resolved_skills: new_skills,

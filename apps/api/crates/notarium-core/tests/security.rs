@@ -3431,7 +3431,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     let bucket_skill = notarium_core::ports::NoteBucketEgressWitness {
         space_id: primary_id.clone(),
         class: DocClass::Skill,
-        project: Some(proj_a),
+        project: Some(proj_a.clone()),
         verified_incarnation: inc,
         verified_at_seq: SpaceSeq::ZERO,
     };
@@ -3462,6 +3462,13 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         ),
         Ok(())
     );
+    let folder_in_a = notarium_core::ports::FolderEgressWitness {
+        reference: FolderRef {
+            space_id: primary_id.clone(),
+            folder_id: proj_a.clone(),
+        },
+        project: Some(proj_a.clone()),
+    };
     let folder_in_b = notarium_core::ports::FolderEgressWitness {
         reference: FolderRef {
             space_id: primary_id.clone(),
@@ -3469,6 +3476,15 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         },
         project: Some(proj_b.clone()),
     };
+    assert_eq!(
+        ClassEgressFence::validate_folder_witness(
+            &pinned_auth,
+            &space_obj,
+            &folder_in_a,
+            &skill_policy
+        ),
+        Ok(())
+    );
     assert_eq!(
         ClassEgressFence::validate_folder_witness(
             &pinned_auth,
@@ -3484,6 +3500,20 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
             &space_obj,
             &notarium_core::ports::FolderBucketEgressWitness {
                 space_id: primary_id.clone(),
+                project: Some(proj_a),
+                verified_incarnation: inc,
+                verified_at_seq: SpaceSeq::ZERO,
+            },
+            &skill_policy
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ClassEgressFence::validate_folder_bucket_witness(
+            &pinned_auth,
+            &space_obj,
+            &notarium_core::ports::FolderBucketEgressWitness {
+                space_id: primary_id.clone(),
                 project: Some(proj_b),
                 verified_incarnation: inc,
                 verified_at_seq: SpaceSeq::ZERO,
@@ -3491,6 +3521,144 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
             &skill_policy
         ),
         Err(DomainError::ResourceNotFound)
+    );
+    // Witness validators must reject mismatched `(space, witness)` space_ids with `SourceMismatch`.
+    let other_space_obj = Space {
+        id: SpaceId::from_bytes([0x7F; 16]),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    assert_eq!(
+        ClassEgressFence::validate_note_witness(
+            &human_for_keeper,
+            &other_space_obj,
+            &skill_note_witness,
+            &skill_policy
+        ),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
+    assert_eq!(
+        ClassEgressFence::validate_note_bucket_witness(
+            &human_for_keeper,
+            &other_space_obj,
+            &bucket_skill,
+            &skill_policy
+        ),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
+    assert_eq!(
+        ClassEgressFence::validate_folder_witness(
+            &human_for_keeper,
+            &other_space_obj,
+            &folder_in_a,
+            &skill_policy
+        ),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
+    assert_eq!(
+        ClassEgressFence::validate_folder_bucket_witness(
+            &human_for_keeper,
+            &other_space_obj,
+            &notarium_core::ports::FolderBucketEgressWitness {
+                space_id: primary_id.clone(),
+                project: None,
+                verified_incarnation: inc,
+                verified_at_seq: SpaceSeq::ZERO,
+            },
+            &skill_policy
+        ),
+        Err(DomainError::validation(ValidationReason::SourceMismatch))
+    );
+    // `for_proposal_human(..., Write)` must strip `Profile`/`Skill`/`EncryptedNote`
+    // from `write_classes`, retaining only `UserDoc` and `AgentMemory`.
+    let full_verified = VerifiedHuman::attest(
+        PrincipalId::from_bytes([0xA9; 16]),
+        GrantId::from_bytes([0xAA; 16]),
+        BTreeMap::from([(
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+        [0xAB; 16],
+    )));
+    let full_human = EngineAuthContext::for_human(full_verified.clone());
+    let proposal_write = EngineAuthContext::for_proposal_human(
+        &full_human,
+        full_verified,
+        ProposalHumanAccess::Write,
+    )
+    .unwrap();
+    assert_eq!(
+        proposal_write.spaces()[&primary_id].write_classes,
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory])
+    );
+
+    // Single source of truth for `folder_mutation_class`:
+    assert_eq!(
+        full_human.folder_mutation_class(&primary_id),
+        Ok(DocClass::UserDoc)
+    );
+    let profile_read_user_write = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0xA9; 16]),
+        GrantId::from_bytes([0xAC; 16]),
+        BTreeMap::from([(
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::Profile]),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+        false,
+    ));
+    assert_eq!(
+        profile_read_user_write.folder_mutation_class(&primary_id),
+        Err(DomainError::ResourceNotFound)
+    );
+    let profile_only_rw = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0xA9; 16]),
+        GrantId::from_bytes([0xAD; 16]),
+        BTreeMap::from([(
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::Profile]),
+                write_classes: BTreeSet::from([DocClass::Profile]),
+                project_root: None,
+            },
+        )]),
+        false,
+    ));
+    assert_eq!(
+        profile_only_rw.folder_mutation_class(&primary_id),
+        Ok(DocClass::Profile)
+    );
+    let memory_only_write = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0xA9; 16]),
+        GrantId::from_bytes([0xAE; 16]),
+        BTreeMap::from([(
+            primary_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                write_classes: BTreeSet::from([DocClass::AgentMemory]),
+                project_root: None,
+            },
+        )]),
+        false,
+    ));
+    assert_eq!(
+        memory_only_write.folder_mutation_class(&primary_id),
+        Err(DomainError::SpaceReadOnly)
     );
     assert_eq!(
         ClassEgressFence::validate_space_wide_witness(&pinned_auth, &space_obj, &skill_policy),

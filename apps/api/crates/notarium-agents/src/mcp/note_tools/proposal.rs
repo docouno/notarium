@@ -121,6 +121,7 @@ async fn review_note_scope(
 ) -> Result<SpaceContext, PortError> {
     let scope = reviewer.space(route.scope.clone())?;
     let current = corpus::note_in_space(reviewer, &scope, &route.note).await?;
+    super::authorize_proposal_note_class(current.facts.class)?;
     authorize_note_write(&scope, &current.facts)?;
     Ok(scope)
 }
@@ -1007,6 +1008,7 @@ pub(in crate::mcp) async fn preflight_proposal(
     corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
         .await
         .map_err(collapse)?;
+    super::authorize_proposal_note_class(note.facts.class)?;
     authorize_folder(owner, &owner_scope, &destination.anchor, note.facts.class).await?;
     Ok(())
 }
@@ -1078,10 +1080,16 @@ async fn observe_note_for_proposal(
         (revision, None, Some(before))
     };
     corpus::admit_note_write(owner, &scope, &catalog).await?;
+    super::authorize_proposal_note_class(catalog.facts.class)?;
     authorize_note_write(&scope, &catalog.facts)?;
     if let Some(doc) = &doc_snap {
-        authorize_metadata_note_write(&scope, &doc.document.metadata())?;
+        let meta = doc.document.metadata();
+        super::authorize_proposal_note_class(meta.class())?;
+        super::authorize_proposal_note_class(meta.current_class())?;
+        authorize_metadata_note_write(&scope, &meta)?;
     } else if let Some(meta) = &meta_snap {
+        super::authorize_proposal_note_class(meta.metadata.class())?;
+        super::authorize_proposal_note_class(meta.metadata.current_class())?;
         authorize_metadata_note_write(&scope, &meta.metadata)?;
     }
     if expected.is_some_and(|expected| expected != &revision) {
@@ -1182,6 +1190,7 @@ pub(in crate::mcp) async fn plan_proposal(
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
                 .map_err(collapse)?;
+            super::authorize_proposal_note_class(class)?;
             authorize_folder(owner, &scope, &destination.anchor, class).await?;
             PreparedNoteAction::Move {
                 route,
@@ -1271,6 +1280,8 @@ pub(in crate::mcp) async fn apply_proposal(
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            super::authorize_proposal_note_class(before_meta.class())?;
+            super::authorize_proposal_note_class(before_meta.current_class())?;
             authorize_metadata_note_write(&fenced, &before_meta)?;
             owner.record_external_trashed_replay_write_note_metadata(before_meta);
             let original = before.document.explicit_read(fenced.auth())?;
@@ -1314,7 +1325,7 @@ pub(in crate::mcp) async fn apply_proposal(
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
-            super::verify_note_replay_write(
+            super::verify_proposal_note_replay_write(
                 owner,
                 &fenced,
                 &route.note,
@@ -1354,7 +1365,7 @@ pub(in crate::mcp) async fn apply_proposal(
             let (scope, identity) = step(&route.scope, "move_note", 0)?;
             let bound = destination.bind(scope.clone(), Some(&route))?;
             let leased = owner.fence_confirmed_effect(bound).await?;
-            super::verify_note_replay_write(
+            super::verify_proposal_note_replay_write(
                 owner,
                 &leased,
                 &route.note,
@@ -1390,7 +1401,7 @@ pub(in crate::mcp) async fn apply_proposal(
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
-            super::verify_note_replay_write(
+            super::verify_proposal_note_replay_write(
                 owner,
                 &fenced,
                 &route.note,

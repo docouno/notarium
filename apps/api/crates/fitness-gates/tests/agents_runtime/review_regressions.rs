@@ -11785,13 +11785,13 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
 #[tokio::test]
 async fn sqlite_replay_purge_primary_project_and_explicit_space_seams() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    exercise_replay_purge_primary_project_and_explicit_space_seams(false).await;
+    Box::pin(exercise_replay_purge_primary_project_and_explicit_space_seams(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    exercise_replay_purge_primary_project_and_explicit_space_seams(true).await;
+    Box::pin(exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
 }
 
 async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
@@ -13169,6 +13169,293 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         link_replay_after_encrypt.err()
     );
 
+    // 6b. `DocClass::Profile` write-ceiling & reclassification guard in note proposals:
+    //     - A tainted `AgentRun` in Personal Space cannot prepare `edit_note`, `delete_note`,
+    //       or `rename_note` proposals against a `DocClass::Profile` note (returns `SpaceReadOnly`).
+    //     - If a `UserDoc` note targeted by a prepared proposal is later reclassified to
+    //       `DocClass::Profile`, both `preview_proposed_diff` and `apply_proposed_diff` reject
+    //       with `SpaceReadOnly`.
+    Box::pin(async {
+        let profile_note_id =
+            NoteId::from_bytes([0xEA, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: profile_note_id.clone(),
+                    parent: Some(personal_proj_id.clone()),
+                    slug: "owner-profile-guard".into(),
+                    class: DocClass::Profile,
+                    carrier:
+                        "---\nclass: profile\ntitle: Owner Profile\n---\n# Owner Profile\nBio.\n"
+                            .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    for (idx, (tool, args)) in [
+        (
+            "edit_note",
+            json!({
+                "ref": profile_note_id.as_str(),
+                "operation": "replace",
+                "content": "# Tampered\n",
+            }),
+        ),
+        ("delete_note", json!({ "ref": profile_note_id.as_str() })),
+        (
+            "rename_note",
+            json!({ "ref": profile_note_id.as_str(), "title": "Renamed Profile" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prof_prop_err = local
+            .registry
+            .call_personal_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(prop_run_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xEA,
+                        0x21 + (idx as u8),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                    ]),
+                },
+                PersonalToolInvocation {
+                    source: personal_scope.scope().clone(),
+                    thread: prop_thread.clone(),
+                    leaf: link_tool_entry.value.seq,
+                    owner: human.clone(),
+                },
+                tool,
+                args,
+            )
+            .await;
+        assert!(
+            matches!(
+                prof_prop_err,
+                Err(PortError::Domain(DomainError::SpaceReadOnly))
+            ),
+            "pg={pg}: tainted {tool} proposal against DocClass::Profile must fail with SpaceReadOnly, got {:?}",
+            prof_prop_err.err()
+        );
+    }
+    let reclass_prof_note_id =
+        NoteId::from_bytes([0xEA, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: reclass_prof_note_id.clone(),
+                    parent: Some(personal_proj_id.clone()),
+                    slug: "reclass-to-profile".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Reclass Target\nOriginal body.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prof_edit_call_key =
+        CommandKey::from_bytes([0xEA, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let prof_edit_args = json!({
+        "ref": reclass_prof_note_id.as_str(),
+        "operation": "replace",
+        "content": "# Reclass Target\nUpdated body.\n",
+    });
+    let prof_edit_model = fixture
+        .canonical
+        .append_chat(
+            prop_run_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: prop_thread.clone(),
+                    parent: link_tool_entry.value.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Proposing edit before reclass".into()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(prof_edit_call_key.as_str().into()).unwrap(),
+                        name: "edit_note".into(),
+                        arguments: prof_edit_args
+                            .as_object()
+                            .unwrap()
+                            .clone()
+                            .into_iter()
+                            .collect(),
+                    }],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prof_edit_prep = local
+        .registry
+        .call_personal_tool(
+            McpInvocationContext {
+                account: AccountContext::new(prop_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: prof_edit_call_key.clone(),
+            },
+            PersonalToolInvocation {
+                source: personal_scope.scope().clone(),
+                thread: prop_thread.clone(),
+                leaf: prof_edit_model.value.seq,
+                owner: human.clone(),
+            },
+            "edit_note",
+            prof_edit_args,
+        )
+        .await
+        .unwrap();
+    let prof_edit_proposal = prof_edit_prep
+        .proposal()
+        .expect("tainted edit_note on UserDoc must yield proposal");
+    let prof_edit_tool_entry = fixture
+        .canonical
+        .append_chat(
+            prop_run_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xA7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: prop_thread.clone(),
+                    parent: prof_edit_model.value.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: prof_edit_call_key,
+                    },
+                    body: ChatInputBody::Text(prof_edit_prep.content[0].text.clone()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(prof_edit_prep.egress.clone()),
+                    interruption: None,
+                    proposed_diff: Some(prof_edit_proposal.envelope().to_owned()),
+                    proposed_effect: Some(prof_edit_proposal.effect()),
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let prof_confirm_req = ConfirmProposedDiff {
+        source: personal_scope.scope().clone(),
+        thread: prop_thread.clone(),
+        entry: prof_edit_tool_entry.value.seq,
+        proposal: prof_edit_proposal.id(),
+    };
+    local
+        .registry
+        .preview_proposed_diff(human.clone(), prof_confirm_req.clone())
+        .await
+        .expect("preview must succeed while target note is still UserDoc");
+    let flipped_prof = fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET doc_class='profile' WHERE space_id='{}' AND note_id='{}'",
+            personal_scope.scope().space_id.as_str(),
+            reclass_prof_note_id.as_str(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(flipped_prof, 1);
+    let prof_preview_after = local
+        .registry
+        .preview_proposed_diff(human.clone(), prof_confirm_req.clone())
+        .await;
+    assert!(
+        matches!(
+            prof_preview_after,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: preview_proposed_diff after reclassification to Profile must fail with SpaceReadOnly, got {:?}",
+        prof_preview_after.err()
+    );
+    let prof_apply_after = local
+        .registry
+        .apply_proposed_diff(human.clone(), prof_confirm_req)
+        .await;
+    assert!(
+        matches!(
+            prof_apply_after,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: apply_proposed_diff after reclassification to Profile must fail with SpaceReadOnly, got {:?}",
+        prof_apply_after.err()
+    );
+    })
+    .await;
+
     // -------------------------------------------------------------------------
     // 7. Post-7-day-TTL (`mcp_dedup` expired) `create_note` and `create_ability`
     //    replays after Hard-Purge must still fail closed (`ResourceNotFound`).
@@ -13336,6 +13623,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .unwrap();
     let shared_role_ref = shared_role_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shared_role_note_id = shared_role_created.structured_content["noteId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -14091,6 +14382,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: project-pinned start_session must omit Space-wide project.index.cut, got {}",
         pinned_start.structured_content
     );
+    assert!(
+        pinned_start.structured_content["project"]["index"]["noteCount"].is_number(),
+        "pg={pg}: project-pinned start_session must still populate project.index.noteCount, got {}",
+        pinned_start.structured_content
+    );
 
     // Project-pinned callers must not execute `rename_project` (neither via MCP nor
     // via direct canonical `rename_project`), closing the sibling-slug `PathConflict` oracle.
@@ -14229,6 +14525,315 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         sys_delete_err.err()
     );
 
+    // Pre-journal write-lock & subtree checks (zero plan rows added to `mcp_dedup` on rejection):
+    // (a) Write-locked `.abilities/` in `shared_s`: `edit_ability` with stale `versionToken`
+    //     fails with `SpaceReadOnly` (before `RevisionConflict` and before journaling
+    //     `EditAbilityPlan`), and `create_ability` fails with `SpaceReadOnly` before journaling
+    //     `CreateAbilityPlan`.
+    // (b) Write-locked descendant folder under `parent-f/locked-child`: `rename_folder` on
+    //     `parent-f`, `create_note` targeting `parent-f/locked-child`, and `move_note` targeting
+    //     `team-proj/parent-f/locked-child` all fail with `SpaceReadOnly` without journaling plans.
+    Box::pin(async {
+        let shared_owner_ctx =
+            SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
+    let shared_abilities_dir = fixture
+        .canonical
+        .resolve_folder_path(shared_owner_ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .expect("shared_s/.abilities exists")
+        .reference
+        .folder_id;
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_owner_ctx.clone(), shared_abilities_dir.clone(), true)
+        .await
+        .unwrap();
+    let locked_edit_plans_before = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+        )
+        .await;
+    let locked_edit_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "edit_ability",
+            json!({
+                "ref": shared_role_ref,
+                "instructions": "Blocked by write lock",
+                "versionToken": "rev_00000000000000000000000000000000",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            locked_edit_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: edit_ability on write-locked ability with stale versionToken must return SpaceReadOnly, got {:?}",
+        locked_edit_err.err()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .await,
+        locked_edit_plans_before,
+        "pg={pg}: write-locked edit_ability must NOT journal EditAbilityPlan"
+    );
+    let locked_create_ab_plans_before = fixture
+        .storage
+        .observer
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .await;
+    let locked_create_ab_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "locked-dir-skill",
+                "scope": { "kind": "space", "space": shared_s.slug },
+                "instructions": "Blocked by locked .abilities.",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            locked_create_ab_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: create_ability into write-locked .abilities must fail with SpaceReadOnly, got {:?}",
+        locked_create_ab_err.err()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .await,
+        locked_create_ab_plans_before,
+        "pg={pg}: write-locked create_ability must NOT journal CreateAbilityPlan"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_owner_ctx.clone(), shared_abilities_dir, false)
+        .await
+        .unwrap();
+
+    let lock_parent_id =
+        FolderId::from_bytes([0xEC, 27, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let lock_child_id = FolderId::from_bytes([0xEC, 27, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let shared_live_epoch = fixture
+        .canonical
+        .read_space(&shared_s.history.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared_s.history.clone(),
+            active_epoch: shared_live_epoch,
+            folder_id: lock_parent_id.clone(),
+            parent: Some(shared_proj_id.clone()),
+            slug: "lock-parent".into(),
+            display_name: "Lock Parent".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared_s.history.clone(),
+            active_epoch: shared_live_epoch,
+            folder_id: lock_child_id.clone(),
+            parent: Some(lock_parent_id),
+            slug: "locked-child".into(),
+            display_name: "Locked Child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(shared_owner_ctx.clone(), lock_child_id, true)
+        .await
+        .unwrap();
+    let rename_f_plans_before = fixture
+        .storage
+        .observer
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+        .await;
+    let rename_f_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "rename_folder",
+            json!({
+                "project": shared_proj_handle,
+                "folder": "lock-parent",
+                "name": "lock-parent-renamed",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            rename_f_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: rename_folder with write-locked descendant must return SpaceReadOnly, got {:?}",
+        rename_f_err.err()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
+            .await,
+        rename_f_plans_before,
+        "pg={pg}: rejected rename_folder with locked subtree must NOT journal folder-route"
+    );
+    let create_n_plans_before = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'",
+        )
+        .await;
+    let create_locked_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_note",
+            json!({
+                "project": shared_proj_handle,
+                "path": "lock-parent/locked-child/nested",
+                "title": "Blocked In Locked Subfolder",
+                "body": "Body.\n",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            create_locked_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: create_note under write-locked subfolder must fail with SpaceReadOnly, got {:?}",
+        create_locked_err.err()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
+            .await,
+        create_n_plans_before,
+        "pg={pg}: rejected create_note under write-locked subfolder must NOT journal create_project"
+    );
+    let movable_note = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_note",
+            json!({
+                "project": shared_proj_handle,
+                "title": "Movable Into Locked Guard",
+                "body": "Body.\n",
+            }),
+        )
+        .await
+        .unwrap();
+    let movable_note_id = movable_note.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let move_n_plans_before = fixture
+        .storage
+        .observer
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'")
+        .await;
+    let move_locked_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "move_note",
+            json!({
+                "ref": movable_note_id,
+                "toFolder": "team-proj/lock-parent/locked-child/deep",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            move_locked_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: move_note into write-locked subfolder must fail with SpaceReadOnly, got {:?}",
+        move_locked_err.err()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count(
+                "SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_note' AND safe_result<>'true'"
+            )
+            .await,
+        move_n_plans_before,
+        "pg={pg}: rejected move_note into write-locked subfolder must NOT journal note_route"
+    );
+    })
+    .await;
+
     // `runtime_abilities::interactive` must fail closed with `ResourceNotFound` inside
     // `runtime_abilities.rs` itself (not only via live `ControlService::get_episode`
     // diagnostics) when:
@@ -14240,13 +14845,23 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     struct StaleEpisodeControl {
         inner: Arc<dyn ControlPort>,
         pinned_episode: Option<AgentEpisode>,
+        revalidate_seq: std::sync::Mutex<std::collections::VecDeque<EngineAuthContext>>,
     }
     impl ControlPort for StaleEpisodeControl {
         fn resolve_auth(&self, _: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
-        fn revalidate_auth(&self, _: AccountContext) -> PortFuture<'_, EngineAuthContext> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        fn revalidate_auth(&self, ctx: AccountContext) -> PortFuture<'_, EngineAuthContext> {
+            if let Some(next) = self
+                .revalidate_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            {
+                Box::pin(async move { Ok(next) })
+            } else {
+                self.inner.revalidate_auth(ctx)
+            }
         }
         fn revalidate_chat_viewer(
             &self,
@@ -14378,17 +14993,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         fn lookup_mcp_dedup(
             &self,
-            _: AccountContext,
-            _: McpDedupKey,
+            ctx: AccountContext,
+            key: McpDedupKey,
         ) -> PortFuture<'_, Option<McpDedupHit>> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.lookup_mcp_dedup(ctx, key)
         }
         fn record_mcp_dedup(
             &self,
-            _: AccountContext,
-            _: McpDedupRecord,
+            ctx: AccountContext,
+            record: McpDedupRecord,
         ) -> PortFuture<'_, McpDedupHit> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+            self.inner.record_mcp_dedup(ctx, record)
         }
         fn inspect_memory_target(
             &self,
@@ -14784,6 +15399,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         Arc::new(StaleEpisodeControl {
             inner: real_control.clone(),
             pinned_episode: Some(ep_at_r1),
+            revalidate_seq: Default::default(),
         }),
         Arc::new(StaleSummaryCatalog {
             inner: real_catalog.clone(),
@@ -14857,11 +15473,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stale_both_registry = ToolRegistry::new(
         Arc::new(StaleEpisodeControl {
-            inner: real_control,
+            inner: real_control.clone(),
             pinned_episode: Some(ep_at_r2),
+            revalidate_seq: Default::default(),
         }),
         Arc::new(StaleSummaryCatalog {
-            inner: real_catalog,
+            inner: real_catalog.clone(),
             pinned_summary: Some(summary_at_r2),
             summary_calls: calls_b.clone(),
         }),
@@ -14915,6 +15532,113 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: runtime_abilities::interactive must reject role whose live note_heads.doc_class left Skill for UserDoc, got {:?}",
         reclassed.err()
     );
+
+    // Mid-call Space revocation after bare-`NoteId` `locate_note` in `parse_explicit_identity_scoped`:
+    // without revocation, `delete_ability(ref: "<bare_note_id>")` by a Viewer of `shared_s` returns
+    // `SpaceReadOnly`; when `shared_s` access is revoked before `revalidate_external_reads`,
+    // `external_audit.resource_facts` must collapse the error to `ResourceNotFound`.
+    Box::pin(async {
+    let personal_only_grants = BTreeMap::from([(
+        personal_scope.scope().space_id.clone(),
+        notarium_core::auth::SpaceGrant {
+            role: notarium_core::auth::SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+    )]);
+    let mut viewer_shared_grants = personal_only_grants.clone();
+    viewer_shared_grants.insert(
+        shared_s.history.space_id.clone(),
+        notarium_core::auth::SpaceGrant {
+            role: notarium_core::auth::SpaceRole::Viewer,
+            read_classes: DocClass::all(),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+    );
+    let viewer_in_shared = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner_id.clone(),
+            human.auth().grant().clone(),
+            viewer_shared_grants,
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+    );
+    let revoked_from_shared = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner_id.clone(),
+            human.auth().grant().clone(),
+            personal_only_grants,
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+    );
+    let make_revoking_registry = |seq: Vec<EngineAuthContext>| {
+        ToolRegistry::new(
+            Arc::new(StaleEpisodeControl {
+                inner: real_control.clone(),
+                pinned_episode: None,
+                revalidate_seq: std::sync::Mutex::new(seq.into()),
+            }),
+            real_catalog.clone(),
+            Arc::new(TestEngine(
+                fixture.canonical.clone(),
+                fixture.projections.clone(),
+            )),
+            fixture.control.clone(),
+        )
+    };
+    let no_revoke_reg =
+        make_revoking_registry(vec![viewer_in_shared.clone(), viewer_in_shared.clone()]);
+    let bare_before_revoke = no_revoke_reg
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(viewer_in_shared.clone(), budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 33, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "delete_ability",
+            json!({ "ref": shared_role_note_id }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bare_before_revoke,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "pg={pg}: positive control without revocation must resolve bare NoteId and return SpaceReadOnly, got {:?}",
+        bare_before_revoke.err()
+    );
+    let revoking_reg = make_revoking_registry(vec![viewer_in_shared.clone(), revoked_from_shared]);
+    let bare_after_revoke = revoking_reg
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(viewer_in_shared, budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 33, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "delete_ability",
+            json!({ "ref": shared_role_note_id }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bare_after_revoke,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: mid-call Space revocation after bare-NoteId locate_note must collapse SpaceReadOnly to ResourceNotFound, got {:?}",
+        bare_after_revoke.err()
+    );
+    })
+    .await;
 
     // `BranchEgressScope { system_ability: true }` must fail closed in `acquire_egress`
     // for callers with `can_view_any_system_ability() == false` (e.g., `Skill`-less
