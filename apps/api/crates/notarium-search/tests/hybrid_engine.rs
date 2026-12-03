@@ -14,11 +14,17 @@ use notarium_canonical::{
     runtime::{CreateFolderSpec, CreateSpaceSpec},
 };
 use notarium_core::{
-    auth::{SpaceGrant, SpaceKind, SpaceRole},
+    auth::{
+        AuthenticatedCredential, ChatAudience, EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole,
+        VerifiedHuman,
+    },
     classes::DocClass,
     epoch::{DataRoot, SearchIndexKind},
     error::PortError,
-    ids::{ChatThreadId, FolderId, LeaseEpoch, NoteId, SpaceSeq, ThreadEntrySeq},
+    ids::{
+        AgentRunId, ChatThreadId, FolderId, LeaseEpoch, NoteId, ScheduleId, SpaceSeq,
+        ThreadEntrySeq,
+    },
     model::{HistoryScope, Lifecycle},
     ports::{
         AppendChat, ChatEntryKind, ChatInputBody, ChatPort, ChatRead, ChatThreadKind, CreateChat,
@@ -95,6 +101,16 @@ async fn acknowledged(
     scope: &HistoryScope,
     seq: SpaceSeq,
 ) -> SearchManifest {
+    acknowledged_when(store, root, scope, seq, |_| true).await
+}
+
+async fn acknowledged_when(
+    store: &CanonicalStore,
+    root: &DataRoot,
+    scope: &HistoryScope,
+    seq: SpaceSeq,
+    ready: impl Fn(&SearchManifest) -> bool,
+) -> SearchManifest {
     let layout = SearchLayout::open(root, scope.clone()).unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -103,6 +119,7 @@ async fn acknowledged(
                 .is_some_and(|seen| seen >= seq)
                 && let Ok(Some(manifest)) = layout.search_manifest()
                 && manifest.tantivy_seq >= seq
+                && ready(&manifest)
             {
                 return manifest;
             }
@@ -134,6 +151,28 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut result = BTreeMap::new();
     walk(root, root, &mut result);
     result
+}
+
+fn assert_files_unchanged(before: &BTreeMap<PathBuf, Vec<u8>>, root: &Path) {
+    let after = files(root);
+    assert_eq!(
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>(),
+        "file set changed under {}",
+        root.display()
+    );
+    for (name, old) in before {
+        let new = &after[name];
+        assert!(
+            old == new,
+            "{} changed from {} bytes ({}) to {} bytes ({})",
+            root.join(name).display(),
+            old.len(),
+            blake3::hash(old),
+            new.len(),
+            blake3::hash(new)
+        );
+    }
 }
 
 fn assert_absent(path: &Path, marker: &str) {
@@ -292,7 +331,13 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
     let vector_mode = VectorMode::DeterministicTest { dimension: 64 };
     let engine = SearchEngine::start(SearchConfig::new(root.clone(), vector_mode.clone()), deps);
     engine.start_space(scope.clone()).unwrap();
-    let before_lag = acknowledged(&store, &root, scope, seeded.last_seq).await;
+    // The lexical cut can be published while the background worker still appends vectors.
+    let vectors_ready = |manifest: &SearchManifest| {
+        manifest.vector_seq == Some(manifest.tantivy_seq)
+            && !manifest.embeddings_pending
+            && manifest.vector_replay_after.is_none()
+    };
+    let before_lag = acknowledged_when(&store, &root, scope, seeded.last_seq, vectors_ready).await;
     let attempts = carriers
         .seed_deadline_attempts
         .lock()
@@ -332,7 +377,9 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .expect("the search subscriber observed a broadcast overrun");
     let after_lag = acknowledged(&store, &root, scope, high).await;
     assert_eq!(after_lag.tantivy_commit, before_lag.tantivy_commit);
-    assert_eq!(old_vectors, files(&vectors));
+    assert_eq!(before_lag.vector_seq, after_lag.vector_seq);
+    assert!(!after_lag.embeddings_pending);
+    assert_files_unchanged(&old_vectors, &vectors);
 
     let initial = engine.search(ctx.clone(), query("needle")).await.unwrap();
     assert_eq!(initial.hits[0].card.title, "Install guide");
@@ -535,7 +582,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         snapshot.advance(range.last_seq);
     }
     pages.release();
-    let before_move = acknowledged(&store, &root, scope, range.last_seq).await;
+    let before_move = acknowledged_when(&store, &root, scope, range.last_seq, vectors_ready).await;
     let tantivy = root.search(&scope.space_id, SearchIndexKind::Tantivy);
     let old_vectors = files(&vectors);
     let viewer = context_with_grant(
@@ -581,7 +628,9 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .advance(moved.receipt.seq());
     let after_move = acknowledged(&store, &root, scope, moved.receipt.seq()).await;
     assert_eq!(before_move.tantivy_commit, after_move.tantivy_commit);
-    assert_eq!(old_vectors, files(&vectors));
+    assert_eq!(before_move.vector_seq, after_move.vector_seq);
+    assert!(!after_move.embeddings_pending);
+    assert_files_unchanged(&old_vectors, &vectors);
     let mut scoped = query("laterrevisiontoken");
     scoped.folder = Some(archive.clone());
     let contained = engine.search(ctx.clone(), scoped).await.unwrap();
@@ -624,6 +673,12 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
             mutation(
                 &ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -831,6 +886,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .recall(
             ctx.clone(),
             RecallQuery {
+                max_per_source: None,
                 query: query("laterrevisiontoken"),
                 graph_depth: 1,
                 token_budget: 64,
@@ -852,6 +908,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
     for token_budget in [0, 131_073] {
         assert!(matches!(
             engine.recall(ctx.clone(), RecallQuery {
+                max_per_source: None,
                 query: query("laterrevisiontoken"),
                 graph_depth: 0,
                 token_budget,
@@ -864,6 +921,7 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .recall(
             ctx,
             RecallQuery {
+                max_per_source: None,
                 query: query("laterrevisiontoken"),
                 graph_depth: 1,
                 token_budget: 1,
@@ -873,6 +931,203 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .unwrap();
     assert!(exhausted.hits.is_empty() && exhausted.truncated);
     engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graph_admission_checks_only_neighbors_needed_for_each_visit() {
+    use notarium_core::ports::{PortFuture, SearchRecipient};
+    use std::sync::atomic::AtomicUsize;
+    struct Recipient {
+        denied: BTreeSet<NoteId>,
+        calls: AtomicUsize,
+    }
+    impl SearchRecipient for Recipient {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(!self.denied.contains(&card.reference().note_id)) })
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("graph-admission");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(93),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(93);
+    let folder = sample_folder_id(93);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(93),
+            incarnation: sample_incarnation(93),
+            root_folder_id: folder.clone(),
+            slug: "graph-admission".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let id = |index: u32| NoteId::from_bytes(u128::from(index).to_be_bytes());
+    let mut view = View::new(scope.clone(), folder.clone());
+    let narrow = 16 + 8 * 128;
+    let last = narrow + 32;
+    let mut batch = Vec::new();
+    let mut live = BTreeSet::new();
+    let mut cutoff = SpaceSeq::ZERO;
+    for i in 0..last + 7 {
+        let note_id = id(i);
+        view.index(note_id.clone(), folder.clone());
+        live.insert(note_id.clone());
+        let title = if i < 16 {
+            "Graphfanoutmarker"
+        } else {
+            "Neighbor"
+        };
+        batch.push(note(&note_id, &folder, title, "Evidence."));
+        if batch.len() == 64 || i + 1 == last + 7 {
+            let (written, _) = store
+                .commit_synthetic_note_batch_for_test(
+                    &scope,
+                    epoch,
+                    &owner,
+                    std::mem::take(&mut batch),
+                )
+                .await
+                .unwrap();
+            cutoff = written.last_seq;
+            view.advance(cutoff);
+        }
+    }
+    // Eight seeds have 64 outgoing and 64 different incoming neighbors.
+    // Their second half matters only when admission rejects a prefix match.
+    for seed in 0..8 {
+        for offset in 0..128 {
+            let neighbor = 16 + seed * 128 + offset;
+            if offset < 64 {
+                view.link(seed, neighbor);
+            } else {
+                view.link(neighbor, seed);
+            }
+        }
+    }
+    for neighbor in narrow..last {
+        view.link(8, neighbor);
+    }
+    for i in 0..7 {
+        view.link(9 + i, last + i);
+    }
+    // One leaf is reachable from two seeds and in both directions for seed 9.
+    view.link(9, last + 1);
+    view.link(last + 1, 9);
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(live),
+    });
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), projection),
+    );
+    let ctx = context(&scope, &owner);
+    let request = |depth| RecallQuery {
+        query: SearchQuery {
+            top_k: PageLimit::new(200).unwrap(),
+            causal: CausalBasis::Await(AwaitWatermarks::at(scope.clone(), cutoff)),
+            ..query("graphfanoutmarker")
+        },
+        graph_depth: depth,
+        token_budget: 131_072,
+        max_per_source: None,
+    };
+    let scores = |result: &notarium_core::ports::SearchResult| {
+        result
+            .hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.card.document.provenance().reference().note_id.clone(),
+                    hit.score,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for depth in [1, 2] {
+        let ordinary = engine.recall(ctx.clone(), request(depth)).await.unwrap();
+        let baseline = scores(&ordinary);
+        assert!(baseline.iter().any(|(note, _)| note == &id(last + 6)));
+        let all = Recipient {
+            denied: BTreeSet::new(),
+            calls: AtomicUsize::new(0),
+        };
+        let full = engine
+            .recall_for(ctx.clone(), request(depth), Some(&all))
+            .await
+            .unwrap();
+        let actual = scores(&full);
+        for i in 0..baseline.len().max(actual.len()) {
+            let expected = baseline.get(i);
+            let found = actual.get(i);
+            assert!(
+                found == expected,
+                "all sources admitted at depth {depth}, rank {}: expected {expected:?}, actual {found:?} (ordinary length {}, recipient length {})",
+                i + 1,
+                baseline.len(),
+                actual.len()
+            );
+        }
+        assert_eq!(all.calls.into_inner(), 16 + 8 * 64 + 32 + 7);
+        if depth == 1 {
+            let shared = baseline
+                .iter()
+                .find(|(note, _)| note == &id(last + 1))
+                .unwrap()
+                .1;
+            let expected =
+                0.25 / (70.0 * (1.0 + 3.0_f64.ln())) + 0.25 / (71.0 * (1.0 + 2.0_f64.ln()));
+            assert!((shared - expected).abs() < 1e-9);
+        }
+    }
+    // The second case leaves one slot open over three consecutive tail
+    // denials. The next allowed note fills it without spending later slots.
+    for (denied, replacements) in [
+        (vec![16, 17], vec![80, 81]),
+        (vec![16, 80, 81, 82], vec![83]),
+    ] {
+        let partial = Recipient {
+            denied: denied.iter().copied().map(id).collect(),
+            calls: AtomicUsize::new(0),
+        };
+        let found = engine
+            .recall_for(ctx.clone(), request(1), Some(&partial))
+            .await
+            .unwrap();
+        let hits: BTreeSet<_> = scores(&found).into_iter().map(|(note, _)| note).collect();
+        assert!(hits.contains(&id(last + 6)));
+        for accepted in &replacements {
+            assert!(hits.contains(&id(*accepted)));
+        }
+        for skipped in &denied {
+            assert!(!hits.contains(&id(*skipped)));
+        }
+        assert!(!hits.contains(&id(replacements.last().unwrap() + 1)));
+        assert_eq!(
+            partial.calls.into_inner(),
+            16 + 8 * 64 + 32 + 7 + denied.len()
+        );
+    }
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1084,6 +1339,12 @@ async fn reader_capacity(store: Arc<CanonicalStore>, root: DataRoot) {
             mutation(
                 &chat_ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -1246,6 +1507,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     let folder = sample_folder_id(0x67);
     let project = sample_folder_id(0x68);
     let destination = sample_folder_id(0x69);
+    let other_project = sample_folder_id(0x6a);
     let lease = LeaseEpoch::new(1).unwrap();
     let space = store
         .create_space(CreateSpaceSpec {
@@ -1280,6 +1542,21 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .create_folder(CreateFolderSpec {
             scope: space.scope.clone(),
             active_epoch: lease,
+            folder_id: other_project.clone(),
+            parent: None,
+            slug: "other-project".to_owned(),
+            display_name: "Other Project".to_owned(),
+            is_project: true,
+            project_slug: Some("other-project".to_owned()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_folder(CreateFolderSpec {
+            scope: space.scope.clone(),
+            active_epoch: lease,
             folder_id: destination.clone(),
             parent: None,
             slug: "destination".into(),
@@ -1289,6 +1566,16 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             actor: owner.clone(),
             timestamp: None,
         })
+        .await
+        .unwrap();
+    let moved_note = sample_note_id(0x6a);
+    store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            lease,
+            &owner,
+            vec![note(&moved_note, &destination, "Movable note", "moveterm")],
+        )
         .await
         .unwrap();
     let owner_ctx = context(&space.scope, &owner);
@@ -1303,7 +1590,37 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         },
     );
     let shared = ChatThreadId::from_bytes([0x67; 16]);
-    let movable = ChatThreadId::from_bytes([0x6a; 16]);
+    let other_project_chat = ChatThreadId::from_bytes([0x6a; 16]);
+    let log = ChatThreadId::from_bytes([0x6b; 16]);
+    let run = AgentRunId::from_bytes([0x59; 16]);
+    let keeper = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            other.clone(),
+            other_ctx.auth().grant().clone(),
+            other_ctx.auth().spaces().clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::ScheduledRun {
+            schedule: ScheduleId::from_bytes([0x59; 16]),
+            run: run.clone(),
+            lease,
+        }),
+    )
+    .for_keeper(
+        run.clone(),
+        space.scope.space_id.clone(),
+        None,
+        BTreeSet::new(),
+    )
+    .unwrap()
+    .with_verified_keeper_log(log.clone())
+    .unwrap();
+    let keeper = notarium_core::ports::SpaceContext::new(
+        keeper,
+        space.scope.clone(),
+        other_ctx.budget.clone(),
+    )
+    .unwrap();
     let mut last = SpaceSeq::ZERO;
     for (thread, ctx, kind, folder, body) in [
         (
@@ -1328,13 +1645,21 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             "rankingterm rankingterm".to_owned(),
         ),
         (
-            movable.clone(),
+            other_project_chat.clone(),
             &owner_ctx,
             ChatThreadKind::SpaceGroup,
-            Some(destination.clone()),
-            "moveterm".to_owned(),
+            Some(other_project.clone()),
+            "otherprojectterm".to_owned(),
+        ),
+        (
+            log.clone(),
+            &keeper,
+            ChatThreadKind::KeeperLog,
+            None,
+            "logterm".to_owned(),
         ),
     ] {
+        let keeper_entry = kind == ChatThreadKind::KeeperLog;
         store
             .create_chat(
                 ctx.clone(),
@@ -1357,9 +1682,19 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 mutation(
                     ctx,
                     AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
                         thread,
                         parent: ThreadEntrySeq::ZERO,
-                        kind: ChatEntryKind::Human,
+                        kind: if keeper_entry {
+                            ChatEntryKind::Model
+                        } else {
+                            ChatEntryKind::Human
+                        },
                         body: ChatInputBody::Text(body),
                         referenced_notes: Vec::new(),
                         tainted: false,
@@ -1372,12 +1707,14 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     }
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.project(project.clone(), folder.clone());
+    view.project(other_project.clone(), folder.clone());
     view.folder(destination.clone(), folder);
+    view.index(moved_note.clone(), destination.clone());
     view.advance(last);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view),
-        live: RwLock::new(BTreeSet::new()),
+        live: RwLock::new(BTreeSet::from([moved_note.clone()])),
     });
     let engine = SearchEngine::start(
         SearchConfig::new(root.clone(), VectorMode::Disabled),
@@ -1395,28 +1732,22 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     let other_results = engine.search(other_ctx.clone(), req.clone()).await.unwrap();
     assert_eq!(other_results.chat_hits[0].kind, ChatThreadKind::Personal);
     let private = &other_results.chat_hits[0];
-    let run = notarium_core::ids::AgentRunId::from_bytes([0x59; 16]);
-    for confined in [
-        other_ctx
-            .auth()
-            .for_agent_run(
-                run.clone(),
-                space.scope.space_id.clone(),
-                notarium_core::auth::ChatAudience::Shared,
-                other_ctx.auth().spaces().clone(),
-            )
-            .unwrap(),
-        other_ctx
-            .auth()
-            .for_keeper(run, space.scope.space_id.clone(), None, BTreeSet::new())
-            .unwrap(),
-    ] {
-        let ctx = notarium_core::ports::SpaceContext::new(
-            confined,
-            space.scope.clone(),
-            other_ctx.budget.clone(),
+    let shared_run = other_ctx
+        .auth()
+        .for_agent_run(
+            run,
+            space.scope.space_id.clone(),
+            ChatAudience::Shared,
+            other_ctx.auth().spaces().clone(),
         )
         .unwrap();
+    let shared_run = notarium_core::ports::SpaceContext::new(
+        shared_run,
+        space.scope.clone(),
+        other_ctx.budget.clone(),
+    )
+    .unwrap();
+    for (ctx, expected) in [(shared_run, Some(&shared)), (keeper.clone(), None)] {
         let (rows, _) = store
             .hydrate_live_visible_chat_hits(
                 &ctx,
@@ -1427,10 +1758,48 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .unwrap();
         assert!(rows.is_empty());
         let results = engine.search(ctx, req.clone()).await.unwrap();
-        assert_eq!(results.chat_hits.len(), 1);
-        assert_eq!(results.chat_hits[0].thread, shared);
+        assert!(results.chat_hits.iter().map(|hit| &hit.thread).eq(expected));
         assert!(!results.truncated);
     }
+    let keeper_owner_shared_run = notarium_core::ports::SpaceContext::new(
+        other_ctx
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0x99; 16]),
+                space.scope.space_id.clone(),
+                ChatAudience::Shared,
+                other_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        space.scope.clone(),
+        other_ctx.budget.clone(),
+    )
+    .unwrap();
+    let shared_log_hits = engine
+        .search(
+            keeper_owner_shared_run,
+            SearchQuery {
+                text: "logterm".into(),
+                ..req.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        shared_log_hits.chat_hits.is_empty(),
+        "Shared-audience AgentRun must not see its own principal's KeeperLog in chat search"
+    );
+    let log_hits = engine
+        .search(
+            keeper,
+            SearchQuery {
+                text: "logterm".into(),
+                ..req.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(log_hits.chat_hits.iter().map(|hit| &hit.thread).eq([&log]));
     let viewer = context_with_grant(
         &space.scope,
         &other,
@@ -1443,6 +1812,36 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     );
     let viewer_results = engine.search(viewer.clone(), req.clone()).await.unwrap();
     assert_eq!(viewer_results.chat_hits[0].thread, shared);
+    let mut other_project_req = query("otherprojectterm");
+    other_project_req.include_chats = true;
+    other_project_req.folder = Some(project.clone());
+    assert!(
+        engine
+            .search(owner_ctx.clone(), other_project_req.clone())
+            .await
+            .unwrap()
+            .chat_hits
+            .is_empty()
+    );
+    other_project_req.folder = Some(other_project.clone());
+    assert_eq!(
+        engine
+            .search(owner_ctx.clone(), other_project_req.clone())
+            .await
+            .unwrap()
+            .chat_hits[0]
+            .thread,
+        other_project_chat
+    );
+    other_project_req.folder = None;
+    assert!(
+        engine
+            .search(viewer.clone(), other_project_req)
+            .await
+            .unwrap()
+            .chat_hits
+            .is_empty()
+    );
     let mut moved_request = query("moveterm");
     moved_request.include_chats = true;
     moved_request.folder = Some(project.clone());
@@ -1451,7 +1850,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .search(owner_ctx.clone(), moved_request.clone())
             .await
             .unwrap()
-            .chat_hits
+            .hits
             .is_empty()
     );
     let layout = SearchLayout::open(&root, space.scope.clone()).unwrap();
@@ -1478,19 +1877,27 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     }
     let after = acknowledged(&store, &root, &space.scope, moved.receipt.seq()).await;
     assert_eq!(before.tantivy_commit, after.tantivy_commit);
-    assert_eq!(old_files, files(&index));
+    assert_files_unchanged(&old_files, &index);
     let moved = engine
         .search(owner_ctx, moved_request.clone())
         .await
         .unwrap();
-    assert_eq!(moved.chat_hits[0].thread, movable);
-    assert!(
+    assert_eq!(
+        moved.hits[0].card.document.provenance().reference().note_id,
+        moved_note
+    );
+    assert_eq!(
         engine
             .search(viewer.clone(), moved_request)
             .await
             .unwrap()
-            .chat_hits
-            .is_empty()
+            .hits[0]
+            .card
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        moved_note
     );
     assert_eq!(
         engine.search(viewer, req).await.unwrap().chat_hits[0].thread,
@@ -1644,6 +2051,12 @@ async fn tainted_chat_below_limit(
             mutation(
                 &ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -1655,12 +2068,47 @@ async fn tainted_chat_below_limit(
         )
         .await
         .unwrap();
+    let lower_run = notarium_core::ids::AgentRunId::from_bytes([0x61; 16]);
+    let lower_agent = notarium_core::ports::SpaceContext::new(
+        ctx.auth()
+            .for_agent_run(
+                lower_run.clone(),
+                ctx.scope().space_id.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        ctx.scope().clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                lower_agent.clone(),
+                notarium_core::ports::ClaimChatRun {
+                    thread: tainted_thread.clone(),
+                    run: lower_run.clone(),
+                    expected_leaf: ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        notarium_core::ports::ClaimChatRunOutcome::Claimed
+    );
     let lower = store
         .append_chat(
-            ctx.clone(),
+            lower_agent.clone(),
             mutation(
-                &ctx,
+                &lower_agent,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: tainted_thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Model,
@@ -1672,6 +2120,19 @@ async fn tainted_chat_below_limit(
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                lower_agent,
+                notarium_core::ports::ChatRunRequest {
+                    thread: tainted_thread.clone(),
+                    expected_run: lower_run,
+                },
+            )
+            .await
+            .unwrap(),
+        notarium_core::ports::FinishChatRunOutcome::Cleared
+    );
     assert!(lower.value.tainted);
     let mut view = View::new(scope.clone(), folder);
     view.advance(lower.receipt.seq());
@@ -1943,6 +2404,12 @@ async fn writer_saturation_retires_redacted_chat_across_pages(
             mutation(
                 &chat_ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2550,6 +3017,12 @@ async fn lexical_evidence_and_live_chat_pagination() {
                 mutation(
                     &ctx,
                     AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
                         thread: thread.clone(),
                         parent,
                         kind: ChatEntryKind::Human,
@@ -2596,6 +3069,7 @@ async fn lexical_evidence_and_live_chat_pagination() {
         .recall(
             ctx.clone(),
             RecallQuery {
+                max_per_source: None,
                 query: query("RareWidget::dispatch"),
                 graph_depth: 0,
                 token_budget: tokens,
@@ -2609,6 +3083,28 @@ async fn lexical_evidence_and_live_chat_pagination() {
             .text()
             .contains("RareWidget::dispatch")
     );
+
+    let source_limit = u16::try_from(tokens - 1).unwrap();
+    let capped = engine
+        .recall(
+            ctx.clone(),
+            RecallQuery {
+                query: query("RareWidget::dispatch"),
+                graph_depth: 0,
+                token_budget: 131_072,
+                max_per_source: Some(source_limit),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(capped.truncated);
+    assert!(capped.hits.iter().all(|hit| {
+        hit.chunks
+            .iter()
+            .map(|part| part.part().tokens())
+            .sum::<u32>()
+            <= u32::from(source_limit)
+    }));
 
     let mut request = query("pageterm");
     request.include_chats = true;
@@ -2631,12 +3127,47 @@ async fn lexical_evidence_and_live_chat_pagination() {
             .await
             .unwrap();
         assert!(!sticky_reader.auth().taint().is_tainted());
+        let sticky_run = notarium_core::ids::AgentRunId::from_bytes([0x62; 16]);
+        let sticky_agent = notarium_core::ports::SpaceContext::new(
+            ctx.auth()
+                .for_agent_run(
+                    sticky_run.clone(),
+                    ctx.scope().space_id.clone(),
+                    notarium_core::auth::ChatAudience::Personal,
+                    ctx.auth().spaces().clone(),
+                )
+                .unwrap(),
+            ctx.scope().clone(),
+            ctx.budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .claim_active_run(
+                    sticky_agent.clone(),
+                    notarium_core::ports::ClaimChatRun {
+                        thread: thread.clone(),
+                        run: sticky_run.clone(),
+                        expected_leaf: parent,
+                        previous_run: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            notarium_core::ports::ClaimChatRunOutcome::Claimed
+        );
         store
             .append_chat(
-                ctx.clone(),
+                sticky_agent.clone(),
                 mutation(
-                    &ctx,
+                    &sticky_agent,
                     AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
                         thread: thread.clone(),
                         parent,
                         kind: ChatEntryKind::Model,
@@ -2648,6 +3179,19 @@ async fn lexical_evidence_and_live_chat_pagination() {
             )
             .await
             .unwrap();
+        assert_eq!(
+            store
+                .finish_run_if_queue_empty(
+                    sticky_agent,
+                    notarium_core::ports::ChatRunRequest {
+                        thread: thread.clone(),
+                        expected_run: sticky_run,
+                    },
+                )
+                .await
+                .unwrap(),
+            notarium_core::ports::FinishChatRunOutcome::Cleared
+        );
         carriers.release_chat.notify_one();
     });
     assert_eq!(retained.unwrap().chat_hits.len(), 1);
@@ -2656,7 +3200,25 @@ async fn lexical_evidence_and_live_chat_pagination() {
         "delivering an earlier message records the new sticky thread taint"
     );
 
+    let fork = |actor: &notarium_core::ports::SpaceContext| {
+        mutation(
+            actor,
+            notarium_core::ports::ForkChat {
+                thread: thread.clone(),
+                parent: first,
+            },
+        )
+    };
+    assert!(sticky_reader.auth().taint().is_tainted());
+    assert!(matches!(
+        store
+            .fork_chat(sticky_reader.clone(), fork(&sticky_reader))
+            .await,
+        Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+    ));
     let fork_reader = context(&scope, &owner);
+    let fork_owner = context(&scope, &owner);
     carriers.hold_hydrated_chat.store(true, Ordering::SeqCst);
     let (mixed, ()) = tokio::join!(engine.search(fork_reader.clone(), mixed), async {
         tokio::time::timeout(Duration::from_secs(3), carriers.chat_held.notified())
@@ -2667,16 +3229,7 @@ async fn lexical_evidence_and_live_chat_pagination() {
             "preparing a snippet cannot taint its caller"
         );
         store
-            .fork_chat(
-                ctx.clone(),
-                mutation(
-                    &ctx,
-                    notarium_core::ports::ForkChat {
-                        thread,
-                        parent: first,
-                    },
-                ),
-            )
+            .fork_chat(fork_owner.clone(), fork(&fork_owner))
             .await
             .unwrap();
         carriers.release_chat.notify_one();
@@ -2703,6 +3256,745 @@ async fn lexical_evidence_and_live_chat_pagination() {
     assert_eq!(relaxed.chat_hits.len(), 1);
     assert_eq!(relaxed.chat_hits[0].entry, first);
     pages.release();
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_widening_preserves_authorized_graph_neighbors() {
+    use notarium_core::ports::{PortFuture, SearchRecipient};
+    struct DenySet {
+        denied: BTreeSet<NoteId>,
+    }
+    impl SearchRecipient for DenySet {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move { Ok(!self.denied.contains(&card.reference().note_id)) })
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("recall-widening-neighbors");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(94),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(94);
+    let folder = sample_folder_id(94);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(94),
+            incarnation: sample_incarnation(94),
+            root_folder_id: folder.clone(),
+            slug: "recall-widening".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let id = |index: u32| NoteId::from_bytes(u128::from(index + 1).to_be_bytes());
+    let mut view = View::new(scope.clone(), folder.clone());
+    let mut live = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut batch = Vec::new();
+    let mut cutoff = SpaceSeq::ZERO;
+
+    // 16 authorized seeds (0..16) with higher TF so they rank in pass 1,
+    // 16 * 61 = 976 denied neighbors (16..992) with lower node indices than the
+    // 16 * 4 = 64 authorized neighbors (992..1056) so expanding all 16 seeds
+    // consumes exactly 16 * 65 = 1,040 == MAX_GRAPH_PAGES visits, plus 385
+    // lower-ranked denied lexical matches (1056..1441) that overflow pass 1
+    // (16 + 385 = 401 > 400) and trigger recipient widening with top_k = 100.
+    const SEEDS: u32 = 16;
+    const DENIED_PER_SEED: u32 = 61;
+    const ALLOWED_PER_SEED: u32 = 4;
+    const DENIED_NEIGHBORS_START: u32 = SEEDS;
+    const ALLOWED_NEIGHBORS_START: u32 = DENIED_NEIGHBORS_START + SEEDS * DENIED_PER_SEED;
+    const DENIED_LEXICAL_START: u32 = ALLOWED_NEIGHBORS_START + SEEDS * ALLOWED_PER_SEED;
+    const DENIED_LEXICAL_COUNT: u32 = 385;
+    let total = DENIED_LEXICAL_START + DENIED_LEXICAL_COUNT;
+    for i in 0..total {
+        let note_id = id(i);
+        view.index(note_id.clone(), folder.clone());
+        live.insert(note_id.clone());
+        let (title, body) = if i < SEEDS {
+            (
+                format!("Authorized Seed {i}"),
+                "widenmarker widenmarker widenmarker shared anchor".to_owned(),
+            )
+        } else if i < ALLOWED_NEIGHBORS_START {
+            denied.insert(note_id.clone());
+            (
+                format!("Denied Neighbor {i}"),
+                "blocked linked note without lexical match".to_owned(),
+            )
+        } else if i < DENIED_LEXICAL_START {
+            (
+                format!("Authorized Neighbor {i}"),
+                "linked evidence note without lexical match".to_owned(),
+            )
+        } else {
+            denied.insert(note_id.clone());
+            (
+                format!("Denied Match {i}"),
+                "widenmarker blocked lexical match padding tail".to_owned(),
+            )
+        };
+        batch.push(note(&note_id, &folder, &title, &body));
+        if batch.len() == 64 || i + 1 == total {
+            let (written, _) = store
+                .commit_synthetic_note_batch_for_test(
+                    &scope,
+                    epoch,
+                    &owner,
+                    std::mem::take(&mut batch),
+                )
+                .await
+                .unwrap();
+            cutoff = written.last_seq;
+            view.advance(cutoff);
+        }
+    }
+    for seed in 0..SEEDS {
+        for offset in 0..DENIED_PER_SEED {
+            view.link(
+                seed,
+                DENIED_NEIGHBORS_START + seed * DENIED_PER_SEED + offset,
+            );
+        }
+        for offset in 0..ALLOWED_PER_SEED {
+            // Link incoming so neighbor_page returns all 61 outgoing denied + 4 incoming
+            // authorized neighbors (65 per seed = 1,040 == MAX_GRAPH_PAGES).
+            view.link(
+                ALLOWED_NEIGHBORS_START + seed * ALLOWED_PER_SEED + offset,
+                seed,
+            );
+        }
+    }
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(live),
+    });
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), projection),
+    );
+    let ctx = context(&scope, &owner);
+    let req = RecallQuery {
+        query: SearchQuery {
+            top_k: PageLimit::new(100).unwrap(),
+            causal: CausalBasis::Await(AwaitWatermarks::at(scope.clone(), cutoff)),
+            ..query("widenmarker")
+        },
+        graph_depth: 1,
+        token_budget: 131_072,
+        max_per_source: None,
+    };
+    let recipient = DenySet { denied };
+    let recalled = engine
+        .recall_for(ctx, req, Some(&recipient))
+        .await
+        .expect("recall_for widening must succeed");
+    assert!(
+        !recalled.truncated,
+        "single post-widening graph expansion must fit within MAX_GRAPH_PAGES without truncation"
+    );
+    let hit_ids: BTreeSet<_> = recalled
+        .hits
+        .iter()
+        .map(|hit| hit.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert_eq!(
+        hit_ids.len(),
+        80,
+        "recipient widening must preserve all 16 seeds and 64 authorized graph neighbors"
+    );
+    for i in 0..SEEDS {
+        assert!(hit_ids.contains(&id(i)), "missing authorized seed {i}");
+    }
+    for i in ALLOWED_NEIGHBORS_START..DENIED_LEXICAL_START {
+        assert!(hit_ids.contains(&id(i)), "missing authorized neighbor {i}");
+    }
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
+    use notarium_core::{
+        classes::{ProviderAudience, ProviderPolicy},
+        ids::{ContentDigest, ModelProfileId, PrincipalId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            CallBudget, EmbeddingInput, EmbeddingProviderPort, EmbeddingRequest, EmbeddingResult,
+            PortFuture, ProviderRuntimeEpochs, ProviderUsage, SearchDegradation, SearchRecipient,
+            SpaceContext,
+        },
+    };
+    use notarium_search::ports::{
+        EmbeddingBackendTarget, RemoteIndexingGrant, ResolvedEmbeddingTarget,
+        SearchModelResolverPort,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct ProjectResolver {
+        model: ModelProfileId,
+        provider: ProviderResourceId,
+        project: FolderRef,
+    }
+    impl SearchModelResolverPort for ProjectResolver {
+        fn resolve_model<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: Option<&'a ModelProfileId>,
+            _: &'a CallBudget,
+        ) -> PortFuture<'a, Option<ResolvedEmbeddingTarget>> {
+            Box::pin(async move {
+                Ok(Some(ResolvedEmbeddingTarget {
+                    model: self.model.clone(),
+                    dimension: 64,
+                    max_input_tokens: 1024,
+                    backend: EmbeddingBackendTarget::Remote {
+                        provider: self.provider.clone(),
+                        runtime_epochs: ProviderRuntimeEpochs {
+                            resource: std::num::NonZeroU64::MIN,
+                            credential: None,
+                        },
+                        project: Some(self.project.clone()),
+                    },
+                }))
+            })
+        }
+        fn remote_indexing_revision<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: CallBudget,
+        ) -> PortFuture<'a, ContentDigest> {
+            Box::pin(async { Ok(ContentDigest::from_bytes([0x11; 32])) })
+        }
+        fn acquire_remote_indexing_grant<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            scope: &'a HistoryScope,
+            actor: &'a PrincipalId,
+            provider: &'a ProviderResourceId,
+            _: Option<&'a FolderRef>,
+            budget: CallBudget,
+        ) -> PortFuture<'a, Option<RemoteIndexingGrant>> {
+            let mut ctx = context(scope, actor);
+            ctx.budget = budget;
+            let provider = provider.clone();
+            let space = scope.space_id.clone();
+            Box::pin(async move {
+                Ok(Some(RemoteIndexingGrant {
+                    ctx,
+                    policy: ProviderPolicy {
+                        provider,
+                        audience: ProviderAudience::Shared {
+                            space,
+                            attached: true,
+                            space_consented: true,
+                            sender_consented: true,
+                        },
+                        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                }))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingProvider {
+        query_calls: AtomicUsize,
+        part_calls: AtomicUsize,
+    }
+    impl EmbeddingProviderPort for CountingProvider {
+        fn query_disclosure(
+            &self,
+            _: SpaceContext,
+            _: ProviderResourceId,
+            _: ModelProfileId,
+            _: Option<FolderRef>,
+            _: Option<FolderId>,
+        ) -> PortFuture<'_, BTreeSet<DocClass>> {
+            Box::pin(async { Ok(BTreeSet::from([DocClass::UserDoc])) })
+        }
+        fn embed(
+            &self,
+            _: SpaceContext,
+            request: EmbeddingRequest,
+        ) -> PortFuture<'_, EmbeddingResult> {
+            Box::pin(async move {
+                if matches!(&request.inputs[..], [EmbeddingInput::Query(_)]) {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.part_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut vec64 = vec![0.0_f32; 64];
+                vec64[0] = 1.0;
+                Ok(EmbeddingResult {
+                    model: request.model,
+                    dimension: 64,
+                    vectors: request.inputs.iter().map(|_| Ok(vec64.clone())).collect(),
+                    usage: ProviderUsage::Unknown,
+                })
+            })
+        }
+    }
+
+    struct SourceProjectRecipient {
+        source_project: Option<FolderRef>,
+    }
+    impl SearchRecipient for SourceProjectRecipient {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn query_source_project(&self) -> Option<Option<FolderRef>> {
+            Some(self.source_project.clone())
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("unconfined-project-embed");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(95),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(95);
+    let root = sample_folder_id(95);
+    let proj = sample_folder_id(96);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(95),
+            incarnation: sample_incarnation(95),
+            root_folder_id: root.clone(),
+            slug: "unconfined-proj-embed".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: proj.clone(),
+            parent: None,
+            slug: "p1".into(),
+            display_name: "P1".into(),
+            is_project: true,
+            project_slug: Some("p1".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nid = sample_note_id(95);
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![note(&nid, &proj, "Project Hit", "embedtargetmarker")],
+        )
+        .await
+        .unwrap();
+    let mut view = View::new(scope.clone(), root.clone());
+    view.project(proj.clone(), root);
+    view.index(nid.clone(), proj.clone());
+    view.advance(written.last_seq);
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(BTreeSet::from([nid])),
+    });
+    let proj_ref = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: proj.clone(),
+    };
+    let provider = Arc::new(CountingProvider::default());
+    let mut deps = SearchDependencies::new(store.clone(), projection);
+    deps.model_resolver = Some(Arc::new(ProjectResolver {
+        model: ModelProfileId::from_bytes([0x95; 16]),
+        provider: ProviderResourceId::from_bytes([0x96; 16]),
+        project: proj_ref.clone(),
+    }));
+    deps.providers = Some(provider.clone());
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::RemoteOnly),
+        deps,
+    );
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while provider.part_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Wait until vector snapshot is swapped in so `confined` actually queries vectors.
+    let ctx = context(&scope, &owner);
+    let mut req = query("embedtargetmarker");
+    req.folder = Some(proj);
+    req.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    let confined = SourceProjectRecipient {
+        source_project: Some(proj_ref),
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let probe = engine
+                .search_for(ctx.clone(), req.clone(), Some(&confined))
+                .await
+                .unwrap();
+            if probe.degraded.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_before_unconfined = provider.query_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_before_unconfined >= 1,
+        "project-confined caller must invoke remote query embedder"
+    );
+
+    // Unconfined Space-wide caller (`source_project = Some(None)`) searching inside `p1`
+    // MUST NOT borrow `p1`'s project-only remote embedder consent.
+    let unconfined = SourceProjectRecipient {
+        source_project: None,
+    };
+    let res = engine
+        .search_for(ctx, req, Some(&unconfined))
+        .await
+        .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    assert!(
+        matches!(res.degraded, Some(SearchDegradation::ProviderUnavailable)),
+        "unconfined caller must degrade with ProviderUnavailable, got {:?}",
+        res.degraded
+    );
+    assert_eq!(
+        provider.query_calls.load(Ordering::SeqCst),
+        calls_before_unconfined,
+        "unconfined caller must not invoke project-only remote embedder"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_pinned_caller_uses_space_wide_remote_embedder() {
+    use notarium_core::{
+        classes::{ProviderAudience, ProviderPolicy},
+        ids::{ContentDigest, ModelProfileId, PrincipalId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            CallBudget, EmbeddingInput, EmbeddingProviderPort, EmbeddingRequest, EmbeddingResult,
+            PortFuture, ProviderRuntimeEpochs, ProviderUsage, SearchRecipient, SpaceContext,
+        },
+    };
+    use notarium_search::ports::{
+        EmbeddingBackendTarget, RemoteIndexingGrant, ResolvedEmbeddingTarget,
+        SearchModelResolverPort,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct SpaceWideResolver {
+        model: ModelProfileId,
+        provider: ProviderResourceId,
+    }
+    impl SearchModelResolverPort for SpaceWideResolver {
+        fn resolve_model<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: Option<&'a ModelProfileId>,
+            _: &'a CallBudget,
+        ) -> PortFuture<'a, Option<ResolvedEmbeddingTarget>> {
+            Box::pin(async move {
+                Ok(Some(ResolvedEmbeddingTarget {
+                    model: self.model.clone(),
+                    dimension: 64,
+                    max_input_tokens: 1024,
+                    backend: EmbeddingBackendTarget::Remote {
+                        provider: self.provider.clone(),
+                        runtime_epochs: ProviderRuntimeEpochs {
+                            resource: std::num::NonZeroU64::MIN,
+                            credential: None,
+                        },
+                        project: None,
+                    },
+                }))
+            })
+        }
+        fn remote_indexing_revision<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: CallBudget,
+        ) -> PortFuture<'a, ContentDigest> {
+            Box::pin(async { Ok(ContentDigest::from_bytes([0x22; 32])) })
+        }
+        fn acquire_remote_indexing_grant<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            scope: &'a HistoryScope,
+            actor: &'a PrincipalId,
+            provider: &'a ProviderResourceId,
+            _: Option<&'a FolderRef>,
+            budget: CallBudget,
+        ) -> PortFuture<'a, Option<RemoteIndexingGrant>> {
+            let mut ctx = context(scope, actor);
+            ctx.budget = budget;
+            let provider = provider.clone();
+            let space = scope.space_id.clone();
+            Box::pin(async move {
+                Ok(Some(RemoteIndexingGrant {
+                    ctx,
+                    policy: ProviderPolicy {
+                        provider,
+                        audience: ProviderAudience::Shared {
+                            space,
+                            attached: true,
+                            space_consented: true,
+                            sender_consented: true,
+                        },
+                        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                }))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct DisclosureCheckingProvider {
+        query_calls: AtomicUsize,
+        part_calls: AtomicUsize,
+    }
+    impl EmbeddingProviderPort for DisclosureCheckingProvider {
+        fn query_disclosure(
+            &self,
+            ctx: SpaceContext,
+            _: ProviderResourceId,
+            _: ModelProfileId,
+            project: Option<FolderRef>,
+            _: Option<FolderId>,
+        ) -> PortFuture<'_, BTreeSet<DocClass>> {
+            Box::pin(async move {
+                // Mirror Control `ProviderService::query_disclosure` enforcing
+                // `readable_classes_for_project` against `grant.project_root`.
+                Ok(ctx.auth().readable_classes_for_project(
+                    &ctx.scope().space_id,
+                    project.as_ref().map(|p| &p.folder_id),
+                ))
+            })
+        }
+        fn embed(
+            &self,
+            _: SpaceContext,
+            request: EmbeddingRequest,
+        ) -> PortFuture<'_, EmbeddingResult> {
+            Box::pin(async move {
+                if matches!(&request.inputs[..], [EmbeddingInput::Query(_)]) {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.part_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut vec64 = vec![0.0_f32; 64];
+                vec64[0] = 1.0;
+                Ok(EmbeddingResult {
+                    model: request.model,
+                    dimension: 64,
+                    vectors: request.inputs.iter().map(|_| Ok(vec64.clone())).collect(),
+                    usage: ProviderUsage::Unknown,
+                })
+            })
+        }
+    }
+
+    struct SpaceWideRecipient;
+    impl SearchRecipient for SpaceWideRecipient {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn query_source_project(&self) -> Option<Option<FolderRef>> {
+            Some(None)
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("pinned-spacewide-embed");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(97),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(97);
+    let root = sample_folder_id(97);
+    let proj = sample_folder_id(98);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(97),
+            incarnation: sample_incarnation(97),
+            root_folder_id: root.clone(),
+            slug: "pinned-spacewide-embed".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: proj.clone(),
+            parent: None,
+            slug: "p1".into(),
+            display_name: "P1".into(),
+            is_project: true,
+            project_slug: Some("p1".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nid = sample_note_id(97);
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![note(
+                &nid,
+                &proj,
+                "Pinned Project Hit",
+                "spacewideembedmarker",
+            )],
+        )
+        .await
+        .unwrap();
+    let mut view = View::new(scope.clone(), root.clone());
+    view.project(proj.clone(), root);
+    view.index(nid.clone(), proj.clone());
+    view.advance(written.last_seq);
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(BTreeSet::from([nid])),
+    });
+    let proj_ref = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: proj.clone(),
+    };
+    let provider = Arc::new(DisclosureCheckingProvider::default());
+    let mut deps = SearchDependencies::new(store.clone(), projection);
+    deps.model_resolver = Some(Arc::new(SpaceWideResolver {
+        model: ModelProfileId::from_bytes([0x97; 16]),
+        provider: ProviderResourceId::from_bytes([0x98; 16]),
+    }));
+    deps.providers = Some(provider.clone());
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::RemoteOnly),
+        deps,
+    );
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while provider.part_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Project-pinned caller (`grant.project_root == Some(proj)`) with a Space-wide completion
+    // provider (`source_project = Some(None)`) searching against a Space-wide remote embedder
+    // must NOT degrade to `ProviderUnavailable`.
+    let pinned_ctx = context(&scope, &owner)
+        .restrict_to_project(&proj_ref)
+        .unwrap();
+    let mut req_no_folder = query("spacewideembedmarker");
+    req_no_folder.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let probe = engine
+                .search_for(
+                    pinned_ctx.clone(),
+                    req_no_folder.clone(),
+                    Some(&SpaceWideRecipient),
+                )
+                .await
+                .unwrap();
+            if probe.degraded.is_none() {
+                assert_eq!(probe.hits.len(), 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_after_no_folder = provider.query_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after_no_folder >= 1,
+        "project-pinned caller without folder filter must invoke Space-wide remote query embedder"
+    );
+
+    let mut req_with_folder = req_no_folder;
+    req_with_folder.folder = Some(proj);
+    let res_folder = engine
+        .search_for(pinned_ctx, req_with_folder, Some(&SpaceWideRecipient))
+        .await
+        .unwrap();
+    assert!(
+        res_folder.degraded.is_none(),
+        "project-pinned caller with folder filter must not degrade, got {:?}",
+        res_folder.degraded
+    );
+    assert_eq!(res_folder.hits.len(), 1);
+    assert!(
+        provider.query_calls.load(Ordering::SeqCst) > calls_after_no_folder,
+        "project-pinned caller with folder filter must invoke Space-wide remote query embedder"
+    );
+
     engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }

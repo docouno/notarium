@@ -150,7 +150,6 @@ record! {
         rev_id: RevisionId,
         parent_folder_id: FolderId,
         dense_folder_id: u32,
-        ability_id: Option<AbilityId>,
         slug: String,
         slug_fold: String,
         title: String,

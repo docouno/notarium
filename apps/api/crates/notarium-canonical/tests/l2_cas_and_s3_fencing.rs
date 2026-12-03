@@ -222,10 +222,10 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
             &other_scope,
             epoch,
             BlobReferenceClaim {
-                owner_kind: BlobOwnerKind::AbilityResource,
-                owner_id: notarium_core::ids::AbilityId::from_bytes([seed; 16]).to_string(),
+                owner_kind: BlobOwnerKind::NoteRevision,
+                owner_id: notarium_core::ids::NoteId::from_bytes([seed; 16]).to_string(),
                 owner_rev_id: "resource-revision".into(),
-                resource_key: "readme".into(),
+                resource_key: "carrier".into(),
                 ticket: ticket.clone(),
             },
             None,
@@ -246,16 +246,16 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
             .last_seq,
         SpaceSeq::ZERO
     );
-    let ability = notarium_core::ids::AbilityId::from_bytes([seed; 16]);
+    let note = notarium_core::ids::NoteId::from_bytes([seed; 16]);
     store
         .commit_blob_reference_claim(
             &scope,
             epoch,
             BlobReferenceClaim {
-                owner_kind: BlobOwnerKind::AbilityResource,
-                owner_id: ability.to_string(),
+                owner_kind: BlobOwnerKind::NoteRevision,
+                owner_id: note.to_string(),
                 owner_rev_id: "resource-revision".into(),
-                resource_key: "readme".into(),
+                resource_key: "carrier".into(),
                 ticket,
             },
             None,
@@ -266,7 +266,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
     let before = store.get_space(&scope.space_id).await.unwrap().last_seq;
     assert!(
         store
-            .release_blob_owner_references(&scope, epoch, BlobOwnerKind::AbilityResource, "absent")
+            .release_blob_owner_references(&scope, epoch, BlobOwnerKind::NoteRevision, "absent")
             .await
             .unwrap()
             .is_empty()
@@ -293,7 +293,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
         panic!("expected a change log page")
     };
     assert_eq!(page.changes.len(), 1);
-    assert_eq!(page.changes[0].entity, EntityId::Ability(ability));
+    assert_eq!(page.changes[0].entity, EntityId::Note(note));
 
     // 1. Empty 0B frame, 511B/512B/513B boundaries, and >4 MiB (9 MiB = 3 S3ChunkedV1 parts).
     let payloads: Vec<(&str, Vec<u8>)> = vec![
@@ -458,7 +458,7 @@ async fn run_cas_roundtrip_and_refcount_suite(store: &CanonicalStore, seed: u8) 
 }
 
 #[tokio::test]
-async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() {
+async fn l2_local_cas_sqlite_and_pg_parity_corruption_and_symlinks() {
     // 1. SQLite + Local CAS
     let sqlite_root = TempDataRoot::new("l2-sqlite-local");
     let sqlite_cfg =
@@ -466,11 +466,12 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
     let (sqlite_store, sqlite_rt) = CanonicalRuntime::open(sqlite_cfg.clone()).await.unwrap();
     run_cas_roundtrip_and_refcount_suite(&sqlite_store, 10).await;
 
-    // Test corruption detection, missing file detection, quarantine resurrection, and symlink rejection.
+    // Test corruption detection, missing file detection, write-once publication isolation, and symlink rejection.
     let (scope, epoch) = init_test_space(&sqlite_store, 11).await;
-    let payload = b"important canonical note payload for corruption & quarantine test".to_vec();
+    let payload = b"important canonical note payload for corruption & symlink test".to_vec();
     let prep = sqlite_store.prepare_blob(&payload).unwrap();
     let ticket = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
+    let pub_id = ticket.publication_id().to_owned();
     sqlite_store
         .commit_blob_reference_claim(
             &scope,
@@ -488,7 +489,7 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         .await
         .unwrap();
 
-    let physical_path = sqlite_root.data_root().blob(&scope.space_id, prep.digest());
+    let physical_path = sqlite_root.data_root().blob(&scope.space_id, &pub_id);
     assert!(physical_path.exists());
 
     // Tamper physical .zst bytes -> read_verified_blob MUST fail closed!
@@ -502,28 +503,15 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         "corrupted local .zst must fail verification"
     );
 
-    // Re-staging the same digest quarantines the corrupted file and restores a valid physical .zst!
-    let _restaged = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
-    assert_eq!(
-        sqlite_store
-            .read_verified_blob(&scope, prep.digest())
-            .await
-            .unwrap(),
-        payload
-    );
-    drop(_restaged);
-    let quarantine_dir = sqlite_root.path().join("blobs/.quarantine");
-    let quarantined = quarantine_dir.join(format!(
-        "{}.{}.corrupt",
-        scope.space_id,
-        prep.digest().to_hex()
-    ));
-    assert!(quarantined.is_file());
-    let quarantined_count = fs::read_dir(&quarantine_dir).unwrap().count();
-    assert!(
-        quarantined_count >= 1,
-        "corrupted file must be moved to blobs/.quarantine"
-    );
+    // Re-staging the same digest mints a fresh publication_id without mutating the active publication file.
+    let restaged = sqlite_store.stage_blob(&scope, epoch, &prep).await.unwrap();
+    let restaged_pub_id = restaged.publication_id().to_owned();
+    assert_ne!(restaged_pub_id, pub_id);
+    let restaged_path = sqlite_root
+        .data_root()
+        .blob(&scope.space_id, &restaged_pub_id);
+    assert!(restaged_path.is_file());
+    drop(restaged);
 
     // Missing file -> fails closed!
     fs::remove_file(&physical_path).unwrap();
@@ -548,8 +536,13 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
                 .is_err(),
             "symlinked CAS blob must be rejected"
         );
+        let local_store =
+            notarium_canonical::blobs::local::LocalBlobStore::open(&sqlite_root.data_root())
+                .unwrap();
         assert!(
-            sqlite_store.stage_blob(&scope, epoch, &prep).await.is_err(),
+            local_store
+                .stage_physical_file(&scope.space_id, &pub_id, &good_compressed)
+                .is_err(),
             "staging over a planted symlink must fail closed"
         );
         fs::remove_file(&physical_path).unwrap();
@@ -587,18 +580,18 @@ async fn l2_local_cas_sqlite_and_pg_parity_corruption_quarantine_and_symlinks() 
         0
     );
     assert!(!physical_path.exists());
-    assert!(!quarantined.exists());
+    assert!(
+        !restaged_path.exists(),
+        "startup orphan GC must sweep uncommitted local CAS publications"
+    );
     runtime.shutdown().await.unwrap();
 
-    // 2. PostgreSQL 16 + Local CAS parity
+    // 2. PostgreSQL 16 + S3 CAS parity
     let fixtures = StorageTestFixtures::load_required();
     let pg_schema = fixtures.fresh_pg_schema();
-    let pg_blob_root = TempDataRoot::new("l2-pg-local");
-    let pg_cfg = fixtures.pg_local_config(
-        sample_installation_id(12),
-        &pg_schema,
-        pg_blob_root.data_root(),
-    );
+    let pg_cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(12), &pg_schema)
+        .await;
     let (pg_store, pg_rt) = CanonicalRuntime::open(pg_cfg).await.unwrap();
     run_cas_roundtrip_and_refcount_suite(&pg_store, 12).await;
     drop(pg_store);
@@ -1077,4 +1070,522 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
         }
         fixtures.drop_pg_schema(&pg_schema).await;
     }
+}
+
+#[test]
+fn decode_zstd_verified_rejects_raw_size_over_64mib_before_decompression() {
+    use notarium_canonical::blobs::{MAX_BLOB_DECODE_BYTES, decode_zstd_verified};
+    // Pass garbage compressed bytes: the raw_size cap must trigger BEFORE Zstd header parsing.
+    let err = decode_zstd_verified(
+        b"not-valid-zstd-bytes",
+        None,
+        MAX_BLOB_DECODE_BYTES + 1,
+        notarium_core::ids::ContentDigest::from_bytes([0xAB; 32]),
+    )
+    .expect_err("oversized raw_size must be rejected before decompression");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("blob_decode_limit_exceeded") || matches!(err, PortError::Internal(_)),
+        "expected blob_decode_limit_exceeded before Zstd decode, got {msg}"
+    );
+    assert!(
+        !msg.contains("corrupt_blob_zstd"),
+        "must reject before calling Zstd decoder: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_blob_rejects_raw_size_over_64mib() {
+    use notarium_canonical::blobs::{BlobCodecTag, MAX_BLOB_DECODE_BYTES, PreparedBlobSource};
+
+    let oversized = vec![b'a'; MAX_BLOB_DECODE_BYTES as usize + 1];
+    for codec in [BlobCodecTag::LocalZstdV1, BlobCodecTag::S3ChunkedV1] {
+        assert_validation_err(
+            &PreparedBlobSource::prepare(&oversized, codec),
+            ValidationReason::InvalidRange,
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_shutdown_does_not_deadlock_with_held_staged_blob_ticket() {
+    let temp = TempDataRoot::new("l2-shutdown-held-ticket");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0x93), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x93),
+        incarnation: sample_incarnation(0x93),
+    };
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x93),
+            slug: "shutdown-ticket".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: sample_principal_id(0x93),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    let payload = b"held ticket payload that must not deadlock shutdown ".repeat(64);
+    let prepared = store.prepare_blob(&payload).unwrap();
+    let held_ticket = store
+        .stage_blob(&scope, LeaseEpoch::new(1).unwrap(), &prepared)
+        .await
+        .unwrap();
+    let orphan_path = temp
+        .data_root()
+        .blob(&scope.space_id, held_ticket.publication_id());
+    assert!(
+        orphan_path.is_file(),
+        "staged local publication must exist before shutdown"
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), runtime.shutdown())
+        .await
+        .expect("runtime.shutdown must not deadlock when an uncommitted staging ticket is alive")
+        .expect("clean shutdown");
+    drop(held_ticket);
+    drop(store);
+
+    let (_reopened, reopened_rt) = CanonicalRuntime::open(cfg).await.unwrap();
+    assert!(
+        !orphan_path.exists(),
+        "startup orphan GC must sweep uncommitted local publications left across restart"
+    );
+    reopened_rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_cas_mismatched_sqlite_pair_refuses_open_without_deleting_blobs() {
+    use notarium_canonical::BlobBackendConfig;
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, RequestId},
+        ports::{
+            CallBudget, Cancellation, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            SpaceContext,
+        },
+        receipt::{CausalBasis, CommandIdentity},
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let sql_a = TempDataRoot::new("l2-pair-sql-a");
+    let blob_a = TempDataRoot::new("l2-pair-blob-a");
+    let sql_empty = TempDataRoot::new("l2-pair-sql-empty");
+    let sql_other = TempDataRoot::new("l2-pair-sql-other");
+    let blob_other = TempDataRoot::new("l2-pair-blob-other");
+    let sql_legacy = TempDataRoot::new("l2-pair-sql-legacy");
+
+    let installation = sample_installation_id(0x95);
+    let make_pair = |sql_root: &TempDataRoot, blob_root: &TempDataRoot| {
+        let mut cfg = CanonicalConfig::local_default(installation.clone(), sql_root.data_root());
+        cfg.blobs = BlobBackendConfig::Local {
+            data_root: blob_root.data_root(),
+        };
+        cfg
+    };
+
+    // 1. Create a real Space + note in (sql_a, blob_a).
+    let (store_a, runtime_a) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x95),
+        incarnation: sample_incarnation(0x95),
+    };
+    let owner = sample_principal_id(0x95);
+    store_a
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x95),
+            slug: "pairing-space".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let note_id = NoteId::from_bytes([0x95; 16]);
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let verified = VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0x95; 16]),
+        BTreeMap::from([(scope.space_id.clone(), grant)]),
+        true,
+    );
+    let owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(verified),
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes([0x95; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let body_text = "# Paired Note\n\npersistent-body-sentinel-95\n";
+    store_a
+        .create_note(
+            owner_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0x95; 16]),
+                    hash: ContentDigest::from_bytes([0x95; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_id.clone(),
+                    parent: None,
+                    slug: "paired-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: body_text.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    runtime_a.shutdown().await.unwrap();
+
+    // Locate the physical `.zst` publication file in `blob_a` and verify `.pairing.json` exists.
+    let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+    assert!(
+        pairing_file.is_file(),
+        "local CAS pairing marker must be written on open"
+    );
+    let local_probe =
+        notarium_canonical::blobs::local::LocalBlobStore::open(&blob_a.data_root()).unwrap();
+    let pubs_before = local_probe.list_all_publications().unwrap();
+    assert_eq!(
+        pubs_before.len(),
+        1,
+        "expected exactly 1 physical note blob"
+    );
+    let blob_path = blob_a
+        .data_root()
+        .blob(&pubs_before[0].0, &pubs_before[0].1);
+    assert!(blob_path.is_file());
+    drop(local_probe);
+
+    // 2. Opening populated `blob_a` with an EMPTY `sql_empty` directory (same installation_id!)
+    //    must fail closed before creating/sweeping and leave the physical blob untouched.
+    let err_empty = CanonicalRuntime::open(make_pair(&sql_empty, &blob_a))
+        .await
+        .expect_err("empty SQL dir paired with populated local CAS must fail closed");
+    assert!(matches!(err_empty, PortError::Internal(_)));
+    assert!(
+        blob_path.is_file(),
+        "mismatched empty SQL open must NEVER delete physical CAS blobs"
+    );
+
+    // 3. Opening populated `blob_a` with a DIFFERENT already-initialized SQLite DB (`sql_other`)
+    //    with the same installation_id must also fail closed and preserve `blob_a`.
+    let (_store_other, rt_other) = CanonicalRuntime::open(make_pair(&sql_other, &blob_other))
+        .await
+        .unwrap();
+    rt_other.shutdown().await.unwrap();
+    let err_other = CanonicalRuntime::open(make_pair(&sql_other, &blob_a))
+        .await
+        .expect_err("different SQLite DB paired with populated local CAS must fail closed");
+    assert!(matches!(err_other, PortError::Internal(_)));
+    assert!(
+        blob_path.is_file(),
+        "mismatched existing SQL open must NEVER delete physical CAS blobs"
+    );
+
+    // 4. Even if `.pairing.json` is absent (pre-pairing legacy CAS), an empty SQL dir
+    //    or different SQLite DB still fails closed without deleting files.
+    fs::remove_file(&pairing_file).unwrap();
+    assert!(
+        CanonicalRuntime::open(make_pair(&sql_legacy, &blob_a))
+            .await
+            .is_err()
+    );
+    assert!(
+        CanonicalRuntime::open(make_pair(&sql_other, &blob_a))
+            .await
+            .is_err()
+    );
+    assert!(
+        blob_path.is_file(),
+        "unmarked populated CAS must survive mismatched opens intact"
+    );
+
+    // 5. Returning the original `(sql_a, blob_a)` pair succeeds, restores `.pairing.json`,
+    //    and reads the original note body cleanly.
+    let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .expect("restoring original SQLite + CAS pair must succeed");
+    assert!(
+        pairing_file.is_file(),
+        "valid pair reopen must re-bind blobs/.pairing.json"
+    );
+    let snap = reopened
+        .get_note(
+            owner_ctx.clone(),
+            GetNote {
+                note: note_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .expect("note body must remain readable after returning original pair");
+    assert_eq!(
+        snap.document.explicit_read(owner_ctx.auth()).unwrap(),
+        body_text
+    );
+    reopened_rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_cas_pairing_rejects_empty_cas_unreadable_dir_and_partial_unmarked_cas() {
+    use notarium_canonical::BlobBackendConfig;
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, RequestId},
+        ports::{
+            CallBudget, Cancellation, CreateNote, GetNote, Mutation, NoteWritePort, Preconditions,
+            SpaceContext,
+        },
+        receipt::{CausalBasis, CommandIdentity},
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let sql_a = TempDataRoot::new("l2-pair2-sql-a");
+    let blob_a = TempDataRoot::new("l2-pair2-blob-a");
+    let blob_empty = TempDataRoot::new("l2-pair2-blob-empty");
+    let blob_partial = TempDataRoot::new("l2-pair2-blob-partial");
+    let sql_fresh = TempDataRoot::new("l2-pair2-sql-fresh");
+
+    let installation = sample_installation_id(0x96);
+    let make_pair = |sql_root: &TempDataRoot, blob_root: &TempDataRoot| {
+        let mut cfg = CanonicalConfig::local_default(installation.clone(), sql_root.data_root());
+        cfg.blobs = BlobBackendConfig::Local {
+            data_root: blob_root.data_root(),
+        };
+        cfg
+    };
+
+    let (store_a, runtime_a) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .unwrap();
+    let scope = HistoryScope {
+        space_id: sample_space_id(0x96),
+        incarnation: sample_incarnation(0x96),
+    };
+    let owner = sample_principal_id(0x96);
+    store_a
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: sample_folder_id(0x96),
+            slug: "pairing-space-2".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let grant = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: DocClass::all(),
+        write_classes: DocClass::all(),
+        project_root: None,
+    };
+    let owner_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x96; 16]),
+            BTreeMap::from([(scope.space_id.clone(), grant)]),
+            true,
+        )),
+        scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes([0x96; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let note_1 = NoteId::from_bytes([0x96; 16]);
+    let note_2 = NoteId::from_bytes([0x97; 16]);
+    for (idx, (id, slug, body)) in [
+        (note_1.clone(), "note-one", "# One\n\nbody-one-sentinel\n"),
+        (note_2.clone(), "note-two", "# Two\n\nbody-two-sentinel\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = 0xA0_u8 + idx as u8;
+        store_a
+            .create_note(
+                owner_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([tag; 16]),
+                        hash: ContentDigest::from_bytes([tag; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: id,
+                        parent: None,
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: body.into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    runtime_a.shutdown().await.unwrap();
+
+    // Case A: Populated SQLite paired with an empty/missing local CAS must fail closed
+    // without writing `.pairing.json`.
+    let err_empty = CanonicalRuntime::open(make_pair(&sql_a, &blob_empty))
+        .await
+        .expect_err("populated SQLite + empty CAS must fail closed");
+    assert!(matches!(err_empty, PortError::Internal(_)));
+    assert!(
+        !blob_empty
+            .data_root()
+            .root()
+            .join("blobs/.pairing.json")
+            .exists(),
+        "empty CAS must not be stamped with .pairing.json"
+    );
+
+    // Case B: Partial unmarked CAS containing only 1 of 2 live publications must fail closed
+    // without writing `.pairing.json` or deleting the surviving blob.
+    let local_probe =
+        notarium_canonical::blobs::local::LocalBlobStore::open(&blob_a.data_root()).unwrap();
+    let pubs = local_probe.list_all_publications().unwrap();
+    assert_eq!(pubs.len(), 2, "expected 2 physical note blobs");
+    drop(local_probe);
+    let src_blob_1 = blob_a.data_root().blob(&pubs[0].0, &pubs[0].1);
+    let dst_blob_1 = blob_partial.data_root().blob(&pubs[0].0, &pubs[0].1);
+    fs::create_dir_all(dst_blob_1.parent().unwrap()).unwrap();
+    fs::copy(&src_blob_1, &dst_blob_1).unwrap();
+    let err_partial = CanonicalRuntime::open(make_pair(&sql_a, &blob_partial))
+        .await
+        .expect_err("partial unmarked CAS missing a live publication must fail closed");
+    assert!(matches!(err_partial, PortError::Internal(_)));
+    assert!(
+        !blob_partial
+            .data_root()
+            .root()
+            .join("blobs/.pairing.json")
+            .exists(),
+        "partial unmarked CAS must not be stamped with .pairing.json"
+    );
+    assert!(
+        dst_blob_1.is_file(),
+        "rejected partial CAS open must preserve existing blob files"
+    );
+
+    // Case C (Unix): Unreadable space directory in an unmarked CAS must fail closed
+    // when opening a fresh SQLite dir instead of treating I/O error as empty CAS.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pairing_file = blob_a.data_root().root().join("blobs/.pairing.json");
+        fs::remove_file(&pairing_file).unwrap();
+        let space_dir = blob_a
+            .data_root()
+            .root()
+            .join("blobs")
+            .join(scope.space_id.as_str());
+        let saved_mode = fs::metadata(&space_dir).unwrap().permissions().mode();
+        fs::set_permissions(&space_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let open_res = CanonicalRuntime::open(make_pair(&sql_fresh, &blob_a)).await;
+        // Restore permissions immediately before assertions so TempDataRoot cleanup always succeeds.
+        fs::set_permissions(&space_dir, fs::Permissions::from_mode(saved_mode)).unwrap();
+        assert!(
+            open_res.is_err(),
+            "unreadable unmarked CAS directory must fail closed on fresh SQLite open"
+        );
+        assert!(
+            !sql_fresh.data_root().canonical().exists(),
+            "failed pre-open scan must not create canonical.sqlite"
+        );
+        assert!(
+            !pairing_file.exists(),
+            "failed pre-open scan must not stamp .pairing.json"
+        );
+
+        // Case 4: Leaf `.zst` symlink in an otherwise empty unmarked CAS must fail
+        // closed during pre-open scan instead of being treated as an empty CAS.
+        let sym_blob = TempDataRoot::new("cas-sym-blob");
+        let sym_sql = TempDataRoot::new("cas-sym-sql");
+        let sym_pub = "aa00000000000000";
+        let sym_shard = sym_blob
+            .data_root()
+            .root()
+            .join("blobs")
+            .join(scope.space_id.as_str())
+            .join(notarium_core::epoch::local_blob_shard(sym_pub));
+        fs::create_dir_all(&sym_shard).unwrap();
+        let outside_target = sym_blob.data_root().root().join("outside.txt");
+        fs::write(&outside_target, b"not-a-cas-blob").unwrap();
+        std::os::unix::fs::symlink(&outside_target, sym_shard.join(format!("{sym_pub}.zst")))
+            .unwrap();
+        let sym_open = CanonicalRuntime::open(make_pair(&sym_sql, &sym_blob)).await;
+        assert!(
+            sym_open.is_err(),
+            "leaf .zst symlink in unmarked CAS must fail closed"
+        );
+        assert!(
+            !sym_sql.data_root().canonical().exists(),
+            "failed symlink scan must not create canonical.sqlite"
+        );
+    }
+
+    // Positive control: original (sql_a, blob_a) pair still opens cleanly and reads both notes.
+    let (reopened, reopened_rt) = CanonicalRuntime::open(make_pair(&sql_a, &blob_a))
+        .await
+        .expect("restoring original SQLite + CAS pair must succeed");
+    for (id, expected) in [
+        (note_1, "# One\n\nbody-one-sentinel\n"),
+        (note_2, "# Two\n\nbody-two-sentinel\n"),
+    ] {
+        let snap = reopened
+            .get_note(
+                owner_ctx.clone(),
+                GetNote {
+                    note: id,
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snap.document.explicit_read(owner_ctx.auth()).unwrap(),
+            expected
+        );
+    }
+    reopened_rt.shutdown().await.unwrap();
 }

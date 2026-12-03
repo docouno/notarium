@@ -93,7 +93,7 @@ impl ControlService {
             }
             mint_session(tx.inner_mut(),&current,self.clock.now_ms()?).await
         },CommitEffect::NotCommitted).await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         Ok(issued)
     }
     pub async fn account(
@@ -162,7 +162,6 @@ impl ControlService {
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, std::slice::from_ref(&event))
             .await?;
-        self.flush_event(&budget, &event).await?;
         Ok(ControlCommit {
             revision: updated.revision,
             value: updated,

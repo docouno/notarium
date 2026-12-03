@@ -18,10 +18,10 @@ use std::{
 };
 
 use notarium_canonical::{
-    BackupArtifactEncoding, BlobBackendConfig, CanonicalConfig, CanonicalRuntime, CanonicalStore,
-    CollabRoomState, CreateSpaceSpec, DataRootOwnerLock, OpenCollabSession, PostgresSpoolValue,
-    S3BucketModePolicy, SqlBackendConfig, WriterConfig, blobs::s3::admin_ensure_bucket,
-    decode_postgres_spool_v1, default_backup_budget,
+    BackupArtifactEncoding, BlobBackendConfig, CANONICAL_SCHEMA_VERSION, CanonicalConfig,
+    CanonicalRuntime, CanonicalStore, CollabRoomState, CreateSpaceSpec, DataRootOwnerLock,
+    OpenCollabSession, PostgresSpoolValue, S3BucketModePolicy, SqlBackendConfig, WriterConfig,
+    blobs::s3::admin_ensure_bucket, decode_postgres_spool_v1, default_backup_budget,
 };
 use notarium_core::{
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
@@ -488,61 +488,6 @@ impl BackendCase {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            if decoded.schema_version == 7 {
-                sqlx::raw_sql(include_str!("fixtures/schema-v7-chat-refs.sql"))
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            if decoded.schema_version <= 6 {
-                sqlx::raw_sql(include_str!("fixtures/schema-v6-remove-projection.sql"))
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            if decoded.schema_version <= 5 {
-                sqlx::raw_sql(
-                    "DROP INDEX idx_blob_retirements_status;
-                     CREATE INDEX idx_blob_retirements_status ON blob_retirements(space_id, status)",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version < 5 {
-                sqlx::raw_sql(
-                    "DROP INDEX idx_receipt_exception_pointer; DROP INDEX idx_payload_owners_job;
-                     ALTER TABLE payload_owners DROP CONSTRAINT payload_owners_pkey,
-                         ADD PRIMARY KEY (space_id, payload_kind, payload_id, note_id)",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version < 4 {
-                sqlx::raw_sql(include_str!("fixtures/schema-v3-reference-index.sql"))
-                    .execute(&mut *tx)
-                    .await
-                    .unwrap();
-            }
-            if decoded.schema_version < 3 {
-                sqlx::raw_sql(
-                    "DROP TABLE collab_checkpoints;
-                     ALTER TABLE backup_holds DROP COLUMN owner_generation",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
-            if decoded.schema_version == 1 {
-                sqlx::raw_sql(
-                    "DROP TABLE account_catalog_receipts;
-                     ALTER TABLE chat_pending_inputs DROP COLUMN ext_space_tainted",
-                )
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            }
             let witness = decoded.import_rows(&mut tx).await.unwrap();
             tx.commit().await.unwrap();
             let mut config = self.config.clone();
@@ -560,20 +505,19 @@ impl BackendCase {
         )
         .unwrap();
         let mut stmt = db
-            .prepare("SELECT space_id, content_blake3 FROM blob_catalog WHERE ref_count > 0")
+            .prepare(
+                "SELECT space_id, current_publication_id FROM blob_catalog WHERE ref_count > 0",
+            )
             .unwrap();
         let refs = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, [u8; 32]>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .unwrap();
         for row in refs {
-            let (space, hash) = row.unwrap();
+            let (space, pub_id) = row.unwrap();
             let space = notarium_core::ids::SpaceId::parse(&space).unwrap();
-            let digest = ContentDigest::from_bytes(hash);
-            let dst = target.blob(&space, digest);
+            let dst = target.blob(&space, &pub_id);
             fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            fs::copy(self.temp_root.data_root().blob(&space, digest), dst).unwrap();
+            fs::copy(self.temp_root.data_root().blob(&space, &pub_id), dst).unwrap();
         }
         CanonicalConfig::local_default(installation, target.clone())
     }
@@ -1086,211 +1030,78 @@ async fn failed_temp_unlink_retains_its_recovery_marker() {
 }
 
 #[tokio::test]
-async fn restores_historical_postgres_spools_and_rejects_invalid_headers() {
-    // Each file came from its version's PostgreSQL participant with a single synthetic Space.
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+async fn postgres_spool_roundtrip_and_invalid_header_rejection() {
     let case = BackendCase::open_pg_s3().await;
-    for (version, install, space_id, slug, table_count, queue_columns) in [
-        (1, 1, 11, "review-space", 34, 13),
-        (2, 0x62, 0xB2, "backup-178", 35, 14),
-        (3, 0x62, 0xB2, "backup-178", 36, 14),
-        (4, 0x62, 0xB2, "backup-178", 36, 14),
-        (5, 0x62, 0xB2, "backup-178", 36, 14),
-        (6, 0x62, 0xB2, "backup-178", 36, 14),
-        (7, 0x62, 0xB2, "backup-178", 39, 14),
-    ] {
-        let fixture = directory.join(format!("schema-v{version}.pgspool"));
-        let decoded = decode_postgres_spool_v1(&fixture).unwrap();
-        assert_eq!(decoded.schema_version, version);
-        assert_eq!(
-            decoded.witness.installation,
-            sample_installation_id(install)
-        );
-        assert_eq!(decoded.tables.len(), table_count);
-        let queue = decoded
-            .tables
-            .iter()
-            .find(|t| t.name == "chat_pending_inputs")
-            .unwrap();
-        assert_eq!(queue.columns.len(), queue_columns);
-        let cut = decoded.witness.histories.first().unwrap();
-        assert_eq!(cut.scope.space_id, sample_space_id(space_id));
-        let blob_root = TempDataRoot::new("historical-chat-cas");
-        let mut config = case
-            .restored_config(&fixture, &case.temp_root.data_root())
-            .await;
-        // Recreate the old writer's stale rows in the materialized v3 database.
-        // Runtime bootstrap is the same entry point used for in-place upgrades.
-        let mut migrated_db = if version == 3 {
-            let SqlBackendConfig::Postgres { schema, .. } = &config.sql else {
-                unreachable!()
-            };
-            config.blobs = BlobBackendConfig::Local {
-                data_root: blob_root.data_root(),
-            };
-            let mut conn = case.pg_cleanup.as_ref().unwrap().0.open_raw_pg().await;
-            sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            let raw = vec![0x64; 600];
-            let digest = ContentDigest::from_bytes(*blake3::hash(&raw).as_bytes());
-            let frame = notarium_canonical::blobs::encode_zstd_level3(&raw).unwrap();
-            sqlx::query(
-                "CREATE TEMP TABLE fixture_blob (body_digest BYTEA, compressed_size BIGINT)",
-            )
-            .execute(&mut conn)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO fixture_blob VALUES ($1,$2)")
-                .bind(digest.as_bytes().as_slice())
-                .bind(frame.len() as i64)
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/legacy-stale-compactions.sql"))
-                .execute(&mut conn)
-                .await
-                .unwrap();
-            let mut scopes = Vec::new();
-            for slug in ["stale-alone", "stale-shared"] {
-                let (id, inc): (String, Vec<u8>) =
-                    sqlx::query_as("SELECT space_id,history_incarnation FROM spaces WHERE slug=$1")
-                        .bind(slug)
-                        .fetch_one(&mut conn)
-                        .await
-                        .unwrap();
-                let scope = HistoryScope {
-                    space_id: notarium_core::ids::SpaceId::parse(&id).unwrap(),
-                    incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(
-                        inc.try_into().unwrap(),
-                    ),
-                };
-                let path = blob_root.data_root().blob(&scope.space_id, digest);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, &frame).unwrap();
-                scopes.push(scope);
-            }
-            Some((conn, scopes, digest, raw))
-        } else {
-            None
-        };
-        let (restored, runtime) =
-            CanonicalRuntime::open(config.clone())
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("open materialized PostgreSQL v{version} archive: {error:?}")
-                });
-        if let SqlBackendConfig::Postgres { schema, .. } = &config.sql {
-            let mut db = case.pg_cleanup.as_ref().unwrap().0.open_raw_pg().await;
-            let key: (String, String) = sqlx::query_as(
-                "SELECT pg_get_indexdef(to_regclass($1), 1, true),
-                        pg_get_indexdef(to_regclass($1), 2, true)",
-            )
-            .bind(format!("{schema}.idx_blob_retirements_status"))
-            .fetch_one(&mut db)
-            .await
-            .unwrap();
-            assert_eq!(key, ("status".to_owned(), "space_id".to_owned()));
-        }
-        if let Some((db, scopes, digest, raw)) = migrated_db.as_mut() {
-            let result: i32 =
-                sqlx::query_scalar(include_str!("fixtures/check-stale-compactions.sql"))
-                    .fetch_one(&mut *db)
-                    .await
-                    .unwrap();
-            assert_eq!(result, 1);
-            assert!(matches!(
-                restored.read_verified_blob(&scopes[0], *digest).await,
-                Err(PortError::Domain(
-                    notarium_core::DomainError::ResourceNotFound
-                ))
-            ));
-            let stale_path = blob_root.data_root().blob(&scopes[0].space_id, *digest);
-            assert!(stale_path.exists());
-            // Force the second unlink to fail until the first is observable.
-            let blocker = blob_root
-                .data_root()
-                .root()
-                .join("blobs/.quarantine")
-                .join(format!(
-                    "{}.{}.corrupt",
-                    scopes[0].space_id.as_str(),
-                    digest.to_hex()
-                ));
-            fs::create_dir_all(&blocker).unwrap();
-            let rotated = HistoryScope {
-                space_id: scopes[0].space_id.clone(),
-                incarnation: sample_incarnation(0xD1),
-            };
-            restored
-                .restore_cursors(
-                    maintenance_ctx(ServicePurpose::Restore),
-                    vec![ChangeCursor {
-                        scope: rotated.clone(),
-                        after: SpaceSeq::new(6).unwrap(),
-                    }],
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                restored.get_space(&rotated.space_id).await.unwrap().scope,
-                rotated
-            );
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while stale_path.exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            let status_sql = "SELECT status FROM blob_retirements WHERE space_id=$1";
-            let status: String = sqlx::query_scalar(status_sql)
-                .bind(rotated.space_id.as_str())
-                .fetch_one(&mut *db)
-                .await
-                .unwrap();
-            assert_eq!(status, "pending");
-            fs::remove_dir(&blocker).unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let status: String = sqlx::query_scalar(status_sql)
-                        .bind(rotated.space_id.as_str())
-                        .fetch_one(&mut *db)
-                        .await
-                        .unwrap();
-                    if status == "completed" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(
-                restored
-                    .read_verified_blob(&scopes[1], *digest)
-                    .await
-                    .unwrap(),
-                *raw
-            );
-        }
-        drop(migrated_db);
-        let space = restored.get_space(&cut.scope.space_id).await.unwrap();
-        assert_eq!(space.scope, cut.scope);
-        assert_eq!(space.last_seq, cut.after);
-        assert_eq!(space.slug, slug);
-        runtime.shutdown().await.unwrap();
-        if let SqlBackendConfig::Postgres { schema, .. } = config.sql {
-            case.pg_cleanup
-                .as_ref()
-                .unwrap()
-                .0
-                .drop_pg_schema(&schema)
-                .await;
-        }
-    }
-    let original = fs::read(directory.join("schema-v1.pgspool")).unwrap();
+    let owner = sample_principal_id(0x61);
+    let space_id = sample_space_id(0x61);
+    let inc = sample_incarnation(0x61);
+    let space = case
+        .store
+        .create_space(CreateSpaceSpec {
+            space_id,
+            incarnation: inc,
+            root_folder_id: sample_folder_id(0x61),
+            slug: "spool-check-space".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space.scope;
+    let ctx = owner_ctx(&scope, owner.clone());
+    case.store
+        .create_note(
+            ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(0x61),
+                    parent: None,
+                    slug: "spool-check".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Spool\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let budget = case.store.default_backup_budget();
+    let mut prep = case
+        .store
+        .prepare(
+            maintenance_ctx(ServicePurpose::Backup),
+            BackupId::from_bytes([0x61; 16]),
+            budget,
+        )
+        .await
+        .unwrap();
+    let hold = prep.acquire_hold().await.unwrap();
+    let mut paused = prep.pause_writes().await.unwrap();
+    let mut snap = paused.open_cut().await.unwrap();
+    paused.resume().await.unwrap();
+    let spooled = snap.spool(budget, Cancellation::default()).await.unwrap();
+    snap.close().await.unwrap();
+    hold.release().await.unwrap();
+
+    let reg = case
+        .store
+        .get_backup_artifact(&spooled.artifact)
+        .await
+        .unwrap();
+    let decoded = decode_postgres_spool_v1(&reg.artifact_path).unwrap();
+    assert_eq!(decoded.schema_version, CANONICAL_SCHEMA_VERSION);
+    assert_eq!(
+        decoded.tables.len(),
+        notarium_canonical::CANONICAL_TABLES.len()
+    );
+
+    let original = fs::read(&reg.artifact_path).unwrap();
     let invalid = case.temp_root.path().join("invalid.pgspool");
     let version_offset = notarium_canonical::backup::POSTGRES_SPOOL_V1_MAGIC.len();
     let checksum_offset = version_offset + 4;
@@ -1303,6 +1114,16 @@ async fn restores_historical_postgres_spools_and_rejects_invalid_headers() {
     );
     let first_name_len = witness_start + witness_len as usize + 4;
     for (offset, replacement, reason) in [
+        (
+            version_offset,
+            0u32.to_be_bytes().to_vec(),
+            ValidationReason::InvalidState,
+        ),
+        (
+            version_offset,
+            (CANONICAL_SCHEMA_VERSION + 1).to_be_bytes().to_vec(),
+            ValidationReason::InvalidState,
+        ),
         (
             version_offset,
             u32::MAX.to_be_bytes().to_vec(),
@@ -1692,6 +1513,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                         &scope,
                         &actor,
                         CreateNote {
+                            folder_page: false,
                             note: note_1,
                             parent: None,
                             slug: "note-select1-control".to_owned(),
@@ -1720,6 +1542,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                         &scope,
                         &actor,
                         CreateNote {
+                            folder_page: false,
                             note: note_1,
                             parent: None,
                             slug: "note-select1-control".to_owned(),
@@ -1799,6 +1622,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                     &scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: note_pre_pause.clone(),
                         parent: None,
                         slug: "note-pre-pause".to_owned(),
@@ -1836,6 +1660,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                         &scope_bg,
                         &actor_bg,
                         CreateNote {
+                            folder_page: false,
                             note: note_post_cl,
                             parent: None,
                             slug: "note-post-resume".to_owned(),
@@ -1924,6 +1749,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                             &scope,
                             &actor,
                             CreateNote {
+                                folder_page: false,
                                 note: nid,
                                 parent: None,
                                 slug: format!("wal-unpinned-probe-{idx}"),
@@ -2169,6 +1995,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                     &new_scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: NoteId::from_bytes([0x39; 16]),
                         parent: None,
                         slug: "new-incarnation-same-seq".to_owned(),
@@ -2284,6 +2111,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                     &scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: note_step1.clone(),
                         parent: None,
                         slug: "interrupted-purge-blocks-hold".to_owned(),
@@ -2366,6 +2194,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                     &scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: note_after_abort,
                         parent: None,
                         slug: "after-second-participant-abort".to_owned(),
@@ -2490,6 +2319,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                                 &scope_w,
                                 &actor_w,
                                 CreateNote {
+                                    folder_page: false,
                                     note: NoteId::from_bytes([0x90 + k; 16]),
                                     parent: None,
                                     slug: format!("wal-budget-grow-{k}"),
@@ -2562,6 +2392,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                     &scope,
                     &actor,
                     CreateNote {
+                        folder_page: false,
                         note: secret_note.clone(),
                         parent: None,
                         slug: format!("slug-{secret_token}").to_ascii_lowercase(),
@@ -2590,6 +2421,7 @@ async fn l4_paired_backup_cut_holds_budgets_cleanup_and_restore_cursors_dual_dia
                             note: secret_note.clone(),
                             slug: "renamed-before-purge".to_owned(),
                             title: None,
+                            plan: None,
                         },
                     )
                 },
@@ -3091,9 +2923,10 @@ async fn run_memory_subprocess_mode(mode: &str) {
         "seed_pg_64m" => {
             let fixtures = StorageTestFixtures::load_required();
             let schema = env::var(SUBPROC_SCHEMA_ENV).unwrap();
-            let spool_root = DataRoot::new(env::var(SUBPROC_PATH_ENV).unwrap());
             let expected_hex = env::var(SUBPROC_DIGEST_ENV).unwrap();
-            let cfg = fixtures.pg_local_config(sample_installation_id(0x73), &schema, spool_root);
+            let cfg = fixtures
+                .open_pg_s3_config(sample_installation_id(0x73), &schema)
+                .await;
             let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
             seed_64m_and_50_medium_rows(&store, &expected_hex).await;
             runtime.shutdown().await.unwrap();
@@ -3103,9 +2936,11 @@ async fn run_memory_subprocess_mode(mode: &str) {
             let schema = env::var(SUBPROC_SCHEMA_ENV).unwrap();
             let spool_root = DataRoot::new(env::var(SUBPROC_PATH_ENV).unwrap());
             let expected_hex = env::var(SUBPROC_DIGEST_ENV).unwrap();
-            let cfg =
-                fixtures.pg_local_config(sample_installation_id(0x73), &schema, spool_root.clone());
+            let cfg = fixtures
+                .open_pg_s3_config(sample_installation_id(0x73), &schema)
+                .await;
             let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+            store.set_backup_spool_dir(spool_root.staging().join("backups"));
             let before_hwm = read_proc_vm_hwm_kib();
 
             let budget = store.default_backup_budget();
@@ -3214,6 +3049,7 @@ async fn seed_64m_and_50_medium_rows(store: &CanonicalStore, expected_hex: &str)
                 &space.scope,
                 &actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "peer-64m-carrier".to_owned(),
@@ -3302,18 +3138,17 @@ async fn l4_real_sigkill_crash_recovery_owner_lock_collab_fence_and_pending_purg
 
     let stdout = child.stdout.take().expect("child stdout");
     let mut lines = BufReader::new(stdout).lines();
-    let mut ready_digest_hex: Option<String> = None;
+    let mut ready_pub_id: Option<String> = None;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if let Some(Ok(line)) = lines.next()
-            && let Some(hex_digest) = line.strip_prefix("READY_FOR_SIGKILL:")
+            && let Some(pub_id) = line.strip_prefix("READY_FOR_SIGKILL:")
         {
-            ready_digest_hex = Some(hex_digest.trim().to_owned());
+            ready_pub_id = Some(pub_id.trim().to_owned());
             break;
         }
     }
-    let purged_digest_hex = ready_digest_hex.expect("victim child did not reach READY_FOR_SIGKILL");
-    let _purged_digest = ContentDigest::parse_hex(&purged_digest_hex).unwrap();
+    let purged_pub_id = ready_pub_id.expect("victim child did not reach READY_FOR_SIGKILL");
 
     // Verify `DataRootOwnerLock` is actively held by the live victim process (`DataRootBusy`)!
     let lock_probe = DataRootOwnerLock::acquire(&temp_root.data_root());
@@ -3324,11 +3159,7 @@ async fn l4_real_sigkill_crash_recovery_owner_lock_collab_fence_and_pending_purg
 
     // Verify the Step-1 purged note's `.zst` CAS blob is STILL on disk right before SIGKILL!
     let space_id = sample_space_id(0x81);
-    let cas_file = temp_root.path().join(format!(
-        "blobs/{}/{}/{purged_digest_hex}.zst",
-        space_id.as_str(),
-        &purged_digest_hex[..2]
-    ));
+    let cas_file = temp_root.data_root().blob(&space_id, &purged_pub_id);
     assert!(
         cas_file.exists(),
         "Step-1 interrupted purge should leave local CAS file on disk prior to Step 2/3: {}",
@@ -3430,6 +3261,7 @@ async fn run_sigkill_victim_child() {
                 &space.scope,
                 &actor,
                 CreateNote {
+                    folder_page: false,
                     note: collab_note.clone(),
                     parent: None,
                     slug: "collab-victim-note".to_owned(),
@@ -3471,6 +3303,7 @@ async fn run_sigkill_victim_child() {
                 &space.scope,
                 &actor,
                 CreateNote {
+                    folder_page: false,
                     note: purge_note.clone(),
                     parent: None,
                     slug: "purge-victim-note".to_owned(),
@@ -3481,6 +3314,12 @@ async fn run_sigkill_victim_child() {
         )
         .await
         .unwrap();
+    let purge_digest = ContentDigest::parse_hex(&purge_digest_hex).unwrap();
+    let purge_pub_id = store
+        .active_blob_publication_id_for_test(&space.scope.space_id, purge_digest)
+        .await
+        .unwrap()
+        .expect("purge note must have active local publication before step 1");
     store
         .simulate_interrupted_purge_step1_for_test(
             ctx,
@@ -3496,7 +3335,7 @@ async fn run_sigkill_victim_child() {
         .await
         .unwrap();
 
-    println!("READY_FOR_SIGKILL:{purge_digest_hex}");
+    println!("READY_FOR_SIGKILL:{purge_pub_id}");
     use std::io::Write;
     std::io::stdout().flush().unwrap();
 

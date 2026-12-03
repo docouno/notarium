@@ -2,15 +2,17 @@
 #[allow(dead_code)]
 #[path = "../../notarium-control/tests/support/mod.rs"]
 mod support;
+use notarium_agents::abilities::{SystemAbilityCatalog, read_system_ability};
 use notarium_canonical::{
-    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateFolderSpec, PgConnectConfig,
-    PgTransport, SqlBackendConfig,
+    BlobBackendConfig, CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateFolderSpec,
+    PgConnectConfig, PgTransport, S3AddressingStyle, S3BucketModePolicy, S3Config, S3Credentials,
+    SqlBackendConfig, blobs::s3::admin_ensure_bucket,
 };
 use notarium_control::service::{AuthenticationMode, ControlConfig, ControlService};
 use notarium_core::{
     DomainError,
     auth::*,
-    classes::{AbilityKind, DocClass},
+    classes::{AbilityKind, DocClass, ProviderCurrentContent, ProviderOrigin},
     epoch::DataRoot,
     error::PortError,
     ids::*,
@@ -66,6 +68,54 @@ fn mutation<T>(ctx: &SpaceContext, k: u8, input: T) -> Mutation<T> {
     }
 }
 
+async fn shared_test_s3_config(prefix: &str) -> S3Config {
+    let container_manifest =
+        std::path::Path::new("/workspace/.artifacts/storage-tests/current.json");
+    let manifest_path = if container_manifest.exists() {
+        container_manifest.to_path_buf()
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../.artifacts/storage-tests/current.json")
+    };
+    let raw: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&manifest_path).expect("read storage-tests manifest"),
+    )
+    .expect("parse storage-tests manifest");
+    let container_sock = PathBuf::from(raw["s3_socket_container"].as_str().unwrap());
+    let host_sock = PathBuf::from(raw["s3_socket_host"].as_str().unwrap());
+    let s3_socket = if container_sock.exists() {
+        container_sock
+    } else {
+        host_sock
+    };
+    let mut cfg = S3Config {
+        endpoint: raw["s3_endpoint"].as_str().unwrap().to_owned(),
+        region: raw["s3_region"].as_str().unwrap().to_owned(),
+        bucket: "notarium-test-shared".to_owned(),
+        application_prefix: String::new(),
+        addressing: S3AddressingStyle::PathStyle,
+        credentials: S3Credentials {
+            access_key_id: raw["s3_access_key"].as_str().unwrap().to_owned(),
+            secret_access_key: raw["s3_secret_key"].as_str().unwrap().to_owned(),
+            session_token: None,
+        },
+        custom_ca_pem: None,
+        unix_socket: Some(s3_socket),
+        bucket_mode_policy: S3BucketModePolicy::DetectFromBucket,
+        request_timeout: std::time::Duration::from_secs(10),
+    };
+    static BUCKET_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    BUCKET_READY
+        .get_or_init(|| async {
+            admin_ensure_bucket(&cfg, Some("Enabled"))
+                .await
+                .expect("ensure shared test S3 bucket");
+        })
+        .await;
+    cfg.application_prefix = format!("{prefix}/");
+    cfg
+}
+
 async fn exercise(pg: bool) {
     let mut fixture = Fixture::new(pg, "canonical_catalog").await;
     let path = fixture.root.clone().unwrap_or_else(|| {
@@ -91,6 +141,11 @@ async fn exercise(pg: bool) {
             },
             "v1_canonical",
         );
+        let mut nonce = [0u8; 6];
+        getrandom::fill(&mut nonce).unwrap();
+        let s3_cfg =
+            shared_test_s3_config(&format!("control-catalog-{}", hex::encode(nonce))).await;
+        cfg.blobs = BlobBackendConfig::S3(Box::new(s3_cfg));
         cfg.default_backup_budget = notarium_canonical::config::default_postgres_backup_budget();
     }
     let (canonical, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
@@ -123,12 +178,13 @@ async fn exercise(pg: bool) {
     )
     .unwrap();
     let first = canonical.read_space(&sid).await.unwrap();
+    // Bootstrap creates both the Personal Space and the singleton Instance Space.
     assert_eq!(
         fixture
             .observer
             .count("SELECT COUNT(*) FROM control_operations WHERE state='pending'")
             .await,
-        1
+        2
     );
     drop(control);
     fixture
@@ -146,16 +202,34 @@ async fn exercise(pg: bool) {
             .observer
             .count("SELECT COUNT(*) FROM control_operations WHERE state='committed'")
             .await,
-        1
+        2
     );
     let account = context(&control).await;
     let target = MemoryTarget::User {
         owner: owner.clone(),
     };
+    let absent = control
+        .inspect_memory_target(account.clone(), target.clone(), "architecture".into())
+        .await
+        .unwrap();
+    assert!(absent.revision.is_none());
+    assert!(matches!(
+        canonical
+            .note(account.clone(), absent.resolved.note.clone())
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
     let memory = control
         .resolve_memory_target(account.clone(), target.clone(), "architecture".into())
         .await
         .unwrap();
+    let present = control
+        .inspect_memory_target(account.clone(), target.clone(), "architecture".into())
+        .await
+        .unwrap();
+    assert_eq!(absent.resolved.note, present.resolved.note);
+    assert_eq!(present.resolved.note, memory.note);
+    assert!(present.revision.is_some());
     assert_eq!(
         control
             .resolve_memory_target(account.clone(), target, "architecture".into())
@@ -173,7 +247,11 @@ async fn exercise(pg: bool) {
                 active_epoch: first.active_epoch,
                 folder_id: FolderId::from_bytes([tag; 16]),
                 parent: None,
-                slug: name.clone(),
+                slug: if tag == 1 {
+                    "physical-folder-one".into()
+                } else {
+                    name.clone()
+                },
                 display_name: name.clone(),
                 is_project: true,
                 project_slug: Some(name),
@@ -203,6 +281,49 @@ async fn exercise(pg: bool) {
         second.items[0].folder.folder_id,
         FolderId::from_bytes([2; 16])
     );
+    let named = canonical
+        .project_by_slug(scoped.clone(), "PROJECT-1".into())
+        .await
+        .unwrap();
+    assert_eq!(named.folder.folder_id, FolderId::from_bytes([1; 16]));
+    assert!(
+        canonical
+            .project_by_slug(scoped.clone(), "physical-folder-one".into())
+            .await
+            .is_err()
+    );
+    canonical
+        .rename_project(
+            scoped.clone(),
+            mutation(
+                &scoped,
+                209,
+                RenameProject {
+                    folder: FolderId::from_bytes([2; 16]),
+                    name: "renamed-project".into(),
+                    display_name: Some("Renamed project".into()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let alias = canonical
+        .project_by_slug(scoped.clone(), "project-2".into())
+        .await
+        .unwrap();
+    assert_eq!(alias.project_slug, "renamed-project");
+    assert_eq!(alias.folder.folder_id, FolderId::from_bytes([2; 16]));
+    let latest = canonical.read_space(&sid).await.unwrap();
+    let visible = control
+        .list_spaces(account.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap();
+    let personal_visible = visible
+        .items
+        .iter()
+        .find(|space| space.space.id == sid)
+        .expect("personal space in list_spaces");
+    assert_eq!(personal_visible.last_seq, latest.last_seq);
     let restricted = account
         .auth()
         .for_pat(std::collections::BTreeMap::from([(
@@ -215,25 +336,38 @@ async fn exercise(pg: bool) {
             },
         )]))
         .unwrap();
+    let limited_space =
+        SpaceContext::new(restricted.clone(), first.scope.clone(), budget()).unwrap();
+    assert!(matches!(
+        canonical
+            .project_by_slug(limited_space, "project-2".into())
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
     let private = AccountContext::new(restricted, budget());
     assert!(matches!(
         canonical.note(private, memory.note.clone()).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     let entry = NoteId::from_bytes([8; 16]);
-    let ability = AbilityId::from_bytes([8; 16]);
-    canonical
-        .create_note(
+    let created_skill = canonical
+        .create_note_at(
             scoped.clone(),
             mutation(
                 &scoped,
                 51,
-                CreateNote {
+                CreateNoteAt {
+                    folder_page: false,
                     note: entry.clone(),
-                    parent: None,
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
                     slug: "my-skill".into(),
                     class: DocClass::Skill,
-                    carrier: "---\nclass: skill\ntitle: Skill\n---\n".into(),
+                    carrier:
+                        "---\nkind: skill\nname: my-skill\ndescription: Skill\n---\nInstructions.\n"
+                            .into(),
                 },
             ),
         )
@@ -248,56 +382,22 @@ async fn exercise(pg: bool) {
             .await
             .is_err()
     );
-    let files = (0..MAX_ABILITY_AUX_FILES)
-        .map(|n| {
-            let prefix = format!("asset-{n:03}/");
-            let path = format!(
-                "{prefix}{}",
-                "a".repeat(MAX_ABILITY_AUX_PATH_BYTES - prefix.len())
-            );
-            AbilityFile {
-                path,
-                content: "x".into(),
-                digest: notarium_syntax::content_digest("x"),
-            }
-        })
-        .collect();
-    let published = canonical
-        .publish_ability_package(
-            scoped.clone(),
-            mutation(
-                &scoped,
-                52,
-                PublishAbilityPackage {
-                    ability: ability.clone(),
-                    kind: AbilityKind::Skill,
-                    entrypoint: entry.clone(),
-                    files,
-                    expected_package_revision: None,
-                },
-            ),
-        )
+    let skill_identity = AbilityIdentity::Note {
+        note: notarium_core::model::NoteRef {
+            space_id: sid.clone(),
+            note_id: entry.clone(),
+        },
+    };
+    let summary = canonical
+        .ability_summary(account.clone(), skill_identity.clone())
         .await
         .unwrap();
-    let value = control
-        .get_ability(
-            account.clone(),
-            AbilityRef {
-                id: ability.clone(),
-                placement: AbilityPlacement::OwnedPersonal(owner.clone()),
-                revision: published.value.revision,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(value.auxiliary_files.len(), MAX_ABILITY_AUX_FILES);
-    assert!(
-        value
-            .auxiliary_files
-            .iter()
-            .all(|name| name.len() == MAX_ABILITY_AUX_PATH_BYTES)
-    );
+    assert_eq!(summary.kind, AbilityKind::Skill);
+    assert_eq!(summary.name, "my-skill");
+    assert_eq!(summary.reference.revision, created_skill.value.revision);
+    assert_eq!(summary.reference.scope, AbilityScope::Space(sid.clone()));
+    builtins_after_owned_page(&canonical, &account, scoped.scope(), &summary.reference).await;
+
     let project = notarium_core::model::FolderRef {
         space_id: sid.clone(),
         folder_id: FolderId::from_bytes([2; 16]),
@@ -324,210 +424,51 @@ async fn exercise(pg: bool) {
     assert_eq!(project_page.items.len(), 1);
     assert_eq!(project_page.items[0].folder, project);
     assert!(project_page.continuation.is_none());
+    empty_folder_disclosure(&canonical, &account, &scoped, &first, &project).await;
 
-    // The tip still names the manifest published at the personal root.
-    let move_entry = |key, parent| {
-        canonical.move_note(
-            scoped.clone(),
-            mutation(
-                &scoped,
-                key,
-                MoveNote {
-                    note: entry.clone(),
-                    parent,
-                    slug: "my-skill".into(),
-                },
-            ),
-        )
-    };
-    move_entry(54, Some(project.folder_id.clone()))
-        .await
-        .unwrap();
-    let moved = AbilityRef {
-        placement: AbilityPlacement::OwnedProject(project.clone()),
-        ..value.reference.clone()
-    };
-    let selection = AbilitySelection::Exact {
-        reference: moved.clone(),
-        project: Some(project.clone()),
-    };
+    // Project-pinned caller cannot inspect a Space-root ability note outside its project.
     assert!(matches!(
-        control
-            .resolve_ability(pinned.clone(), selection)
-            .await
-            .unwrap(),
-        AbilityResolution::Missing
-    ));
-    assert!(matches!(
-        control
-            .get_ability(pinned.clone(), moved.clone(), Some(project.clone()))
+        canonical
+            .ability_summary(pinned.clone(), skill_identity.clone())
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    assert_eq!(
-        control
-            .get_ability(account.clone(), moved, Some(project.clone()))
-            .await
-            .unwrap()
-            .auxiliary_files,
-        value.auxiliary_files
-    );
 
-    // Two visible manifests follow an earlier hidden one in package ID order.
+    // Create two project-scoped abilities under `<project>/.abilities/`.
     for tag in [9, 10] {
         let new_entry = NoteId::from_bytes([tag; 16]);
         canonical
-            .create_note(
+            .create_note_at(
                 scoped.clone(),
                 mutation(
                     &scoped,
                     60 + tag,
-                    CreateNote {
-                        note: new_entry.clone(),
-                        parent: Some(project.folder_id.clone()),
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: new_entry,
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(project.folder_id.clone()),
+                            suffix: ".abilities".into(),
+                        },
                         slug: format!("visible-{tag}"),
                         class: DocClass::Skill,
-                        carrier: "---\nclass: skill\ntitle: Visible\n---\n".into(),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-        canonical
-            .publish_ability_package(
-                scoped.clone(),
-                mutation(
-                    &scoped,
-                    80 + tag,
-                    PublishAbilityPackage {
-                        ability: AbilityId::from_bytes([tag; 16]),
-                        kind: AbilityKind::Skill,
-                        entrypoint: new_entry,
-                        files: vec![],
-                        expected_package_revision: None,
+                        carrier: format!(
+                            "---\nkind: skill\nname: visible-{tag}\ndescription: Visible\n---\nBody {tag}.\n"
+                        ),
                     },
                 ),
             )
             .await
             .unwrap();
     }
-    let query = |next| AbilityQuery {
-        page: ControlPageRequest::new(1, next).unwrap(),
-        project: Some(project.clone()),
-        kind: Some(AbilityKind::Skill),
-        name: None,
-        authoring: false,
-    };
-    let raw_first = canonical
-        .abilities(pinned.clone(), query(None))
+    let pinned_space =
+        SpaceContext::new(pinned.auth().clone(), scoped.scope().clone(), budget()).unwrap();
+    let visible = canonical
+        .list_space_abilities(pinned_space, Some(project.folder_id.clone()))
         .await
         .unwrap();
-    assert!(raw_first.items.is_empty());
-    let token: serde_json::Value =
-        serde_json::from_str(raw_first.continuation.as_ref().unwrap()).unwrap();
-    assert!(token["after"][1].is_u64());
-    let mut cursor = None;
-    let mut discovered = Vec::new();
-    for _ in 0..3 {
-        let page = control
-            .discover_abilities(pinned.clone(), query(cursor.take()))
-            .await
-            .unwrap();
-        discovered.extend(page.items.into_iter().map(|item| item.reference.id));
-        cursor = page.continuation;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(cursor.is_none());
-    assert_eq!(
-        discovered,
-        vec![
-            AbilityId::from_bytes([9; 16]),
-            AbilityId::from_bytes([10; 16])
-        ]
-    );
-    move_entry(55, None).await.unwrap();
-    canonical
-        .rename_note(
-            scoped.clone(),
-            mutation(
-                &scoped,
-                56,
-                RenameNote {
-                    note: entry.clone(),
-                    slug: "renamed-skill".into(),
-                    title: None,
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let renamed = control
-        .get_ability(account.clone(), value.reference.clone(), None)
-        .await
-        .unwrap();
-    assert_eq!(renamed.name, "renamed-skill");
-    assert_eq!(renamed.auxiliary_files, value.auxiliary_files);
-    let by_name = |name: &str| AbilitySelection::Name {
-        name: name.into(),
-        kind: AbilityKind::Skill,
-        project: None,
-    };
-    assert!(
-        matches!(control.resolve_ability(account.clone(), by_name("renamed-skill")).await.unwrap(), AbilityResolution::Resolved(item) if item.reference == value.reference)
-    );
-    assert!(matches!(
-        control
-            .resolve_ability(account.clone(), by_name("my-skill"))
-            .await
-            .unwrap(),
-        AbilityResolution::Missing
-    ));
-    let previous = value.reference;
-    let updated = canonical
-        .publish_ability_package(
-            scoped.clone(),
-            mutation(
-                &scoped,
-                53,
-                PublishAbilityPackage {
-                    ability,
-                    kind: AbilityKind::Skill,
-                    entrypoint: entry,
-                    files: Vec::new(),
-                    expected_package_revision: Some(previous.revision.clone()),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-    let current = canonical
-        .current_ability(account.clone(), previous.identity())
-        .await
-        .unwrap();
-    assert_eq!(current.reference.revision, updated.value.revision);
-    assert!(current.auxiliary_files.is_empty());
-    let exact = canonical
-        .ability(account.clone(), previous.clone())
-        .await
-        .unwrap();
-    assert_eq!(exact.reference, previous);
-    assert_eq!(exact.name, "my-skill");
-    assert_eq!(exact.auxiliary_files.len(), MAX_ABILITY_AUX_FILES);
-    assert!(matches!(
-        control
-            .resolve_ability(
-                account.clone(),
-                AbilitySelection::Exact {
-                    reference: previous.clone(),
-                    project: None,
-                }
-            )
-            .await
-            .unwrap(),
-        AbilityResolution::Stale
-    ));
+    let visible_names: Vec<_> = visible.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(visible_names, vec!["visible-10", "visible-9"]);
     assert!(!account.auth().taint().is_tainted());
 
     let shared = SpaceId::from_bytes([5; 16]);
@@ -666,9 +607,309 @@ async fn exercise(pg: bool) {
     drop(canonical);
     runtime.shutdown().await.unwrap();
     fixture.close().await;
-    if pg {
+    if pg && path.exists() {
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+async fn empty_folder_disclosure(
+    canonical: &CanonicalStore,
+    account: &AccountContext,
+    scoped: &SpaceContext,
+    space: &notarium_canonical::SpaceRecord,
+    project: &notarium_core::model::FolderRef,
+) {
+    let folder = notarium_core::model::FolderRef {
+        space_id: project.space_id.clone(),
+        folder_id: FolderId::from_bytes([29; 16]),
+    };
+    canonical
+        .create_folder(CreateFolderSpec {
+            scope: space.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: folder.folder_id.clone(),
+            parent: Some(project.folder_id.clone()),
+            slug: "empty".into(),
+            display_name: "Empty folder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: account.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let metadata = canonical
+        .disclosure(account.clone(), CatalogDisclosure::Folder(folder.clone()))
+        .await
+        .unwrap();
+    let text =
+        notarium_core::classes::ClassEgressFence::mcp_metadata(&metadata, account.auth()).unwrap();
+    assert!(text.contains("Empty folder"));
+    let origin = metadata.current().origin();
+    let request = ProviderEgressRequest {
+        origins: vec![origin.clone()],
+        primary: space.scope.clone(),
+        project: Some(project.clone()),
+        extra_spaces: Default::default(),
+        project_folders: Default::default(),
+    };
+    let mut lease = canonical
+        .acquire_egress(account.clone(), request.clone(), Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(lease.current()[0].origin(), origin);
+    assert!(lease.current()[0].in_project(project));
+    let mut second = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        canonical.acquire_egress(account.clone(), request.clone(), Cancellation::default()),
+    )
+    .await
+    .expect("two disclosures can share the same Space")
+    .unwrap();
+    if canonical.is_local_sqlite() {
+        let mut rename = Box::pin(canonical.rename_folder(
+            scoped.clone(),
+            mutation(
+                scoped,
+                96,
+                RenameFolder {
+                    folder: folder.folder_id,
+                    name: "renamed".into(),
+                },
+            ),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut rename)
+                .await
+                .is_err()
+        );
+        let owner = account.auth().principal().clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            canonical.ensure_space(
+                budget(),
+                EnsureCatalogSpace {
+                    identity: support::command(&owner, &owner, 98, ControlRevision::ZERO),
+                    owner,
+                    space: CreateSpace {
+                        id: SpaceId::from_bytes([98; 16]),
+                        kind: SpaceKind::Shared,
+                        name: "Concurrent workspace".into(),
+                    },
+                },
+            ),
+        )
+        .await
+        .expect("independent Space can commit during disclosure")
+        .unwrap();
+        lease.mark_dispatched().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut rename)
+                .await
+                .is_err()
+        );
+        second.mark_dispatched().await.unwrap();
+        rename.await.unwrap();
+    } else {
+        // PostgreSQL disclosure snapshots release their read-only connection immediately
+        // after snapshot verification so concurrent egress leases never exhaust the pool
+        // or block canonical mutations with long-lived FOR SHARE locks.
+        let mut extra_leases = Vec::new();
+        for _ in 0..10 {
+            let extra = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                canonical.acquire_egress(account.clone(), request.clone(), Cancellation::default()),
+            )
+            .await
+            .expect("concurrent PG egress leases must not exhaust the connection pool")
+            .unwrap();
+            extra_leases.push(extra);
+        }
+        canonical
+            .rename_folder(
+                scoped.clone(),
+                mutation(
+                    scoped,
+                    96,
+                    RenameFolder {
+                        folder: folder.folder_id,
+                        name: "renamed".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let owner = account.auth().principal().clone();
+        canonical
+            .ensure_space(
+                budget(),
+                EnsureCatalogSpace {
+                    identity: support::command(&owner, &owner, 98, ControlRevision::ZERO),
+                    owner,
+                    space: CreateSpace {
+                        id: SpaceId::from_bytes([98; 16]),
+                        kind: SpaceKind::Shared,
+                        name: "Concurrent workspace".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        for mut extra in extra_leases {
+            extra.close().await.unwrap();
+        }
+        lease.mark_dispatched().await.unwrap();
+        second.mark_dispatched().await.unwrap();
+    }
+    assert!(matches!(
+        canonical
+            .acquire_egress(account.clone(), request, Cancellation::default())
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::SourceMismatch
+    ));
+    lease.check().unwrap();
+    lease.close().await.unwrap();
+    second.close().await.unwrap();
+}
+
+async fn builtins_after_owned_page(
+    canonical: &CanonicalStore,
+    account: &AccountContext,
+    space: &notarium_core::model::HistoryScope,
+    owned: &AbilityRef,
+) {
+    let catalog = SystemAbilityCatalog::new(Arc::new(canonical.clone()));
+    let role = catalog
+        .ability_summary(
+            account.clone(),
+            AbilityIdentity::System {
+                name: "research".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(role.reference.scope, AbilityScope::System);
+    let skill = catalog
+        .ability_summary(
+            account.clone(),
+            AbilityIdentity::System {
+                name: "research-evidence".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let note_ref = owned.note_ref().expect("note-backed ability");
+    assert!(matches!(
+        catalog
+            .pin_schedule_abilities(
+                account.clone(),
+                vec![
+                    owned.clone(),
+                    role.reference.clone(),
+                    skill.reference.clone(),
+                ],
+                std::collections::BTreeSet::new(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::ScopeMismatch
+    ));
+    let keeper_auth = account
+        .auth()
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x55; 16]),
+            space.space_id.clone(),
+            None,
+            std::collections::BTreeSet::from([note_ref.clone()]),
+            std::collections::BTreeSet::from(["research".into(), "research-evidence".into()]),
+        )
+        .unwrap();
+    let keeper_ctx = AccountContext::new(keeper_auth, budget());
+    let lease = catalog
+        .pin_schedule_abilities(
+            keeper_ctx,
+            vec![
+                owned.clone(),
+                role.reference.clone(),
+                skill.reference.clone(),
+            ],
+            std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lease.abilities().len(), 3);
+    drop(lease);
+
+    let body = read_system_ability(account, &role.reference).unwrap();
+    assert!(!body.text().is_empty());
+    let origin = body.origin();
+    let owned_snap = canonical
+        .get_note(
+            SpaceContext::new(account.auth().clone(), space.clone(), budget()).unwrap(),
+            GetNote {
+                note: note_ref.note_id.clone(),
+                revision: Some(owned.revision.clone()),
+                causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let origins = vec![origin.clone(), owned_snap.document.origin()];
+    let request = |origins| ProviderEgressRequest {
+        primary: space.clone(),
+        origins,
+        project: None,
+        extra_spaces: Default::default(),
+        project_folders: Default::default(),
+    };
+    let lease = catalog
+        .acquire_egress(
+            account.clone(),
+            request(origins.clone()),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        lease.current(),
+        [
+            ProviderCurrentContent::SystemAbility { .. },
+            ProviderCurrentContent::Note(_)
+        ]
+    ));
+    assert_eq!(
+        lease
+            .current()
+            .iter()
+            .map(ProviderCurrentContent::origin)
+            .collect::<Vec<_>>(),
+        origins
+    );
+    lease.check().unwrap();
+    drop(lease);
+
+    let ProviderOrigin::SystemAbility {
+        ability, revision, ..
+    } = origin
+    else {
+        panic!("built-in source");
+    };
+    let wrong_digest = ProviderOrigin::SystemAbility {
+        ability,
+        revision,
+        digest: ContentDigest::from_bytes([0; 32]),
+    };
+    assert!(matches!(
+        catalog
+            .acquire_egress(
+                account.clone(),
+                request(vec![wrong_digest]),
+                Cancellation::default()
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_catalog_account_recovery() {

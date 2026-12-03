@@ -1,14 +1,15 @@
 use super::*;
 use crate::{
     keyring::KeyringLocation,
-    store::{
-        statements::{execute, rows},
-        target::TargetRecord,
-    },
+    store::{statements::execute, target::TargetRecord},
     test_support::{Fixture, budget},
 };
 use notarium_core::model::HistoryScope;
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 pub(super) fn context(purpose: ServicePurpose) -> MaintenanceContext {
     MaintenanceContext {
@@ -302,18 +303,8 @@ async fn update_owned(store: ControlStore, name: String) {
     update(store, &name).await
 }
 
-async fn restore(store: &ControlStore, participant: &ControlBackup) {
-    let owner = PrincipalId::from_bytes([1; 16]);
-    let episode = EpisodeId::from_bytes([1; 16]);
+async fn restore(_store: &ControlStore, participant: &ControlBackup) {
     let a = SpaceId::from_bytes([1; 16]);
-    let b = SpaceId::from_bytes([2; 16]);
-    let mut tx = store.write(OperationBudget::new(budget())).await.unwrap();
-    execute!(tx.inner_mut(),"INSERT INTO agent_episodes(episode_id,owner_id,lifecycle,revision,created_at,last_seen_at) VALUES($1,$2,'active',0,0,0)","INSERT INTO v1_control.agent_episodes(episode_id,owner_id,lifecycle,revision,created_at,last_seen_at) VALUES($1,$2,'active',0,0,0)";episode.as_str(),owner.as_str()).unwrap();
-    for space in [&a, &b] {
-        execute!(tx.inner_mut(),"INSERT INTO mcp_delta_owner_cursors(owner_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,90,0)","INSERT INTO v1_control.mcp_delta_owner_cursors(owner_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,90,0)";owner.as_str(),space.as_str(),[1u8;16].as_slice()).unwrap();
-        execute!(tx.inner_mut(),"INSERT INTO mcp_delta_session_cursors(episode_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,0)","INSERT INTO v1_control.mcp_delta_session_cursors(episode_id,space_id,history_incarnation,acked_space_seq,updated_at) VALUES($1,$2,$3,5,0)";episode.as_str(),space.as_str(),[1u8;16].as_slice()).unwrap();
-    }
-    tx.commit().await.unwrap();
     let restored = ChangeCursor {
         scope: HistoryScope {
             space_id: a.clone(),
@@ -338,22 +329,6 @@ async fn restore(store: &ControlStore, participant: &ControlBackup) {
         .restore_cursors(context(ServicePurpose::Restore), vec![restored])
         .await
         .unwrap();
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        history_incarnation: Vec<u8>,
-        acked_space_seq: i64,
-    }
-    let mut tx = store.write(OperationBudget::new(budget())).await.unwrap();
-    for (space, history, owner_seq) in [(&a, vec![2u8; 16], 10), (&b, vec![1u8; 16], 90)] {
-        let row=rows!(tx.inner_mut(),Row,fetch_one,"SELECT history_incarnation,acked_space_seq FROM mcp_delta_owner_cursors WHERE owner_id=$1 AND space_id=$2","SELECT history_incarnation,acked_space_seq FROM v1_control.mcp_delta_owner_cursors WHERE owner_id=$1 AND space_id=$2";owner.as_str(),space.as_str()).unwrap();
-        assert_eq!(
-            (row.history_incarnation, row.acked_space_seq),
-            (history.clone(), owner_seq)
-        );
-        let row=rows!(tx.inner_mut(),Row,fetch_one,"SELECT history_incarnation,acked_space_seq FROM mcp_delta_session_cursors WHERE episode_id=$1 AND space_id=$2","SELECT history_incarnation,acked_space_seq FROM v1_control.mcp_delta_session_cursors WHERE episode_id=$1 AND space_id=$2";episode.as_str(),space.as_str()).unwrap();
-        assert_eq!((row.history_incarnation, row.acked_space_seq), (history, 5));
-    }
-    tx.rollback().await.unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_backup_phases_cut_and_restore() {

@@ -244,6 +244,7 @@ async fn unhosted_active_room_pins_filename_against_move_and_rename() {
                     note: seed.note.clone(),
                     slug: "should-fail-rename".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -443,7 +444,12 @@ async fn live_join_reuses_memory_and_cold_open_recovers_the_closed_lease() {
     let note = create_note(&store, &owner, 41, text, None).await.note;
     let (writer, ready) = synced_client(&hub, &owner, &note, 901).await;
     let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
-    let blob = root.data_root().blob(&owner.scope().space_id, digest);
+    let pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, digest)
+        .await
+        .unwrap()
+        .expect("active local publication id");
+    let blob = root.data_root().blob(&owner.scope().space_id, &pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let (reader, _) = synced_client(&hub, &owner, &note, 902).await;
@@ -548,10 +554,13 @@ async fn stale_incarnation_rejected_raw_title_editable_lease_precondition_and_ro
 
     // 2. Open room on n1; verify max_active_rooms=1 closes n2 with 1013.
     let (mut c1, ready) = synced_client(&hub, &owner, &n1.note, 901).await;
-    let blob = root.data_root().blob(
-        &owner.scope().space_id,
-        ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes()),
-    );
+    let n2_digest = ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes());
+    let n2_pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, n2_digest)
+        .await
+        .unwrap()
+        .expect("active local publication id for n2");
+    let blob = root.data_root().blob(&owner.scope().space_id, &n2_pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let mut over_cap = open(&hub, &owner, &n2.note).await;
@@ -796,24 +805,21 @@ impl RevocationLease for MiniLease {
 
 #[derive(Default)]
 struct MiniRevocationRegistry {
-    providers: Mutex<Vec<(Vec<RevocationSelector>, Cancellation)>>,
-}
-
-fn selector_matches(a: &RevocationSelector, b: &RevocationSelector) -> bool {
-    match (a, b) {
-        (RevocationSelector::Principal(x), RevocationSelector::Principal(y)) => x == y,
-        (RevocationSelector::Session(x), RevocationSelector::Session(y)) => x == y,
-        _ => false,
-    }
+    providers: Mutex<Vec<(Vec<notarium_core::ports::VersionedSelector>, Cancellation)>>,
+    subscribers: Mutex<Vec<Arc<dyn notarium_core::ports::RevocationSubscriber>>>,
 }
 
 impl MiniRevocationRegistry {
-    fn cancel_matching(&self, selectors: &[RevocationSelector]) {
+    fn cancel_matching(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: notarium_core::ports::AuthorityVersion,
+    ) {
         let providers = self.providers.lock().expect("providers");
         for (registered, cancellation) in providers.iter() {
             if registered
                 .iter()
-                .any(|r| selectors.iter().any(|s| selector_matches(r, s)))
+                .any(|r| &r.selector == selector && r.observed_version < authority_version)
             {
                 cancellation.cancel();
             }
@@ -822,10 +828,10 @@ impl MiniRevocationRegistry {
 }
 
 impl SessionRevocationPort for MiniRevocationRegistry {
-    fn register_provider(
+    fn register(
         &self,
         _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<notarium_core::ports::VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         self.providers
@@ -835,33 +841,43 @@ impl SessionRevocationPort for MiniRevocationRegistry {
         Box::pin(async move { Ok(Box::new(MiniLease(cancellation)) as Box<dyn RevocationLease>) })
     }
 
-    fn fence_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.cancel_matching(&selectors);
-        Box::pin(async move {
-            Ok(Box::new(MiniLease(Cancellation::default())) as Box<dyn RevocationLease>)
-        })
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        _call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async { Ok(None) })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.providers
+            .lock()
+            .expect("providers")
+            .iter()
+            .any(|(registered, c)| {
+                !c.is_cancelled() && registered.iter().any(|r| &r.selector == selector)
+            })
     }
 
     fn revoke(
         &self,
-        _ctx: MaintenanceContext,
+        ctx: MaintenanceContext,
         selector: RevocationSelector,
-        _reason: RevocationReason,
+        authority_version: notarium_core::ports::AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.cancel_matching(std::slice::from_ref(&selector));
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.cancel_matching(&selector, authority_version);
+            let subs = self.subscribers.lock().expect("subscribers").clone();
+            let notice = notarium_core::ports::RevocationNotice {
+                selector,
+                authority_version,
+                reason,
+            };
+            for sub in subs {
+                sub.on_revocation(ctx.clone(), notice.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn notarium_core::ports::RevocationSubscriber>) {
+        self.subscribers
+            .lock()
+            .expect("subscribers")
+            .push(subscriber);
     }
 }
 
@@ -956,7 +972,8 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     //    Revoking `s_a` must settle ONLY room A and leave B/C unsettled until
     //    their own revocations run (catching any premature `std::mem::take` theft).
     let registry = Arc::new(MiniRevocationRegistry::default());
-    let revocations = hub.revocations(registry.clone());
+    hub.subscribe_revocations(registry.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = registry;
 
     let n_a = create_note(&store, &owner, 32, "Room A.\n", None).await;
     let n_b = create_note(&store, &owner, 33, "Room B.\n", None).await;
@@ -1002,11 +1019,15 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
             async move {
                 let cancel = Cancellation::default();
                 let lease = rev
-                    .register_provider(
+                    .register(
                         maintenance_ctx(ServicePurpose::Revocation),
                         vec![
-                            RevocationSelector::Principal(p),
-                            RevocationSelector::Session(s),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Principal(p),
+                            ),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Session(s),
+                            ),
                         ],
                         cancel.clone(),
                     )
@@ -1032,48 +1053,18 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     ed_c.send_update(&ed_c.append("Edit C.\n")).await;
     ed_c.ack().await;
 
-    // Phase 1 fence all three sessions and wait for their PeerGuards to close
-    // (guaranteed removed from `hub.peers` and recorded in `pending_revoke_settlement`).
-    let _fence_a = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_a.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_b = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_b.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_c = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_c.clone())],
-        )
-        .await
-        .unwrap();
-    assert_eq!(close_code(&mut c_a.peer).await, 1008);
-    assert_eq!(close_code(&mut c_b.peer).await, 1008);
-    assert_eq!(close_code(&mut c_c.peer).await, 1008);
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // None of A/B/C auto-checkpointed on viewer disconnect.
-    assert_eq!(note_head(&store, &owner, &n_a.note).await.1, "Room A.\n");
-    assert_eq!(note_head(&store, &owner, &n_b.note).await.1, "Room B.\n");
-    assert_eq!(note_head(&store, &owner, &n_c.note).await.1, "Room C.\n");
-
-    // Step 1: Revoking ONLY `s_a` settles room A and MUST NOT steal or touch B/C.
+    // Step 1: Revoking ONLY `s_a` closes peer A (`1008`) and settles room A
+    // without touching B/C.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_a),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_a.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_a.note).await.1,
         "Room A.\nEdit A.\n"
@@ -1089,15 +1080,17 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         "revoke(s_a) must not steal room C"
     );
 
-    // Step 2: Revoking `s_b` still finds its own preserved pending marker and settles B.
+    // Step 2: Revoking `s_b` closes peer B (`1008`) and settles B while leaving C untouched.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_b),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_b.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_b.note).await.1,
         "Room B.\nEdit B.\n"
@@ -1109,16 +1102,19 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_c),
+            1,
             RevocationReason::Logout,
         ),
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Principal(p_c),
+            1,
             RevocationReason::PermissionChanged,
         ),
     );
     r_c1.unwrap();
     r_c2.unwrap();
+    assert_eq!(close_code(&mut c_c.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_c.note).await.1,
         "Room C.\nEdit C.\n"
@@ -1691,6 +1687,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let mut c_ok = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([133; 16]),
             parent: None,
             slug: "idemp-a".into(),
@@ -1702,6 +1699,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let mut c_diff = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([134; 16]),
             parent: None,
             slug: "idemp-b".into(),
@@ -1715,6 +1713,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let col_a = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([135; 16]),
             parent: None,
             slug: "same-slug-sp".into(),
@@ -1725,6 +1724,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let col_b = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([136; 16]),
             parent: None,
             slug: "same-slug-sp".into(),
@@ -2012,6 +2012,7 @@ async fn revoke_recovers_unsettled_room_and_invalid_shutdown_budget_keeps_hub_op
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_id),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -2109,6 +2110,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_active.note.clone(),
                     slug: "collab-note-185".into(),
                     title: Some("Blocked Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2153,6 +2155,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_fenced.note.clone(),
                     slug: "renamed-after-fence".into(),
                     title: Some("Fresh Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2254,6 +2257,7 @@ async fn move_pin_unpinned_rejects_room_opened_after_fence_table_eviction() {
                     note: note.note.clone(),
                     slug: "should-fail".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -2888,6 +2892,7 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_a),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -2904,6 +2909,99 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
         note_head(&store, &owner, &note.note).await.1,
         "Start.\nFromA.\nFromB.\n"
     );
+    drop(hub);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("collab-rejects-iap-proposal", fast_config()).await;
+    let note = create_note(&store, &owner, 211, "Live doc.\n", None).await;
+    let space_id = owner.scope().space_id.clone();
+
+    let iap_auth = owner
+        .auth()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([0xB0; 16]),
+            space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xB1; 16]),
+                model: ModelProfileId::from_bytes([0xB2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let iap_ctx = SpaceContext::new(iap_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_iap = Cancellation::default();
+    let iap_res = hub
+        .connect(iap_ctx, note.note.clone(), test_auth(&cancel_iap, None))
+        .await;
+    assert!(
+        matches!(iap_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject InAppProvider contexts"
+    );
+
+    let cred = AuthenticatedCredential::Session(AuthSessionId::from_bytes([0xB3; 16]));
+    let human_mgr = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred.clone()),
+    );
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        &human_mgr,
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred),
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let proposal_ro_ctx =
+        SpaceContext::new(proposal_ro_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_ro = Cancellation::default();
+    let ro_res = hub
+        .connect(
+            proposal_ro_ctx,
+            note.note.clone(),
+            test_auth(&cancel_ro, None),
+        )
+        .await;
+    assert!(
+        matches!(ro_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject ProposalHumanAccess::ReadOnly contexts"
+    );
+    assert_eq!(hub.active_room_count(), 0);
+
+    // Unwrapped owner still connects cleanly to the exact same note.
+    let (client, _) = synced_client(&hub, &owner, &note.note, 3301).await;
+    assert_eq!(client.text(), "Live doc.\n");
+    drop(client);
+
+    hub.shutdown(&budget()).await.unwrap();
     drop(hub);
     runtime.shutdown().await.unwrap();
 }

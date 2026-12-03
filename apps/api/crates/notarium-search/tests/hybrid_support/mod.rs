@@ -584,6 +584,26 @@ impl SearchCarrierReadPort for ControlledCarriers {
         SearchCarrierReadPort::read_authorized_documents_for_search(&*self.canonical, ctx, targets)
     }
 
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+        if self.hold_note_reads.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                self.note_read_held.notify_one();
+                std::future::pending().await
+            });
+        }
+        SearchCarrierReadPort::read_authorized_documents_for_search_bounded(
+            &*self.canonical,
+            ctx,
+            targets,
+            max_batch_bytes,
+        )
+    }
+
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,

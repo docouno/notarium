@@ -5,13 +5,13 @@ use std::{
 
 use notarium_core::{
     DomainError, DomainResult,
-    classes::{AbilityKind, DocClass},
+    classes::DocClass,
     error::{
         CommitEffect, Diagnostic, OperationalFailure, PortError, RetryAdvice, ValidationReason,
     },
     ids::{
-        AbilityId, AgentRunId, ArtifactId, ChatThreadId, ContentDigest, FolderId, NoteId,
-        PrincipalId, RevisionId, SpaceSeq, ThreadEntrySeq, ViewKey,
+        AgentRunId, ArtifactId, ChatThreadId, ContentDigest, FolderId, NoteId, PrincipalId,
+        RevisionId, SpaceSeq, ThreadEntrySeq, ViewKey,
     },
     model::Lifecycle,
     ports::{ChatThreadKind, GroupKey},
@@ -327,24 +327,6 @@ pub fn lifecycle_from_db(value: &str) -> Result<Lifecycle, PortError> {
     }
 }
 
-pub fn ability_kind_to_db(kind: AbilityKind) -> &'static str {
-    match kind {
-        AbilityKind::Role => "role",
-        AbilityKind::Skill => "skill",
-    }
-}
-
-pub fn ability_kind_from_db(value: &str) -> Result<AbilityKind, PortError> {
-    match value {
-        "role" => Ok(AbilityKind::Role),
-        "skill" => Ok(AbilityKind::Skill),
-        other => Err(internal_not_committed(
-            "corrupt_ability_kind",
-            format!("unexpected ability kind '{other}'"),
-        )),
-    }
-}
-
 pub fn chat_thread_kind_to_db(kind: ChatThreadKind) -> &'static str {
     match kind {
         ChatThreadKind::Personal => "personal",
@@ -407,13 +389,14 @@ pub enum RevisionMetadataPayload {
     Note(NoteRevisionMetadata),
     Folder(FolderRevisionMetadata),
     Thread(ThreadRevisionMetadata),
-    Ability(AbilityRevisionMetadata),
     Rank(RankRevisionMetadata),
     AgentRun(AgentRunRevisionMetadata),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NoteRevisionMetadata {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_page: bool,
     pub note_id: NoteId,
     pub parent_folder_id: FolderId,
     pub is_root_child: bool,
@@ -421,7 +404,6 @@ pub struct NoteRevisionMetadata {
     pub slug_fold: String,
     pub title: String,
     pub doc_class: DocClass,
-    pub ability_id: Option<AbilityId>,
     pub lifecycle: Lifecycle,
     pub visibility_mask: i32,
     pub byte_size: u64,
@@ -430,10 +412,17 @@ pub struct NoteRevisionMetadata {
     pub raw_fields: Option<BTreeMap<String, YamlValue>>,
     pub evaluated_fields: BTreeMap<String, FieldObservation<FieldValue>>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Preserves the restored pre-run note `updated_at` on rollback restoration
+    /// revisions while keeping wall-clock `revisions.created_at_{sec,nsec}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_updated_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FolderRevisionMetadata {
+    /// Only folder creations inside one confirmed proposal share this witness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ContentDigest>,
     pub folder_id: FolderId,
     pub parent_folder_id: Option<FolderId>,
     pub is_root: bool,
@@ -457,18 +446,6 @@ pub struct ThreadRevisionMetadata {
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
     pub tainted: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct AbilityRevisionMetadata {
-    pub ability_id: AbilityId,
-    pub kind: AbilityKind,
-    pub slug_fold: String,
-    pub entrypoint_note_id: NoteId,
-    pub entrypoint_revision: RevisionId,
-    pub lifecycle: Lifecycle,
-    pub resources: BTreeMap<String, ContentDigest>,
-    pub total_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

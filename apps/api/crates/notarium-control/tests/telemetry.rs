@@ -173,11 +173,146 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert_eq!(full.detail.unwrap().resources.len(), 1);
-    let limited = service
-        .get_agent_call(delegated.clone(), RequestId::from_bytes([2; 16]))
-        .await
+    // Space-narrowed PATs cannot inspect account-wide agent call logs.
+    assert!(matches!(
+        service
+            .get_agent_call(delegated.clone(), RequestId::from_bytes([2; 16]))
+            .await,
+        Err(notarium_core::error::PortError::Domain(
+            notarium_core::DomainError::AccessDenied
+        ))
+    ));
+    assert!(matches!(
+        service
+            .list_agent_calls(
+                delegated.clone(),
+                ControlPageRequest::new(10, None).unwrap()
+            )
+            .await,
+        Err(notarium_core::error::PortError::Domain(
+            notarium_core::DomainError::AccessDenied
+        ))
+    ));
+    // A PAT whose Space grants all lack read_classes drops those Spaces,
+    // marks spaces_narrowed, and is rejected from account-wide call inspection.
+    let mut no_read_grants = ctx.auth().spaces().clone();
+    for grant in no_read_grants.values_mut() {
+        grant.read_classes.clear();
+    }
+    let unreadable_auth = ctx.auth().for_pat(no_read_grants).unwrap();
+    assert!(unreadable_auth.spaces().is_empty() && unreadable_auth.is_space_narrowed());
+    let unreadable = AccountContext::new(unreadable_auth, budget());
+    assert!(matches!(
+        service
+            .get_agent_call(unreadable, RequestId::from_bytes([2; 16]))
+            .await,
+        Err(notarium_core::error::PortError::Domain(
+            notarium_core::DomainError::AccessDenied
+        ))
+    ));
+
+    // Verify keyset pagination across calls with limit=1 (exercises tuple cursor `(started_at, call_id)`).
+    let mut seen_calls = Vec::new();
+    let mut call_cursor = None;
+    loop {
+        let page = service
+            .list_agent_calls(
+                ctx.clone(),
+                ControlPageRequest::new(1, call_cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        seen_calls.extend(page.items.into_iter().map(|c| c.start.call));
+        if page.continuation.is_none() {
+            break;
+        }
+        call_cursor = page.continuation;
+    }
+    assert_eq!(seen_calls.len(), 2);
+
+    // Tainted, ProposalRead, and un-narrowed InAppProvider contexts must be rejected from telemetry reads.
+    let tainted_auth = ctx.auth().with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let tainted_ctx = AccountContext::new(tainted_auth, budget());
+    let mut verified_prop = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        verified_prop = verified_prop.with_credential(cred);
+    }
+    let proposal_ro = AccountContext::new(
+        EngineAuthContext::for_proposal_human(
+            ctx.auth(),
+            verified_prop,
+            ProposalHumanAccess::ReadOnly,
+        )
+        .unwrap(),
+        budget(),
+    );
+    let personal_space = boot.account.personal_space.clone().unwrap();
+    let mut all_consented = BTreeMap::new();
+    for (sp, grant) in ctx.auth().spaces() {
+        if !ctx.auth().is_instance_space(sp) {
+            all_consented.insert(
+                sp.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x54; 16]),
+            personal_space.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x55; 16]),
+                model: ModelProfileId::from_bytes([0x56; 16]),
+                primary_space: personal_space,
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([
+                    notarium_core::classes::DocClass::UserDoc,
+                    notarium_core::classes::DocClass::Skill,
+                ]),
+            },
+            all_consented,
+        )
         .unwrap();
-    assert!(limited.detail.unwrap().resources.is_empty());
+    assert!(!iap_auth.is_space_narrowed());
+    let iap_ctx = AccountContext::new(iap_auth, budget());
+    for restricted in [&tainted_ctx, &proposal_ro, &iap_ctx] {
+        assert!(matches!(
+            service
+                .get_agent_call(restricted.clone(), RequestId::from_bytes([2; 16]))
+                .await,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::AccessDenied
+            ))
+        ));
+        assert!(matches!(
+            service
+                .list_agent_calls(
+                    restricted.clone(),
+                    ControlPageRequest::new(10, None).unwrap()
+                )
+                .await,
+            Err(notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::AccessDenied
+            ))
+        ));
+    }
     service
         .finish_agent_call(maintenance(), finish(2, payload.clone()))
         .await
@@ -508,6 +643,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     last_seen_at: Some(old),
                 },
                 TargetRecord::OauthGrants {
+                    ability_write: 0,
                     grant_id: OAuthGrantId::from_bytes([68; 16]).to_string(),
                     user_id: owner.to_string(),
                     client_id: "client_gc_fixture".into(),
@@ -550,6 +686,7 @@ async fn cleanup_operational_tables(pg: bool) {
                     rotated_to: None,
                 },
                 TargetRecord::OauthAccessTokens {
+                    ability_write: 0,
                     token_id: "707070707070".into(),
                     token_hash: vec![70; 32],
                     grant_id: OAuthGrantId::from_bytes([68; 16]).to_string(),
@@ -588,6 +725,8 @@ async fn cleanup_operational_tables(pg: bool) {
                     safe_result: "{}".into(),
                     effect: "read".into(),
                     expires_at: old + 1000,
+                    state: "committed".into(),
+                    owner_call: None,
                 },
                 TargetRecord::ProviderBudgetBuckets {
                     budget_kind: "space".into(),
@@ -628,13 +767,15 @@ async fn cleanup_operational_tables(pg: bool) {
                     owner_id: owner.to_string(),
                     space_id: personal_id.to_string(),
                     project_folder_id: None,
-                    title: "Deleted tombstone".into(),
+                    title: String::new(),
                     init_prompt: String::new(),
                     cron_expr: "0 * * * * *".into(),
                     timezone: "UTC".into(),
                     approved_role: serde_json::to_string(&AbilityRef {
-                        id: AbilityId::from_bytes([74; 16]),
-                        placement: AbilityPlacement::System,
+                        identity: AbilityIdentity::System {
+                            name: "deleted-role".into(),
+                        },
+                        scope: AbilityScope::System,
                         revision: RevisionId::from_bytes([1; 16]),
                     })
                     .unwrap(),
@@ -642,7 +783,8 @@ async fn cleanup_operational_tables(pg: bool) {
                     write_class_mask: 1,
                     budgets: serde_json::to_string(&RunLimits::default()).unwrap(),
                     misfire_policy: "coalesce_latest".into(),
-                    next_slot_utc_ms: old - (old % 60_000),
+                    approved_skills: "[]".into(),
+                    next_slot_utc_ms: Some(old - (old % 60_000)),
                     deleted_at: Some(old),
                     revision: 1,
                     config_revision: 1,
@@ -656,7 +798,10 @@ async fn cleanup_operational_tables(pg: bool) {
                     lease_epoch: 1,
                     claim_request_hash: vec![75; 32],
                     claimed_schedule_revision: 0,
-                    reserved_next_slot: old - (old % 60_000) + 60_000,
+                    approved_skills: "[]".into(),
+                    keeper_log_id: None,
+                    keeper_project_folder_id: None,
+                    reserved_next_slot: Some(old - (old % 60_000) + 60_000),
                     status: "succeeded".into(),
                     started_at: old,
                     finished_at: Some(old + 1000),

@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 
 use notarium_core::ids::ContentDigest;
 
-pub const CANONICAL_SCHEMA_VERSION: u32 = 8;
+pub const CANONICAL_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogicalColKind {
@@ -72,7 +72,11 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),
         ],
-        indexes: &["uq_spaces_slug_fold"],
+        indexes: &[
+            "uq_spaces_slug_fold",
+            "idx_spaces_personal_owner",
+            "uq_spaces_active_instance",
+        ],
     },
     TableSpec {
         name: "folder_heads",
@@ -105,6 +109,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_folder_heads_active_project",
             "idx_folder_heads_parent_lifecycle",
             "idx_folder_heads_cover",
+            "idx_folder_heads_active_projects_id",
+            "idx_folder_heads_space_updated",
         ],
     },
     TableSpec {
@@ -126,6 +132,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_folder_aliases_lookup",
             "idx_folder_aliases_projection_seq",
+            "idx_folder_aliases_parent_seq",
         ],
     },
     TableSpec {
@@ -140,7 +147,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("title", Text, false),
             col("title_fold", Text, false),
             col("doc_class", Text, false),
-            col("ability_id", Text, true),
             col("head_rev_id", Text, false),
             col("content_blake3", Bytes, true),
             col("byte_size", Int, false),
@@ -159,6 +165,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "uq_note_heads_active_sibling",
             "idx_note_heads_parent_lifecycle",
             "idx_note_heads_created_seq",
+            "idx_note_heads_keyset",
+            "idx_note_heads_space_title_fold",
         ],
     },
     TableSpec {
@@ -250,27 +258,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),
         ],
-        indexes: &[],
-    },
-    TableSpec {
-        name: "ability_packages",
-        primary_key: &["space_id", "ability_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("ability_id", Text, false),
-            col("kind", Text, false),
-            col("slug_fold", Text, false),
-            col("entrypoint_note_id", Text, false),
-            col("manifest_rev_id", Text, false),
-            col("resource_manifest_json", Text, false),
-            col("lifecycle_state", Text, false),
-            col("created_seq", Int, false),
-            col("updated_seq", Int, false),
-        ],
-        indexes: &[
-            "uq_ability_packages_active_slug",
-            "idx_ability_packages_entrypoint",
-        ],
+        indexes: &["idx_revision_purge_fences_seq"],
     },
     TableSpec {
         name: "view_rank_overlays",
@@ -293,35 +281,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_view_rank_overlays_order",
             "idx_view_rank_overlays_target",
         ],
-    },
-    TableSpec {
-        name: "projection_rank_anchors",
-        primary_key: &["space_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("anchor_seq", Int, false),
-        ],
-        indexes: &[],
-    },
-    TableSpec {
-        name: "projection_rank_anchor_rows",
-        primary_key: &["space_id", "view_note_id", "view_key", "target_note_id"],
-        columns: &[
-            col("space_id", Text, false),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("target_note_id", Text, false),
-            col("group_key_msgpack", Bytes, false),
-            col("group_key_hex", Text, false),
-            col("sort_rank_lexo", Text, false),
-            col("rank_rev_id", Text, false),
-            col("placement_revision", Text, false),
-            col("placement_actor_id", Text, false),
-            col("placement_run_id", Text, true),
-            col("updated_seq", Int, false),
-        ],
-        indexes: &["idx_projection_rank_anchor_target"],
     },
     TableSpec {
         name: "blob_catalog",
@@ -490,6 +449,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_command_receipts_expires",
             "idx_receipt_exception_pointer",
+            "idx_command_receipts_seq",
         ],
     },
     TableSpec {
@@ -526,7 +486,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("payload_id", Text, true),
             col("committed_at_ms", Int, false),
         ],
-        indexes: &[],
+        indexes: &["idx_change_log_egress_fence"],
     },
     TableSpec {
         name: "change_payloads",
@@ -567,37 +527,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[],
     },
     TableSpec {
-        name: "board_move_history",
-        primary_key: &["space_id", "command_end_seq", "ordinal"],
-        columns: &[
-            col("space_id", Text, false),
-            col("history_incarnation", Bytes, false),
-            col("command_end_seq", Int, false),
-            col("ordinal", Int, false),
-            col("facts_cutoff_seq", Int, false),
-            col("actor_id", Text, false),
-            col("agent_run_id", Text, true),
-            col("view_note_id", Text, false),
-            col("view_key", Text, false),
-            col("view_rev_id", Text, false),
-            col("schema_rev_id", Text, true),
-            col("descriptor_fingerprint", Bytes, false),
-            col("target_note_id", Text, false),
-            col("before_placement_revision", Text, true),
-            col("after_placement_revision", Text, false),
-            col("after_rank_rev_id", Text, false),
-            col("physical_precondition_json", Text, false),
-            col("before_placement_msgpack", Bytes, false),
-            col("after_placement_msgpack", Bytes, false),
-            col("base_order_binding", Bytes, false),
-        ],
-        indexes: &[
-            "idx_board_move_history_run",
-            "idx_board_move_history_target",
-            "idx_board_move_history_view",
-        ],
-    },
-    TableSpec {
         name: "chat_threads",
         primary_key: &["space_id", "thread_id"],
         columns: &[
@@ -619,8 +548,14 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_nsec", Int, false),
             col("updated_at_sec", Int, false),
             col("updated_at_nsec", Int, false),
+            col("active_run_epoch", Int, true),
+            col("active_run_generation", Text, true),
         ],
-        indexes: &["idx_chat_threads_created_seq"],
+        indexes: &[
+            "idx_chat_threads_created_seq",
+            "idx_chat_threads_keyset",
+            "idx_chat_threads_active_run",
+        ],
     },
     TableSpec {
         name: "chat_entries",
@@ -646,6 +581,11 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_space_seq", Int, false),
             col("redacted_at_seq", Int, true),
             col("checkpoint_stale", Int, false),
+            col("human_origin", Int, true),
+            col("body_format", Int, false),
+            col("compacts_through", Int, true),
+            col("branch_egress_json", Text, true),
+            col("egress_anchor_seq", Int, true),
         ],
         indexes: &[
             "idx_chat_entries_parent",
@@ -653,6 +593,8 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_chat_entries_projection",
             "idx_chat_entries_created_change",
             "idx_chat_entries_redacted_change",
+            "idx_chat_entries_thread_redacted",
+            "idx_chat_entries_thread_compaction_created",
         ],
     },
     TableSpec {
@@ -671,6 +613,22 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_chat_entry_note_refs_created",
             "idx_chat_entry_note_refs_target",
         ],
+    },
+    TableSpec {
+        name: "chat_proposals",
+        primary_key: &["space_id", "thread_id", "entry_seq"],
+        columns: &[
+            col("space_id", Text, false),
+            col("thread_id", Text, false),
+            col("entry_seq", Int, false),
+            col("model_entry_seq", Int, false),
+            col("call_id", Text, false),
+            col("effect_kind", Text, false),
+            col("envelope_json", Text, false),
+            col("envelope_blake3", Bytes, false),
+            col("created_space_seq", Int, false),
+        ],
+        indexes: &["idx_chat_proposals_model_entry"],
     },
     TableSpec {
         name: "chat_pending_inputs",
@@ -694,6 +652,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "uq_chat_pending_inputs_ordinal",
             "idx_chat_pending_inputs_active",
+            "idx_chat_pending_inputs_consumed",
         ],
     },
     TableSpec {
@@ -788,7 +747,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("created_at_ms", Int, false),
             col("updated_at_ms", Int, false),
         ],
-        indexes: &["idx_pending_purges_phase"],
+        indexes: &["idx_pending_purges_phase", "idx_pending_purges_successor"],
     },
     TableSpec {
         name: "account_catalog_receipts",

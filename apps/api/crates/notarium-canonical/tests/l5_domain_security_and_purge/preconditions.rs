@@ -1,9 +1,8 @@
 use super::*;
 use notarium_core::{
-    ids::{ChatThreadId, JobId, LineageEpoch, PendingInputId, ThreadEntrySeq},
+    ids::{ChatThreadId, JobId, LineageEpoch, ThreadEntrySeq},
     ports::{
         CancelJob, ChatPort, ChatThreadKind, ContentJobKind, ContentJobPort, CreateChat, ForkChat,
-        PendingChatInput, RollbackAgentRun,
     },
 };
 
@@ -15,7 +14,7 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
         let root = TempDataRoot::new("mutation-predicates");
         let installation = sample_installation_id(92);
         let cfg = if postgres {
-            fixtures.pg_local_config(installation, &schema, root.data_root())
+            fixtures.open_pg_s3_config(installation, &schema).await
         } else {
             CanonicalConfig::local_default(installation, root.data_root())
         };
@@ -33,6 +32,7 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
             &scope,
             &owner,
             CreateNote {
+                folder_page: false,
                 note: sample_note_id(92),
                 parent: None,
                 slug: "draft".into(),
@@ -85,17 +85,6 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
             &DomainError::validation(ValidationReason::InvalidState)
         );
         invalid!(
-            publish_ability_package,
-            PublishAbilityPackage {
-                ability: AbilityId::from_bytes([92; 16]),
-                kind: AbilityKind::Skill,
-                entrypoint: note.clone(),
-                files: vec![],
-                expected_package_revision: None,
-            },
-            pre
-        );
-        invalid!(
             create_chat,
             CreateChat {
                 thread: thread.clone(),
@@ -106,29 +95,7 @@ async fn mutation_envelopes_validate_before_replay_on_both_drivers() {
             },
             pre
         );
-        invalid!(
-            queue_chat_input,
-            PendingChatInput {
-                id: PendingInputId::from_bytes([92; 16]),
-                thread: thread.clone(),
-                sender: owner.clone(),
-                body: "Draft.".into(),
-                queued_base_leaf: ThreadEntrySeq::ZERO,
-                in_flight_run: run.clone(),
-                mentions_agent: false,
-            },
-            pre
-        );
-        invalid!(
-            rollback_agent_run,
-            RollbackAgentRun {
-                run,
-                expected_run_revision: revision.clone(),
-                expected_entities: vec![],
-                associated_board_expectations: vec![]
-            },
-            pre
-        );
+        invalid!(rollback_agent_run_by_id, run, pre);
         invalid!(create_job, ContentJobKind::Backup, pre);
         invalid!(
             cancel_job,

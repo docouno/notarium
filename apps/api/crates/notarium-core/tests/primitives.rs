@@ -37,7 +37,6 @@ fn all_domain_brands_preserve_v1_and_legacy_identity() {
         ScheduleId,
         JobId,
         EpisodeId,
-        AbilityId,
         ProviderResourceId,
         CredentialId,
         ClusterId
@@ -46,6 +45,24 @@ fn all_domain_brands_preserve_v1_and_legacy_identity() {
     assert!(NoteId::parse(ClusterId::from_bytes([2; 16]).as_str()).is_err());
     assert!(ClusterId::parse(NoteId::from_bytes([2; 16]).as_str()).is_err());
     assert!(NoteId::parse_v1(&format!("nt_{}", "AB".repeat(16))).is_err());
+}
+
+#[test]
+fn legacy_episode_prefix_preserves_the_original_identity() {
+    let legacy = "ses_A0b1C2d3E4_-";
+    let episode = EpisodeId::parse(legacy).unwrap();
+    assert_eq!(serde_json::to_value(episode).unwrap(), legacy);
+    assert_eq!(
+        serde_json::from_value::<EpisodeId>(serde_json::json!(legacy))
+            .unwrap()
+            .as_str(),
+        legacy,
+    );
+    assert!(EpisodeId::parse_v1(legacy).is_err());
+    assert!(NoteId::parse(legacy).is_err());
+    for invalid in ["ses_A0b1C2d3E4_", "ses_A0b1C2d3E4_+", "ses_A0b1C2d3E4_--"] {
+        assert!(EpisodeId::parse(invalid).is_err());
+    }
 }
 
 #[test]
@@ -224,12 +241,13 @@ fn data_root_never_branches_on_delivery_profile_and_rejects_traversal_inputs() {
         Some("/data/v1/active_projection_generation.json")
     );
     let digest = ContentDigest::from_bytes([0xab; 32]);
+    let pub_id = "pub_0190a1b2c3d470008000abcdef012345";
+    let shard = notarium_core::epoch::local_blob_shard(pub_id);
+    assert_eq!(shard.len(), 2);
+    assert!(shard.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(
-        root.blob(&space, digest),
-        std::path::PathBuf::from(format!(
-            "/data/blobs/LegacySpace1/ab/{}.zst",
-            "ab".repeat(32)
-        ))
+        root.blob(&space, pub_id),
+        std::path::PathBuf::from(format!("/data/blobs/LegacySpace1/{shard}/{pub_id}.zst"))
     );
     assert_eq!(ContentDigest::parse_hex(&digest.to_hex()).unwrap(), digest);
     assert!(ContentDigest::parse_hex("../file").is_err());

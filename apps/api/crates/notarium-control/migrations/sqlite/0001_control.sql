@@ -97,6 +97,7 @@ CREATE TABLE pats (
     user_id TEXT NOT NULL REFERENCES users(user_id), name TEXT NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT,
     expires_at INTEGER, last_used_at INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL,
+    ability_write INTEGER NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (instr(token_id,char(0))=0),
     CHECK (instr(user_id,char(0))=0),
     CHECK (instr(name,char(0))=0),
@@ -126,6 +127,7 @@ CREATE TABLE oauth_grants (
     client_id TEXT NOT NULL REFERENCES oauth_clients(client_id), resource_uri TEXT NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT,
     revoked_at INTEGER, revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0), created_at INTEGER NOT NULL,
+    ability_write INTEGER NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (instr(grant_id,char(0))=0),
     CHECK (instr(user_id,char(0))=0),
     CHECK (instr(client_id,char(0))=0),
@@ -198,6 +200,7 @@ CREATE TABLE oauth_access_tokens (
     refresh_id TEXT REFERENCES oauth_refresh_tokens(token_id) ON DELETE SET NULL, resource_uri TEXT NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN ('read','write')), selected_spaces TEXT,
     issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, last_used_at INTEGER,
+    ability_write INTEGER NOT NULL DEFAULT 0 CHECK (ability_write IN (0, 1) AND (ability_write = 0 OR scope = 'write')),
     CHECK (instr(token_id,char(0))=0),
     CHECK (instr(grant_id,char(0))=0),
     CHECK (instr(family_id,char(0))=0),
@@ -324,13 +327,19 @@ CREATE TABLE provider_attachments (
     CHECK (coalesce(length(CAST(resource_id AS BLOB)),0) + coalesce(length(CAST(target_owner AS BLOB)),0) + coalesce(length(CAST(target_space AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(resource_id AS BLOB)),0) + coalesce(length(CAST(target_space AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(resource_id AS BLOB)),0) + coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(target_project AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(state AS BLOB)),0) + coalesce(length(CAST(resource_id AS BLOB)),0) <= 2048)
+    CHECK (coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(state AS BLOB)),0) + coalesce(length(CAST(resource_id AS BLOB)),0) <= 2048),
+    CHECK (state <> 'approved' OR coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(id AS BLOB)),0) <= 2048),
+    CHECK (state <> 'approved' OR target_kind <> 'project' OR coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(target_project AS BLOB)),0) + coalesce(length(CAST(id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE UNIQUE INDEX attachment_personal ON provider_attachments(resource_id,target_owner,target_space) WHERE target_kind='personal';
 CREATE UNIQUE INDEX attachment_space ON provider_attachments(resource_id,target_space) WHERE target_kind='space';
 CREATE UNIQUE INDEX attachment_project ON provider_attachments(resource_id,target_space,target_project) WHERE target_kind='project';
 CREATE INDEX attachment_target ON provider_attachments(target_space,state,resource_id);
 CREATE INDEX attachment_resource ON provider_attachments(resource_id,id);
+CREATE INDEX attachment_target_approved_id ON provider_attachments(target_space,id)
+    WHERE state = 'approved';
+CREATE INDEX attachment_target_project_approved_id ON provider_attachments(target_space,target_project,id)
+    WHERE state = 'approved' AND target_kind = 'project';
 CREATE TABLE provider_preferences (
     owner_id TEXT NOT NULL REFERENCES users(user_id), scope_kind TEXT NOT NULL CHECK (scope_kind IN ('personal','space','project')),
     scope_id TEXT NOT NULL, model_kind TEXT NOT NULL DEFAULT 'completion' CHECK (model_kind IN ('completion','embedding')),
@@ -390,53 +399,26 @@ CREATE TABLE provider_call_log (
     CHECK (coalesce(length(CAST(call_id AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(principal AS BLOB)),0) + coalesce(length(CAST(scope_id AS BLOB)),0) + coalesce(length(CAST(intent_key AS BLOB)),0) <= 2048),
     CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + 8 + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(delivery_state AS BLOB)),0) + 8 + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048)
+    CHECK (coalesce(length(CAST(delivery_state AS BLOB)),0) + 8 + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048),
+    CHECK (coalesce(length(CAST(run_id AS BLOB)),0) + coalesce(length(CAST(call_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX call_owner ON provider_call_log(owner_id,created_at,call_id);
 CREATE INDEX call_pending ON provider_call_log(delivery_state,created_at,call_id);
 CREATE INDEX call_settled ON provider_call_log(delivery_state,settled_at,call_id);
-CREATE TABLE ability_availability (
-    placement TEXT NOT NULL, ability_id TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('all-projects','selected-projects')),
-    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)), revision INTEGER NOT NULL CHECK (revision>=0),
-    PRIMARY KEY(placement,ability_id),
-    CHECK (instr(placement,char(0))=0),
-    CHECK (instr(ability_id,char(0))=0),
-    CHECK (instr(mode,char(0))=0),
-    CHECK (coalesce(length(CAST(placement AS BLOB)),0) + coalesce(length(CAST(ability_id AS BLOB)),0) <= 2048)
+CREATE INDEX call_run ON provider_call_log(run_id,call_id);
+CREATE TABLE instance_space (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    space_id TEXT NOT NULL UNIQUE REFERENCES space_admission(space_id),
+    CHECK (instr(space_id, char(0)) = 0 AND length(CAST(space_id AS BLOB)) <= 2048)
 ) STRICT;
-CREATE TABLE ability_project_bindings (
-    placement TEXT NOT NULL, ability_id TEXT NOT NULL, target_space TEXT NOT NULL, project_id TEXT NOT NULL,
-    PRIMARY KEY(placement,ability_id,target_space,project_id),
-    FOREIGN KEY(placement,ability_id) REFERENCES ability_availability(placement,ability_id) ON DELETE CASCADE,
-    CHECK (instr(placement,char(0))=0),
-    CHECK (instr(ability_id,char(0))=0),
-    CHECK (instr(target_space,char(0))=0),
-    CHECK (instr(project_id,char(0))=0),
-    CHECK (coalesce(length(CAST(placement AS BLOB)),0) + coalesce(length(CAST(ability_id AS BLOB)),0) + coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(project_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(target_space AS BLOB)),0) + coalesce(length(CAST(project_id AS BLOB)),0) <= 2048)
-) STRICT;
-CREATE INDEX ability_project ON ability_project_bindings(target_space,project_id);
-CREATE TABLE ability_preferences (
-    owner_id TEXT NOT NULL REFERENCES users(user_id), ability_id TEXT NOT NULL, placement TEXT NOT NULL,
-    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)), revision INTEGER NOT NULL CHECK (revision>=0),
-    PRIMARY KEY(owner_id,ability_id,placement),
-    CHECK (instr(owner_id,char(0))=0),
-    CHECK (instr(ability_id,char(0))=0),
-    CHECK (instr(placement,char(0))=0),
-    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(ability_id AS BLOB)),0) + coalesce(length(CAST(placement AS BLOB)),0) <= 2048)
-) STRICT;
-CREATE TABLE ability_placement_trail (
-    source_placement TEXT NOT NULL, ability_id TEXT NOT NULL, destination_placement TEXT NOT NULL,
-    destination_id TEXT NOT NULL, manifest_ref TEXT NOT NULL, created_at INTEGER NOT NULL,
-    PRIMARY KEY(source_placement,ability_id),
-    CHECK (source_placement<>destination_placement OR ability_id<>destination_id),
-    CHECK (instr(source_placement,char(0))=0),
-    CHECK (instr(ability_id,char(0))=0),
-    CHECK (instr(destination_placement,char(0))=0),
-    CHECK (instr(destination_id,char(0))=0),
-    CHECK (instr(manifest_ref,char(0))=0),
-    CHECK (coalesce(length(CAST(source_placement AS BLOB)),0) + coalesce(length(CAST(ability_id AS BLOB)),0) <= 2048)
+CREATE TABLE ability_mutes (
+    owner_id TEXT NOT NULL REFERENCES users(user_id),
+    ability_id TEXT NOT NULL,
+    muted_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, ability_id),
+    CHECK (instr(owner_id, char(0)) = 0),
+    CHECK (instr(ability_id, char(0)) = 0),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)), 0) + coalesce(length(CAST(ability_id AS BLOB)), 0) <= 2048)
 ) STRICT;
 CREATE TABLE favorites (
     owner_id TEXT NOT NULL REFERENCES users(user_id), space_id TEXT NOT NULL,
@@ -450,6 +432,8 @@ CREATE TABLE favorites (
     CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) + 8 + coalesce(length(CAST(entity_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX favorite_order ON favorites(owner_id,rank,space_id,entity_kind,entity_id);
+CREATE INDEX favorite_note_order ON favorites(owner_id,rank,space_id,entity_id)
+    WHERE entity_kind = 'note';
 CREATE TABLE context_sets (
     set_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), home_space TEXT NOT NULL,
     name TEXT NOT NULL, note_refs TEXT NOT NULL CHECK (length(note_refs)<=65536),
@@ -513,47 +497,23 @@ CREATE TABLE context_order (
 ) STRICT;
 CREATE INDEX context_order_target ON context_order(target_kind,target_id,rank,entry_kind,entry_ref);
 CREATE UNIQUE INDEX context_shared_order ON context_order(target_kind,target_id,entry_kind,entry_ref) WHERE target_kind<>'personal';
-CREATE TABLE agent_episodes (
-    episode_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), name TEXT,
-    parent_id TEXT REFERENCES agent_episodes(episode_id) DEFERRABLE INITIALLY DEFERRED, active_role TEXT, project_space TEXT, project_folder TEXT,
-    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('active','sleeping','closed')),
-    revision INTEGER NOT NULL CHECK (revision>=0), created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
-    closed_at INTEGER, calls INTEGER NOT NULL DEFAULT 0 CHECK (calls>=0),
-    CHECK ((project_space IS NULL)=(project_folder IS NULL)),
-    CHECK (instr(episode_id,char(0))=0),
-    CHECK (instr(owner_id,char(0))=0),
-    CHECK (instr(name,char(0))=0),
-    CHECK (instr(parent_id,char(0))=0),
-    CHECK (instr(active_role,char(0))=0),
-    CHECK (instr(project_space,char(0))=0),
-    CHECK (instr(project_folder,char(0))=0),
-    CHECK (instr(lifecycle,char(0))=0),
-    CHECK (coalesce(length(CAST(episode_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(name AS BLOB)),0) + coalesce(length(CAST(lifecycle AS BLOB)),0) + 8 + coalesce(length(CAST(episode_id AS BLOB)),0) <= 2048)
+CREATE INDEX context_order_lookup ON context_order(target_kind,target_id,entry_kind,entry_ref,rank);
+CREATE TABLE agent_sessions (
+    session_id TEXT NOT NULL PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(user_id),
+    name TEXT,
+    project_id TEXT,
+    active_role_id TEXT,
+    updated_at INTEGER NOT NULL,
+    CHECK (instr(session_id, char(0)) = 0),
+    CHECK (instr(owner_id, char(0)) = 0),
+    CHECK (instr(name, char(0)) = 0),
+    CHECK (instr(project_id, char(0)) = 0),
+    CHECK (instr(active_role_id, char(0)) = 0),
+    CHECK (coalesce(length(CAST(session_id AS BLOB)), 0) <= 2048),
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)), 0) + coalesce(length(CAST(name AS BLOB)), 0) <= 2048)
 ) STRICT;
-CREATE INDEX episode_owner_name ON agent_episodes(owner_id,name,lifecycle,last_seen_at,episode_id);
-CREATE TABLE mcp_delta_owner_cursors (
-    owner_id TEXT NOT NULL REFERENCES users(user_id), space_id TEXT NOT NULL,
-    history_incarnation BLOB NOT NULL CHECK (length(history_incarnation)=16),
-    acked_space_seq INTEGER NOT NULL CHECK (acked_space_seq>=0), updated_at INTEGER NOT NULL,
-    PRIMARY KEY(owner_id,space_id),
-    CHECK (instr(owner_id,char(0))=0),
-    CHECK (instr(space_id,char(0))=0),
-    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(space_id AS BLOB)),0) <= 2048)
-) STRICT;
-CREATE INDEX owner_cursor_space ON mcp_delta_owner_cursors(space_id);
-CREATE TABLE mcp_delta_session_cursors (
-    episode_id TEXT NOT NULL REFERENCES agent_episodes(episode_id) ON DELETE CASCADE, space_id TEXT NOT NULL,
-    history_incarnation BLOB NOT NULL CHECK (length(history_incarnation)=16),
-    acked_space_seq INTEGER NOT NULL CHECK (acked_space_seq>=0), updated_at INTEGER NOT NULL,
-    PRIMARY KEY(episode_id,space_id),
-    CHECK (instr(episode_id,char(0))=0),
-    CHECK (instr(space_id,char(0))=0),
-    CHECK (coalesce(length(CAST(episode_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(space_id AS BLOB)),0) <= 2048)
-) STRICT;
-CREATE INDEX episode_cursor_space ON mcp_delta_session_cursors(space_id);
+CREATE UNIQUE INDEX session_owner_name ON agent_sessions(owner_id, name) WHERE name IS NOT NULL;
 CREATE TABLE agent_telemetry_config (
     singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton=1), detailed_enabled INTEGER NOT NULL DEFAULT 0 CHECK (detailed_enabled IN (0,1)),
     compact_retention_days INTEGER NOT NULL DEFAULT 90 CHECK (compact_retention_days>0),
@@ -562,7 +522,7 @@ CREATE TABLE agent_telemetry_config (
 ) STRICT;
 CREATE TABLE agent_calls (
     call_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), principal TEXT NOT NULL, agent TEXT,
-    transport TEXT NOT NULL, request_id TEXT NOT NULL, episode_id TEXT REFERENCES agent_episodes(episode_id),
+    transport TEXT NOT NULL, request_id TEXT NOT NULL, episode_id TEXT REFERENCES agent_sessions(session_id),
     tool TEXT NOT NULL, effect TEXT NOT NULL, domain TEXT NOT NULL, started_at INTEGER NOT NULL,
     finished_at INTEGER, duration_ms INTEGER CHECK (duration_ms>=0), outcome TEXT, reason TEXT,
     input_bytes INTEGER NOT NULL CHECK (input_bytes>=0), output_bytes INTEGER CHECK (output_bytes>=0),
@@ -623,30 +583,37 @@ CREATE INDEX retrieval_call ON agent_retrievals(call_id);
 CREATE TABLE mcp_dedup (
     owner TEXT NOT NULL REFERENCES users(user_id), actor TEXT NOT NULL, request_key TEXT NOT NULL,
     request_hash BLOB NOT NULL CHECK (length(request_hash)=32), operation TEXT NOT NULL,
-    safe_result TEXT NOT NULL CHECK (length(safe_result)<=65536), effect TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    safe_result TEXT NOT NULL CHECK (length(CAST(safe_result AS BLOB))<=65536),
+    effect TEXT NOT NULL CHECK (effect IN ('none','read','write','external')), expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'committed' CHECK (state IN ('tentative','shared','committed')),
+    owner_call TEXT,
     PRIMARY KEY(owner,actor,request_key),
     CHECK (instr(owner,char(0))=0),
-    CHECK (instr(actor,char(0))=0),
+    CHECK (instr(actor,char(0))=0 AND length(CAST(actor AS BLOB)) BETWEEN 1 AND 512),
     CHECK (instr(request_key,char(0))=0),
-    CHECK (instr(operation,char(0))=0),
+    CHECK (instr(operation,char(0))=0 AND length(CAST(operation AS BLOB)) BETWEEN 1 AND 128),
     CHECK (instr(safe_result,char(0))=0),
     CHECK (instr(effect,char(0))=0),
+    CHECK (instr(state,char(0))=0),
+    CHECK (owner_call IS NULL OR (instr(owner_call,char(0))=0 AND length(CAST(owner_call AS BLOB)) BETWEEN 1 AND 256)),
+    CHECK ((state='tentative' AND owner_call IS NOT NULL) OR (state<>'tentative' AND owner_call IS NULL)),
     CHECK (coalesce(length(CAST(owner AS BLOB)),0) + coalesce(length(CAST(actor AS BLOB)),0) + coalesce(length(CAST(request_key AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX dedup_expiry ON mcp_dedup(expires_at);
 CREATE TABLE agent_schedules (
     schedule_id TEXT NOT NULL PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(user_id), space_id TEXT NOT NULL,
     project_folder_id TEXT, title TEXT NOT NULL, init_prompt TEXT NOT NULL, cron_expr TEXT NOT NULL, timezone TEXT NOT NULL, approved_role TEXT NOT NULL,
+    approved_skills TEXT NOT NULL DEFAULT '[]' CHECK (instr(approved_skills,char(0))=0 AND length(CAST(approved_skills AS BLOB))<=65536),
     paused_reason TEXT CHECK (paused_reason IN ('owner_revoked','role_changed','space_unavailable','budget_exceeded','manual')),
     write_class_mask INTEGER NOT NULL CHECK (write_class_mask=1), budgets TEXT NOT NULL,
-    misfire_policy TEXT NOT NULL CHECK (misfire_policy='coalesce_latest'), next_slot_utc_ms INTEGER NOT NULL,
+    misfire_policy TEXT NOT NULL CHECK (misfire_policy='coalesce_latest'), next_slot_utc_ms INTEGER,
     deleted_at INTEGER, config_revision INTEGER NOT NULL CHECK (config_revision>=0), revision INTEGER NOT NULL CHECK (revision>=0), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     CHECK (instr(schedule_id,char(0))=0),
     CHECK (instr(owner_id,char(0))=0),
     CHECK (instr(space_id,char(0))=0),
     CHECK (instr(project_folder_id,char(0))=0),
-    CHECK (instr(title,char(0))=0 AND length(CAST(title AS BLOB)) BETWEEN 1 AND 512),
-    CHECK (instr(init_prompt,char(0))=0 AND ((deleted_at IS NULL AND length(CAST(init_prompt AS BLOB)) BETWEEN 1 AND 32768) OR (deleted_at IS NOT NULL AND length(CAST(init_prompt AS BLOB)) <= 32768))),
+    CHECK (instr(title,char(0))=0 AND ((deleted_at IS NULL AND length(CAST(title AS BLOB)) BETWEEN 1 AND 512) OR (deleted_at IS NOT NULL AND title = ''))),
+    CHECK (instr(init_prompt,char(0))=0 AND ((deleted_at IS NULL AND length(CAST(init_prompt AS BLOB)) BETWEEN 1 AND 32768) OR (deleted_at IS NOT NULL AND init_prompt = ''))),
     CHECK (instr(cron_expr,char(0))=0),
     CHECK (instr(timezone,char(0))=0),
     CHECK (instr(approved_role,char(0))=0),
@@ -655,21 +622,32 @@ CREATE TABLE agent_schedules (
     CHECK (instr(misfire_policy,char(0))=0),
     CHECK (coalesce(length(CAST(schedule_id AS BLOB)),0) <= 2048),
     CHECK (8 + coalesce(length(CAST(paused_reason AS BLOB)),0) + 8 + coalesce(length(CAST(schedule_id AS BLOB)),0) <= 2048),
-    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) + coalesce(length(CAST(schedule_id AS BLOB)),0) <= 2048)
+    CHECK (coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) + coalesce(length(CAST(schedule_id AS BLOB)),0) <= 2048),
+    CHECK (deleted_at IS NOT NULL OR coalesce(length(CAST(owner_id AS BLOB)),0) + coalesce(length(CAST(space_id AS BLOB)),0) + coalesce(length(CAST(project_folder_id AS BLOB)),0) + coalesce(length(CAST(schedule_id AS BLOB)),0) <= 2048)
 ) STRICT;
-CREATE INDEX schedule_due ON agent_schedules(deleted_at,paused_reason,next_slot_utc_ms,schedule_id);
-CREATE INDEX schedule_deleted ON agent_schedules(deleted_at,updated_at,schedule_id);
+CREATE INDEX schedule_due ON agent_schedules(next_slot_utc_ms,schedule_id)
+    WHERE deleted_at IS NULL AND paused_reason IS NULL AND next_slot_utc_ms IS NOT NULL;
+CREATE INDEX schedule_deleted ON agent_schedules(deleted_at,schedule_id)
+    WHERE deleted_at IS NOT NULL;
 CREATE INDEX schedule_owner ON agent_schedules(owner_id,space_id,schedule_id);
+CREATE INDEX schedule_owner_live ON agent_schedules(owner_id,space_id,schedule_id)
+    WHERE deleted_at IS NULL;
+CREATE INDEX schedule_owner_project_live ON agent_schedules(owner_id,space_id,project_folder_id,schedule_id)
+    WHERE deleted_at IS NULL;
 CREATE TABLE agent_schedule_runs (
     run_id TEXT NOT NULL PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES agent_schedules(schedule_id) ON DELETE RESTRICT,
     slot_utc_ms INTEGER NOT NULL, lease_epoch INTEGER NOT NULL CHECK (lease_epoch>0),
     claim_request_hash BLOB NOT NULL CHECK (length(claim_request_hash)=32),
-    claimed_schedule_revision INTEGER NOT NULL CHECK (claimed_schedule_revision>=0), reserved_next_slot INTEGER NOT NULL,
+    claimed_schedule_revision INTEGER NOT NULL CHECK (claimed_schedule_revision>=0), reserved_next_slot INTEGER,
+    approved_skills TEXT NOT NULL DEFAULT '[]' CHECK (instr(approved_skills,char(0))=0 AND length(CAST(approved_skills AS BLOB))<=65536),
+    keeper_log_id TEXT CHECK (instr(keeper_log_id,char(0))=0),
+    keeper_project_folder_id TEXT CHECK (instr(keeper_project_folder_id,char(0))=0),
     status TEXT NOT NULL CHECK (status IN ('claimed','running','succeeded','failed','unknown')),
     started_at INTEGER NOT NULL, finished_at INTEGER, safe_result TEXT CHECK (length(safe_result)<=4096),
     owner_auth_version INTEGER NOT NULL CHECK (owner_auth_version>=0), config_revision INTEGER NOT NULL CHECK (config_revision>=0),
     admission_epoch INTEGER NOT NULL CHECK (admission_epoch>=0), history_scope TEXT NOT NULL, expires_at INTEGER NOT NULL CHECK (expires_at>started_at),
-    UNIQUE(schedule_id,slot_utc_ms), CHECK (reserved_next_slot>slot_utc_ms),
+    UNIQUE(schedule_id,slot_utc_ms), CHECK (reserved_next_slot IS NULL OR reserved_next_slot>slot_utc_ms),
+    CHECK (keeper_log_id IS NOT NULL OR keeper_project_folder_id IS NULL),
     CHECK (instr(run_id,char(0))=0),
     CHECK (instr(schedule_id,char(0))=0),
     CHECK (instr(history_scope,char(0))=0 AND length(CAST(history_scope AS BLOB))<=2048),
@@ -680,7 +658,10 @@ CREATE TABLE agent_schedule_runs (
     CHECK (coalesce(length(CAST(schedule_id AS BLOB)),0) + coalesce(length(CAST(status AS BLOB)),0) + 8 + coalesce(length(CAST(run_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX schedule_run_status ON agent_schedule_runs(schedule_id,status,slot_utc_ms,run_id);
-CREATE INDEX schedule_run_retention ON agent_schedule_runs(status,finished_at,run_id);
+CREATE INDEX schedule_run_retention ON agent_schedule_runs(finished_at,run_id)
+    WHERE status IN ('succeeded','failed','unknown') AND finished_at IS NOT NULL;
+CREATE INDEX schedule_expired_run ON agent_schedule_runs(expires_at,run_id)
+    WHERE status IN ('claimed','running');
 CREATE TABLE control_commands (
     owner TEXT NOT NULL REFERENCES users(user_id), actor TEXT NOT NULL, command_key TEXT NOT NULL,
     request_hash BLOB NOT NULL CHECK (length(request_hash)=32), target TEXT NOT NULL,
@@ -727,3 +708,4 @@ CREATE TABLE revocation_events (
     CHECK (8 + 8 + coalesce(length(CAST(event_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX revocation_pending ON revocation_events(delivered_at,committed_at,event_id);
+CREATE INDEX revocation_events_committed ON revocation_events(committed_at,event_id);

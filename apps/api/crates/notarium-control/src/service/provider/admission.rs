@@ -1,4 +1,6 @@
 //! Reusable pre-send checks. These helpers never perform a provider request.
+pub(crate) const CALL_RUN_EPOCHS_SQLITE_SQL: &str = "SELECT policy_epochs FROM provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
+pub(crate) const CALL_RUN_EPOCHS_POSTGRES_SQL: &str = "SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
 use super::{
     ProviderService,
     accounting::BudgetLimit,
@@ -15,17 +17,141 @@ use crate::{
         target::*,
     },
 };
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use notarium_core::{
     DomainError,
-    auth::{AuthenticatedCredential, EngineAuthContext, PrincipalKind, Space},
-    classes::{ClassEgressFence, ProviderCurrentContent, ProviderMessage},
+    auth::{AuthenticatedCredential, EngineAuthContext, PrincipalKind, Space, SpaceGrant},
+    classes::{ClassEgressFence, DocClass, ProviderCurrentContent, ProviderMessage},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
     model::FolderRef,
     ports::*,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Prior disclosure observed by an `AgentRun` or `Keeper` across its recorded
+/// provider calls.
+pub(super) struct RunQuerySourceDisclosure {
+    pub classes: BTreeSet<DocClass>,
+    /// `None` when the run has no prior non-query disclosure rows (clean unlogged run).
+    /// `Some(Some(project))` when every prior non-query call was strictly confined to `project`.
+    /// `Some(None)` when any prior non-query call had Space-wide, multi-project,
+    /// legacy, unparseable, or overflow (>64 rows) disclosure.
+    pub confined_project: Option<Option<FolderRef>>,
+    /// When `true` (disclosure scan overflow >64 non-query calls or legacy/unparseable
+    /// `policy_epochs`), remote query embedding fails closed unconditionally independent
+    /// of caller-narrowed `grant.read_classes`.
+    pub fail_closed: bool,
+}
+
+impl RunQuerySourceDisclosure {
+    pub(super) fn allows_embedder(
+        &self,
+        allowed_classes: &BTreeSet<DocClass>,
+        embedder_project_only: Option<&FolderRef>,
+    ) -> bool {
+        if self.fail_closed {
+            return false;
+        }
+        if !self.classes.is_subset(allowed_classes) {
+            return false;
+        }
+        if let (Some(required_project), Some(confined)) =
+            (embedder_project_only, &self.confined_project)
+        {
+            return confined.as_ref() == Some(required_project);
+        }
+        true
+    }
+}
+
+/// Model-authored search queries may reflect any non-encrypted class and scope
+/// previously disclosed to the calling run across its recorded provider calls.
+/// Require the remote embedding provider to cover every such class and respect
+/// project confinement, failing closed unconditionally if any recorded call lacks
+/// disclosure data, fails parsing, or exceeds the bounded scan limit. A clean run
+/// with zero prior non-query provider calls has no recorded disclosure.
+pub(super) async fn required_query_source_disclosure(
+    tx: &mut Transaction,
+    auth: &EngineAuthContext,
+    _grant: &SpaceGrant,
+) -> Result<RunQuerySourceDisclosure, PortError> {
+    let run = match auth.kind() {
+        PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) => run,
+        _ => {
+            return Ok(RunQuerySourceDisclosure {
+                classes: BTreeSet::new(),
+                confined_project: None,
+                fail_closed: false,
+            });
+        }
+    };
+    let fail_closed = || RunQuerySourceDisclosure {
+        classes: BTreeSet::new(),
+        confined_project: Some(None),
+        fail_closed: true,
+    };
+    let prior_calls = rows!(
+        tx,
+        (String,),
+        fetch_all,
+        CALL_RUN_EPOCHS_SQLITE_SQL,
+        CALL_RUN_EPOCHS_POSTGRES_SQL;
+        run.as_str()
+    )?;
+    if prior_calls.is_empty() {
+        return Ok(RunQuerySourceDisclosure {
+            classes: BTreeSet::new(),
+            confined_project: None,
+            fail_closed: false,
+        });
+    }
+    if prior_calls.len() > 64 {
+        return Ok(fail_closed());
+    }
+    let mut required = BTreeSet::new();
+    let mut confined_project: Option<Option<FolderRef>> = None;
+    for (raw_epochs,) in prior_calls {
+        let Some((classes, call_project_only)) = parse_logged_disclosure(&raw_epochs) else {
+            return Ok(fail_closed());
+        };
+        let classes: BTreeSet<DocClass> = classes
+            .into_iter()
+            .filter(|class| *class != DocClass::EncryptedNote)
+            .collect();
+        if classes.is_empty() {
+            // Query-only embedding calls record empty classes and disclose no
+            // new corpus scope to the model.
+            continue;
+        }
+        required.extend(classes);
+        confined_project = match (confined_project, call_project_only) {
+            (None, next) => Some(next),
+            (Some(Some(prev)), Some(next)) if prev == next => Some(Some(prev)),
+            _ => Some(None),
+        };
+    }
+    Ok(RunQuerySourceDisclosure {
+        classes: required,
+        confined_project,
+        fail_closed: false,
+    })
+}
+
+fn parse_logged_disclosure(raw: &str) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let array = value.as_array()?;
+    if array.first()?.as_u64()? != 2 {
+        return None;
+    }
+    let classes = serde_json::from_value(array.get(4)?.clone()).ok()?;
+    let project_only = match array.get(5) {
+        Some(value) => serde_json::from_value(value.clone()).ok()?,
+        // Entries missing the project-confinement field fail closed as unconfined.
+        None => None,
+    };
+    Some((classes, project_only))
+}
 
 pub(super) struct Snapshot {
     pub resource: ProviderResourcesRow,
@@ -38,8 +164,10 @@ pub(super) struct HeaderMaterial {
 }
 pub(super) struct Validated {
     pub auth: EngineAuthContext,
-    pub selectors: Vec<RevocationSelector>,
+    pub selectors: Vec<VersionedSelector>,
     pub spaces: Vec<SpaceId>,
+    pub disclosed_classes: BTreeSet<DocClass>,
+    pub disclosed_project_only: Option<FolderRef>,
     pub expires_at_ms: Option<i64>,
 }
 pub(super) struct DispatchAuthority<'a> {
@@ -51,6 +179,7 @@ pub(super) struct DispatchAuthority<'a> {
     pub embedding_inputs: &'a [EmbeddingInput],
     pub selection: Option<&'a EmbeddingSelection>,
     pub current: &'a [ProviderCurrentContent],
+    pub verified_spaces: &'a [Space],
     pub keeper: Option<&'a crate::service::schedules::PrecheckedKeeper>,
     pub allow_search_indexing: bool,
 }
@@ -85,14 +214,20 @@ impl Snapshot {
         }
         Ok(budgets)
     }
-    pub fn epochs(&self) -> Result<String, PortError> {
+    pub fn epochs(
+        &self,
+        disclosed_classes: &BTreeSet<DocClass>,
+        disclosed_project_only: Option<&FolderRef>,
+    ) -> Result<String, PortError> {
         json(&(
-            1,
+            2_u8,
             self.resource.consent_epoch,
             self.resource.runtime_epoch,
             self.credential
                 .as_ref()
                 .map(|value| (&value.id, value.consent_epoch, value.runtime_epoch)),
+            disclosed_classes,
+            disclosed_project_only,
         ))
     }
 }
@@ -129,16 +264,15 @@ impl ProviderService {
             embedding_inputs,
             selection,
             current,
+            verified_spaces,
             keeper,
             allow_search_indexing,
         } = authority;
         let users = rows!(tx,UsersRow,fetch_all,"SELECT * FROM users WHERE user_id IN ($1,$2) ORDER BY user_id","SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),&snapshot.resource.owner_id)?;
-        if !users
+        let owner_user = users
             .iter()
-            .any(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
-        {
-            return Err(selection::unavailable());
-        }
+            .find(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
+            .ok_or_else(selection::unavailable)?;
         let auth = if allow_search_indexing {
             self.control
                 .revalidate_for_embedding(tx, ctx.auth(), keeper)
@@ -148,6 +282,19 @@ impl ProviderService {
                 .revalidate_with_keeper(tx, ctx.auth(), keeper)
                 .await?
         };
+        if auth.is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
+        if auth.in_app_provider().is_some()
+            && (primary.is_none()
+                || embedding_inputs.is_empty()
+                || snapshot
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.kind == ProviderModelKind::Completion))
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
         let indexing_project = match (auth.kind(), auth.credential()) {
             (
                 PrincipalKind::SearchIndexing,
@@ -180,7 +327,7 @@ impl ProviderService {
         {
             return Err(selection::unavailable());
         }
-        let credential_epoch = if let Some(expected) = &snapshot.credential {
+        let (credential_epoch, credential_version) = if let Some(expected) = &snapshot.credential {
             let credential = credential(tx, &expected.id).await?;
             if credential.owner_id != resource.owner_id
                 || credential.runtime_epoch != expected.runtime_epoch
@@ -189,12 +336,12 @@ impl ProviderService {
             {
                 return Err(selection::unavailable());
             }
-            Some(credential.consent_epoch)
+            (Some(credential.consent_epoch), credential.revision as u64)
         } else {
             if resource.credential_id.is_some() {
                 return Err(selection::unavailable());
             }
-            None
+            (None, 0)
         };
         if let Some(expected) = &snapshot.model {
             let model = model_info(&model(tx, &resource.id, expected.id.as_str()).await?)?.model;
@@ -203,25 +350,57 @@ impl ProviderService {
             }
         }
         let mut spaces: BTreeMap<SpaceId, Space> = BTreeMap::new();
+        let mut instance_space: Option<Space> = None;
         if let Some(primary) = primary {
+            if primary.space.kind == notarium_core::auth::SpaceKind::Instance {
+                return Err(DomainError::AccessDenied.into());
+            }
             spaces.insert(primary.space.id.clone(), primary.space.clone());
         }
-        if current.len() > 4096 || parts.len() > 4096 {
+        if current.len() > MAX_PROVIDER_ORIGINS || parts.len() > MAX_PROVIDER_ORIGINS {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
+        let mut register_space = |space: &Space| -> Result<(), PortError> {
+            if space.kind == notarium_core::auth::SpaceKind::Instance {
+                if primary.is_none() || !auth.is_instance_space(&space.id) {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                if let Some(prev) = &instance_space
+                    && prev != space
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                instance_space = Some(space.clone());
+            } else if let Some(old) = spaces.insert(space.id.clone(), space.clone())
+                && old != *space
+            {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            Ok(())
+        };
         let mut metadata = BTreeMap::new();
         for item in current {
             let origin = json(&item.origin())?;
             if metadata.insert(origin, item).is_some() {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
-            if let Some(old) = spaces.insert(item.space().id.clone(), item.space().clone())
-                && old != *item.space()
-            {
-                return Err(invalid(ValidationReason::SourceMismatch));
+            if let Some(space) = item.space() {
+                if space.kind == notarium_core::auth::SpaceKind::Instance
+                    && (matches!(item, ProviderCurrentContent::Chat { .. })
+                        || matches!(
+                            item,
+                            ProviderCurrentContent::Note(meta) if meta.class() != DocClass::Skill
+                        ))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                register_space(space)?;
             }
         }
-        if spaces.len() > 64 {
+        for space in verified_spaces {
+            register_space(space)?;
+        }
+        if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
         if primary.is_none()
@@ -234,41 +413,44 @@ impl ProviderService {
         }
         if primary.is_none() {
             auth.authorize_human_management()?;
+            super::super::authority::require_unpinned_human(&auth)?;
             if auth.principal().as_str() != resource.owner_id {
-                return Err(DomainError::AccessDenied.into());
+                return Err(DomainError::ResourceNotFound.into());
             }
         }
         let mut policies: BTreeMap<SpaceId, PolicyAdmission> = BTreeMap::new();
         let now = self.control.clock.now_ms()?;
         for space in spaces.values() {
-            policies.insert(
-                space.id.clone(),
-                selection::policy(
-                    tx,
-                    &auth,
-                    &resource,
-                    credential_epoch,
-                    space,
-                    project,
-                    now,
-                    true,
-                )
-                .await?,
-            );
+            let target_project = if primary.is_some_and(|p| p.space.id == space.id) {
+                project.filter(|p| p.space_id == space.id)
+            } else {
+                None
+            };
+            let admitted = selection::policy(
+                tx,
+                &auth,
+                &resource,
+                credential_epoch,
+                space,
+                target_project,
+                now,
+                true,
+            )
+            .await?;
+            policies.insert(space.id.clone(), admitted);
         }
+        let mut cached_query_disclosure: Option<RunQuerySourceDisclosure> = None;
         for input in embedding_inputs {
             let EmbeddingInput::Query(query) = input else {
                 continue;
             };
-            if auth.taint().is_tainted() {
-                return Err(DomainError::CrossSpaceTainted.into());
-            }
             let primary = primary.ok_or_else(selection::unavailable)?;
-            let admitted = policies
-                .get(&primary.space.id)
-                .ok_or_else(selection::unavailable)?;
+            auth.authorize_remote_embedding_query(&primary.space.id)?;
             let grant = auth
                 .spaces()
+                .get(&primary.space.id)
+                .ok_or_else(selection::unavailable)?;
+            let admitted = policies
                 .get(&primary.space.id)
                 .ok_or_else(selection::unavailable)?;
             if admitted
@@ -278,42 +460,232 @@ impl ProviderService {
             {
                 return Err(DomainError::AccessDenied.into());
             }
+            let source_disclosure = match &cached_query_disclosure {
+                Some(cached) => cached,
+                None => {
+                    let loaded = required_query_source_disclosure(tx, &auth, grant).await?;
+                    cached_query_disclosure.insert(loaded)
+                }
+            };
+            let caller_query_classes = auth.readable_classes_for_project(
+                &primary.space.id,
+                query.project_scope.as_ref().map(|p| &p.folder_id),
+            );
             if !query.classes.iter().all(|class| {
                 admitted.policy.allowed_classes.contains(class)
-                    && grant.read_classes.contains(class)
-            }) {
+                    && caller_query_classes.contains(class)
+            }) || !source_disclosure.allows_embedder(
+                &admitted.policy.allowed_classes,
+                admitted.project_only.as_ref(),
+            ) {
                 return Err(invalid(ValidationReason::ClassEgressForbidden));
             }
         }
-        let mut used = std::collections::BTreeSet::new();
+        let policy_for_space = |space: Option<&Space>| -> Result<&PolicyAdmission, PortError> {
+            let space_id = match space {
+                Some(space) if space.kind != notarium_core::auth::SpaceKind::Instance => &space.id,
+                _ => &primary.ok_or_else(selection::unavailable)?.space.id,
+            };
+            policies.get(space_id).ok_or_else(selection::unavailable)
+        };
+        let mut used = BTreeSet::new();
+        let mut seen_scope_ptrs = std::collections::HashSet::new();
+        let mut verified_scope_pairs = std::collections::HashSet::new();
+        let mut chat_scopes = Vec::new();
         for part in parts {
             let origin = json(&part.origin())?;
             used.insert(origin.clone());
             let metadata = metadata
                 .get(&origin)
                 .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-            let admitted = policies
-                .get(&metadata.space().id)
-                .ok_or_else(selection::unavailable)?;
+            let admitted = policy_for_space(metadata.space())?;
             if admitted
                 .project_only
                 .as_ref()
                 .or(indexing_project)
-                .is_some_and(|project| !part.in_project(project) || !metadata.in_project(project))
+                .is_some_and(|proj| !part.in_project(proj) || !metadata.in_project(proj))
             {
                 return Err(DomainError::AccessDenied.into());
             }
-            ClassEgressFence::revalidate(part, &auth, &admitted.policy, metadata)?;
+            ClassEgressFence::revalidate_memoized(
+                part,
+                &auth,
+                &admitted.policy,
+                metadata,
+                &mut verified_scope_pairs,
+            )?;
+            if let Some(scope) = metadata.egress_scope_arc()
+                && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+            {
+                chat_scopes.push(scope.as_ref());
+            }
+        }
+        if !chat_scopes.is_empty() {
+            let primary_space = &primary.ok_or_else(selection::unavailable)?.space;
+            let primary_policy = policies
+                .get(&primary_space.id)
+                .ok_or_else(selection::unavailable)?;
+            let lookup_space = |space_id: &SpaceId| -> Result<&Space, PortError> {
+                if let Some(inst) = &instance_space
+                    && &inst.id == space_id
+                {
+                    return Ok(inst);
+                }
+                spaces
+                    .get(space_id)
+                    .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
+            };
+
+            // Union witnesses across all distinct chat branch anchors so each
+            // unique witness is policy-checked once (`O(W_unique)`) under the
+            // Control write lock rather than `O(K * W)`.
+            let mut any_system_ability = false;
+            let mut union_notes = BTreeSet::new();
+            let mut union_note_buckets = BTreeSet::new();
+            let mut union_folders = BTreeSet::new();
+            let mut union_folder_buckets = BTreeSet::new();
+            let mut union_space_wide = BTreeSet::new();
+            let mut union_skill_spaces = BTreeSet::new();
+            for scope in chat_scopes {
+                any_system_ability |= scope.system_ability;
+                union_notes.extend(scope.notes.iter());
+                union_note_buckets.extend(scope.note_buckets.iter());
+                union_folders.extend(scope.folders.iter());
+                union_folder_buckets.extend(scope.folder_buckets.iter());
+                union_space_wide.extend(scope.space_metadata.iter());
+                union_space_wide.extend(scope.space_projects.iter());
+                union_skill_spaces.extend(scope.skill_spaces.iter());
+            }
+            if any_system_ability {
+                ClassEgressFence::validate_system_ability(&auth, &primary_policy.policy)?;
+            }
+            for witness in union_notes {
+                let space = lookup_space(&witness.reference.space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted
+                        .project_only
+                        .as_ref()
+                        .is_some_and(|proj| !witness.matches_project(proj))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_note_witness(&auth, space, witness, &admitted.policy)?;
+            }
+            for bucket in union_note_buckets {
+                let space = lookup_space(&bucket.space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted
+                        .project_only
+                        .as_ref()
+                        .is_some_and(|proj| !bucket.matches_project(proj))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_note_bucket_witness(
+                    &auth,
+                    space,
+                    bucket,
+                    &admitted.policy,
+                )?;
+            }
+            for witness in union_folders {
+                let space = lookup_space(&witness.reference.space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted
+                        .project_only
+                        .as_ref()
+                        .is_some_and(|proj| !witness.matches_project(proj))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_folder_witness(&auth, space, witness, &admitted.policy)?;
+            }
+            for bucket in union_folder_buckets {
+                let space = lookup_space(&bucket.space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted
+                        .project_only
+                        .as_ref()
+                        .is_some_and(|proj| !bucket.matches_project(proj))
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_folder_bucket_witness(
+                    &auth,
+                    space,
+                    bucket,
+                    &admitted.policy,
+                )?;
+            }
+            for space_id in union_space_wide {
+                let space = lookup_space(space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted.project_only.is_some()
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_space_wide_witness(&auth, space, &admitted.policy)?;
+            }
+            for space_id in union_skill_spaces {
+                let space = lookup_space(space_id)?;
+                let admitted = policy_for_space(Some(space))?;
+                if space.kind != notarium_core::auth::SpaceKind::Instance
+                    && admitted.project_only.is_some()
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                ClassEgressFence::validate_skill_space_witness(&auth, space, &admitted.policy)?;
+            }
         }
         if used.len() != metadata.len() {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
-        let mut selectors = vec![
-            RevocationSelector::Principal(auth.principal().clone()),
-            RevocationSelector::Principal(PrincipalId::parse(&resource.owner_id)?),
-            RevocationSelector::Grant(auth.grant().clone()),
-            RevocationSelector::ProviderResource(ProviderResourceId::parse(&resource.id)?),
-        ];
+        // Query-only embeddings carry no instructions. The credential recheck above
+        // validates the approved packages under the primary Space's egress lease.
+        let query_only = !embedding_inputs.is_empty()
+            && embedding_inputs
+                .iter()
+                .all(|input| matches!(input, EmbeddingInput::Query(_)));
+        if let Some(keeper) = keeper.filter(|_| !query_only) {
+            for approved in keeper.approved() {
+                if !parts.iter().any(|part| {
+                    let Ok(key) = json(&part.origin()) else {
+                        return false;
+                    };
+                    match (part, &approved.identity, metadata.get(&key).copied()) {
+                        (
+                            ProviderMessage::Document(_),
+                            AbilityIdentity::Note { note },
+                            Some(ProviderCurrentContent::Note(meta)),
+                        ) => {
+                            meta.reference() == note
+                                && meta.revision() == &approved.revision
+                                && meta.class() == DocClass::Skill
+                        }
+                        (
+                            ProviderMessage::SystemAbility(_),
+                            AbilityIdentity::System { name },
+                            Some(ProviderCurrentContent::SystemAbility {
+                                ability, revision, ..
+                            }),
+                        ) => ability == name && revision == &approved.revision,
+                        _ => false,
+                    }
+                }) {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+            }
+        }
+        let mut selectors = auth.selectors_for_revocation(
+            spaces
+                .keys()
+                .chain(instance_space.as_ref().map(|space| &space.id)),
+        )?;
         if let Some(EmbeddingSelection::SearchDefault {
             project: selected_project,
         }) = selection
@@ -327,31 +699,43 @@ impl ProviderService {
             }) {
                 return Err(invalid(ValidationReason::NotReady));
             }
-            selectors.push(RevocationSelector::SearchEmbeddingDefault(space.id.clone()));
+            selectors.push(VersionedSelector::new(
+                RevocationSelector::SearchEmbeddingDefault(space.id.clone()),
+                auth.space_revision(&space.id),
+            ));
         }
-        if let Some(credential) = &snapshot.credential {
-            selectors.push(RevocationSelector::Credential(CredentialId::parse(
-                &credential.id,
-            )?));
-        }
-        let expires_at_ms=match auth.credential().ok_or(DomainError::AuthenticationFailed)? {
-            AuthenticatedCredential::Session(id)=>{selectors.push(RevocationSelector::Session(id.clone()));Some(rows!(tx,(i64,),fetch_one,"SELECT expires_at FROM sessions WHERE session_id=$1","SELECT expires_at FROM v1_control.sessions WHERE session_id=$1";id.as_str())?.0)},
-            AuthenticatedCredential::Pat(id)=>rows!(tx,(Option<i64>,),fetch_one,"SELECT expires_at FROM pats WHERE token_id=$1","SELECT expires_at FROM v1_control.pats WHERE token_id=$1";id.as_str())?.0,
-            AuthenticatedCredential::OAuth{token,grant,family}=>{selectors.push(RevocationSelector::OAuthAccess(token.clone()));selectors.push(RevocationSelector::OAuthGrant(grant.clone()));if let Some(family)=family{selectors.push(RevocationSelector::OAuthFamily(family.clone()));}Some(rows!(tx,(i64,),fetch_one,"SELECT expires_at FROM oauth_access_tokens WHERE token_id=$1","SELECT expires_at FROM v1_control.oauth_access_tokens WHERE token_id=$1";token.as_str())?.0)},
-            AuthenticatedCredential::TrustedNone | AuthenticatedCredential::SearchIndexing { .. }=>None,
-            AuthenticatedCredential::ScheduledRun{schedule,run,..}=>{
-                selectors.push(RevocationSelector::Schedule(schedule.clone()));
-                selectors.push(RevocationSelector::ScheduledRun(run.clone()));
-                Some(rows!(tx,(i64,),fetch_one,"SELECT expires_at FROM agent_schedule_runs WHERE run_id=$1","SELECT expires_at FROM v1_control.agent_schedule_runs WHERE run_id=$1";run.as_str())?.0)
-            },
+        let revocation_scope = ProviderRevocationScope {
+            owner: PrincipalId::parse(&resource.owner_id)?,
+            owner_version: owner_user.auth_version as u64,
+            resource_version: resource.revision as u64,
+            credential: snapshot
+                .credential
+                .as_ref()
+                .map(|row| CredentialId::parse(&row.id))
+                .transpose()?,
+            credential_version,
         };
-        for space in spaces.keys() {
-            selectors.push(RevocationSelector::Space(space.clone()));
-            selectors.push(RevocationSelector::Membership {
-                space: space.clone(),
-                principal: auth.principal().clone(),
-            });
-        }
+        selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse(&resource.id)?));
+        let expires_at_ms = crate::service::sessions::credential_expiry(
+            tx,
+            auth.credential().ok_or(DomainError::AuthenticationFailed)?,
+        )
+        .await?;
+        let (disclosed_classes, disclosed_project_only) = if query_only {
+            (BTreeSet::new(), None)
+        } else {
+            let classes: BTreeSet<DocClass> = policies
+                .values()
+                .flat_map(|policy| policy.policy.allowed_classes.iter().copied())
+                .filter(|class| *class != DocClass::EncryptedNote)
+                .collect();
+            let mut projects = policies.values().map(|policy| policy.project_only.as_ref());
+            let project_only = match projects.next().flatten() {
+                Some(first) if projects.all(|next| next == Some(first)) => Some(first.clone()),
+                _ => None,
+            };
+            (classes, project_only)
+        };
         let expires_at_ms = policies
             .values()
             .filter_map(|policy| policy.expires_at_ms)
@@ -359,8 +743,10 @@ impl ProviderService {
             .min();
         Ok(Validated {
             auth,
-            selectors,
+            selectors: selectors.into_iter().collect(),
             spaces: spaces.into_keys().collect(),
+            disclosed_classes,
+            disclosed_project_only,
             expires_at_ms,
         })
     }
@@ -445,4 +831,22 @@ fn put_header(
     value.set_sensitive(true);
     headers.insert(name, value);
     Ok(())
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::*;
+
+    #[test]
+    fn fail_closed_disclosure_never_admits_embedder_even_for_all_classes() {
+        let disclosure = RunQuerySourceDisclosure {
+            classes: BTreeSet::new(),
+            confined_project: Some(None),
+            fail_closed: true,
+        };
+        assert!(
+            !disclosure.allows_embedder(&DocClass::all(), None),
+            "overflow/unparseable disclosure must fail closed unconditionally"
+        );
+    }
 }

@@ -1,0 +1,1118 @@
+use super::{
+    EgressTarget, ToolCallContext, ToolName, ToolRegistry, corpus, derive_digest, derive_key,
+    invalid,
+    memory::{MemoryArgs, MemoryInput},
+    note_tools, organize, session,
+};
+use notarium_core::{
+    DomainError,
+    auth::{PrincipalKind, ProposalHumanAccess, SpaceKind},
+    error::{PortError, ValidationReason},
+    ids::*,
+    model::HistoryScope,
+    ports::*,
+    receipt::CommandIdentity,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const RULES_VERSION: u8 = 1;
+pub(super) const MAX_DISPLAY_BYTES: usize = 32 * 1024;
+
+impl ToolCallContext<'_> {
+    pub(super) async fn fence_confirmed_effect(
+        &self,
+        scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        self.registry
+            .control
+            .fence_canonical_effect(self.auth.clone(), scope, CanonicalEffect::ConfirmedProposal)
+            .await
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PersonalToolInvocation {
+    pub source: HistoryScope,
+    pub thread: ChatThreadId,
+    pub leaf: ThreadEntrySeq,
+    pub owner: AccountContext,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfirmProposedDiff {
+    pub source: HistoryScope,
+    pub thread: ChatThreadId,
+    pub entry: ThreadEntrySeq,
+    pub proposal: ContentDigest,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedDiffPreview {
+    pub proposal_id: ContentDigest,
+    pub tool: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unified_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unified_preview_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedDiffOutcome {
+    pub proposal_id: ContentDigest,
+    pub tool: String,
+    pub result: Value,
+}
+
+pub(super) struct Draft {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) id: ContentDigest,
+    pub(crate) envelope: String,
+    pub(super) payload: Value,
+}
+
+async fn precheck_project_proposal_space(
+    call: &ToolCallContext<'_>,
+    handle: &str,
+    required_class: Option<notarium_core::classes::DocClass>,
+) -> Result<(SpaceContext, bool), PortError> {
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    let (space_slug, _) = session::project_handle(handle)?;
+    let scope = session::space_by_slug(call, space_slug).await?;
+    let is_foreign = matches!(call.target, EgressTarget::InAppProvider { .. })
+        && !scope.auth().is_instance_space(&scope.scope().space_id)
+        && scope
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &scope.scope().space_id);
+    if is_foreign {
+        let Some(grant) = scope.auth().spaces().get(&scope.scope().space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if grant.project_root.is_some() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if let Some(class) = required_class
+            && !grant.read_classes.contains(&class)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let selection = call.provider_selection(&scope).await.map_err(collapse)?;
+        if let Some(sel) = selection {
+            if sel.project_only.is_some() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if let Some(class) = required_class
+                && !sel.policy.allowed_classes.contains(&class)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+    }
+    Ok((scope, is_foreign))
+}
+
+async fn commit_foreign_project_miss(call: &ToolCallContext<'_>, scope: &SpaceContext) {
+    call.commit_external_read();
+    let _ = corpus::record_space_origin(call, scope).await;
+    let _ = call.record_space_projects_witness(&scope.scope().space_id);
+}
+
+async fn admit_proposal_targets(
+    call: &ToolCallContext<'_>,
+    planning: &ToolCallContext<'_>,
+    args: &Value,
+) -> Result<(), PortError> {
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    match call.tool {
+        ToolName::EditNote | ToolName::DeleteNote | ToolName::MoveNote | ToolName::RenameNote => {
+            let note_id = reference(args, "ref")?;
+            let (scope, note) = corpus::locate_note_preflight(call, &note_id)
+                .await
+                .map_err(collapse)?;
+            corpus::admit_provider_note_read(call, &scope, &note)
+                .await
+                .map_err(collapse)?;
+            corpus::record_note_origin_by_id(call, &scope, &note_id)
+                .await
+                .map_err(collapse)?;
+            let owner_scope = planning.space(scope.scope().clone())?;
+            let owner_note =
+                corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
+            note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
+            note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
+            note_tools::preflight_proposal(call, planning, call.tool, args)
+                .await
+                .inspect_err(|_| call.commit_external_read())
+        }
+        ToolName::CreateNote | ToolName::CreateNotes => {
+            note_tools::preflight_proposal(call, planning, call.tool, args).await?;
+            let handle = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+                call,
+                handle,
+                Some(notarium_core::classes::DocClass::UserDoc),
+            )
+            .await?;
+            let project = session::resolve_project(call, handle)
+                .await
+                .map_err(collapse)?;
+            let post_resolve = async {
+                let scope = session::space(call, &project.folder.space_id)
+                    .await
+                    .map_err(collapse)?;
+                let folder = call
+                    .registry
+                    .catalog
+                    .folder(
+                        call.account().with_preflight_taint(),
+                        project.folder.clone(),
+                    )
+                    .await
+                    .map_err(collapse)?;
+                corpus::admit_folder_write(
+                    call,
+                    &scope,
+                    &project.folder,
+                    &folder.ancestor_folders,
+                    notarium_core::classes::DocClass::UserDoc,
+                )
+                .await
+                .map_err(collapse)?;
+                corpus::record_folder_origin(call, &scope, &project.folder)
+                    .await
+                    .map_err(collapse)?;
+                let owner_scope = planning.space(scope.scope().clone())?;
+                let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
+                let _ = corpus::authorize_folder_direct_write(
+                    planning,
+                    &owner_write_scope,
+                    &project.folder,
+                    Some(project.folder.folder_id.clone()),
+                    notarium_core::classes::DocClass::UserDoc,
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = post_resolve {
+                if is_foreign {
+                    commit_foreign_project_miss(call, &precheck_scope).await;
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        ToolName::Link => {
+            organize::validate_link_proposal_input(call.tool, args)?;
+            let note_id = reference(args, "from")?;
+            let (scope, note) = corpus::locate_note_preflight(call, &note_id)
+                .await
+                .map_err(collapse)?;
+            corpus::admit_provider_note_read(call, &scope, &note)
+                .await
+                .map_err(collapse)?;
+            corpus::record_note_origin_by_id(call, &scope, &note_id)
+                .await
+                .map_err(collapse)?;
+            let owner_scope = planning.space(scope.scope().clone())?;
+            let owner_note =
+                corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            corpus::admit_note_write(planning, &owner_scope, &owner_note).await?;
+            organize::authorize_link_source_owner(&owner_scope, &owner_note.facts)?;
+            Ok(())
+        }
+        ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args),
+        ToolName::RememberAboutUser => {
+            let parsed = MemoryArgs::parse(args.clone())?;
+            let target = parsed
+                .resolve_target(call, ToolName::RememberAboutUser)
+                .await?;
+            let snapshot = call
+                .registry
+                .control
+                .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
+                .await
+                .map_err(collapse)?;
+            if call
+                .auth
+                .spaces()
+                .get(&snapshot.scope.space_id)
+                .is_some_and(|grant| grant.project_root.is_some())
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let scope = call.space(snapshot.scope).map_err(collapse)?;
+            let folder_ref = notarium_core::model::FolderRef {
+                space_id: scope.scope().space_id.clone(),
+                folder_id: snapshot.parent,
+            };
+            let required_class = parsed
+                .has_version_token()
+                .then_some(notarium_core::classes::DocClass::AgentMemory);
+            corpus::admit_folder_boundary(call, &scope, &folder_ref, &[], required_class)
+                .await
+                .map_err(collapse)?;
+            corpus::record_folder_origin(call, &scope, &folder_ref)
+                .await
+                .map_err(collapse)?;
+            if parsed.has_version_token() && snapshot.revision.is_some() {
+                corpus::record_note_origin_by_id(call, &scope, &snapshot.resolved.note.note_id)
+                    .await
+                    .map_err(collapse)?;
+            }
+            Ok(())
+        }
+        ToolName::RememberAboutProject => {
+            let parsed = MemoryArgs::parse(args.clone())?;
+            let handle = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            let (precheck_scope, is_foreign) = precheck_project_proposal_space(
+                call,
+                handle,
+                parsed
+                    .has_version_token()
+                    .then_some(notarium_core::classes::DocClass::AgentMemory),
+            )
+            .await?;
+            let target = parsed
+                .resolve_target(call, ToolName::RememberAboutProject)
+                .await
+                .map_err(collapse)?;
+            let MemoryTarget::Project { folder } = &target else {
+                return Err(invalid(ValidationReason::InvalidQuery));
+            };
+            let post_resolve = async {
+                let scope =
+                    super::memory::admit_project_boundary(call, folder, parsed.has_version_token())
+                        .await
+                        .map_err(collapse)?;
+                let owner_scope = planning.space(scope.scope().clone())?;
+                let _ = corpus::authorize_folder_direct_write(
+                    planning,
+                    &owner_scope,
+                    folder,
+                    Some(folder.folder_id.clone()),
+                    notarium_core::classes::DocClass::AgentMemory,
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = post_resolve {
+                if is_foreign {
+                    commit_foreign_project_miss(call, &precheck_scope).await;
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
+    }
+}
+
+pub(super) async fn prepare(
+    call: &mut ToolCallContext<'_>,
+    binding: &PersonalToolInvocation,
+    call_id: &CommandKey,
+    args: Value,
+) -> Result<Draft, PortError> {
+    personal_source(call, binding).await?;
+    let owner = call
+        .registry
+        .control
+        .revalidate_proposal_human(
+            AccountContext::new(binding.owner.auth().clone(), call.budget()),
+            ProposalHumanAccess::Write,
+        )
+        .await?;
+    let planning = call.detached_human(owner);
+    // Enforce live InAppProvider consent, destination bounds, and pure argument
+    // validation before marking external taint or reading any note content/titles
+    // under detached human authority. If an existing consented foreign target
+    // fails write admission (`SpaceReadOnly` / `AbilityWriteForbidden`), commit
+    // external-read taint so existence/lock/role probes cannot stay untainted.
+    let checkpoint = call.egress_checkpoint();
+    if let Err(error) = Box::pin(admit_proposal_targets(call, &planning, &args)).await {
+        if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+            && !call.auth.taint().is_tainted()
+        {
+            call.rollback_egress(checkpoint);
+        } else {
+            call.commit_external_read();
+        }
+        return Err(error);
+    }
+    // Every post-admission proposal planner inspects foreign-Space canonical
+    // state under detached human authority (including link-free `create_note` /
+    // `create_notes`, which probe ID collisions and folder write locks). Commit
+    // external-read taint unconditionally before planning so failed probes
+    // cannot leak foreign corpus or lock state while leaving the caller untainted.
+    call.commit_external_read();
+    let action = match call.tool {
+        ToolName::Link | ToolName::LinkMany => ProposedAction::Links(
+            Box::pin(organize::plan_links(&planning, call, call.tool, args)).await?,
+        ),
+        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
+            ProposedAction::Memory(Box::pin(plan_memory(&planning, call, call.tool, args)).await?)
+        }
+        _ => ProposedAction::Notes(
+            Box::pin(note_tools::plan_proposal(&planning, call, call.tool, args)).await?,
+        ),
+    };
+    let id = proposal_id(&binding.thread, call_id, &action)?;
+    let preview = if let ProposedAction::Notes(notes) = &action {
+        Box::pin(note_tools::preview_proposal(call, notes)).await?
+    } else {
+        None
+    };
+    let envelope = encode(&ProposedDiffEnvelopeV1 {
+        version: 1,
+        rules: RULES_VERSION,
+        proposal_id: id,
+        source: binding.source.clone(),
+        thread: binding.thread.clone(),
+        call_id: call_id.clone(),
+        tool: call.tool.name().into(),
+        action,
+    })?;
+    let payload = json!({
+        "outcome": "approvalRequired", "proposalId": id,
+        "summary": "Review the proposed change and explicitly approve it in the chat.",
+        "unifiedPreview": preview.as_ref().map(|item| item.diff.as_str()),
+        "unifiedPreviewTruncated": preview.as_ref().map(|item| item.truncated),
+    });
+    Ok(Draft {
+        #[cfg(any(test, feature = "test-support"))]
+        id,
+        envelope,
+        payload,
+    })
+}
+
+pub(super) async fn confirm(
+    registry: &ToolRegistry,
+    account: AccountContext,
+    request: ConfirmProposedDiff,
+) -> Result<ConfirmedDiffOutcome, PortError> {
+    let (source, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
+    let tool = owner.tool;
+    let step_auth = owner.auth.clone();
+    let step_budget = owner.budget();
+    let deadline = owner.deadline;
+    let authority = |scope: &HistoryScope, label: &'static str, ordinal: u16| {
+        let identity = step_identity(&step_auth, scope, label, ordinal, request.proposal);
+        let current_budget = CallBudget {
+            remaining: deadline.saturating_duration_since(tokio::time::Instant::now()),
+            ..step_budget.clone()
+        };
+        let ctx = SpaceContext::new(step_auth.clone(), scope.clone(), current_budget)?
+            .with_confirmed_chat_step(source.witness().clone(), &identity)?;
+        Ok((ctx, identity))
+    };
+    let outcome = match envelope.action {
+        ProposedAction::Notes(notes) => {
+            note_tools::apply_proposal(&mut owner, notes, &authority).await
+        }
+        ProposedAction::Links(links) => {
+            organize::apply_links(&owner, tool, &links, source.witness(), |ordinal, scope| {
+                Ok(step_identity(
+                    &step_auth,
+                    scope,
+                    "link",
+                    ordinal,
+                    request.proposal,
+                ))
+            })
+            .await
+        }
+        ProposedAction::Memory(memory) => commit_memory(&owner, authority, memory).await,
+    };
+    if let Err(ref error) = outcome
+        && super::should_abort_tentative_plans(error)
+    {
+        owner.abort_tentative_plans().await;
+    }
+    let result = outcome.map_err(|error| {
+        note_tools::batch_operational_error(tool.name(), error, owner.has_committed())
+    })?;
+    Ok(ConfirmedDiffOutcome {
+        proposal_id: request.proposal,
+        tool: tool.name().to_owned(),
+        result,
+    })
+}
+
+pub(super) async fn preview(
+    registry: &ToolRegistry,
+    account: AccountContext,
+    request: ConfirmProposedDiff,
+) -> Result<ProposedDiffPreview, PortError> {
+    let (_, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
+    let mut target_spaces = std::collections::BTreeSet::new();
+    match &envelope.action {
+        ProposedAction::Notes(notes) => {
+            target_spaces.insert(notes.target_space().clone());
+        }
+        ProposedAction::Memory(plan) => {
+            target_spaces.insert(plan.scope.space_id.clone());
+        }
+        ProposedAction::Links(links) => {
+            for item in links {
+                if let Some(space_id) = item.target_space() {
+                    target_spaces.insert(space_id.clone());
+                }
+            }
+        }
+    }
+
+    let preview_result: Result<ProposedDiffPreview, PortError> = async {
+        let mut preview = ProposedDiffPreview {
+            proposal_id: request.proposal,
+            tool: owner.tool.name().to_owned(),
+            change: None,
+            unified_preview: None,
+            unified_preview_truncated: None,
+            memory: None,
+        };
+        match &envelope.action {
+            ProposedAction::Notes(notes) => {
+                preview.change = Some(note_tools::describe_proposal(&mut owner, notes).await?);
+                if let Some(rendered) = note_tools::preview_proposal(&mut owner, notes).await? {
+                    preview.unified_preview = Some(rendered.diff);
+                    preview.unified_preview_truncated = Some(rendered.truncated);
+                }
+            }
+            ProposedAction::Memory(plan) => {
+                let current = registry
+                    .control
+                    .inspect_memory_target(
+                        owner.account(),
+                        plan.target.clone(),
+                        plan.category.clone(),
+                    )
+                    .await?;
+                check_memory_target(plan, &current)?;
+                let mut memory = json!({
+                    "target": match &plan.target {
+                        MemoryTarget::User { .. } => "user",
+                        MemoryTarget::Project { .. } => "project",
+                    },
+                    "spaceId": plan.scope.space_id,
+                    "category": plan.category,
+                    "observation": plan.observation,
+                    "summary": plan.summary,
+                    "versionToken": plan.expected_revision,
+                });
+                if let MemoryTarget::Project { folder } = &plan.target {
+                    memory["projectFolder"] = json!(folder.folder_id);
+                }
+                preview.memory = Some(memory);
+            }
+            ProposedAction::Links(links) => {
+                preview.change = Some(organize::describe_links(&owner, links).await?);
+            }
+        }
+        Ok(preview)
+    }
+    .await;
+
+    let verify_live_human = || async {
+        let fresh = registry
+            .control
+            .revalidate_proposal_human(owner.account(), ProposalHumanAccess::Write)
+            .await?;
+        owner.revalidate_external_reads_with(&fresh)?;
+        for space_id in &target_spaces {
+            let grant = fresh
+                .spaces()
+                .get(space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            if grant.role == notarium_core::auth::SpaceRole::Viewer
+                || grant.write_classes.is_empty()
+                || (matches!(envelope.action, ProposedAction::Memory(_))
+                    && !grant
+                        .write_classes
+                        .contains(&notarium_core::classes::DocClass::AgentMemory))
+            {
+                return Err(DomainError::SpaceReadOnly.into());
+            }
+        }
+        Ok::<(), PortError>(())
+    };
+
+    match preview_result {
+        Ok(preview) => {
+            verify_live_human().await?;
+            Ok(preview)
+        }
+        Err(error) => {
+            if matches!(
+                error,
+                PortError::Domain(ref domain)
+                    if !matches!(
+                        domain,
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                    )
+            ) {
+                verify_live_human().await?;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn resolve_for_human<'a>(
+    registry: &'a ToolRegistry,
+    account: AccountContext,
+    request: &ConfirmProposedDiff,
+) -> Result<
+    (
+        CanonicalChatProposal,
+        ProposedDiffEnvelopeV1,
+        ToolCallContext<'a>,
+    ),
+    PortError,
+> {
+    let deadline = super::deadline_from(account.budget.remaining);
+    let budget = || CallBudget {
+        remaining: deadline.saturating_duration_since(tokio::time::Instant::now()),
+        ..account.budget.clone()
+    };
+    let verify = |access| {
+        registry.control.revalidate_proposal_human(
+            AccountContext::new(account.auth().clone(), budget()),
+            access,
+        )
+    };
+    let read_auth = verify(ProposalHumanAccess::ReadOnly).await?;
+    let read_scope = SpaceContext::new(read_auth.clone(), request.source.clone(), budget())?;
+    let source = registry
+        .engine
+        .read_chat_proposal(
+            read_scope,
+            ChatProposalRead {
+                thread: request.thread.clone(),
+                entry: request.entry,
+            },
+        )
+        .await?;
+    let envelope: ProposedDiffEnvelopeV1 = serde_json::from_str(&source.envelope)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let tool = ToolName::parse(&envelope.tool)
+        .filter(|tool| reversible(*tool))
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    if envelope.version != 1
+        || envelope.rules != RULES_VERSION
+        || envelope.proposal_id != request.proposal
+        || envelope.source != request.source
+        || envelope.thread != request.thread
+        || &envelope.call_id != source.witness().call_id()
+        || source.witness().tool_name() != tool.name()
+        || Some(source.witness().effect_kind()) != tool.confirmed_effect_kind()
+        || request.proposal
+            != proposal_id(
+                &request.thread,
+                source.witness().call_id(),
+                &envelope.action,
+            )?
+        || !action_matches(&envelope.action, tool)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+
+    let write_auth = verify(ProposalHumanAccess::Write).await?;
+    read_auth.check_external_read_not_narrowed(&write_auth)?;
+    let owner = ToolCallContext::confirmed(registry, write_auth, budget(), tool, request.proposal)?;
+    Ok((source, envelope, owner))
+}
+
+fn action_matches(action: &ProposedAction, tool: ToolName) -> bool {
+    match action {
+        ProposedAction::Notes(note) => note.tool_name() == tool,
+        ProposedAction::Links(links) => match tool {
+            ToolName::Link => links.len() == 1,
+            ToolName::LinkMany => !links.is_empty() && links.len() <= 100,
+            _ => false,
+        },
+        ProposedAction::Memory(memory) => matches!(
+            (&memory.target, tool),
+            (MemoryTarget::User { .. }, ToolName::RememberAboutUser)
+                | (MemoryTarget::Project { .. }, ToolName::RememberAboutProject)
+        ),
+    }
+}
+
+fn step_identity(
+    auth: &notarium_core::auth::EngineAuthContext,
+    scope: &HistoryScope,
+    label: &str,
+    ordinal: u16,
+    proposal: ContentDigest,
+) -> CommandIdentity {
+    let fields = &[
+        proposal.as_bytes().as_slice(),
+        label.as_bytes(),
+        &ordinal.to_be_bytes(),
+    ];
+    CommandIdentity {
+        scope: scope.clone(),
+        actor: auth.principal().clone(),
+        key: derive_key("notarium.proposal.step-key.v1", fields),
+        hash: derive_digest("notarium.proposal.step-digest.v1", fields),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedDiffEnvelopeV1 {
+    version: u8,
+    rules: u8,
+    proposal_id: ContentDigest,
+    source: HistoryScope,
+    thread: ChatThreadId,
+    call_id: CommandKey,
+    tool: String,
+    action: ProposedAction,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "action", rename_all = "snake_case")]
+enum ProposedAction {
+    Notes(note_tools::PreparedNoteAction),
+    Links(Vec<organize::LinkPlan>),
+    Memory(PreparedMemory),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedMemory {
+    scope: HistoryScope,
+    target: MemoryTarget,
+    note: NoteId,
+    parent: FolderId,
+    category: String,
+    observation: String,
+    summary: Option<String>,
+    expected_revision: Option<RevisionId>,
+}
+
+fn reference(args: &Value, key: &str) -> Result<NoteId, PortError> {
+    Ok(NoteId::parse(
+        args[key]
+            .as_str()
+            .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?,
+    )?)
+}
+
+pub(super) fn reversible(tool: ToolName) -> bool {
+    matches!(
+        tool,
+        ToolName::CreateNote
+            | ToolName::CreateNotes
+            | ToolName::EditNote
+            | ToolName::DeleteNote
+            | ToolName::MoveNote
+            | ToolName::RenameNote
+            | ToolName::Link
+            | ToolName::LinkMany
+            | ToolName::RememberAboutUser
+            | ToolName::RememberAboutProject
+    )
+}
+
+fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<(), PortError> {
+    match tool {
+        ToolName::CreateNote
+        | ToolName::CreateNotes
+        | ToolName::EditNote
+        | ToolName::DeleteNote
+        | ToolName::MoveNote
+        | ToolName::RenameNote => {
+            note_tools::validate_proposal_input(tool, args)?;
+            Ok(())
+        }
+        ToolName::Link | ToolName::LinkMany => {
+            organize::validate_link_proposal_input(tool, args)?;
+            Ok(())
+        }
+        ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
+            let _ = MemoryArgs::parse(args.clone())?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) async fn needs_proposal(
+    call: &ToolCallContext<'_>,
+    binding: &PersonalToolInvocation,
+    args: &Value,
+) -> Result<bool, PortError> {
+    if !reversible(call.tool) {
+        return Ok(false);
+    }
+    // Only chats anchored in a Personal Space can emit ProposedDiffs. Checking
+    // the source Space kind before resolving any foreign target prevents a
+    // Personal chat anchored in a Shared Space from probing foreign targets
+    // and failing `personal_source` with untainted `AccessDenied`.
+    let source_space = call
+        .registry
+        .catalog
+        .space(call.budget(), binding.source.space_id.clone())
+        .await?;
+    binding.source.check(&source_space.history)?;
+    if source_space.space.kind != SpaceKind::Personal {
+        return Ok(false);
+    }
+    // Validate pure semantic argument syntax before resolving any foreign
+    // note or project handle so invalid calls cannot distinguish missing vs
+    // existing cross-space targets without tainting.
+    validate_reversible_input(call.tool, args)?;
+    if call.auth.taint().is_tainted() {
+        return Ok(true);
+    }
+    let pin = call
+        .auth
+        .pinned_write_space()
+        .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
+    let external = |space: &SpaceId| pin != space;
+    let result = match call.tool {
+        ToolName::CreateNote | ToolName::CreateNotes => {
+            let project = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            precheck_project_proposal_space(
+                call,
+                project,
+                Some(notarium_core::classes::DocClass::UserDoc),
+            )
+            .await?;
+            let project = session::resolve_project(call, project).await?;
+            external(&project.folder.space_id)
+        }
+        ToolName::RememberAboutProject => {
+            let parsed = MemoryArgs::parse(args.clone())?;
+            let project = args["project"]
+                .as_str()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            precheck_project_proposal_space(
+                call,
+                project,
+                parsed
+                    .has_version_token()
+                    .then_some(notarium_core::classes::DocClass::AgentMemory),
+            )
+            .await?;
+            let project = session::resolve_project(call, project).await?;
+            external(&project.folder.space_id)
+        }
+        ToolName::EditNote
+        | ToolName::DeleteNote
+        | ToolName::MoveNote
+        | ToolName::RenameNote
+        | ToolName::Link => {
+            let arg = if call.tool == ToolName::Link {
+                "from"
+            } else {
+                "ref"
+            };
+            let (scope, _) = corpus::locate_note_preflight(call, &reference(args, arg)?).await?;
+            external(&scope.scope().space_id)
+        }
+        ToolName::LinkMany => {
+            let items = args["links"]
+                .as_array()
+                .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            for item in items {
+                if !organize::is_valid_link_item(item) {
+                    continue;
+                }
+                let Ok(note) = reference(item, "from") else {
+                    continue;
+                };
+                match corpus::locate_note_preflight(call, &note).await {
+                    Ok((scope, located)) if external(&scope.scope().space_id) => {
+                        match corpus::admit_provider_note_read(call, &scope, &located).await {
+                            Ok(_) => {
+                                let writable =
+                                    note_tools::authorize_proposal_note_class(located.facts.class)
+                                        .is_ok()
+                                        && scope
+                                            .auth()
+                                            .spaces()
+                                            .get(&scope.scope().space_id)
+                                            .is_some_and(|grant| {
+                                                grant.role != notarium_core::auth::SpaceRole::Viewer
+                                                    && grant
+                                                        .write_classes
+                                                        .contains(&located.facts.class)
+                                            });
+                                if writable {
+                                    return Ok(true);
+                                }
+                            }
+                            Err(error) if corpus::hidden(&error) => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(error) if corpus::hidden(&error) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            false
+        }
+        _ => false,
+    };
+    Ok(result || call.auth.taint().is_tainted())
+}
+
+pub(super) async fn personal_source(
+    call: &ToolCallContext<'_>,
+    binding: &PersonalToolInvocation,
+) -> Result<(), PortError> {
+    let PrincipalKind::AgentRun(active) = call.auth.kind() else {
+        return Err(DomainError::AccessDenied.into());
+    };
+    if call.auth.pinned_write_space() != Some(&binding.source.space_id)
+        || binding.owner.auth().principal() != call.auth.principal()
+        || !matches!(call.target, EgressTarget::InAppProvider { .. })
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
+    let space = call
+        .registry
+        .catalog
+        .space(call.budget(), binding.source.space_id.clone())
+        .await?;
+    binding.source.check(&space.history)?;
+    if space.space.kind != SpaceKind::Personal {
+        return Err(DomainError::AccessDenied.into());
+    }
+    let scope = call.space(binding.source.clone())?;
+    let branch = call
+        .registry
+        .engine
+        .read_chat_context(
+            scope,
+            ChatRead {
+                thread: binding.thread.clone(),
+                leaf: binding.leaf,
+                before: None,
+                max_entries: PageLimit::new(1)?,
+            },
+        )
+        .await?;
+    if branch.thread.id != binding.thread
+        || branch.thread.space != binding.source.space_id
+        || branch.thread.kind != ChatThreadKind::Personal
+        || &branch.thread.owner != call.auth.principal()
+        || branch.thread.active_run.as_ref() != Some(active)
+        || branch.thread.head != binding.leaf
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(())
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String, PortError> {
+    serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidState))
+}
+
+fn proposal_id(
+    thread: &ChatThreadId,
+    call: &CommandKey,
+    action: &ProposedAction,
+) -> Result<ContentDigest, PortError> {
+    Ok(derive_digest(
+        "notarium:proposed-diff:v1",
+        &[
+            thread.as_str().as_bytes(),
+            call.as_str().as_bytes(),
+            encode(action)?.as_bytes(),
+        ],
+    ))
+}
+
+async fn plan_memory(
+    owner: &ToolCallContext<'_>,
+    provider: &ToolCallContext<'_>,
+    tool: ToolName,
+    args: Value,
+) -> Result<PreparedMemory, PortError> {
+    let args = MemoryArgs::parse(args)?;
+    let target = args.resolve_target(owner, tool).await?;
+    let input = args.into_input(target);
+    let collapse = |error: PortError| {
+        if corpus::hidden(&error) {
+            DomainError::ResourceNotFound.into()
+        } else {
+            error
+        }
+    };
+    let pre_admitted_project_scope = match &input.target {
+        MemoryTarget::Project { folder } => {
+            let scope = super::memory::admit_project_boundary(
+                provider,
+                folder,
+                input.version_token.is_some(),
+            )
+            .await
+            .map_err(collapse)?;
+            Some(scope)
+        }
+        MemoryTarget::User { .. } => None,
+    };
+    let current = input
+        .inspect(owner.registry.control.as_ref(), owner.account())
+        .await?;
+    let provider_scope = match pre_admitted_project_scope {
+        Some(scope) => {
+            scope
+                .scope()
+                .check(&current.scope)
+                .map_err(|e| collapse(e.into()))?;
+            scope
+        }
+        None => {
+            if provider
+                .auth
+                .spaces()
+                .get(&current.scope.space_id)
+                .is_some_and(|grant| grant.project_root.is_some())
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let scope = provider.space(current.scope.clone()).map_err(collapse)?;
+            let folder_ref = notarium_core::model::FolderRef {
+                space_id: current.scope.space_id.clone(),
+                folder_id: current.parent.clone(),
+            };
+            let required_class = input
+                .version_token
+                .is_some()
+                .then_some(notarium_core::classes::DocClass::AgentMemory);
+            corpus::admit_folder_boundary(provider, &scope, &folder_ref, &[], required_class)
+                .await
+                .map_err(collapse)?;
+            corpus::record_folder_origin(provider, &scope, &folder_ref)
+                .await
+                .map_err(collapse)?;
+            scope
+        }
+    };
+    if input.version_token.is_some() && current.revision.is_some() {
+        corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
+            .await
+            .map_err(collapse)?;
+    }
+    if let Some(expected) = &input.version_token
+        && current.revision.as_ref() != Some(expected)
+    {
+        return Err(memory_conflict(current.revision));
+    }
+    Ok(PreparedMemory {
+        scope: current.scope,
+        target: input.target,
+        category: input.category,
+        note: current.resolved.note.note_id,
+        parent: current.parent,
+        observation: input.observation,
+        summary: input.summary,
+        expected_revision: current.revision,
+    })
+}
+
+fn memory_conflict(revision: Option<RevisionId>) -> PortError {
+    match revision {
+        Some(current) => DomainError::RevisionConflict {
+            current,
+            lineage: None,
+        }
+        .into(),
+        None => DomainError::ResourceNotFound.into(),
+    }
+}
+
+async fn commit_memory(
+    owner: &ToolCallContext<'_>,
+    authority: impl Fn(
+        &HistoryScope,
+        &'static str,
+        u16,
+    ) -> Result<(SpaceContext, CommandIdentity), PortError>,
+    plan: PreparedMemory,
+) -> Result<Value, PortError> {
+    let (scope, identity) = authority(&plan.scope, "append-memory", 0)?;
+    let scope = owner.fence_confirmed_effect(scope).await?;
+    let current = owner
+        .registry
+        .control
+        .inspect_memory_target(owner.account(), plan.target.clone(), plan.category.clone())
+        .await?;
+    check_memory_target(&plan, &current)?;
+    let input = MemoryInput {
+        target: plan.target,
+        category: plan.category,
+        observation: plan.observation,
+        summary: plan.summary,
+        version_token: plan.expected_revision,
+    };
+    let mode = if input.version_token.is_some() {
+        MemoryWriteMode::RequireExisting
+    } else {
+        MemoryWriteMode::RequireAbsent
+    };
+    let mutation = input.into_mutation(current.resolved, identity, mode)?;
+    let committed = owner.registry.engine.append_memory(scope, mutation).await?;
+    owner.mark_committed();
+    const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
+    plan.scope
+        .check(committed.receipt.scope())
+        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
+    if committed.value.revision.note != plan.note {
+        return Err(super::note_tools::post_commit_error(
+            LABEL,
+            invalid(ValidationReason::SourceMismatch),
+        ));
+    }
+    Ok(json!({
+        "outcome": "applied",
+        "noteId": committed.value.revision.note,
+        "versionToken": committed.value.revision.revision,
+    }))
+}
+
+fn check_memory_target(
+    plan: &PreparedMemory,
+    current: &MemoryTargetSnapshot,
+) -> Result<(), PortError> {
+    plan.scope.check(&current.scope)?;
+    if current.resolved.note.note_id != plan.note || current.parent != plan.parent {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    Ok(())
+}

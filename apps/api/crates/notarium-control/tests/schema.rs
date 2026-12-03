@@ -196,6 +196,26 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             true,
         ),
         ("UPDATE provider_budget_buckets SET tpm_reserved=-1", false),
+        (
+            "INSERT INTO provider_resources(id,owner_id,name,wire,base_url,headers,credential_id,consent_epoch,runtime_epoch,timeouts,revision) VALUES ('res_check','principal_A','r','openai','https://api.openai.com/v1','{}',NULL,1,1,'{}',1)",
+            true,
+        ),
+        (
+            "INSERT INTO agent_sessions(session_id,owner_id,name,updated_at) VALUES ('ses_1','principal_A','dup',1)",
+            true,
+        ),
+        (
+            "INSERT INTO agent_sessions(session_id,owner_id,name,updated_at) VALUES ('ses_2','principal_A','dup',2)",
+            false,
+        ),
+        (
+            "INSERT INTO agent_sessions(session_id,owner_id,name,updated_at) VALUES ('ses_3','principal_A',NULL,3)",
+            true,
+        ),
+        (
+            "INSERT INTO agent_schedules(schedule_id,owner_id,space_id,title,init_prompt,cron_expr,timezone,approved_role,write_class_mask,budgets,misfire_policy,next_slot_utc_ms,deleted_at,config_revision,revision,created_at,updated_at) VALUES ('sch_check','principal_A','space','Daily','Run','0 0 9 * * *','UTC','{}',1,'{}','coalesce_latest',NULL,NULL,0,0,1,1)",
+            true,
+        ),
     ] {
         assert_eq!(
             sqlx::query(sql).execute(&mut local).await.is_ok(),
@@ -212,6 +232,94 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             "PostgreSQL: {sql}"
         );
     }
+    let long_id = "a".repeat(1500);
+    let long_proj = "b".repeat(600);
+    let zero_hash = [0u8; 32];
+    let att_sql = "INSERT INTO provider_attachments(id,resource_id,target_kind,target_owner,target_space,target_project,resource_epoch,credential_epoch,state,disclosure,expires_at,revision) VALUES ($1,'res_check','project',NULL,'space',$2,1,NULL,'approved','{}',NULL,1)";
+    assert!(
+        sqlx::query(att_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut local)
+            .await
+            .is_err(),
+        "SQLite must enforce 2048B composite index bound on provider_attachments"
+    );
+    assert!(
+        sqlx::query(att_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .execute(&mut cloud)
+            .await
+            .is_err(),
+        "PostgreSQL must enforce 2048B composite index bound on provider_attachments"
+    );
+    let call_sql = "INSERT INTO provider_call_log(call_id,owner_id,principal,run_id,scope_id,intent_key,request_hash,resource_id,credential_id,policy_epochs,participating_spaces,model_id,reserved_tokens,bucket_keys,delivery_state,outcome,usage_source,input_tokens,output_tokens,diagnostic,dispatch_owner,created_at,settled_at) VALUES ($1,'principal_A','principal_A',$2,'sc','ik',$3,'res_check',NULL,'{}','[]',NULL,1,'[]','settled','completed','exact',1,1,NULL,NULL,10,20)";
+    assert!(
+        sqlx::query(call_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .bind(&zero_hash[..])
+            .execute(&mut local)
+            .await
+            .is_err(),
+        "SQLite must enforce 2048B composite index bound on provider_call_log(run_id, call_id)"
+    );
+    assert!(
+        sqlx::query(call_sql)
+            .bind(&long_id)
+            .bind(&long_proj)
+            .bind(&zero_hash[..])
+            .execute(&mut cloud)
+            .await
+            .is_err(),
+        "PostgreSQL must enforce 2048B composite index bound on provider_call_log(run_id, call_id)"
+    );
+    let bad_pat_sql = "INSERT INTO pats(token_id,secret_hash,user_id,name,scope,created_at,ability_write) VALUES ('pat_12345678',$1,'principal_A','bad-read','read',0,1)";
+    assert!(
+        sqlx::query(bad_pat_sql)
+            .bind(&zero_hash[..])
+            .execute(&mut local)
+            .await
+            .is_err(),
+        "SQLite must reject ability_write=1 on read PAT"
+    );
+    assert!(
+        sqlx::query(bad_pat_sql)
+            .bind(&zero_hash[..])
+            .execute(&mut cloud)
+            .await
+            .is_err(),
+        "PostgreSQL must reject ability_write=1 on read PAT"
+    );
+    let bad_run_sql = "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_bad','sch_check',10,1,$1,0,NULL,NULL,'fld_1','claimed',1,0,0,0,'{}',20)";
+    assert!(
+        sqlx::query(bad_run_sql)
+            .bind(&zero_hash[..])
+            .execute(&mut local)
+            .await
+            .is_err(),
+        "SQLite must reject keeper_project_folder_id without keeper_log_id"
+    );
+    assert!(
+        sqlx::query(bad_run_sql)
+            .bind(&zero_hash[..])
+            .execute(&mut cloud)
+            .await
+            .is_err(),
+        "PostgreSQL must reject keeper_project_folder_id without keeper_log_id"
+    );
+    let ok_run_sql = "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_ok','sch_check',10,1,$1,0,NULL,'thr_1','fld_1','claimed',1,0,0,0,'{}',20)";
+    sqlx::query(ok_run_sql)
+        .bind(&zero_hash[..])
+        .execute(&mut local)
+        .await
+        .expect("SQLite must allow nullable reserved_next_slot and paired keeper_log_id/keeper_project_folder_id");
+    sqlx::query(ok_run_sql)
+        .bind(&zero_hash[..])
+        .execute(&mut cloud)
+        .await
+        .expect("PostgreSQL must allow nullable reserved_next_slot and paired keeper_log_id/keeper_project_folder_id");
     let names = sqlx::query("SELECT username FROM v1_control.users")
         .fetch_one(&mut cloud)
         .await
@@ -262,6 +370,105 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             .import_target_batch(maintenance(ServicePurpose::Restore), &[user(4, "Importer")])
             .await
             .unwrap();
+        // Deleted schedules in clean v1 must already have empty title and init_prompt on import.
+        let deleted_schedule_id = ScheduleId::from_bytes([0x44; 16]).to_string();
+        let approved_role = serde_json::to_string(&AbilityRef {
+            identity: AbilityIdentity::System {
+                name: "legacy-role".into(),
+            },
+            scope: AbilityScope::System,
+            revision: RevisionId::from_bytes([0x46; 16]),
+        })
+        .unwrap();
+        let budgets = serde_json::to_string(&RunLimits::HARD_CEILING).unwrap();
+        let dirty_deleted_sched = TargetRecord::AgentSchedules {
+            schedule_id: deleted_schedule_id.clone(),
+            owner_id: PrincipalId::from_bytes([4; 16]).to_string(),
+            space_id: SpaceId::from_bytes([0x47; 16]).to_string(),
+            project_folder_id: None,
+            title: "Sensitive deleted title".into(),
+            init_prompt: "Sensitive deleted prompt".into(),
+            cron_expr: "0 0 9 * * *".into(),
+            timezone: "UTC".into(),
+            approved_role: approved_role.clone(),
+            approved_skills: "[]".into(),
+            paused_reason: None,
+            write_class_mask: 1,
+            budgets: budgets.clone(),
+            misfire_policy: "coalesce_latest".into(),
+            next_slot_utc_ms: None,
+            deleted_at: Some(1_000),
+            config_revision: 1,
+            revision: 1,
+            created_at: 100,
+            updated_at: 1_000,
+        };
+        assert!(
+            store
+                .import_target_batch(
+                    maintenance(ServicePurpose::Restore),
+                    std::slice::from_ref(&dirty_deleted_sched),
+                )
+                .await
+                .is_err(),
+            "clean v1 import must reject deleted schedules with non-empty title or init_prompt"
+        );
+        let clean_deleted_sched = TargetRecord::AgentSchedules {
+            schedule_id: deleted_schedule_id,
+            owner_id: PrincipalId::from_bytes([4; 16]).to_string(),
+            space_id: SpaceId::from_bytes([0x47; 16]).to_string(),
+            project_folder_id: None,
+            title: String::new(),
+            init_prompt: String::new(),
+            cron_expr: "0 0 9 * * *".into(),
+            timezone: "UTC".into(),
+            approved_role,
+            approved_skills: "[]".into(),
+            paused_reason: None,
+            write_class_mask: 1,
+            budgets,
+            misfire_policy: "coalesce_latest".into(),
+            next_slot_utc_ms: None,
+            deleted_at: Some(1_000),
+            config_revision: 1,
+            revision: 1,
+            created_at: 100,
+            updated_at: 1_000,
+        };
+        store
+            .import_target_batch(
+                maintenance(ServicePurpose::Restore),
+                std::slice::from_ref(&clean_deleted_sched),
+            )
+            .await
+            .unwrap();
+    }
+    for (conn_name, (title, prompt)) in [
+        (
+            "sqlite",
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT title, init_prompt FROM agent_schedules WHERE schedule_id=$1",
+            )
+            .bind(ScheduleId::from_bytes([0x44; 16]).to_string())
+            .fetch_one(&mut local)
+            .await
+            .unwrap(),
+        ),
+        (
+            "postgres",
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT title, init_prompt FROM v1_control.agent_schedules WHERE schedule_id=$1",
+            )
+            .bind(ScheduleId::from_bytes([0x44; 16]).to_string())
+            .fetch_one(&mut cloud)
+            .await
+            .unwrap(),
+        ),
+    ] {
+        assert!(
+            title.is_empty() && prompt.is_empty(),
+            "{conn_name} import must scrub deleted schedule title/prompt, got ({title:?}, {prompt:?})"
+        );
     }
     sqlx::query("UPDATE v1_storage_epoch SET state='ready'")
         .execute(&mut local)

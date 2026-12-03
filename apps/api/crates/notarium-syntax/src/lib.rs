@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Byte-preserving Markdown/YAML transformations. No filesystem, network or database I/O.
+pub mod ability;
 pub mod carrier;
 pub mod chunk;
 pub mod encrypted;

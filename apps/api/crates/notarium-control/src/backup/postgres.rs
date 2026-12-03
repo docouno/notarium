@@ -120,11 +120,9 @@ impl PostgresCut {
                     // PostgreSQL takes the RR snapshot on its first data query. Until pin()
                     // executes PIN_SQL, this idle transaction has no snapshot or backend_xmin.
                     self.tx = Some(Transaction::Postgres(
-                        sqlx::Transaction::begin(
+                        crate::store::PgTransaction::begin_conn(
                             source,
-                            Some(sqlx::SqlStr::from_static(
-                                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-                            )),
+                            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
                         )
                         .await
                         .map_err(database)?,

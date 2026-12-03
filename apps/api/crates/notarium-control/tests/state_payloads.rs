@@ -68,9 +68,10 @@ async fn payloads(pg: bool) {
             facts: ResourceFacts {
                 space: catalog.space,
                 class: DocClass::UserDoc,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
         },
     );
@@ -101,8 +102,10 @@ async fn payloads(pg: bool) {
         detail_capture_failed: 0,
     };
     let role = AbilityRef {
-        id: AbilityId::from_bytes([22; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "audit-role".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([22; 16]),
     };
     let schedule_id = ScheduleId::from_bytes([23; 16]);
@@ -121,7 +124,8 @@ async fn payloads(pg: bool) {
         write_class_mask: 1,
         budgets: serde_json::to_string_pretty(&RunLimits::default()).unwrap(),
         misfire_policy: "coalesce_latest".into(),
-        next_slot_utc_ms: 1_700_000_000_000,
+        approved_skills: "[]".into(),
+        next_slot_utc_ms: Some(1_700_000_000_000),
         deleted_at: None,
         revision: 0,
         created_at: 0,
@@ -142,7 +146,10 @@ async fn payloads(pg: bool) {
                 history_scope,
                 expires_at: 300_000,
                 claimed_schedule_revision: 0,
-                reserved_next_slot,
+                approved_skills: "[]".into(),
+                keeper_log_id: None,
+                keeper_project_folder_id: None,
+                reserved_next_slot: Some(reserved_next_slot),
                 status: "claimed".into(),
                 started_at: 0,
                 finished_at: None,
@@ -268,20 +275,13 @@ async fn payloads(pg: bool) {
     cases.push((
         "nested role reference",
         vec![],
-        TargetRecord::AgentEpisodes {
-            episode_id: EpisodeId::from_bytes([34; 16]).to_string(),
+        TargetRecord::AgentSessions {
+            session_id: EpisodeId::from_bytes([34; 16]).to_string(),
             owner_id: owner.clone(),
             name: None,
-            parent_id: None,
-            active_role: Some(bad_role.to_string()),
-            project_space: None,
-            project_folder: None,
-            lifecycle: "active".into(),
-            revision: 0,
-            created_at: 0,
-            last_seen_at: 0,
-            closed_at: None,
-            calls: 0,
+            project_id: None,
+            active_role_id: Some(bad_role.to_string()),
+            updated_at: 0,
         },
     ));
     let mut history = serde_json::to_value(&catalog.history).unwrap();
@@ -434,6 +434,135 @@ async fn payloads(pg: bool) {
         );
     }
     export.close().await.unwrap();
+
+    // Verify TargetRecord::McpDedup validation & DB CHECKs reject invalid
+    // request_key, effect, actor/operation bounds, and request_hash length.
+    let valid_owner = owner.to_string();
+    let valid_key = CommandKey::from_bytes([0x51; 16]).to_string();
+    let invalid_dedup = [
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: "not-a-command-key".into(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "bogus".into(),
+            expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: String::new(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "x".repeat(129),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 16],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "committed".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "tentative".into(),
+            owner_call: None,
+        },
+        TargetRecord::McpDedup {
+            owner: valid_owner.clone(),
+            actor: valid_owner.clone(),
+            request_key: valid_key.clone(),
+            request_hash: vec![0x52; 32],
+            operation: "create_note".into(),
+            safe_result: "{}".into(),
+            effect: "write".into(),
+            expires_at: 1000,
+            state: "shared".into(),
+            owner_call: Some(RequestId::from_bytes([0x53; 16]).to_string()),
+        },
+    ];
+    f.observer
+        .execute("UPDATE v1_storage_epoch SET state='migrating' WHERE singleton=1")
+        .await;
+    for bad in invalid_dedup {
+        let mut import = f
+            .store
+            .begin_target_import(maintenance(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        assert!(
+            import.append(std::slice::from_ref(&bad)).await.is_err(),
+            "invalid McpDedup record must be rejected: {bad:?}"
+        );
+        assert!(import.finish().await.is_err());
+    }
+    let valid_dedup = TargetRecord::McpDedup {
+        owner: valid_owner.clone(),
+        actor: valid_owner,
+        request_key: valid_key,
+        request_hash: vec![0x52; 32],
+        operation: "create_note".into(),
+        safe_result: "{}".into(),
+        effect: "write".into(),
+        expires_at: 1000,
+        state: "committed".into(),
+        owner_call: None,
+    };
+    let mut import = f
+        .store
+        .begin_target_import(maintenance(ServicePurpose::Restore))
+        .await
+        .unwrap();
+    import.append(&[valid_dedup]).await.unwrap();
+    import.finish().await.unwrap();
+    f.observer
+        .execute("UPDATE v1_storage_epoch SET state='ready' WHERE singleton=1")
+        .await;
+
     drop(service);
     f.close().await;
 }

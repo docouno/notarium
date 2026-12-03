@@ -15,9 +15,10 @@ stop transport ingress and call `hub.shutdown(&budget)` to settle and close
 active rooms cleanly before shutting down the canonical runtime. If the wait
 expires, retry shutdown with a fresh budget. After a crash
 or lease takeover, room admission or maintenance replays any acknowledged tail
-left to checkpoint. At composition time, wrap the shared
-session registry with `hub.revocations(registry)` for post-commit revocation
-and room settlement (including two-phase provider fencing). An authenticated
+left to checkpoint. At composition time, register the hub on the shared
+`SessionRevocationPort` (`CancellationRegistry`) with
+`hub.subscribe_revocations(registry)` for post-commit versioned revocation
+and room settlement. An authenticated
 transport calls `hub.connect` with its `SpaceContext`, the note ID and a
 `CollabSessionAuth`. The latter carries the same registration lease,
 cancellation signal and optional absolute expiry issued by the authentication
@@ -154,7 +155,7 @@ mismatches return `ValidationReason::InvalidAuthority` in both open and closed
 rooms. When an intercepted command races idle room unload, the room returns it
 before closing so the interceptor falls back cleanly to the closed-room path.
 The interceptor pins the current filename across both local and unhosted active
-room leases, preserves SQLite fast-path direct writes for closed notes, and
+room leases, preserves direct closed-room writes for closed notes, and
 keeps peer work separate from autonomous revisions so rollback can preserve the
 peer checkpoint. If live edits have changed a board card's persisted carrier,
 the room checkpoints it and returns the current revision so the caller can

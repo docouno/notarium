@@ -72,6 +72,7 @@ async fn quiet_space_releases_a_superseded_checkpoint_at_cursor_expiry() {
             owner.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: false,
                     classes: DocClass::all(),
@@ -234,13 +235,12 @@ async fn postgres_single_owner_rotation() {
     use std::time::Duration;
 
     use super::{
-        BlobBackendConfig, CanonicalConfig, CanonicalRuntime, InstallationId, PgFixture,
-        PgPoolOptions, ProjectionConfig, Scratch, SqlBackendConfig, WriterConfig,
-        default_postgres_backup_budget, projection_context, random_bytes,
+        CanonicalConfig, CanonicalRuntime, InstallationId, PgFixture, PgPoolOptions,
+        ProjectionConfig, Scratch, SqlBackendConfig, WriterConfig, default_postgres_backup_budget,
+        projection_context, random_bytes,
     };
 
     let fixture = PgFixture::required();
-    let blobs = Scratch::new();
     let cache = Scratch::new();
     let id = hex::encode(&random_bytes()[..6]);
     let canonical_schema = format!("test_pg_rot_{id}");
@@ -248,9 +248,7 @@ async fn postgres_single_owner_rotation() {
     let cfg = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
@@ -319,14 +317,12 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
     use std::time::Duration;
 
     use super::{
-        BlobBackendConfig, CanonicalConfig, CanonicalRuntime, InstallationId, PgFixture,
-        PgPoolOptions, ProjectionConfig, Scratch, SqlBackendConfig, WriterConfig,
-        default_postgres_backup_budget, projection_context, random_bytes,
+        CanonicalConfig, CanonicalRuntime, InstallationId, PgFixture, PgPoolOptions,
+        ProjectionConfig, Scratch, SqlBackendConfig, WriterConfig, default_postgres_backup_budget,
+        projection_context, random_bytes,
     };
 
     let fixture = PgFixture::required();
-    let blobs_a = Scratch::new();
-    let blobs_b = Scratch::new();
     let cache_a = Scratch::new();
     let cache_b = Scratch::new();
     let open_cache_lock = |cache: &Scratch| {
@@ -342,22 +338,13 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
     let cfg = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs_a.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
     };
     let (a, canonical_a) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
-    let (b, canonical_b) = CanonicalRuntime::open(CanonicalConfig {
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs_b.root(),
-        },
-        ..cfg
-    })
-    .await
-    .unwrap();
+    let (b, canonical_b) = CanonicalRuntime::open(cfg).await.unwrap();
     let (scope_a, owner_a) = open_space(&a).await;
     let (scope_b, owner_b) = open_space(&b).await;
     let ca = note(
@@ -507,12 +494,59 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
         .await
         .unwrap();
     assert_eq!(peer.cut().generation, initial);
-    a.redact_chat_entry(
-        chat_writer.clone(),
-        mutation(&chat_writer, detached_redaction),
+    let redacted = a
+        .redact_chat_entry(
+            chat_writer.clone(),
+            mutation(&chat_writer, detached_redaction),
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.live_visibility_fence().required_erasure_seq(&scope_a) >= redacted.receipt.seq(),
+        "offline redaction immediately advances required_erasure_seq on the fence"
+    );
+    let abandoned_in_serving_generation =
+        source_file.with_file_name(".fast-index-abcdef0123456789abcdef0123456789.tmp");
+    std::fs::copy(&source_file, &abandoned_in_serving_generation).unwrap();
+    assert!(abandoned_in_serving_generation.is_file());
+    let purged = a
+        .delete_note(
+            owner_a.clone(),
+            mutation(
+                &owner_a,
+                DeleteNote {
+                    note: ca.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.live_visibility_fence().required_erasure_seq(&scope_a) >= purged.receipt.seq(),
+        "offline purge immediately advances required_erasure_seq on the fence"
+    );
+    assert!(!matches!(held.lookup(&ca.note), Ok(Some(_))));
+
+    // Restarting projector A reconciles offline redaction & purge asynchronously
+    // and sweeps pre-purge checkpoints, orphans, and staging temps on node A.
+    let runtime_a2 = ProjectorRuntime::start_postgres(
+        a.clone(),
+        projection_context(),
+        pool_a.clone(),
+        &derived_schema,
+        local_a,
+        initial,
+        ProjectionConfig::default(),
     )
     .await
     .unwrap();
+    let recovered_cut = runtime_a2
+        .engine()
+        .wait_for_projected(&scope_a, notarium_core::ids::SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+    assert!(recovered_cut.projected_seq >= purged.receipt.seq());
     assert!(
         serving
             .chat_ref_page(&scope_b, &cb.note, None, limit)
@@ -520,30 +554,13 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
             .unwrap()
             .is_empty()
     );
-    let abandoned_in_serving_generation =
-        source_file.with_file_name(".fast-index-abcdef0123456789abcdef0123456789.tmp");
-    std::fs::copy(&source_file, &abandoned_in_serving_generation).unwrap();
-    assert!(abandoned_in_serving_generation.is_file());
-    a.delete_note(
-        owner_a.clone(),
-        mutation(
-            &owner_a,
-            DeleteNote {
-                note: ca.note.clone(),
-                disposition: DeleteDisposition::Purge,
-            },
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(!matches!(held.lookup(&ca.note), Ok(Some(_))));
     assert!(
         !abandoned_in_serving_generation.exists(),
-        "detached purge scrubs a temporary checkpoint in the serving generation"
+        "async purge recovery scrubs a temporary checkpoint in the serving generation"
     );
     assert!(
         !orphan_file.exists(),
-        "detached purge scrubs the orphan from an earlier cut in the serving generation"
+        "async purge recovery scrubs the orphan from an earlier cut in the serving generation"
     );
     assert!(
         serving
@@ -555,23 +572,23 @@ async fn postgres_split_owners_backlinks_and_detached_erasure() {
     #[cfg(unix)]
     assert!(
         !source_file.exists(),
-        "on Unix, purge unlinks registered checkpoint files immediately even while a snapshot is held"
+        "on Unix, purge unlinks registered checkpoint files even while a snapshot is held"
     );
     drop(held);
+    runtime_a2.shutdown().await.unwrap();
+    a.suspend_projection_space(&projection_context(), &scope_a)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while source_file.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the detached purge removes the checkpoint file");
-    assert!(
-        matches!(
-            open_cache_lock(&cache_a).try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ),
-        "the detached canonical eraser holds the cache without a snapshot"
-    );
+    .expect("the async purge removes the checkpoint file");
+    open_cache_lock(&cache_a)
+        .try_lock()
+        .expect("stopping runtime A and suspending its fence lookup unlocks cache A");
     assert!(peer.lookup(&cb.note).unwrap().is_some());
 
     let independent = open_cache_lock(&cache_b);
@@ -711,6 +728,7 @@ pub(super) async fn exercise(
             note: second.note.clone(),
             slug: "second-renamed".into(),
             title: Some("Second after rotation".into()),
+            plan: None,
         },
     );
     rename.preconditions.revision = Some(second.revision.clone());
@@ -973,6 +991,12 @@ async fn exercise_split_backlinks(
             mutation(
                 &writer,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -990,15 +1014,16 @@ async fn exercise_split_backlinks(
     sync(source, source_runtime, source_owner.scope()).await;
 
     let latest = || CausalBasis::Await(AwaitWatermarks::default());
+    let limit = PageLimit::new(50).unwrap();
     let unavailable: PortError = DomainError::validation(ValidationReason::NotReady).into();
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
     );
     let without_source = b
-        .chat_backlinks(target_owner.clone(), target, latest())
+        .chat_backlinks_page(target_owner.clone(), target, latest(), None, limit)
         .await
         .unwrap();
     assert!(without_source.links.is_empty() && without_source.next.is_none());
@@ -1009,7 +1034,7 @@ async fn exercise_split_backlinks(
     });
     b.set_backlink_owner_resolver(route.clone()).unwrap();
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
@@ -1018,7 +1043,7 @@ async fn exercise_split_backlinks(
 
     let causal = CausalBasis::Exact(ReceiptSet::new([appended.receipt]).unwrap());
     let page = b
-        .chat_backlinks(viewer.clone(), target, causal)
+        .chat_backlinks_page(viewer.clone(), target, causal, None, limit)
         .await
         .unwrap();
     assert_eq!(page.links.len(), 1);
@@ -1038,6 +1063,12 @@ async fn exercise_split_backlinks(
                 mutation(
                     &writer,
                     AppendChat {
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        egress_delta: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
                         thread: thread.clone(),
                         parent: appended.value.seq,
                         kind: ChatEntryKind::Human,
@@ -1055,7 +1086,7 @@ async fn exercise_split_backlinks(
             .unwrap();
         assert_eq!(held.last_seq, next.receipt.seq());
         let causal = CausalBasis::Exact(ReceiptSet::new([next.receipt]).unwrap());
-        let mut read = Box::pin(b.chat_backlinks(viewer.clone(), target, causal));
+        let mut read = Box::pin(b.chat_backlinks_page(viewer.clone(), target, causal, None, limit));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), &mut read)
                 .await
@@ -1074,7 +1105,7 @@ async fn exercise_split_backlinks(
 
     *route.endpoint.write().unwrap() = None;
     assert_eq!(
-        b.chat_backlinks(viewer.clone(), target, latest())
+        b.chat_backlinks_page(viewer.clone(), target, latest(), None, limit)
             .await
             .unwrap_err(),
         unavailable,
@@ -1099,7 +1130,10 @@ async fn exercise_split_backlinks(
         )
         .await
         .unwrap();
-    let redacted = b.chat_backlinks(viewer, target, latest()).await.unwrap();
+    let redacted = b
+        .chat_backlinks_page(viewer, target, latest(), None, limit)
+        .await
+        .unwrap();
     assert!(redacted.links.is_empty() && redacted.next.is_none());
 
     let pending = source
@@ -1108,6 +1142,12 @@ async fn exercise_split_backlinks(
             mutation(
                 &writer,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,

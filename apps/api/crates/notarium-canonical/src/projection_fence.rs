@@ -1,15 +1,12 @@
 //! Current canonical visibility for retained and asynchronously built read cuts.
 
-mod registration;
 mod source;
-
-pub use registration::{ProjectionCleanupRegistration, StoppedProjectionDeployment};
 
 #[cfg(feature = "test-support")]
 mod census;
 #[cfg(feature = "test-support")]
 pub use census::FenceCensusFixture;
-pub(crate) use source::{ensure_postgres_owner_table, internal_budget};
+pub(crate) use source::ensure_postgres_owner_table;
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -26,14 +23,11 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{
-        AbilityId, ChatThreadId, FolderId, LeaseEpoch, NoteId, ProjectionGeneration, SpaceId,
-        SpaceSeq, ThreadEntrySeq,
+        ChatThreadId, FolderId, LeaseEpoch, NoteId, ProjectionGeneration, SpaceId, SpaceSeq,
+        ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle},
-    ports::{
-        CallBudget, Committed, MaintenanceContext, PortFuture, RedactedChat, ServicePurpose,
-        SpaceContext,
-    },
+    ports::{CallBudget, MaintenanceContext, ServicePurpose, SpaceContext},
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -154,7 +148,8 @@ impl StoppedProjectionOwner {
 pub(crate) struct VisibilityChanges {
     pub notes: bool,
     pub folders: bool,
-    pub erasures: bool,
+    pub purges: bool,
+    pub redactions: bool,
 }
 
 impl VisibilityChanges {
@@ -162,8 +157,13 @@ impl VisibilityChanges {
         Self {
             notes: true,
             folders: true,
-            erasures: true,
+            purges: true,
+            redactions: true,
         }
+    }
+
+    pub(crate) const fn erasures(self) -> bool {
+        self.purges || self.redactions
     }
 
     pub(crate) fn from_events(events: &[crate::writer::BatchEventDraft]) -> Self {
@@ -171,12 +171,14 @@ impl VisibilityChanges {
         for ev in events {
             match (ev.entity_type.as_str(), ev.op_kind.as_str()) {
                 ("note", "edit" | "rename") => {}
-                ("note", _) | ("ability", _) => out.notes = true,
+                ("note", _) => out.notes = true,
                 ("folder", _) => out.folders = true,
                 _ => {}
             }
-            if ev.op_kind == "purge" || ev.op_kind == "redact" {
-                out.erasures = true;
+            if ev.op_kind == "purge" {
+                out.purges = true;
+            } else if ev.op_kind == "redact" {
+                out.redactions = true;
             }
         }
         out
@@ -185,7 +187,8 @@ impl VisibilityChanges {
     pub(crate) fn merge(&mut self, other: Self) {
         self.notes |= other.notes;
         self.folders |= other.folders;
-        self.erasures |= other.erasures;
+        self.purges |= other.purges;
+        self.redactions |= other.redactions;
     }
 }
 
@@ -197,27 +200,15 @@ pub(crate) struct VisibilityWindow {
     pub changes: VisibilityChanges,
 }
 
-/// Physically removes erasable derived data before a successful command reply.
-/// The callback is idempotent and may access canonical maintenance reads. It
-/// must not acquire final-delivery permits or enter a canonical writer. The
-/// calling store supplies current history even after a writer is reopened.
-pub trait ProjectionVisibilityCleanup: Send + Sync {
-    fn erase_visibility<'a>(
-        &'a self,
-        canonical: &'a CanonicalStore,
-        erasures: &'a ProjectionErasures,
-    ) -> PortFuture<'a, ()>;
-}
-
 struct LiveState {
     record: SpaceRecord,
     readable: bool,
     lookup_retired: bool,
     retired_before: Option<SpaceSeq>,
+    required_erasure_seq: SpaceSeq,
     lookup: Option<Arc<dyn LiveDenseLookup>>,
     lookup_generation: Option<ProjectionGeneration>,
     dense: DenseSlots,
-    abilities: HashMap<u32, AbilityId>,
     delta: HashMap<NoteId, NoteHead>,
     folder_slots: HashMap<FolderId, u32>,
     folders: Vec<FolderNode>,
@@ -288,7 +279,6 @@ struct NoteHead {
     parent: u32,
     class: DocClass,
     lifecycle: Lifecycle,
-    ability: Option<AbilityId>,
 }
 
 struct FolderNode {
@@ -296,6 +286,7 @@ struct FolderNode {
     parent: Option<u32>,
     lifecycle: Lifecycle,
     write_locked: bool,
+    is_project: bool,
 }
 
 impl LiveState {
@@ -316,10 +307,10 @@ impl LiveState {
             readable: true,
             lookup_retired: false,
             retired_before: None,
+            required_erasure_seq: SpaceSeq::ZERO,
             lookup,
             lookup_generation,
             dense,
-            abilities: HashMap::new(),
             delta: HashMap::new(),
             folder_slots: HashMap::new(),
             folders: Vec::new(),
@@ -353,9 +344,6 @@ impl LiveState {
             }
             self.dense
                 .update(slot, head.parent, encode_flags(head.lifecycle, head.class));
-            if let Some(ability) = head.ability.take() {
-                self.abilities.insert(slot, ability);
-            }
             false
         });
         self.delta.shrink_to_fit();
@@ -403,6 +391,7 @@ impl LiveState {
             parent: None,
             lifecycle: Lifecycle::Purged,
             write_locked: false,
+            is_project: false,
         });
         Ok(slot)
     }
@@ -418,6 +407,7 @@ impl LiveState {
             parent,
             lifecycle: row.lifecycle,
             write_locked: row.write_locked,
+            is_project: row.is_project,
         };
         self.enforce_limit()
     }
@@ -439,10 +429,6 @@ impl LiveState {
             };
             self.dense
                 .update(dense, parent, encode_flags(row.lifecycle, row.class));
-            match row.ability.filter(|_| present) {
-                Some(ability) => self.abilities.insert(dense, ability),
-                None => self.abilities.remove(&dense),
-            };
         } else if present {
             let parent = self.folder_slot(row.parent.ok_or_else(not_ready)?)?;
             self.delta.insert(
@@ -451,7 +437,6 @@ impl LiveState {
                     parent,
                     class: row.class,
                     lifecycle: row.lifecycle,
-                    ability: row.ability,
                 },
             );
         } else {
@@ -460,24 +445,25 @@ impl LiveState {
         self.enforce_limit()
     }
 
-    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle, Option<&AbilityId>)> {
+    fn note(&self, id: &NoteId) -> Option<(u32, DocClass, Lifecycle)> {
         if let Some(slot) = self.lookup.as_ref().and_then(|lookup| lookup.dense_id(id)) {
             let (parent, flags) = self.dense.get(slot)?;
             let (class, lifecycle) = decode_flags(flags)?;
-            Some((parent, class, lifecycle, self.abilities.get(&slot)))
+            Some((parent, class, lifecycle))
         } else {
             let note = self.delta.get(id)?;
-            Some((
-                note.parent,
-                note.class,
-                note.lifecycle,
-                note.ability.as_ref(),
-            ))
+            Some((note.parent, note.class, note.lifecycle))
         }
     }
 
-    fn ancestry(&self, start: u32) -> Option<(Vec<FolderId>, bool, bool)> {
+    fn resource_facts(
+        &self,
+        note: Option<&NoteId>,
+        start: u32,
+        class: DocClass,
+    ) -> Option<(ResourceFacts, bool)> {
         let mut ancestors = Vec::new();
+        let mut project = None;
         let mut slot = start;
         let mut write_locked = false;
         let mut trashed = false;
@@ -487,11 +473,24 @@ impl LiveState {
             let node = self.folders.get(slot as usize)?;
             trashed |= node.lifecycle != Lifecycle::Active;
             write_locked |= node.write_locked;
+            if node.is_project && project.is_none() {
+                project = Some(node.id.clone());
+            }
             ancestors.push(node.id.clone());
             match node.parent {
                 Some(parent) => slot = parent,
                 None if node.id == self.record.root_folder_id => {
-                    return Some((ancestors, write_locked, trashed));
+                    return Some((
+                        ResourceFacts {
+                            space: self.record.space.clone(),
+                            class,
+                            project,
+                            ancestor_folders: ancestors,
+                            folder_write_locked: write_locked,
+                            note: note.cloned(),
+                        },
+                        trashed,
+                    ));
                 }
                 None => return None,
             }
@@ -503,7 +502,6 @@ impl LiveState {
         self.readable = false;
         self.lookup = None;
         self.dense = DenseSlots::default();
-        self.abilities = HashMap::new();
         self.delta = HashMap::new();
         self.folder_slots = HashMap::new();
         self.folders = Vec::new();
@@ -549,7 +547,6 @@ impl LiveState {
             + self.folders.capacity() * size_of::<FolderNode>()
             + self.folders.len() * 40
             + table(&self.folder_slots, 40)
-            + table(&self.abilities, 40)
             + table(&self.delta, 80)
             + self.note_changes.capacity() * size_of::<(SpaceSeq, NoteId)>()
             + self.note_changes.len() * 40
@@ -630,8 +627,7 @@ pub struct LiveLifecycleFence {
     topology: Arc<std::sync::RwLock<Topology>>,
     closed: Arc<AtomicBool>,
     process: Arc<str>,
-    cleanup: Arc<std::sync::RwLock<Option<Arc<dyn ProjectionVisibilityCleanup>>>>,
-    cleanup_debt: Arc<std::sync::Mutex<HashMap<HistoryScope, (SpaceSeq, SpaceSeq)>>>,
+    required_erasure_seq: Arc<std::sync::Mutex<HashMap<HistoryScope, SpaceSeq>>>,
     retired_floors: Arc<std::sync::Mutex<HashMap<HistoryScope, SpaceSeq>>>,
     suspended_watermarks: Arc<std::sync::Mutex<HashMap<SpaceId, SuspendedWatermark>>>,
 }
@@ -642,11 +638,41 @@ impl LiveLifecycleFence {
             topology: Arc::default(),
             closed: Arc::default(),
             process: crate::codec::new_prefixed_hex_id("owner_")?.into(),
-            cleanup: Arc::default(),
-            cleanup_debt: Arc::default(),
+            required_erasure_seq: Arc::default(),
             retired_floors: Arc::default(),
             suspended_watermarks: Arc::default(),
         })
+    }
+
+    pub fn required_erasure_seq(&self, scope: &HistoryScope) -> SpaceSeq {
+        self.required_erasure_seq
+            .lock()
+            .expect("projection required erasure seq")
+            .get(scope)
+            .copied()
+            .unwrap_or(SpaceSeq::ZERO)
+    }
+
+    pub(crate) fn record_required_erasure_seq(&self, scope: &HistoryScope, seq: SpaceSeq) {
+        if seq == SpaceSeq::ZERO {
+            return;
+        }
+        let mut floors = self
+            .required_erasure_seq
+            .lock()
+            .expect("projection required erasure seq");
+        floors.retain(|k, _| k.space_id != scope.space_id || k.incarnation == scope.incarnation);
+        floors
+            .entry(scope.clone())
+            .and_modify(|current| *current = (*current).max(seq))
+            .or_insert(seq);
+    }
+
+    pub(crate) fn record_erasure(&self, scope: &HistoryScope, seq: SpaceSeq, is_purge: bool) {
+        self.record_required_erasure_seq(scope, seq);
+        if is_purge && seq > SpaceSeq::ZERO {
+            self.record_retired_floor(scope, seq);
+        }
     }
 
     fn record_retired_floor(&self, scope: &HistoryScope, floor: SpaceSeq) {
@@ -667,20 +693,6 @@ impl LiveLifecycleFence {
             .expect("projection retired floors")
             .get(scope)
             .copied()
-    }
-
-    fn cleanup(&self) -> Option<Arc<dyn ProjectionVisibilityCleanup>> {
-        self.cleanup
-            .read()
-            .expect("projection cleanup registry")
-            .clone()
-    }
-
-    pub(crate) fn has_cleanup(&self) -> bool {
-        self.cleanup
-            .read()
-            .expect("projection cleanup registry")
-            .is_some()
     }
 
     /// Gets a handle for the current history at this runtime.
@@ -747,6 +759,10 @@ impl LiveLifecycleFence {
 
     pub(crate) async fn close_and_drain(&self) {
         self.closed.store(true, Ordering::Release);
+        self.required_erasure_seq
+            .lock()
+            .expect("projection required erasure seq")
+            .clear();
         self.retired_floors
             .lock()
             .expect("projection retired floors")
@@ -880,7 +896,6 @@ impl LiveLifecycleFence {
                 topology: Arc::clone(&self.topology),
                 gates,
                 guards,
-                spaces,
                 preserve: true,
             })
         } else {
@@ -916,7 +931,6 @@ impl LiveLifecycleFence {
                     topology: Arc::clone(&self.topology),
                     gates,
                     guards,
-                    spaces,
                     preserve: true,
                 };
             }
@@ -1022,6 +1036,10 @@ impl LiveReadPermit {
         self.state().record.last_seq
     }
 
+    pub fn required_erasure_seq(&self) -> SpaceSeq {
+        self.state().required_erasure_seq
+    }
+
     pub fn owner_witness(&self) -> ProjectionOwnerWitness<'_> {
         ProjectionOwnerWitness { permit: self }
     }
@@ -1077,17 +1095,11 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
     ) -> Option<ResourceFacts> {
         let slot = *state.folder_slots.get(folder)?;
-        let (ancestor_folders, folder_write_locked, trashed) = state.ancestry(slot)?;
+        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc)?;
         if active_ancestors_only && trashed {
             return None;
         }
-        Some(ResourceFacts {
-            space: state.record.space.clone(),
-            class: DocClass::UserDoc,
-            ancestor_folders,
-            folder_write_locked,
-            ability_package: None,
-        })
+        Some(facts)
     }
 
     pub fn classify(
@@ -1101,10 +1113,10 @@ impl LiveReadPermit {
         if state.record.space.lifecycle != SpaceLifecycle::Active {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
-        let Some((parent, class, lifecycle, ability)) = state.note(note) else {
+        let Some((parent, class, lifecycle)) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((ancestor_folders, folder_write_locked, trashed)) = state.ancestry(parent) else {
+        let Some((facts, trashed)) = state.resource_facts(Some(note), parent, class) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
         if active_ancestors_only && trashed {
@@ -1114,13 +1126,6 @@ impl LiveReadPermit {
             Lifecycle::Active
         } else {
             Lifecycle::Trashed
-        };
-        let facts = ResourceFacts {
-            space: state.record.space.clone(),
-            class,
-            ancestor_folders,
-            folder_write_locked,
-            ability_package: ability.cloned(),
         };
         if ctx.auth().can_view_resource(&facts).is_err() {
             return Ok(LiveNoteStatus::HiddenByAuth {
@@ -1145,15 +1150,10 @@ pub(crate) struct LiveWriteSet {
     topology: Arc<std::sync::RwLock<Topology>>,
     gates: Vec<(SpaceId, Gate)>,
     guards: Vec<OwnedRwLockWriteGuard<GateData>>,
-    spaces: Vec<SpaceId>,
     preserve: bool,
 }
 
 impl LiveWriteSet {
-    pub(crate) fn has_live_state(&self) -> bool {
-        self.guards.iter().any(|guard| guard.state().is_some())
-    }
-
     fn guard_refresh_changes(
         state: &LiveState,
         windows: &[VisibilityWindow],
@@ -1167,7 +1167,7 @@ impl LiveWriteSet {
                     && state.record.last_seq == window.after
                     && !window.changes.notes
                     && !window.changes.folders
-                    && !window.changes.erasures =>
+                    && !window.changes.purges =>
             {
                 None
             }
@@ -1178,36 +1178,16 @@ impl LiveWriteSet {
         }
     }
 
-    pub(crate) fn needs_storage_read(
-        &self,
-        store: &CanonicalStore,
-        windows: &[VisibilityWindow],
-    ) -> bool {
-        let mut active = Vec::with_capacity(self.guards.len());
+    pub(crate) fn needs_storage_read(&self, windows: &[VisibilityWindow]) -> bool {
         for guard in &self.guards {
             let Some(state) = guard.state() else {
                 continue;
             };
-            active.push(&state.record.scope);
             if Self::guard_refresh_changes(state, windows).is_some() {
                 return true;
             }
         }
-        if windows
-            .iter()
-            .any(|window| window.changes.erasures && !active.contains(&&window.scope))
-        {
-            return true;
-        }
-        let pending = store
-            .inner
-            .live_visibility
-            .cleanup_debt
-            .lock()
-            .expect("projection cleanup debt");
-        pending
-            .keys()
-            .any(|scope| self.spaces.binary_search(&scope.space_id).is_ok())
+        false
     }
 
     pub(crate) fn committing(&mut self) {
@@ -1222,52 +1202,32 @@ impl LiveWriteSet {
         self.preserve = true;
     }
 
-    pub(crate) async fn published(
-        mut self,
-        store: &CanonicalStore,
-        windows: &[VisibilityWindow],
-    ) -> Result<(), PortError> {
-        let cleanup = if windows.iter().any(|window| window.changes.erasures) {
-            match store
-                .projection_cleanup_for_erasure(&source::internal_budget())
-                .await
-            {
-                Ok(cleanup) => cleanup,
-                Err(error) => {
-                    // Record erasure debt BEFORE returning an error so detached redactions
-                    // or purges cannot be lost if a projector re-attaches later.
-                    let mut pending = store
-                        .inner
-                        .live_visibility
-                        .cleanup_debt
-                        .lock()
-                        .expect("projection cleanup debt");
-                    for window in windows.iter().filter(|window| window.changes.erasures) {
-                        pending
-                            .entry(window.scope.clone())
-                            .and_modify(|(after, through)| {
-                                *after = (*after).min(window.after);
-                                *through = (*through).max(window.through);
-                            })
-                            .or_insert((window.after, window.through));
-                    }
-                    return Err(error);
-                }
+    pub(crate) async fn published(mut self, store: &CanonicalStore, windows: &[VisibilityWindow]) {
+        for window in windows {
+            if window.changes.erasures() {
+                store.inner.live_visibility.record_erasure(
+                    &window.scope,
+                    window.through,
+                    window.changes.purges,
+                );
             }
-        } else {
-            store.inner.live_visibility.cleanup()
-        };
-        let mut first_cleanup_error = None;
-        let mut uncovered: Vec<_> = windows
-            .iter()
-            .filter(|window| window.changes.erasures)
-            .collect();
-        let mut failed_scopes = Vec::new();
+        }
         for guard in &mut self.guards {
             let Some(state) = guard.state_mut() else {
                 continue;
             };
-            let Some((changes, _)) = Self::guard_refresh_changes(state, windows) else {
+            if let Some(window) = windows
+                .iter()
+                .find(|window| window.scope == state.record.scope)
+            {
+                if window.changes.erasures() {
+                    state.required_erasure_seq = state.required_erasure_seq.max(window.through);
+                }
+                if window.changes.purges {
+                    state.retire_lookup_before(window.through);
+                }
+            }
+            let Some((changes, exact_through)) = Self::guard_refresh_changes(state, windows) else {
                 if let Some(window) = windows
                     .iter()
                     .find(|window| window.scope == state.record.scope)
@@ -1277,109 +1237,26 @@ impl LiveWriteSet {
                 continue;
             };
             let budget = source::internal_budget();
-            let after = state.record.last_seq;
-            let visibility = match source::refresh(store, state, &budget, changes).await {
-                Ok(checked) => {
-                    if let Some(floor) = state.retired_before {
-                        store
-                            .inner
-                            .live_visibility
-                            .record_retired_floor(&state.record.scope, floor);
-                    }
-                    if changes.erasures {
-                        uncovered.retain(|window| {
-                            window.scope != state.record.scope
-                                || window.after < after
-                                || window.through > checked.through
-                        });
-                    }
-                    checked.visibility
-                }
-                Err(source::RefreshError::Cleanup(error)) => {
-                    state.readable = false;
-                    failed_scopes.push(state.record.scope.clone());
-                    first_cleanup_error.get_or_insert(error);
-                    continue;
-                }
-                Err(source::RefreshError::Visibility(error)) => Err(error),
-            };
+            let visibility =
+                source::refresh(store, state, &budget, changes, exact_through.is_none()).await;
+            if state.required_erasure_seq > SpaceSeq::ZERO {
+                store
+                    .inner
+                    .live_visibility
+                    .record_required_erasure_seq(&state.record.scope, state.required_erasure_seq);
+            }
+            if let Some(floor) = state.retired_before {
+                store
+                    .inner
+                    .live_visibility
+                    .record_retired_floor(&state.record.scope, floor);
+            }
             state.readable = visibility.is_ok();
             if let Err(error) = visibility {
                 tracing::warn!(?error, "canonical visibility admission needs a fresh cut");
             }
         }
-        if let Some(cleanup) = cleanup {
-            let mut debt = {
-                let mut pending = store
-                    .inner
-                    .live_visibility
-                    .cleanup_debt
-                    .lock()
-                    .expect("projection cleanup debt");
-                // A retained admission can belong to the old writer epoch. Its failed
-                // refresh cannot acknowledge physical erasure in the committed window.
-                for window in uncovered {
-                    pending
-                        .entry(window.scope.clone())
-                        .and_modify(|(after, through)| {
-                            *after = (*after).min(window.after);
-                            *through = (*through).max(window.through);
-                        })
-                        .or_insert((window.after, window.through));
-                }
-                pending
-                    .iter()
-                    .filter(|(scope, _)| {
-                        self.spaces.binary_search(&scope.space_id).is_ok()
-                            && !failed_scopes.contains(scope)
-                    })
-                    .map(|(scope, &(after, through))| VisibilityWindow {
-                        scope: scope.clone(),
-                        after,
-                        through,
-                        changes: VisibilityChanges::all(),
-                    })
-                    .collect::<Vec<_>>()
-            };
-            debt.sort_unstable_by(|left, right| left.scope.space_id.cmp(&right.scope.space_id));
-            for window in debt {
-                let result = source::erase_window(store, cleanup.as_ref(), &window).await;
-                match result {
-                    Err(error) => {
-                        for state in self.guards.iter_mut().filter_map(|guard| guard.state_mut()) {
-                            if state.record.scope == window.scope {
-                                state.readable = false;
-                            }
-                        }
-                        first_cleanup_error.get_or_insert(error);
-                    }
-                    Ok(purged) => {
-                        if purged {
-                            store
-                                .inner
-                                .live_visibility
-                                .record_retired_floor(&window.scope, window.through);
-                            for state in
-                                self.guards.iter_mut().filter_map(|guard| guard.state_mut())
-                            {
-                                if state.record.scope == window.scope {
-                                    state.retire_lookup_before(window.through);
-                                }
-                            }
-                        }
-                        store
-                            .inner
-                            .live_visibility
-                            .cleanup_debt
-                            .lock()
-                            .expect("projection cleanup debt")
-                            .remove(&window.scope);
-                    }
-                }
-            }
-        }
         self.preserve = true;
-        first_cleanup_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1421,113 +1298,6 @@ impl Drop for LiveWriteSet {
 impl CanonicalStore {
     pub fn live_visibility_fence(&self) -> LiveLifecycleFence {
         self.inner.live_visibility.clone()
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn set_projection_visibility_cleanup(
-        &self,
-        ctx: &MaintenanceContext,
-        cleanup: Arc<dyn ProjectionVisibilityCleanup>,
-    ) -> Result<(), PortError> {
-        ctx.authority.require(ServicePurpose::Projection)?;
-        *self
-            .inner
-            .live_visibility
-            .cleanup
-            .write()
-            .expect("projection cleanup registry") = Some(cleanup);
-        Ok(())
-    }
-
-    pub(crate) async fn retry_purged_note_cleanup(
-        &self,
-        scope: &HistoryScope,
-        through: SpaceSeq,
-        note: &NoteId,
-        budget: &CallBudget,
-    ) -> Result<(), PortError> {
-        self.replay_projection_erasure(
-            ProjectionErasures {
-                scope: scope.clone(),
-                through,
-                purged: vec![note.clone()],
-                redacted: Vec::new(),
-            },
-            budget,
-        )
-        .await
-    }
-
-    pub(crate) async fn retry_redacted_chat_cleanup(
-        &self,
-        committed: &Committed<RedactedChat>,
-        budget: &CallBudget,
-    ) -> Result<(), PortError> {
-        let through = committed.receipt.seq();
-        let value = &committed.value;
-        // Receipts preserve the affected entries even if another command moved a redacted-at marker.
-        let redacted = std::iter::once(value.entry)
-            .chain(value.invalidated_contexts.iter().copied())
-            .map(|entry| ProjectionRedactedEntry {
-                thread: value.thread.clone(),
-                entry,
-                redacted_at: through,
-            })
-            .collect();
-        self.replay_projection_erasure(
-            ProjectionErasures {
-                scope: committed.receipt.scope().clone(),
-                through,
-                purged: Vec::new(),
-                redacted,
-            },
-            budget,
-        )
-        .await
-    }
-
-    async fn replay_projection_erasure(
-        &self,
-        erasures: ProjectionErasures,
-        budget: &CallBudget,
-    ) -> Result<(), PortError> {
-        let Some(callback) = self.projection_cleanup_for_erasure(budget).await? else {
-            return Ok(());
-        };
-        let retry = |error: PortError| {
-            crate::codec::unknown_commit_outcome("projection_cleanup_retry", error.to_string())
-        };
-        let deadline =
-            crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
-        let mut visibility = budgeted(
-            budget,
-            deadline,
-            self.inner
-                .live_visibility
-                .for_write(vec![erasures.scope.space_id.clone()]),
-        )
-        .await
-        .map_err(retry)?;
-        visibility.committing();
-        if !erasures.purged.is_empty() {
-            self.inner
-                .live_visibility
-                .record_retired_floor(&erasures.scope, erasures.through);
-            for state in visibility
-                .guards
-                .iter_mut()
-                .filter_map(|guard| guard.state_mut())
-            {
-                if state.record.scope == erasures.scope {
-                    state.retire_lookup_before(erasures.through);
-                }
-            }
-        }
-        callback
-            .erase_visibility(self, &erasures)
-            .await
-            .map_err(retry)?;
-        visibility.published(self, &[]).await.map_err(retry)
     }
 
     pub async fn projection_owner_identity(
@@ -1765,63 +1535,19 @@ impl CanonicalStore {
         }
         let record =
             source::owner_space_record(self, &fence.process, scope, &ctx.budget, deadline).await?;
-        let pending = fence
-            .cleanup_debt
-            .lock()
-            .expect("projection cleanup debt")
-            .get(scope)
-            .copied();
+        let (db_purge_floor, db_redact_floor) =
+            source::read_erasure_floors(self, scope, &ctx.budget, deadline).await?;
         let mut retired_floor: Option<SpaceSeq> = fence.retired_floor(scope);
-        if let Some((after, through)) = pending
-            && let Some(callback) = fence.cleanup()
-        {
-            let window = VisibilityWindow {
-                scope: scope.clone(),
-                after,
-                through,
-                changes: VisibilityChanges::all(),
-            };
-            let purged = source::erase_window(self, callback.as_ref(), &window).await?;
-            if purged {
-                // Persist retired_floor on the fence BEFORE removing cleanup_debt
-                // so a retry after NotReady or seed failure cannot admit a pre-purge lookup.
-                fence.record_retired_floor(scope, through);
-                if let Some(old_state) = old.state_mut()
-                    && &old_state.record.scope == scope
-                {
-                    old_state.retire_lookup_before(through);
-                }
-                retired_floor = Some(retired_floor.map_or(through, |cur| cur.max(through)));
-            }
-            fence
-                .cleanup_debt
-                .lock()
-                .expect("projection cleanup debt")
-                .remove(scope);
+        if db_purge_floor > SpaceSeq::ZERO {
+            fence.record_retired_floor(scope, db_purge_floor);
+            retired_floor =
+                Some(retired_floor.map_or(db_purge_floor, |cur| cur.max(db_purge_floor)));
         }
-        if let Some(old_state) = old.state_mut()
-            && !old_state.readable
-            && &old_state.record.scope == scope
-            && old_state.record.last_seq < record.last_seq
-            && let Some(callback) = fence.cleanup()
-        {
-            let window = VisibilityWindow {
-                scope: scope.clone(),
-                after: old_state.record.last_seq,
-                through: record.last_seq,
-                changes: VisibilityChanges {
-                    notes: false,
-                    folders: false,
-                    erasures: true,
-                },
-            };
-            let purged = source::erase_window(self, callback.as_ref(), &window).await?;
-            if purged {
-                fence.record_retired_floor(scope, record.last_seq);
-                old_state.retire_lookup_before(record.last_seq);
-                retired_floor =
-                    Some(retired_floor.map_or(record.last_seq, |cur| cur.max(record.last_seq)));
-            }
+        let required_erasure = db_purge_floor
+            .max(db_redact_floor)
+            .max(fence.required_erasure_seq(scope));
+        if required_erasure > SpaceSeq::ZERO {
+            fence.record_required_erasure_seq(scope, required_erasure);
         }
         if let Some(old_state) = old.state_mut()
             && &old_state.record.scope == scope
@@ -1845,6 +1571,7 @@ impl CanonicalStore {
                 old_state.record.active_epoch,
                 old_state.lookup_generation,
                 old_state.retired_before,
+                old_state.required_erasure_seq,
                 old_state.peak_private_bytes,
             );
             old_state.release_private_memory();
@@ -1854,18 +1581,25 @@ impl CanonicalStore {
         };
         let mut state = LiveState::new(record, lookup)?;
         source::seed(self, &mut state, &ctx.budget, deadline).await?;
+        state.required_erasure_seq = state.required_erasure_seq.max(required_erasure);
         if let Some(floor) = retired_floor {
             state.retired_before = Some(state.retired_before.map_or(floor, |cur| cur.max(floor)));
         }
-        if let Some((prev_scope, prev_epoch, prev_gen, prev_retired, prev_peak)) = previous_meta {
+        if let Some((prev_scope, prev_epoch, prev_gen, prev_retired, prev_erasure, prev_peak)) =
+            previous_meta
+        {
             if prev_scope == state.record.scope && prev_epoch == state.record.active_epoch {
                 state.lookup_generation = state.lookup_generation.max(prev_gen);
                 state.retired_before = match (state.retired_before, prev_retired) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
+                state.required_erasure_seq = state.required_erasure_seq.max(prev_erasure);
             }
             state.peak_private_bytes = state.peak_private_bytes.max(prev_peak);
+        }
+        if state.required_erasure_seq > SpaceSeq::ZERO {
+            fence.record_required_erasure_seq(scope, state.required_erasure_seq);
         }
         if let Some(mark) = fence
             .suspended_watermarks
@@ -1970,6 +1704,11 @@ impl CanonicalStore {
         if let Some(state) = guard.state() {
             state.record.scope.check(scope)?;
         }
+        fence
+            .required_erasure_seq
+            .lock()
+            .expect("projection required erasure seq")
+            .retain(|k, _| k.space_id != scope.space_id);
         fence
             .retired_floors
             .lock()

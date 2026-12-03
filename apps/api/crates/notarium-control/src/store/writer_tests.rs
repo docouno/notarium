@@ -51,43 +51,49 @@ async fn abandon_waiting_writers(store: &ControlStore) {
     );
     assert_eq!(store.write_queue.available_permits(), MAX_QUEUED_WRITERS);
 
-    // Allow BEGIN/advisory-lock workers to reach the database. The caller's
-    // budget expires first, but rollback ownership must survive its future.
+    // Allow BEGIN/advisory-lock attempts to expire under the caller budget.
+    // Inline admission returns its permits promptly without wedging pauses.
     let results = attempts.await;
     assert!(
         results
             .iter()
             .all(|result| matches!(result, Err(PortError::DeadlineExceeded(_))))
     );
-    assert_eq!(store.write_admission.available_permits(), 0);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(15),
-            store.writes.clone().write_owned()
-        )
-        .await
-        .is_err()
-    );
-}
-async fn await_rollback_ack(store: &ControlStore) {
-    let pause = tokio::time::timeout(Duration::from_secs(2), store.writes.clone().write_owned())
-        .await
-        .unwrap();
     assert_eq!(
         store.write_admission.available_permits(),
         store.max_active_writers()
     );
+    let pause = tokio::time::timeout(
+        Duration::from_millis(50),
+        store.writes.clone().write_owned(),
+    )
+    .await
+    .expect("timed-out inline writers must not wedge pause_writes");
     drop(pause);
-    store
-        .write(budget(2000))
-        .await
-        .unwrap()
-        .rollback()
-        .await
-        .unwrap();
+}
+async fn await_pool_recovery(store: &ControlStore) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match store.write(budget(500)).await {
+            Ok(tx) => {
+                tx.rollback().await.unwrap();
+                break;
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => {
+                panic!("control writer pool failed to recover after blocker rollback: {err:?}")
+            }
+        }
+    }
+    assert_eq!(
+        store.write_admission.available_permits(),
+        store.max_active_writers()
+    );
 }
 #[tokio::test]
-async fn sqlite_cancelled_begin_keeps_writer_fence_until_driver_ack() {
+async fn sqlite_cancelled_begin_recovers_without_pool_leak() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -117,13 +123,13 @@ async fn sqlite_cancelled_begin_keeps_writer_fence_until_driver_ack() {
         .unwrap();
     abandon_waiting_writers(&store).await;
     sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
-    await_rollback_ack(&store).await;
+    await_pool_recovery(&store).await;
     blocker.close().await.unwrap();
     store.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
-async fn postgres_cancelled_admission_keeps_writer_fence_until_driver_ack() {
+async fn postgres_cancelled_admission_recovers_without_pool_leak() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../.artifacts/control-db-fixture/active.json");
     let descriptor: serde_json::Value =
@@ -180,7 +186,19 @@ async fn postgres_cancelled_admission_keeps_writer_fence_until_driver_ack() {
         .unwrap();
     abandon_waiting_writers(&store).await;
     sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
-    await_rollback_ack(&store).await;
+    await_pool_recovery(&store).await;
+    // Exercise every pool slot to verify no leaked open-transaction connection remains.
+    for _ in 0..(POSTGRES_MAX_ACTIVE_WRITERS + 2) {
+        let tx = store.write(budget(1000)).await.unwrap();
+        tx.rollback().await.unwrap();
+    }
+    let idle_in_tx: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname='writer_ownership_test' AND state='idle in transaction'",
+    )
+    .fetch_one(&mut blocker)
+    .await
+    .unwrap();
+    assert_eq!(idle_in_tx, 0);
     blocker.close().await.unwrap();
     store.close().await;
     sqlx::query("DROP DATABASE writer_ownership_test")

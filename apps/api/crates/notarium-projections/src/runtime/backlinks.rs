@@ -11,7 +11,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::SpaceLifecycle,
+    auth::{SpaceKind, SpaceLifecycle},
     error::{PortError, ValidationReason},
     ids::{ChatThreadId, NoteId, ProjectionGeneration, SpaceId, SpaceSeq, ThreadEntrySeq},
     model::{HistoryScope, NoteRef, SnapshotCut},
@@ -136,22 +136,6 @@ impl ProjectionEngine {
             .ok_or_else(owner_unavailable)?;
         let endpoint = resolver.resolve(&identity).ok_or_else(owner_unavailable)?;
         Ok(BacklinkOwner::Peer { endpoint, identity })
-    }
-
-    pub async fn chat_backlinks(
-        &self,
-        ctx: SpaceContext,
-        note: &NoteId,
-        causal: CausalBasis,
-    ) -> Result<ChatBacklinkPage, PortError> {
-        self.chat_backlinks_page(
-            ctx,
-            note,
-            causal,
-            None,
-            PageLimit::new(50).expect("fixed page limit"),
-        )
-        .await
     }
 
     pub async fn chat_backlinks_page(
@@ -291,11 +275,15 @@ impl ProjectionEngine {
         let mut add = |scope: &HistoryScope, required: SpaceSeq| -> Result<(), PortError> {
             if scope.space_id == target.space_id {
                 target.check(scope)?;
-            }
-            if ctx.auth().spaces().contains_key(&scope.space_id) {
                 let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
                 *slot = (*slot).max(required);
+                return Ok(());
             }
+            if !can_probe_foreign_backlink_space(ctx.auth(), &scope.space_id) {
+                return Ok(());
+            }
+            let slot = watermarks.entry(scope.clone()).or_insert(SpaceSeq::ZERO);
+            *slot = (*slot).max(required);
             Ok(())
         };
         match causal {
@@ -310,11 +298,12 @@ impl ProjectionEngine {
                 }
             }
         }
-        let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
-        {
+        let required = {
             let permit = self.live_handle(target)?.try_read()?;
+            let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
             check_causal_head(&permit, required)?;
-        }
+            required.max(permit.required_erasure_seq())
+        };
         let remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
         let target_cut = self
             .wait_for_cut(target, required, &ctx.budget, remaining)
@@ -323,15 +312,36 @@ impl ProjectionEngine {
             let mut projection = self.projection_context_for(ctx);
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let owner = self.backlink_owner(&projection, &scope).await?;
-            {
+            let source_required = {
                 let read = owner.admit(self, &scope)?;
-                if read.permit.space().lifecycle != SpaceLifecycle::Active {
+                if matches!(
+                    ctx.auth().kind(),
+                    notarium_core::auth::PrincipalKind::SearchIndexing
+                ) || read.permit.space().kind == SpaceKind::Instance
+                    || read.permit.space().lifecycle != SpaceLifecycle::Active
+                {
+                    continue;
+                }
+                let Ok(source_ctx) =
+                    SpaceContext::new(ctx.auth().clone(), scope.clone(), ctx.budget.clone())
+                else {
+                    continue;
+                };
+                if super::read::can_view_space_entry(
+                    &read.permit,
+                    &source_ctx,
+                    read.permit.root_folder_id(),
+                    true,
+                )
+                .is_err()
+                {
                     continue;
                 }
                 // Observing a foreign Space's causal state taints a pinned run.
                 ctx.auth().mark_chat_read_taint(read.permit.space(), false);
                 check_causal_head(&read.permit, seq)?;
-            }
+                seq.max(read.permit.required_erasure_seq())
+            };
             // A shared generation may already contain the required source cut,
             // including when the peer projector is stopped.
             if target_cut
@@ -339,14 +349,16 @@ impl ProjectionEngine {
                 .watermarks(&scope.space_id)
                 .await?
                 .is_some_and(|row| {
-                    row.scope == scope && !row.seed_in_progress && row.projected_seq >= seq
+                    row.scope == scope
+                        && !row.seed_in_progress
+                        && row.projected_seq >= source_required
                 })
             {
                 continue;
             }
             projection.budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
             let source = owner
-                .wait_for_projected(self, &scope, seq, &projection.budget)
+                .wait_for_projected(self, &scope, source_required, &projection.budget)
                 .await?;
             if source.generation != target_cut.cut.generation {
                 return Err(owner_unavailable());
@@ -365,12 +377,15 @@ impl ProjectionEngine {
         let mut scopes = BTreeMap::from([(scope.space_id.clone(), Some(scope.clone()))]);
         for row in candidates {
             if scopes.contains_key(&row.thread_space_id)
-                || !ctx.auth().spaces().contains_key(&row.thread_space_id)
+                || !can_probe_foreign_backlink_space(ctx.auth(), &row.thread_space_id)
             {
                 continue;
             }
             let current = match self.canonical().read_space(&row.thread_space_id).await {
-                Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => {
+                Ok(record)
+                    if record.space.lifecycle == SpaceLifecycle::Active
+                        && record.space.kind != SpaceKind::Instance =>
+                {
                     Some(record.scope)
                 }
                 Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
@@ -394,134 +409,212 @@ impl ProjectionEngine {
             }
         }
 
-        // Resolve routes before taking any gates. Acquire actual owner permits
-        // in SpaceId order and retain them through construction of the result.
-        let mut permits = BTreeMap::new();
-        for (id, (current, owner)) in routes {
-            permits.insert(id, owner.admit(self, &current)?);
-        }
-        let target = &permits
-            .get(&scope.space_id)
-            .ok_or(DomainError::ResourceNotFound)?
-            .permit;
-        authorize_entry(ctx, target)?;
-        super::read::ensure_active(target, ctx, note)?;
-
-        let mut by_space: BTreeMap<SpaceId, Vec<usize>> = BTreeMap::new();
-        for (idx, row) in candidates.iter().enumerate() {
-            let Some(source) = permits.get(&row.thread_space_id) else {
-                continue;
-            };
-            if source.permit.scope().incarnation != row.source_incarnation
-                || row.target_incarnation != scope.incarnation
-            {
-                continue;
-            }
-            by_space
-                .entry(row.thread_space_id.clone())
-                .or_default()
-                .push(idx);
-        }
-
-        let mut verified_by_index = BTreeMap::new();
-        for (space_id, indices) in by_space {
-            let Some(source) = permits.get(&space_id) else {
-                continue;
-            };
-            let unique_threads: Vec<ChatThreadId> = indices
-                .iter()
-                .map(|&idx| candidates[idx].thread_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let heads = source
-                .canonical
-                .read_projection_chat_heads(
-                    &projection,
-                    source.permit.scope(),
-                    Some(source.permit.head()),
-                    &unique_threads,
-                )
-                .await?;
-            let visible_heads: BTreeMap<ChatThreadId, _> = heads
-                .into_iter()
-                .filter(|(_, head)| {
-                    let thread = &head.thread;
-                    ctx.auth()
-                        .can_view_chat_thread(
-                            source.permit.space(),
-                            thread.kind,
-                            &thread.owner,
-                            thread.project_folder.as_ref(),
-                            thread.tainted,
+        // Resolve routes before taking any gates. Never hold `LiveReadPermit`
+        // across canonical DB `.await` calls so writers and concurrent readers
+        // are never stalled while verifying backlinks: capture `(scope, head)`
+        // under short permits, release them, query canonical storage, then
+        // re-acquire permits briefly to verify every checked Space stayed at
+        // its exact verified head before delivering the page.
+        const MAX_VERIFY_ATTEMPTS: usize = 4;
+        for attempt in 0..MAX_VERIFY_ATTEMPTS {
+            let captured: BTreeMap<
+                SpaceId,
+                (
+                    CanonicalStore,
+                    HistoryScope,
+                    SpaceSeq,
+                    notarium_core::auth::Space,
+                ),
+            > = {
+                let mut permits = BTreeMap::new();
+                for (id, (current, owner)) in &routes {
+                    permits.insert(id.clone(), owner.admit(self, current)?);
+                }
+                let target = &permits
+                    .get(&scope.space_id)
+                    .ok_or(DomainError::ResourceNotFound)?
+                    .permit;
+                authorize_entry(ctx, target)?;
+                super::read::ensure_active(target, ctx, note)?;
+                permits
+                    .into_iter()
+                    .map(|(id, read)| {
+                        (
+                            id,
+                            (
+                                read.canonical,
+                                read.permit.scope().clone(),
+                                read.permit.head(),
+                                read.permit.space().clone(),
+                            ),
                         )
-                        .is_ok()
-                })
-                .collect();
+                    })
+                    .collect()
+            };
 
-            let mut check_indices = Vec::new();
-            let mut occurrences = Vec::new();
-            for idx in indices {
-                let row = &candidates[idx];
-                if !visible_heads.contains_key(&row.thread_id) {
+            let mut by_space: BTreeMap<SpaceId, Vec<usize>> = BTreeMap::new();
+            for (idx, row) in candidates.iter().enumerate() {
+                let Some((_, source_scope, _, _)) = captured.get(&row.thread_space_id) else {
+                    continue;
+                };
+                if source_scope.incarnation != row.source_incarnation
+                    || row.target_incarnation != scope.incarnation
+                {
                     continue;
                 }
-                let ref_ordinal = u32::try_from(row.ref_ordinal).map_err(|_| {
-                    internal_not_committed("chat_backlinks", "invalid derived reference ordinal")
-                })?;
-                check_indices.push(idx);
-                occurrences.push(ProjectionChatRef {
-                    locator: ProjectionChatRefLocator {
-                        source: source.permit.scope().clone(),
-                        entry: ProjectionChatEntryKey {
-                            thread: row.thread_id.clone(),
-                            seq: row.entry_seq,
+                by_space
+                    .entry(row.thread_space_id.clone())
+                    .or_default()
+                    .push(idx);
+            }
+
+            let mut verified_by_index = BTreeMap::new();
+            for (space_id, indices) in by_space {
+                let Some((source_canonical, source_scope, source_head, source_space)) =
+                    captured.get(&space_id)
+                else {
+                    continue;
+                };
+                let unique_threads: Vec<ChatThreadId> = indices
+                    .iter()
+                    .map(|&idx| candidates[idx].thread_id.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let heads = source_canonical
+                    .read_projection_chat_heads(
+                        &projection,
+                        source_scope,
+                        Some(*source_head),
+                        &unique_threads,
+                    )
+                    .await?;
+                let visible_heads: BTreeMap<ChatThreadId, _> = heads
+                    .into_iter()
+                    .filter(|(thread_id, head)| {
+                        let thread = &head.thread;
+                        ctx.auth()
+                            .can_view_chat_thread(
+                                source_space,
+                                thread_id,
+                                thread.kind,
+                                &thread.owner,
+                                thread.project_folder.as_ref(),
+                                thread.tainted,
+                            )
+                            .is_ok()
+                    })
+                    .collect();
+
+                let mut check_indices = Vec::new();
+                let mut occurrences = Vec::new();
+                for idx in indices {
+                    let row = &candidates[idx];
+                    if !visible_heads.contains_key(&row.thread_id) {
+                        continue;
+                    }
+                    let ref_ordinal = u32::try_from(row.ref_ordinal).map_err(|_| {
+                        internal_not_committed(
+                            "chat_backlinks",
+                            "invalid derived reference ordinal",
+                        )
+                    })?;
+                    check_indices.push(idx);
+                    occurrences.push(ProjectionChatRef {
+                        locator: ProjectionChatRefLocator {
+                            source: source_scope.clone(),
+                            entry: ProjectionChatEntryKey {
+                                thread: row.thread_id.clone(),
+                                seq: row.entry_seq,
+                            },
+                            revision: row.source_revision.clone(),
+                            ref_ordinal,
                         },
-                        revision: row.source_revision.clone(),
-                        ref_ordinal,
-                    },
-                    target: NoteRef {
-                        space_id: scope.space_id.clone(),
-                        note_id: note.clone(),
-                    },
-                    target_scope: scope.clone(),
+                        target: NoteRef {
+                            space_id: scope.space_id.clone(),
+                            note_id: note.clone(),
+                        },
+                        target_scope: scope.clone(),
+                    });
+                }
+                if occurrences.is_empty() {
+                    continue;
+                }
+                let verified = source_canonical
+                    .verify_projection_chat_refs(&projection, &occurrences)
+                    .await?;
+                for (idx, ok) in check_indices.into_iter().zip(verified) {
+                    if !ok {
+                        continue;
+                    }
+                    let row = &candidates[idx];
+                    if let Some(head) = visible_heads.get(&row.thread_id) {
+                        verified_by_index.insert(
+                            idx,
+                            (
+                                row.clone(),
+                                ChatBacklink {
+                                    thread: head.thread.clone(),
+                                    title: head.title.clone(),
+                                    entry: row.entry_seq,
+                                },
+                                head.thread.tainted,
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let mut permits = BTreeMap::new();
+            for (id, (current, owner)) in &routes {
+                permits.insert(id.clone(), owner.admit(self, current)?);
+            }
+            let target = &permits
+                .get(&scope.space_id)
+                .ok_or(DomainError::ResourceNotFound)?
+                .permit;
+            authorize_entry(ctx, target)?;
+            super::read::ensure_active(target, ctx, note)?;
+            let unchanged = captured
+                .iter()
+                .all(|(id, (_, cap_scope, cap_head, cap_space))| {
+                    permits.get(id).is_some_and(|live| {
+                        live.permit.scope() == cap_scope
+                            && live.permit.head() == *cap_head
+                            && live.permit.space() == cap_space
+                    })
+                });
+            if unchanged {
+                let links = verified_by_index.into_values().collect();
+                return Ok(VerifiedBacklinks {
+                    visible: links,
+                    permits,
                 });
             }
-            if occurrences.is_empty() {
-                continue;
+            drop(permits);
+            if attempt + 1 == MAX_VERIFY_ATTEMPTS {
+                return Err(owner_unavailable());
             }
-            let verified = source
-                .canonical
-                .verify_projection_chat_refs(&projection, &occurrences)
-                .await?;
-            for (idx, ok) in check_indices.into_iter().zip(verified) {
-                if !ok {
-                    continue;
-                }
-                let row = &candidates[idx];
-                if let Some(head) = visible_heads.get(&row.thread_id) {
-                    verified_by_index.insert(
-                        idx,
-                        (
-                            row.clone(),
-                            ChatBacklink {
-                                thread: head.thread.clone(),
-                                title: head.title.clone(),
-                                entry: row.entry_seq,
-                            },
-                            head.thread.tainted,
-                        ),
-                    );
-                }
-            }
+            tokio::task::yield_now().await;
         }
-
-        let links = verified_by_index.into_values().collect();
-        Ok(VerifiedBacklinks {
-            visible: links,
-            permits,
-        })
+        Err(owner_unavailable())
     }
+}
+
+fn can_probe_foreign_backlink_space(
+    auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &SpaceId,
+) -> bool {
+    if matches!(
+        auth.kind(),
+        notarium_core::auth::PrincipalKind::SearchIndexing
+    ) || auth.is_instance_space(space_id)
+    {
+        return false;
+    }
+    auth.spaces()
+        .get(space_id)
+        .is_some_and(|grant| !grant.read_classes.is_empty())
 }
 
 fn apply_delivered_taint(ctx: &SpaceContext, verified: &VerifiedBacklinks) {

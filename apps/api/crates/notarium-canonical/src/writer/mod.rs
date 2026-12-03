@@ -16,7 +16,7 @@ use notarium_core::{
         SpaceSeq,
     },
     model::{HistoryScope, Lifecycle},
-    ports::CallBudget,
+    ports::{AuthorityGuard, CallBudget, ConfirmedChatStep},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::Row;
@@ -49,10 +49,9 @@ pub struct CommandIdentitySpec {
     pub actor: PrincipalId,
     pub command_key: CommandKey,
     pub command_hash: ContentDigest,
-    stored_fingerprints: Option<Arc<fingerprint::StoredFingerprints>>,
+    fingerprint_proof: Option<Arc<fingerprint::ConfirmedCommandProof>>,
     pub(crate) require_receipt_detail: bool,
-    pub(crate) authority:
-        Option<Arc<(notarium_core::auth::EngineAuthContext, replay::ReplayPolicy)>>,
+    pub(crate) authority: Option<Arc<replay::ReplayAuthority>>,
 }
 impl CommandIdentitySpec {
     pub fn new(actor: PrincipalId, command_key: CommandKey, command_hash: ContentDigest) -> Self {
@@ -61,9 +60,16 @@ impl CommandIdentitySpec {
             command_key,
             command_hash,
             authority: None,
-            stored_fingerprints: None,
+            fingerprint_proof: None,
             require_receipt_detail: false,
         }
+    }
+    pub(crate) fn confirmed_chat_step(&self) -> Option<&Arc<ConfirmedChatStep>> {
+        self.fingerprint_proof.as_deref().map(|proof| &proof.step)
+    }
+
+    pub(crate) fn canonical_effect(&self) -> Option<&AuthorityGuard> {
+        self.authority.as_deref()?.canonical_effect.as_ref()
     }
 }
 
@@ -104,6 +110,21 @@ pub struct ItemCommitArtifacts {
     pub response_bytes: Vec<u8>,
 }
 
+pub(crate) enum CommitAction {
+    Confirmed(Box<dyn FnOnce() + Send>),
+    ConfirmedOrUnknown(Box<dyn FnOnce() + Send>),
+}
+
+impl CommitAction {
+    pub(crate) fn settle(self, confirmed: bool) {
+        match self {
+            Self::Confirmed(action) if confirmed => action(),
+            Self::ConfirmedOrUnknown(action) => action(),
+            Self::Confirmed(_) => {}
+        }
+    }
+}
+
 impl ItemCommitArtifacts {
     pub(crate) fn unsequenced(response_bytes: Vec<u8>) -> Self {
         Self {
@@ -131,7 +152,7 @@ pub struct ItemExecCtx {
     pending_dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
-    after_commit: Option<Box<dyn FnOnce() + Send>>,
+    after_commit: Option<CommitAction>,
 }
 
 impl ItemExecCtx {
@@ -178,7 +199,7 @@ impl ItemExecCtx {
         Ok(next)
     }
 
-    /// Retains a Phase-1 `StagedBlobTicket` (and its local shared digest guard) through outer SQL commit/rollback
+    /// Retains a Phase-1 `StagedBlobTicket` through outer SQL commit/rollback
     /// and merges its directory `fsync` targets into the coalesced batch set.
     pub fn record_staged_ticket(&mut self, ticket: StagedBlobTicket) {
         self.pending_dir_syncs.merge(&ticket.local_pending_dirs);
@@ -192,50 +213,11 @@ impl ItemExecCtx {
     }
 
     pub(crate) fn on_commit(&mut self, action: impl FnOnce() + Send + 'static) {
-        self.after_commit = Some(Box::new(action));
+        self.after_commit = Some(CommitAction::Confirmed(Box::new(action)));
     }
 
-    pub(crate) fn new_for_batch(
-        scope: HistoryScope,
-        space: notarium_core::auth::Space,
-        active_epoch: LeaseEpoch,
-        root_folder_id: FolderId,
-        current_effective_cut: SpaceSeq,
-    ) -> Self {
-        Self {
-            scope,
-            space,
-            active_epoch,
-            root_folder_id,
-            effective_cut_before: current_effective_cut,
-            current_seq: current_effective_cut,
-            allocated_count: 0,
-            receipt_status: "completed",
-            pending_dir_syncs: PendingDirSyncs::default(),
-            retained_tickets: Vec::new(),
-            retained_guards: Vec::new(),
-            after_commit: None,
-        }
-    }
-
-    pub(crate) fn into_batch_parts(
-        self,
-    ) -> (
-        &'static str,
-        PendingDirSyncs,
-        Vec<StagedBlobTicket>,
-        Vec<Box<dyn Send>>,
-    ) {
-        debug_assert!(
-            self.after_commit.is_none(),
-            "native items have no post-commit side effects"
-        );
-        (
-            self.receipt_status,
-            self.pending_dir_syncs,
-            self.retained_tickets,
-            self.retained_guards,
-        )
+    pub(crate) fn on_commit_or_unknown(&mut self, action: impl FnOnce() + Send + 'static) {
+        self.after_commit = Some(CommitAction::ConfirmedOrUnknown(Box::new(action)));
     }
 }
 
@@ -244,21 +226,6 @@ pub type ItemExecuteFn = Box<
             &'a mut BackendConn<'_>,
             &'a mut ItemExecCtx,
         ) -> BoxFuture<'a, Result<ItemCommitArtifacts, PortError>>
-        + Send,
->;
-
-pub(crate) enum PgSingleFastAttempt {
-    Handled(BatchExecOutcome),
-    FallbackToStandard,
-}
-
-pub(crate) type PgSingleItemFastFn = Box<
-    dyn for<'a> FnOnce(
-            &'a crate::CanonicalStore,
-            &'a mut sqlx::PgConnection,
-            WriterConfig,
-            &'a WriterFaultState,
-        ) -> BoxFuture<'a, PgSingleFastAttempt>
         + Send,
 >;
 
@@ -275,6 +242,7 @@ pub struct PreparedWriteIntent {
 struct BatchWriteIntent {
     prepared: PreparedWriteIntent,
     room_wal: Option<RoomWalMode>,
+    canonical_effect: Option<AuthorityGuard>,
 }
 
 struct RoomWalMode {
@@ -288,11 +256,21 @@ impl From<PreparedWriteIntent> for BatchWriteIntent {
         Self {
             prepared,
             room_wal: None,
+            canonical_effect: None,
         }
     }
 }
 
 impl BatchWriteIntent {
+    fn canonical_effect(&self) -> Option<&AuthorityGuard> {
+        self.canonical_effect.as_ref().or_else(|| {
+            self.prepared
+                .idempotency
+                .as_ref()
+                .and_then(CommandIdentitySpec::canonical_effect)
+        })
+    }
+
     fn expected_epoch(&self) -> Option<LeaseEpoch> {
         match &self.room_wal {
             Some(mode) if !mode.check_space_lease => None,
@@ -307,27 +285,75 @@ impl BatchWriteIntent {
 }
 
 type BatchGroupReply = Result<(Vec<Result<Vec<u8>, PortError>>, SpaceSeq), PortError>;
+type BoxedAny = Box<dyn std::any::Any + Send>;
+type StandaloneOpFn = Box<
+    dyn for<'a> FnOnce(
+            &'a mut BackendConn<'_>,
+            Option<AuthorityGuard>,
+        ) -> BoxFuture<'a, Result<BoxedAny, PortError>>
+        + Send,
+>;
+type StandaloneAfterCommitFn = Box<dyn FnOnce(BoxedAny) -> Result<BoxedAny, PortError> + Send>;
+
+struct RevokeStandaloneOnDrop {
+    permission: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+impl RevokeStandaloneOnDrop {
+    fn revoke(&self) -> bool {
+        let pending = self.permission.swap(false, Ordering::AcqRel);
+        if pending {
+            self.cancel_notify.notify_waiters();
+        }
+        pending
+    }
+}
+
+impl Drop for RevokeStandaloneOnDrop {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+pub(crate) fn internal_unbounded_budget() -> CallBudget {
+    CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([0u8; 16]),
+        cancellation: notarium_core::ports::Cancellation::default(),
+        remaining: Duration::from_secs(300),
+    }
+}
+
+struct StandaloneWrite {
+    visible_space: Option<SpaceId>,
+    timing: Option<(CallBudget, crate::domain::common::CommandDeadline)>,
+    registration: Option<AuthorityGuard>,
+    commit_permission: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    reservation: QueueReservation,
+    op: StandaloneOpFn,
+    after_commit: StandaloneAfterCommitFn,
+    reply_tx: oneshot::Sender<Result<BoxedAny, PortError>>,
+}
 
 enum QueuedWriteEntry {
     Single {
-        intent: PreparedWriteIntent,
-        sqlite_fast_plan: Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
-        pg_fast_plan: Option<PgSingleItemFastFn>,
-        staged_bytes_reserved: StagedByteReservation,
+        intent: BatchWriteIntent,
+        reservation: QueueReservation,
         reply_tx: oneshot::Sender<Result<Vec<u8>, PortError>>,
     },
     RoomWal {
         intent: BatchWriteIntent,
-        sqlite_fast_plan: Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
-        staged_bytes_reserved: StagedByteReservation,
+        reservation: QueueReservation,
         reply_tx: oneshot::Sender<Result<Vec<u8>, PortError>>,
     },
     Group {
         space_id: SpaceId,
         intents: Vec<PreparedWriteIntent>,
-        staged_bytes_reserved: StagedByteReservation,
+        reservation: QueueReservation,
         reply_tx: oneshot::Sender<BatchGroupReply>,
     },
+    Standalone(Box<StandaloneWrite>),
 }
 
 /// Deterministic fault hooks for storage tests.
@@ -341,6 +367,10 @@ pub struct WriterFaultState {
     #[cfg(feature = "test-support")]
     pub room_wal_admission_pause_once: std::sync::Mutex<Option<RoomWalAdmissionPause>>,
     #[cfg(feature = "test-support")]
+    pub guarded_admission_pause_once: std::sync::Mutex<Option<TestPauseGate>>,
+    #[cfg(feature = "test-support")]
+    pub active_sql_pause_once: std::sync::Mutex<Option<ActiveSqlPauseGate>>,
+    #[cfg(feature = "test-support")]
     pub planned_observation_pause_once: std::sync::Mutex<Option<PlannedObservationPause>>,
     pub pre_commit_space_delays: Mutex<HashMap<SpaceId, Duration>>,
 }
@@ -349,6 +379,28 @@ pub struct WriterFaultState {
 pub struct TestPauseGate {
     pub entered: oneshot::Sender<()>,
     pub release: oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+pub struct ActiveSqlPauseGate {
+    pub entered: oneshot::Sender<notarium_core::ports::Cancellation>,
+    pub release: oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+async fn maybe_pause_active_sql(faults: &WriterFaultState, guard: Option<&AuthorityGuard>) {
+    let Some(guard) = guard else {
+        return;
+    };
+    let pause = faults
+        .active_sql_pause_once
+        .lock()
+        .expect("active sql pause mutex")
+        .take();
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(guard.cancellation().clone());
+        let _ = pause.release.await;
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -393,6 +445,11 @@ struct StagedByteLimiter {
     max_bytes: u64,
     in_flight: AtomicU64,
     notify: Notify,
+}
+
+struct QueueReservation {
+    _bytes: StagedByteReservation,
+    _space: Option<crate::runtime::disclosure::SpaceMutation>,
 }
 
 struct StagedByteReservation {
@@ -574,14 +631,11 @@ impl<'a> WriterWait<'a> {
     }
 
     #[cfg(feature = "test-support")]
-    async fn pause_room_wal_admission(
-        &self,
-        pause: RoomWalAdmissionPause,
-    ) -> Result<(), PortError> {
+    async fn pause_admission(&self, pause: TestPauseGate) -> Result<(), PortError> {
         let abandoned = || {
             cancelled_not_committed(
-                "writer_wal_admission_pause_abandoned",
-                "room WAL admission pause was abandoned before enqueue",
+                "writer_admission_pause_abandoned",
+                "writer admission pause was abandoned before enqueue",
             )
         };
         pause.entered.send(()).map_err(|_| abandoned())?;
@@ -589,7 +643,7 @@ impl<'a> WriterWait<'a> {
             biased;
             _ = self.budget.cancellation.cancelled() => Err(abandoned()),
             _ = tokio::time::sleep_until(self.deadline) => Err(deadline_not_committed(
-                "writer_wal_admission_pause_deadline", "room WAL admission pause expired before enqueue",
+                "writer_admission_pause_deadline", "writer admission pause expired before enqueue",
             )),
             result = pause.release => result.map_err(|_| abandoned()),
         }
@@ -718,32 +772,10 @@ impl WriteCoordinator {
         &self.batch_telemetry
     }
 
-    pub(crate) fn config(&self) -> WriterConfig {
-        self.cfg
-    }
-
-    pub(crate) fn is_accepting(&self) -> bool {
-        self.accepting.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn is_batch_telemetry_enabled(&self) -> bool {
-        self.batch_telemetry.enabled.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_batch_telemetry(&self, duration_ns: u64, items: u32) {
-        self.batch_telemetry.record(duration_ns, items);
-    }
-
     /// Acquires an exclusive writer safe point between Phase-2 batch commits without dropping queued items.
     pub async fn acquire_safe_point(&self) -> WriterSafePointGuard {
         let guard = Arc::clone(&self.commit_gate).write_owned().await;
         WriterSafePointGuard { _guard: guard }
-    }
-
-    pub(crate) fn try_acquire_commit_read_guard(
-        &self,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-        self.commit_gate.clone().try_read_owned().ok()
     }
 
     /// Acquires a shared commit-gate read guard for auxiliary SQL writes that must pause during safe points.
@@ -759,30 +791,26 @@ impl WriteCoordinator {
         budget: &CallBudget,
         intent: PreparedWriteIntent,
     ) -> Result<Vec<u8>, PortError> {
-        self.submit_raw_opt_fast(
-            inner,
-            WriterWait::from_budget(budget),
-            intent.into(),
-            None,
-            None,
-            None,
-        )
-        .await
+        self.submit_raw_inner(inner, WriterWait::from_budget(budget), intent.into(), None)
+            .await
     }
 
-    async fn submit_raw_opt_fast(
+    async fn submit_raw_inner(
         &self,
         inner: &Arc<CanonicalInner>,
         wait: WriterWait<'_>,
         intent: BatchWriteIntent,
-        sqlite_fast_plan: Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
-        pg_fast_plan: Option<PgSingleItemFastFn>,
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<Vec<u8>, PortError> {
         let space = &intent.prepared.scope.space_id;
         if let Some(expected) = intent.expected_epoch() {
             inner.check_writer_epoch(space, expected)?;
         }
+        if let Some(guard) = intent.canonical_effect() {
+            guard.check()?;
+        }
+        #[cfg(feature = "test-support")]
+        let guarded = intent.canonical_effect().is_some();
         let _active_guard = match pretracked_guard {
             Some(g) => g,
             None => self.enter_write_op(space, 1),
@@ -797,35 +825,36 @@ impl WriteCoordinator {
             )
             .await?;
         #[cfg(feature = "test-support")]
-        if intent.room_wal.is_some() {
-            let pause = self
-                .faults
-                .room_wal_admission_pause_once
-                .lock()
-                .expect("room WAL admission pause mutex")
-                .take();
+        {
+            let gate = if intent.room_wal.is_some() {
+                Some(&self.faults.room_wal_admission_pause_once)
+            } else if guarded {
+                Some(&self.faults.guarded_admission_pause_once)
+            } else {
+                None
+            };
+            let pause = gate.and_then(|g| g.lock().expect("writer admission pause mutex").take());
             if let Some(pause) = pause {
-                wait.pause_room_wal_admission(pause).await?;
+                wait.pause_admission(pause).await?;
             }
+        }
+        if let Some(guard) = intent.canonical_effect() {
+            guard.check()?;
         }
         let is_idempotent = intent.replay_safe();
 
         let (reply_tx, reply_rx) = oneshot::channel();
         // Once sent through `permit.send(...)`, the item is admitted: caller drop/cancel NEVER aborts commit!
         let entry = if intent.room_wal.is_some() {
-            debug_assert!(pg_fast_plan.is_none());
             QueuedWriteEntry::RoomWal {
                 intent,
-                sqlite_fast_plan,
-                staged_bytes_reserved: reserved_bytes,
+                reservation: reserved_bytes,
                 reply_tx,
             }
         } else {
             QueuedWriteEntry::Single {
-                intent: intent.prepared,
-                sqlite_fast_plan,
-                pg_fast_plan,
-                staged_bytes_reserved: reserved_bytes,
+                intent,
+                reservation: reserved_bytes,
                 reply_tx,
             }
         };
@@ -878,6 +907,13 @@ impl WriteCoordinator {
         let wait = WriterWait::from_budget(budget);
         for intent in &intents {
             inner.check_writer_epoch(&intent.scope.space_id, intent.active_epoch)?;
+            if let Some(guard) = intent
+                .idempotency
+                .as_ref()
+                .and_then(CommandIdentitySpec::canonical_effect)
+            {
+                guard.check()?;
+            }
         }
         let _active_guard = self.enter_write_op(space_id, intents.len().max(1));
         let total_staged = intents
@@ -886,12 +922,21 @@ impl WriteCoordinator {
         let (permit, reserved_bytes) = self
             .reserve_entry(inner, space_id, budget, wait.deadline, total_staged)
             .await?;
+        for intent in &intents {
+            if let Some(guard) = intent
+                .idempotency
+                .as_ref()
+                .and_then(CommandIdentitySpec::canonical_effect)
+            {
+                guard.check()?;
+            }
+        }
         let all_idempotent = intents.iter().all(|i| i.idempotency.is_some());
         let (reply_tx, reply_rx) = oneshot::channel();
         permit.send(QueuedWriteEntry::Group {
             space_id: space_id.clone(),
             intents,
-            staged_bytes_reserved: reserved_bytes,
+            reservation: reserved_bytes,
             reply_tx,
         });
 
@@ -913,6 +958,77 @@ impl WriteCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_standalone(
+        &self,
+        inner: &Arc<CanonicalInner>,
+        space: SpaceId,
+        visible_space: Option<SpaceId>,
+        timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
+        registration: Option<AuthorityGuard>,
+        after_commit: StandaloneAfterCommitFn,
+        op: StandaloneOpFn,
+    ) -> Result<BoxedAny, PortError> {
+        if let Some((budget, deadline)) = timing {
+            deadline.remaining(budget)?;
+        }
+        if let Some(guard) = &registration {
+            guard.check()?;
+        }
+        let _active_guard = self.enter_write_op(&space, 1);
+        let fallback_budget = internal_unbounded_budget();
+        let (reserve_budget, reserve_deadline) = match timing {
+            Some((budget, deadline)) => (budget, deadline.at),
+            None => (
+                &fallback_budget,
+                crate::runtime::deadline_after(
+                    tokio::time::Instant::now(),
+                    fallback_budget.remaining,
+                ),
+            ),
+        };
+        let (permit, reservation) = self
+            .reserve_entry(inner, &space, reserve_budget, reserve_deadline, 0)
+            .await?;
+
+        let commit_permission = Arc::new(AtomicBool::new(true));
+        let cancel_notify = Arc::new(Notify::new());
+        let revoke_guard = RevokeStandaloneOnDrop {
+            permission: Arc::clone(&commit_permission),
+            cancel_notify: Arc::clone(&cancel_notify),
+        };
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        permit.send(QueuedWriteEntry::Standalone(Box::new(StandaloneWrite {
+            visible_space,
+            timing: timing.map(|(budget, deadline)| (budget.clone(), deadline)),
+            registration,
+            commit_permission,
+            cancel_notify,
+            reservation,
+            op,
+            after_commit,
+            reply_tx,
+        })));
+
+        let waited = match timing {
+            Some((budget, deadline)) => deadline.wait(budget, || &mut reply_rx).await,
+            None => Ok((&mut reply_rx).await),
+        };
+        let error = match waited {
+            Ok(Ok(result)) => return result,
+            Ok(Err(err)) => internal_not_committed("standalone_reply_dropped", err.to_string()),
+            Err(err) => err,
+        };
+        if revoke_guard.revoke() {
+            Err(error)
+        } else {
+            Err(unknown_commit_non_idempotent(
+                "standalone_commit_outcome",
+                error.to_string(),
+            ))
+        }
+    }
+
     async fn reserve_entry(
         &self,
         inner: &Arc<CanonicalInner>,
@@ -920,7 +1036,7 @@ impl WriteCoordinator {
         budget: &CallBudget,
         deadline: tokio::time::Instant,
         bytes: u64,
-    ) -> Result<(mpsc::OwnedPermit<QueuedWriteEntry>, StagedByteReservation), PortError> {
+    ) -> Result<(mpsc::OwnedPermit<QueuedWriteEntry>, QueueReservation), PortError> {
         if !self.accepting.load(Ordering::Acquire) || inner.shutting_down.load(Ordering::Acquire) {
             return Err(unavailable_retryable(
                 "writer_shutting_down",
@@ -928,6 +1044,17 @@ impl WriteCoordinator {
                 Duration::from_millis(100),
             ));
         }
+        // Admission precedes mailbox and byte reservations. Waiting on a pinned
+        // Space must leave both available to commands for unrelated Spaces.
+        let space_guard = match &inner.sql {
+            SqlDriverState::Sqlite { disclosures, .. } => tokio::select! {
+                biased;
+                _ = budget.cancellation.cancelled() => return Err(cancelled_not_committed("writer_cancelled_pre_enqueue", "write cancelled before disclosure admission")),
+                _ = tokio::time::sleep_until(deadline) => return Err(deadline_not_committed("writer_disclosure_deadline", "deadline waiting for disclosure admission")),
+                guard = disclosures.mutation(space) => Some(guard),
+            },
+            SqlDriverState::Postgres { .. } => None,
+        };
         let bytes = self.byte_limiter.acquire(bytes, budget, deadline).await?;
         let sender = self.sender_for_space(inner, space)?;
         let closed = || {
@@ -958,7 +1085,13 @@ impl WriteCoordinator {
                 "deadline before mailbox admission",
             ));
         }
-        Ok((permit, bytes))
+        Ok((
+            permit,
+            QueueReservation {
+                _bytes: bytes,
+                _space: space_guard,
+            },
+        ))
     }
 
     fn sender_for_space(
@@ -1073,7 +1206,7 @@ impl crate::CanonicalStore {
     {
         let deadline =
             crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
-        self.submit_write_command_until(budget, deadline, intent, None, None, None)
+        self.submit_write_command_until(budget, deadline, intent, None)
             .await
     }
 
@@ -1094,8 +1227,27 @@ impl crate::CanonicalStore {
         budget: &CallBudget,
         deadline: tokio::time::Instant,
         intent: PreparedWriteIntent,
-        sqlite_fast_plan: Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
-        pg_fast_plan: Option<PgSingleItemFastFn>,
+        pretracked_guard: Option<ActiveWriteOpGuard>,
+    ) -> Result<R, PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        self.submit_write_command_until_with_effect(
+            budget,
+            deadline,
+            intent,
+            None,
+            pretracked_guard,
+        )
+        .await
+    }
+
+    pub(crate) async fn submit_write_command_until_with_effect<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: tokio::time::Instant,
+        intent: PreparedWriteIntent,
+        canonical_effect: Option<notarium_core::ports::AuthorityGuard>,
         pretracked_guard: Option<ActiveWriteOpGuard>,
     ) -> Result<R, PortError>
     where
@@ -1103,17 +1255,17 @@ impl crate::CanonicalStore {
     {
         let is_idempotent = intent.idempotency.is_some();
         let writer = self.inner.writer()?;
+        let mut batch_intent: BatchWriteIntent = intent.into();
+        batch_intent.canonical_effect = canonical_effect;
         let raw_bytes = writer
-            .submit_raw_opt_fast(
+            .submit_raw_inner(
                 &self.inner,
                 WriterWait {
                     budget,
                     deadline,
                     room_wal_admission: None,
                 },
-                intent.into(),
-                sqlite_fast_plan,
-                pg_fast_plan,
+                batch_intent,
                 pretracked_guard,
             )
             .await?;
@@ -1132,7 +1284,6 @@ impl crate::CanonicalStore {
         deadline: tokio::time::Instant,
         mut intent: PreparedWriteIntent,
         replay_safe: bool,
-        sqlite_fast_plan: Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
         room_wal_admission: Option<&RoomWalAdmission<'_>>,
     ) -> Result<u64, PortError> {
         let check_space_lease = matches!(&self.inner.sql, SqlDriverState::Postgres { .. });
@@ -1142,7 +1293,7 @@ impl crate::CanonicalStore {
         let raw = self
             .inner
             .writer()?
-            .submit_raw_opt_fast(
+            .submit_raw_inner(
                 &self.inner,
                 WriterWait {
                     budget,
@@ -1155,9 +1306,8 @@ impl crate::CanonicalStore {
                         check_space_lease,
                         replay_safe,
                     }),
+                    canonical_effect: None,
                 },
-                sqlite_fast_plan,
-                None,
                 None,
             )
             .await?;
@@ -1167,6 +1317,103 @@ impl crate::CanonicalStore {
             } else {
                 unknown_commit_non_idempotent("decode_room_wal_outcome", error.to_string())
             }
+        })
+    }
+
+    pub(crate) async fn with_standalone_command<T, R, F>(
+        &self,
+        space: SpaceId,
+        timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
+        after_commit: impl FnOnce(T) -> Result<R, PortError> + Send + 'static,
+        op: F,
+    ) -> Result<R, PortError>
+    where
+        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> BoxFuture<'c, Result<T, PortError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        self.with_standalone_visibility_command(space, None, timing, after_commit, op)
+            .await
+    }
+
+    pub(crate) async fn with_standalone_visibility_command<T, R, F>(
+        &self,
+        space: SpaceId,
+        visible_space: Option<SpaceId>,
+        timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
+        after_commit: impl FnOnce(T) -> Result<R, PortError> + Send + 'static,
+        op: F,
+    ) -> Result<R, PortError>
+    where
+        F: for<'c> FnOnce(&'c mut BackendConn<'_>) -> BoxFuture<'c, Result<T, PortError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        self.with_guarded_standalone_command(
+            space,
+            visible_space,
+            timing,
+            None,
+            after_commit,
+            move |tx, _| op(tx),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_guarded_standalone_command<T, R, F>(
+        &self,
+        space: SpaceId,
+        visible_space: Option<SpaceId>,
+        timing: Option<(&CallBudget, crate::domain::common::CommandDeadline)>,
+        registration: Option<AuthorityGuard>,
+        after_commit: impl FnOnce(T) -> Result<R, PortError> + Send + 'static,
+        op: F,
+    ) -> Result<R, PortError>
+    where
+        F: for<'c> FnOnce(
+                &'c mut BackendConn<'_>,
+                Option<AuthorityGuard>,
+            ) -> BoxFuture<'c, Result<T, PortError>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+        R: Send + 'static,
+    {
+        let writer = self.inner.writer()?;
+        let boxed = writer
+            .submit_standalone(
+                &self.inner,
+                space,
+                visible_space,
+                timing,
+                registration,
+                Box::new(move |value| {
+                    let typed = *value.downcast::<T>().map_err(|_| {
+                        internal_not_committed(
+                            "standalone_type_mismatch",
+                            "standalone command value type mismatch",
+                        )
+                    })?;
+                    let result = after_commit(typed)?;
+                    Ok(Box::new(result) as BoxedAny)
+                }),
+                Box::new(move |tx, effect| {
+                    Box::pin(async move {
+                        let value = op(tx, effect).await?;
+                        Ok(Box::new(value) as BoxedAny)
+                    })
+                }),
+            )
+            .await?;
+        boxed.downcast::<R>().map(|value| *value).map_err(|_| {
+            internal_not_committed(
+                "standalone_return_type_mismatch",
+                "standalone command return type mismatch",
+            )
         })
     }
 
@@ -1226,7 +1473,7 @@ impl crate::CanonicalStore {
 
     #[cfg(feature = "test-support")]
     pub async fn acquire_writer_safe_point(&self) -> Result<WriterSafePointGuard, PortError> {
-        Ok(self.inner.writer()?.acquire_safe_point().await)
+        self.inner.writer_safe_point().await
     }
 
     /// Enables or resets opt-in Phase-2 batch commit latency collection (`(duration_ns, logical_items)`).
@@ -1243,7 +1490,9 @@ impl crate::CanonicalStore {
 
 fn entry_logical_len(entry: &QueuedWriteEntry) -> usize {
     match entry {
-        QueuedWriteEntry::Single { .. } | QueuedWriteEntry::RoomWal { .. } => 1,
+        QueuedWriteEntry::Single { .. }
+        | QueuedWriteEntry::RoomWal { .. }
+        | QueuedWriteEntry::Standalone(_) => 1,
         QueuedWriteEntry::Group { intents, .. } => intents.len().max(1),
     }
 }
@@ -1255,6 +1504,9 @@ fn reject_queued_entry(entry: QueuedWriteEntry, err: PortError) {
         }
         QueuedWriteEntry::Group { reply_tx, .. } => {
             let _ = reply_tx.send(Err(err));
+        }
+        QueuedWriteEntry::Standalone(standalone) => {
+            let _ = standalone.reply_tx.send(Err(err));
         }
     }
 }
@@ -1276,17 +1528,15 @@ async fn run_batch_worker_loop(
 ) {
     let max_items = cfg.max_batch_items.max(1);
     let flush_window = cfg.batch_flush_window;
-    let mut cached_pg_conn: Option<crate::dialect::postgres::StorePgConnection> = None;
+    let mut pending: Option<QueuedWriteEntry> = None;
 
     loop {
-        let next = if let Some((id, registry)) = &pg_space {
-            if rx.is_empty() {
-                cached_pg_conn = None;
-            }
+        let next = if let Some(entry) = pending.take() {
+            Some(entry)
+        } else if let Some((id, registry)) = &pg_space {
             match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
                 Ok(entry) => entry,
                 Err(_) => {
-                    cached_pg_conn = None;
                     let Some(spaces) = registry.upgrade() else {
                         break;
                     };
@@ -1316,6 +1566,58 @@ async fn run_batch_worker_loop(
             break;
         };
 
+        if let QueuedWriteEntry::Standalone(standalone) = first {
+            let Some(inner) = inner_weak.upgrade() else {
+                reject_queued_entry(
+                    QueuedWriteEntry::Standalone(standalone),
+                    unavailable_retryable(
+                        "canonical_runtime_dropped",
+                        "canonical runtime dropped before standalone execution",
+                        Duration::from_millis(100),
+                    ),
+                );
+                break;
+            };
+            if !standalone.commit_permission.load(Ordering::Acquire) {
+                let _ = standalone.reply_tx.send(Err(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )));
+                continue;
+            }
+            let _commit_read_guard = match commit_gate.try_read() {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    let _waiting = inner.yield_pg_writer();
+                    let cancel_notified = standalone.cancel_notify.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    if !standalone.commit_permission.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel_notified => None,
+                            g = commit_gate.read() => Some(g),
+                        }
+                    }
+                }
+            };
+            let Some(_commit_read_guard) = _commit_read_guard else {
+                let _ = standalone.reply_tx.send(Err(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )));
+                continue;
+            };
+            flush_standalone_entry(&inner, *standalone, &faults).await;
+            drop(_commit_read_guard);
+            if pending.is_none() && rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            continue;
+        }
+
         let mut item_count = entry_logical_len(&first);
         let mut batch = Vec::with_capacity(max_items.min(64));
         batch.push(first);
@@ -1327,6 +1629,10 @@ async fn run_batch_worker_loop(
         // two double-buffered platoons (zero idle gap between Phase 2 and Phase 1!).
         while item_count < initial_target {
             match rx.try_recv() {
+                Ok(entry @ QueuedWriteEntry::Standalone(_)) => {
+                    pending = Some(entry);
+                    break;
+                }
                 Ok(entry) => {
                     item_count += entry_logical_len(&entry);
                     batch.push(entry);
@@ -1335,10 +1641,10 @@ async fn run_batch_worker_loop(
             }
         }
 
-        if item_count < initial_target && !flush_window.is_zero() {
+        if pending.is_none() && item_count < initial_target && !flush_window.is_zero() {
             let deadline =
                 crate::runtime::deadline_after(tokio::time::Instant::now(), flush_window);
-            while item_count < max_items {
+            while pending.is_none() && item_count < max_items {
                 let notified = tracker.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -1349,6 +1655,10 @@ async fn run_batch_worker_loop(
                 );
                 while item_count < active_target {
                     match rx.try_recv() {
+                        Ok(entry @ QueuedWriteEntry::Standalone(_)) => {
+                            pending = Some(entry);
+                            break;
+                        }
                         Ok(entry) => {
                             item_count += entry_logical_len(&entry);
                             batch.push(entry);
@@ -1356,15 +1666,18 @@ async fn run_batch_worker_loop(
                         Err(_) => break,
                     }
                 }
-                if item_count >= active_target {
+                if pending.is_some() || item_count >= active_target {
                     break;
                 }
 
-                cached_pg_conn = None;
                 tokio::select! {
                     biased;
                     maybe_entry = rx.recv() => {
                         match maybe_entry {
+                            Some(entry @ QueuedWriteEntry::Standalone(_)) => {
+                                pending = Some(entry);
+                                break;
+                            }
                             Some(entry) => {
                                 item_count += entry_logical_len(&entry);
                                 batch.push(entry);
@@ -1389,6 +1702,16 @@ async fn run_batch_worker_loop(
                     ),
                 );
             }
+            if let Some(entry) = pending.take() {
+                reject_queued_entry(
+                    entry,
+                    unavailable_retryable(
+                        "canonical_runtime_dropped",
+                        "canonical runtime dropped before batch execution",
+                        Duration::from_millis(100),
+                    ),
+                );
+            }
             break;
         };
 
@@ -1396,7 +1719,7 @@ async fn run_batch_worker_loop(
         let _commit_read_guard = match commit_gate.try_read() {
             Ok(g) => g,
             Err(_) => {
-                cached_pg_conn = None;
+                let _waiting = inner.yield_pg_writer();
                 commit_gate.read().await
             }
         };
@@ -1405,16 +1728,418 @@ async fn run_batch_worker_loop(
         let logical_items_u32 = u32::try_from(item_count).unwrap_or(u32::MAX);
         tracker.in_phase2_items.store(item_count, Ordering::Release);
         tracker.phase1_drained_notify.notify_waiters();
-        flush_single_batch(&inner, batch, cfg, &faults, &mut cached_pg_conn).await;
+        flush_single_batch(&inner, batch, cfg, &faults).await;
         tracker.in_phase2_items.store(0, Ordering::Release);
         if let Some(t0) = phase2_start {
             let dur_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             batch_telemetry.record(dur_ns, logical_items_u32);
         }
         drop(_commit_read_guard);
-        if rx.is_empty() {
-            cached_pg_conn = None;
+        if pending.is_none() && rx.is_empty() {
             tokio::task::yield_now().await;
+        }
+    }
+}
+
+async fn flush_standalone_entry(
+    inner: &Arc<CanonicalInner>,
+    entry: StandaloneWrite,
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] faults: &WriterFaultState,
+) {
+    let store = crate::CanonicalStore {
+        inner: Arc::clone(inner),
+    };
+    let StandaloneWrite {
+        visible_space,
+        timing,
+        registration,
+        commit_permission,
+        cancel_notify,
+        reservation,
+        op,
+        after_commit,
+        reply_tx,
+    } = entry;
+
+    let check_timing = || -> Result<(), PortError> {
+        if let Some((budget, deadline)) = &timing {
+            deadline.remaining(budget)?;
+        }
+        Ok(())
+    };
+    if let Err(err) = check_timing() {
+        let _ = reply_tx.send(Err(err));
+        return;
+    }
+    if !commit_permission.load(Ordering::Acquire) {
+        let _ = reply_tx.send(Err(cancelled_not_committed(
+            "standalone_write_revoked",
+            "caller left before SQL execution",
+        )));
+        return;
+    }
+
+    let mut visibility = if let Some(vs) = visible_space {
+        match inner.live_visibility.try_for_write(vec![vs.clone()]) {
+            Some(v) => Some(v),
+            None => {
+                let _waiting = inner.yield_pg_writer();
+                let cancel_notified = cancel_notify.notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
+                if !commit_permission.load(Ordering::Acquire) {
+                    let _ = reply_tx.send(Err(cancelled_not_committed(
+                        "standalone_write_revoked",
+                        "caller left before visibility lock",
+                    )));
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_notified => {
+                        let _ = reply_tx.send(Err(cancelled_not_committed(
+                            "standalone_write_revoked",
+                            "caller left before visibility lock",
+                        )));
+                        return;
+                    }
+                    v = inner.live_visibility.for_write(vec![vs]) => Some(v),
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    enum StandaloneSqlOutcome {
+        Committed(BoxedAny),
+        AbortedBeforeCommit(PortError),
+        CommitFailed { error: PortError, value: BoxedAny },
+    }
+
+    let check_guard = || -> Result<(), PortError> {
+        if let Some(guard) = &registration {
+            guard.check()?;
+        }
+        Ok(())
+    };
+    let mut clean_pg_connection = None;
+
+    let sql_outcome = match &inner.sql {
+        SqlDriverState::Sqlite { writer, .. } => {
+            let mut guard = {
+                let cancel_notified = cancel_notify.notified();
+                tokio::pin!(cancel_notified);
+                cancel_notified.as_mut().enable();
+                if !commit_permission.load(Ordering::Acquire) {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = cancel_notified => None,
+                        g = writer.lock() => Some(g),
+                    }
+                }
+            };
+            match guard.as_deref_mut() {
+                None => StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )),
+                Some(None) => StandaloneSqlOutcome::AbortedBeforeCommit(unavailable_retryable(
+                    "sqlite_writer_closed",
+                    "SQLite writer connection closed",
+                    Duration::from_millis(100),
+                )),
+                Some(Some(conn)) => {
+                    if let Err(err) = inner.drain_pending_sqlite_commit_if_needed(conn).await {
+                        StandaloneSqlOutcome::AbortedBeforeCommit(err)
+                    } else if let Err(err) = check_timing().and_then(|()| check_guard()) {
+                        StandaloneSqlOutcome::AbortedBeforeCommit(err)
+                    } else if !commit_permission.load(Ordering::Acquire) {
+                        StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                            "standalone_write_revoked",
+                            "caller left before SQL execution",
+                        ))
+                    } else {
+                        let mut backend = BackendConn::Sqlite(conn);
+                        match WriteTransaction::begin(&mut backend).await {
+                            Err(err) => StandaloneSqlOutcome::AbortedBeforeCommit(err),
+                            Ok(mut transaction) => {
+                                let op_res =
+                                    op(&mut transaction.conn(), registration.clone()).await;
+                                match op_res {
+                                    Err(err) => {
+                                        transaction.rollback().await;
+                                        StandaloneSqlOutcome::AbortedBeforeCommit(err)
+                                    }
+                                    Ok(value) => {
+                                        #[cfg(feature = "test-support")]
+                                        maybe_pause_active_sql(faults, registration.as_ref()).await;
+                                        let pre_commit = check_timing()
+                                            .and_then(|()| check_guard())
+                                            .and_then(|()| {
+                                                if commit_permission.swap(false, Ordering::AcqRel) {
+                                                    Ok(())
+                                                } else {
+                                                    Err(cancelled_not_committed(
+                                                        "standalone_write_revoked",
+                                                        "caller left before commit",
+                                                    ))
+                                                }
+                                            });
+                                        if let Err(err) = pre_commit {
+                                            transaction.rollback().await;
+                                            StandaloneSqlOutcome::AbortedBeforeCommit(err)
+                                        } else {
+                                            if let Some(v) = visibility.as_mut() {
+                                                v.committing();
+                                            }
+                                            let commit_seq =
+                                                crate::runtime::SqliteCommitSeqGuard::begin(inner);
+                                            let commit_res = transaction.commit().await;
+                                            commit_seq.finish();
+                                            match commit_res {
+                                                Ok(()) => {
+                                                    if let Some(wal) = inner.wal_coord.get() {
+                                                        wal.note_writer_commit();
+                                                    }
+                                                    StandaloneSqlOutcome::Committed(value)
+                                                }
+                                                Err(error) => StandaloneSqlOutcome::CommitFailed {
+                                                    error,
+                                                    value,
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SqlDriverState::Postgres { pool, .. } => {
+            let conn_res = match pool.take_idle_writer() {
+                Some(c) => Ok(Some(c)),
+                None => {
+                    let cancel_notified = cancel_notify.notified();
+                    tokio::pin!(cancel_notified);
+                    cancel_notified.as_mut().enable();
+                    if !commit_permission.load(Ordering::Acquire) {
+                        Ok(None)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancel_notified => Ok(None),
+                            res = pool.acquire() => res.map(Some),
+                        }
+                    }
+                }
+            };
+            match conn_res {
+                Err(err) => StandaloneSqlOutcome::AbortedBeforeCommit(unavailable_retryable(
+                    "pg_acquire_standalone_conn",
+                    err.to_string(),
+                    Duration::from_millis(50),
+                )),
+                Ok(None) => StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                    "standalone_write_revoked",
+                    "caller left before SQL execution",
+                )),
+                Ok(Some(mut pooled)) => {
+                    if let Err(err) = check_timing().and_then(|()| check_guard()) {
+                        clean_pg_connection = Some(pooled);
+                        StandaloneSqlOutcome::AbortedBeforeCommit(err)
+                    } else if !commit_permission.load(Ordering::Acquire) {
+                        clean_pg_connection = Some(pooled);
+                        StandaloneSqlOutcome::AbortedBeforeCommit(cancelled_not_committed(
+                            "standalone_write_revoked",
+                            "caller left before SQL execution",
+                        ))
+                    } else {
+                        let (outcome, conn_clean) = {
+                            let mut lease = PgTransactionLease::new(&mut pooled);
+                            let (outcome, conn_clean) = {
+                                let mut backend = BackendConn::Postgres(lease.conn());
+                                let begin_res = {
+                                    let cancel_notified = cancel_notify.notified();
+                                    tokio::pin!(cancel_notified);
+                                    cancel_notified.as_mut().enable();
+                                    if !commit_permission.load(Ordering::Acquire) {
+                                        Err(cancelled_not_committed(
+                                            "standalone_write_revoked",
+                                            "caller left before SQL begin",
+                                        ))
+                                    } else {
+                                        tokio::select! {
+                                            biased;
+                                            () = cancel_notified => Err(cancelled_not_committed(
+                                                "standalone_write_revoked",
+                                                "caller left before SQL begin",
+                                            )),
+                                            res = WriteTransaction::begin(&mut backend) => res,
+                                        }
+                                    }
+                                };
+                                match begin_res {
+                                    Err(err) => {
+                                        (StandaloneSqlOutcome::AbortedBeforeCommit(err), false)
+                                    }
+                                    Ok(mut transaction) => {
+                                        let mut op_aborted = false;
+                                        let op_res = {
+                                            let mut tx_conn = transaction.conn();
+                                            let mut op_fut =
+                                                Box::pin(op(&mut tx_conn, registration.clone()));
+                                            loop {
+                                                if !commit_permission.load(Ordering::Acquire) {
+                                                    op_aborted = true;
+                                                    break Err(cancelled_not_committed(
+                                                        "standalone_write_revoked",
+                                                        "caller left before SQL commit",
+                                                    ));
+                                                }
+                                                let cancel_notified = cancel_notify.notified();
+                                                tokio::pin!(cancel_notified);
+                                                cancel_notified.as_mut().enable();
+                                                if !commit_permission.load(Ordering::Acquire) {
+                                                    continue;
+                                                }
+                                                tokio::select! {
+                                                    biased;
+                                                    res = &mut op_fut => break res,
+                                                    _ = cancel_notified => {
+                                                        op_aborted = true;
+                                                        break Err(cancelled_not_committed(
+                                                            "standalone_write_revoked",
+                                                            "caller left before SQL commit",
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        match op_res {
+                                            Err(err) => {
+                                                let clean =
+                                                    !op_aborted && transaction.rollback().await;
+                                                (
+                                                    StandaloneSqlOutcome::AbortedBeforeCommit(err),
+                                                    clean,
+                                                )
+                                            }
+                                            Ok(value) => {
+                                                #[cfg(feature = "test-support")]
+                                                maybe_pause_active_sql(
+                                                    faults,
+                                                    registration.as_ref(),
+                                                )
+                                                .await;
+                                                let pre_commit = check_timing()
+                                                    .and_then(|()| check_guard())
+                                                    .and_then(|()| {
+                                                        if commit_permission
+                                                            .swap(false, Ordering::AcqRel)
+                                                        {
+                                                            Ok(())
+                                                        } else {
+                                                            Err(cancelled_not_committed(
+                                                                "standalone_write_revoked",
+                                                                "caller left before commit",
+                                                            ))
+                                                        }
+                                                    });
+                                                if let Err(err) = pre_commit {
+                                                    let clean = transaction.rollback().await;
+                                                    (
+                                                        StandaloneSqlOutcome::AbortedBeforeCommit(
+                                                            err,
+                                                        ),
+                                                        clean,
+                                                    )
+                                                } else {
+                                                    if let Some(v) = visibility.as_mut() {
+                                                        v.committing();
+                                                    }
+                                                    match transaction.commit().await {
+                                                        Ok(()) => (
+                                                            StandaloneSqlOutcome::Committed(value),
+                                                            true,
+                                                        ),
+                                                        Err(error) => (
+                                                            StandaloneSqlOutcome::CommitFailed {
+                                                                error,
+                                                                value,
+                                                            },
+                                                            false,
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            if conn_clean {
+                                lease.complete();
+                            }
+                            (outcome, conn_clean)
+                        };
+                        if conn_clean {
+                            clean_pg_connection = Some(pooled);
+                        }
+                        outcome
+                    }
+                }
+            }
+        }
+    };
+
+    match sql_outcome {
+        StandaloneSqlOutcome::AbortedBeforeCommit(err) => {
+            if let Some(v) = visibility {
+                v.aborted();
+            }
+            if let Some(connection) = clean_pg_connection
+                && let SqlDriverState::Postgres { pool, .. } = &inner.sql
+            {
+                pool.park_writer(connection);
+            }
+            drop(reservation);
+            let _ = reply_tx.send(Err(err));
+        }
+        StandaloneSqlOutcome::CommitFailed { error, value } => {
+            drop(value);
+            if let Some(v) = visibility {
+                v.invalidate();
+            }
+            drop(reservation);
+            let _ = reply_tx.send(Err(unknown_commit_non_idempotent(
+                "standalone_commit_outcome",
+                error.to_string(),
+            )));
+        }
+        StandaloneSqlOutcome::Committed(value) => {
+            #[cfg(feature = "test-support")]
+            if visibility.is_some() && store.has_pending_visibility_commit_pause_for_test() {
+                drop(clean_pg_connection.take());
+                store.pause_after_visibility_commit_for_test().await;
+            }
+            if let Some(v) = visibility {
+                if v.needs_storage_read(&[]) {
+                    drop(clean_pg_connection.take());
+                }
+                v.published(&store, &[]).await;
+            }
+            if let Some(connection) = clean_pg_connection
+                && let SqlDriverState::Postgres { pool, .. } = &inner.sql
+            {
+                pool.park_writer(connection);
+            }
+            let final_res = after_commit(value);
+            drop(reservation);
+            let _ = reply_tx.send(final_res);
         }
     }
 }
@@ -1457,7 +2182,6 @@ async fn flush_single_batch(
     batch: Vec<QueuedWriteEntry>,
     cfg: WriterConfig,
     faults: &WriterFaultState,
-    cached_pg_conn: &mut Option<crate::dialect::postgres::StorePgConnection>,
 ) {
     let store = crate::CanonicalStore {
         inner: Arc::clone(inner),
@@ -1467,7 +2191,7 @@ async fn flush_single_batch(
     for entry in &batch {
         match entry {
             QueuedWriteEntry::Single { intent, .. } => {
-                visibility_spaces.push(intent.scope.space_id.clone());
+                visibility_spaces.push(intent.prepared.scope.space_id.clone());
             }
             QueuedWriteEntry::RoomWal { intent, .. } => {
                 visibility_spaces.push(intent.prepared.scope.space_id.clone());
@@ -1479,6 +2203,9 @@ async fn flush_single_batch(
                 visibility_spaces
                     .extend(intents.iter().map(|intent| intent.scope.space_id.clone()));
             }
+            QueuedWriteEntry::Standalone(_) => {
+                unreachable!("standalone writes never coalesce into flush_single_batch")
+            }
         }
     }
     let mut visibility = match inner
@@ -1487,9 +2214,7 @@ async fn flush_single_batch(
     {
         Some(v) => v,
         None => {
-            // Release any retained PG socket before awaiting gate locks so a
-            // gate holder waiting on pool.acquire() cannot AB-BA deadlock.
-            drop(cached_pg_conn.take());
+            let _waiting = inner.yield_pg_writer();
             inner.live_visibility.for_write(visibility_spaces).await
         }
     };
@@ -1497,12 +2222,7 @@ async fn flush_single_batch(
     let mut reserved_list = Vec::with_capacity(batch.len());
     let mut reply_targets = Vec::with_capacity(batch.len());
     let mut group_spaces = Vec::new();
-    type UnpackedBatchItem = (
-        BatchWriteIntent,
-        Option<Box<dyn crate::sqlite_fast::SqliteSyncItemPlan>>,
-        Option<PgSingleItemFastFn>,
-    );
-    let mut items: Vec<UnpackedBatchItem> = Vec::with_capacity(batch.len());
+    let mut intents: Vec<BatchWriteIntent> = Vec::with_capacity(batch.len());
 
     // Mailbox admission can precede a local owner drain. This guard keeps the
     // execution-time lease check ordered with revocation through SQL commit.
@@ -1510,25 +2230,23 @@ async fn flush_single_batch(
         match entry {
             QueuedWriteEntry::Single {
                 intent,
-                sqlite_fast_plan,
-                pg_fast_plan,
-                staged_bytes_reserved,
+                reservation,
                 reply_tx,
             } => {
-                if let Err(error) =
-                    inner.check_writer_epoch(&intent.scope.space_id, intent.active_epoch)
-                {
+                if let Err(error) = inner.check_writer_epoch(
+                    &intent.prepared.scope.space_id,
+                    intent.prepared.active_epoch,
+                ) {
                     let _ = reply_tx.send(Err(error));
                     continue;
                 }
-                reserved_list.push(staged_bytes_reserved);
+                reserved_list.push(reservation);
                 reply_targets.push(ReplyTarget::Single { reply_tx });
-                items.push((intent.into(), sqlite_fast_plan, pg_fast_plan));
+                intents.push(intent);
             }
             QueuedWriteEntry::RoomWal {
                 intent,
-                sqlite_fast_plan,
-                staged_bytes_reserved,
+                reservation,
                 reply_tx,
             } => {
                 if let Some(expected) = intent.expected_epoch()
@@ -1538,14 +2256,14 @@ async fn flush_single_batch(
                     let _ = reply_tx.send(Err(error));
                     continue;
                 }
-                reserved_list.push(staged_bytes_reserved);
+                reserved_list.push(reservation);
                 reply_targets.push(ReplyTarget::Single { reply_tx });
-                items.push((intent, sqlite_fast_plan, None));
+                intents.push(intent);
             }
             QueuedWriteEntry::Group {
                 space_id,
                 intents: group_intents,
-                staged_bytes_reserved,
+                reservation,
                 reply_tx,
             } => {
                 if let Err(error) = group_intents.iter().try_for_each(|intent| {
@@ -1556,7 +2274,7 @@ async fn flush_single_batch(
                 }
                 let count = group_intents.len();
                 let all_idempotent = group_intents.iter().all(|it| it.idempotency.is_some());
-                reserved_list.push(staged_bytes_reserved);
+                reserved_list.push(reservation);
                 group_spaces.push(space_id.clone());
                 reply_targets.push(ReplyTarget::Group {
                     space_id,
@@ -1564,7 +2282,10 @@ async fn flush_single_batch(
                     all_idempotent,
                     reply_tx,
                 });
-                items.extend(group_intents.into_iter().map(|it| (it.into(), None, None)));
+                intents.extend(group_intents.into_iter().map(BatchWriteIntent::from));
+            }
+            QueuedWriteEntry::Standalone(_) => {
+                unreachable!("standalone writes never coalesce into flush_single_batch")
             }
         }
     }
@@ -1573,45 +2294,20 @@ async fn flush_single_batch(
         return;
     }
     visibility.committing();
-    let mut exec_result = match &inner.sql {
+    let mut clean_pg_connection = None;
+    let exec_result = match &inner.sql {
         SqlDriverState::Sqlite { writer, .. } => {
-            #[cfg(feature = "test-support")]
-            let rollback_fault_armed = faults.rollback_commit_response_once.load(Ordering::Acquire);
-            #[cfg(not(feature = "test-support"))]
-            let rollback_fault_armed = false;
-            let can_fast = group_spaces.is_empty()
-                && !rollback_fault_armed
-                && items.iter().all(|(_, fp, _)| fp.is_some())
-                && faults.pre_commit_space_delays.lock().await.is_empty();
             let mut guard = writer.lock().await;
             match guard.as_mut() {
-                Some(pair) => {
+                Some(conn) => {
                     if let Err(err) = store
                         .inner
-                        .drain_pending_sqlite_commit_if_needed(pair)
+                        .drain_pending_sqlite_commit_if_needed(conn)
                         .await
                     {
                         BatchExecOutcome::AbortedBeforeCommit(err)
-                    } else if can_fast {
-                        let sq_items = items
-                            .into_iter()
-                            .map(|(it, fp, _)| (it.prepared, fp))
-                            .collect();
-                        crate::sqlite_fast::execute_sqlite_fast_batch(
-                            &store, pair, sq_items, cfg, faults,
-                        )
-                        .await
                     } else {
-                        let intents = items
-                            .into_iter()
-                            .map(|(mut intent, fp_opt, _)| {
-                                if let Some(fp) = fp_opt {
-                                    intent.prepared.execute = fp.into_async_exec();
-                                }
-                                intent
-                            })
-                            .collect();
-                        let mut backend = BackendConn::Sqlite(&mut pair.sqlx_conn);
+                        let mut backend = BackendConn::Sqlite(conn);
                         execute_batch_on_conn(
                             &store,
                             &mut backend,
@@ -1631,11 +2327,7 @@ async fn flush_single_batch(
             }
         }
         SqlDriverState::Postgres { pool, .. } => {
-            let can_pg_fast = group_spaces.is_empty()
-                && items.len() == 1
-                && items[0].2.is_some()
-                && faults.pre_commit_space_delays.lock().await.is_empty();
-            let conn_res = match cached_pg_conn.take() {
+            let conn_res = match pool.take_idle_writer() {
                 Some(c) => Ok(c),
                 None => pool.acquire().await,
             };
@@ -1643,51 +2335,25 @@ async fn flush_single_batch(
                 Ok(mut pooled) => {
                     let mut lease = PgTransactionLease::new(&mut pooled);
                     let conn = lease.conn();
-                    let out = if can_pg_fast {
-                        let (mut intent, fp_opt, pg_fast_opt) = items.pop().expect("len == 1");
-                        if let Some(fp) = fp_opt {
-                            intent.prepared.execute = fp.into_async_exec();
+                    let mut backend = BackendConn::Postgres(conn);
+                    let out = execute_batch_on_conn(
+                        &store,
+                        &mut backend,
+                        intents,
+                        &group_spaces,
+                        cfg,
+                        faults,
+                    )
+                    .await;
+                    if matches!(
+                        out,
+                        BatchExecOutcome::Committed {
+                            conn_clean: true,
+                            ..
                         }
-                        let pg_fast = pg_fast_opt.expect("is_some");
-                        match pg_fast(&store, conn, cfg, faults).await {
-                            PgSingleFastAttempt::Handled(out) => out,
-                            PgSingleFastAttempt::FallbackToStandard => {
-                                let mut backend = BackendConn::Postgres(conn);
-                                execute_batch_on_conn(
-                                    &store,
-                                    &mut backend,
-                                    vec![intent],
-                                    &group_spaces,
-                                    cfg,
-                                    faults,
-                                )
-                                .await
-                            }
-                        }
-                    } else {
-                        let intents = items
-                            .into_iter()
-                            .map(|(mut intent, fp_opt, _)| {
-                                if let Some(fp) = fp_opt {
-                                    intent.prepared.execute = fp.into_async_exec();
-                                }
-                                intent
-                            })
-                            .collect();
-                        let mut backend = BackendConn::Postgres(conn);
-                        execute_batch_on_conn(
-                            &store,
-                            &mut backend,
-                            intents,
-                            &group_spaces,
-                            cfg,
-                            faults,
-                        )
-                        .await
-                    };
-                    if matches!(out, BatchExecOutcome::Committed { .. }) {
+                    ) {
                         lease.complete();
-                        *cached_pg_conn = Some(pooled);
+                        clean_pg_connection = Some(pooled);
                     }
                     out
                 }
@@ -1704,20 +2370,17 @@ async fn flush_single_batch(
         BatchExecOutcome::Committed {
             visibility_windows, ..
         } => {
-            if visibility.needs_storage_read(&store, visibility_windows) {
+            #[cfg(feature = "test-support")]
+            if store.has_pending_visibility_commit_pause_for_test() {
+                drop(clean_pg_connection.take());
+                store.pause_after_visibility_commit_for_test().await;
+            }
+            if visibility.needs_storage_read(visibility_windows) {
                 // Release any retained writer socket before visibility refreshes
                 // so concurrent per-Space workers cannot exhaust the PG pool.
-                drop(cached_pg_conn.take());
+                drop(clean_pg_connection.take());
             }
-            if let Err(error) = visibility.published(&store, visibility_windows).await {
-                let BatchExecOutcome::Committed { slots, .. } = exec_result else {
-                    unreachable!("checking a committed batch");
-                };
-                exec_result = BatchExecOutcome::UnknownCommit {
-                    slots,
-                    diag_reason: format!("projection erasure pending: {error:?}"),
-                };
-            }
+            visibility.published(&store, visibility_windows).await;
         }
         BatchExecOutcome::AbortedBeforeCommit(_) => visibility.aborted(),
         BatchExecOutcome::UnknownCommit { .. } => visibility.invalidate(),
@@ -1730,6 +2393,11 @@ async fn flush_single_batch(
             space_effective_cuts,
             ..
         } => {
+            if let Some(connection) = clean_pg_connection
+                && let SqlDriverState::Postgres { pool, .. } = &inner.sql
+            {
+                pool.park_writer(connection);
+            }
             let mut slot_iter = slots.into_iter();
             for target in reply_targets {
                 match target {
@@ -1778,7 +2446,9 @@ async fn flush_single_batch(
                 }
             }
         }
-        BatchExecOutcome::UnknownCommit { slots, diag_reason } => {
+        BatchExecOutcome::UnknownCommit {
+            slots, diag_reason, ..
+        } => {
             let mut slot_iter = slots.into_iter();
             for target in reply_targets {
                 match target {
@@ -1858,6 +2528,7 @@ pub(crate) enum BatchExecOutcome {
     Committed {
         slots: Vec<ItemOutcomeSlot>,
         space_effective_cuts: BTreeMap<SpaceId, SpaceSeq>,
+        conn_clean: bool,
         visibility_windows: Vec<crate::projection_fence::VisibilityWindow>,
     },
     UnknownCommit {
@@ -1916,6 +2587,7 @@ async fn execute_batch_on_conn(
     // Retain all StagedBlobTickets and runtime lock guards until AFTER outer COMMIT/ROLLBACK!
     let mut batch_retained_tickets: Vec<StagedBlobTicket> = Vec::new();
     let mut batch_retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
     let mut slots: Vec<ItemOutcomeSlot> = Vec::with_capacity(intents.len());
 
     let committed_at_ms = match now_unix_ms() {
@@ -1959,7 +2631,7 @@ async fn execute_batch_on_conn(
     let wal_only = !intents.is_empty() && intents.iter().all(|it| it.room_wal.is_some());
     let use_savepoints = intents.len() > 1;
 
-    for (idx, intent) in intents.into_iter().enumerate() {
+    for intent in intents {
         let space_id = intent.prepared.scope.space_id.clone();
 
         // Lock Space row OUTSIDE item savepoint on first encounter in this batch so a rolled-back
@@ -1990,7 +2662,7 @@ async fn execute_batch_on_conn(
             }
         }
 
-        if use_savepoints && let Err(err) = tx.savepoint(idx).await {
+        if use_savepoints && let Err(err) = tx.savepoint().await {
             transaction.rollback().await;
             return BatchExecOutcome::AbortedBeforeCommit(err);
         }
@@ -2002,6 +2674,7 @@ async fn execute_batch_on_conn(
             intent,
             committed_at_ms,
             expires_at_ms,
+            faults,
         )
         .await;
 
@@ -2015,9 +2688,10 @@ async fn execute_batch_on_conn(
                 dir_syncs,
                 retained_tickets,
                 retained_guards,
+                authority_guard,
                 after_commit: item_after_commit,
             }) => {
-                if use_savepoints && let Err(err) = tx.release_savepoint(idx).await {
+                if use_savepoints && let Err(err) = tx.release_savepoint().await {
                     transaction.rollback().await;
                     return BatchExecOutcome::AbortedBeforeCommit(err);
                 }
@@ -2040,6 +2714,10 @@ async fn execute_batch_on_conn(
                 batch_retained_tickets.extend(retained_tickets);
                 batch_retained_guards.extend(retained_guards);
                 after_commit.extend(item_after_commit);
+                let slot_idx = slots.len();
+                if let Some(guard) = authority_guard {
+                    batch_authority_guards.push((slot_idx, guard));
+                }
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
                     has_idempotency: has_idemp,
@@ -2047,7 +2725,7 @@ async fn execute_batch_on_conn(
             }
             Err(item_err) => {
                 if !use_savepoints {
-                    transaction.rollback().await;
+                    let conn_clean = transaction.rollback().await;
                     let mut space_effective_cuts = BTreeMap::new();
                     for (sid, entry) in &space_states {
                         if let SpaceBatchEntry::Loaded { effective_cut, .. } = entry {
@@ -2057,11 +2735,12 @@ async fn execute_batch_on_conn(
                     return BatchExecOutcome::Committed {
                         slots: vec![ItemOutcomeSlot::Failed(item_err)],
                         space_effective_cuts,
+                        conn_clean,
                         visibility_windows: visibility_windows(store, &space_states),
                     };
                 }
                 // Rollback ONLY this item's savepoint; virtual `effective_cut` stays unchanged!
-                if let Err(rb_err) = tx.rollback_to_savepoint(idx).await {
+                if let Err(rb_err) = tx.rollback_to_savepoint().await {
                     transaction.rollback().await;
                     return BatchExecOutcome::AbortedBeforeCommit(rb_err);
                 }
@@ -2122,15 +2801,30 @@ async fn execute_batch_on_conn(
         }
     }
 
+    let mut newly_published_local: Vec<(SpaceId, String)> = Vec::new();
+    let mut seen_pubs = std::collections::HashSet::new();
+    for ticket in &batch_retained_tickets {
+        if !ticket.is_local_reused()
+            && ticket.deferred_local_key.is_some()
+            && seen_pubs.insert((ticket.space_id.clone(), ticket.publication_id.clone()))
+        {
+            newly_published_local.push((ticket.space_id.clone(), ticket.publication_id.clone()));
+        }
+    }
     // Coalesced Wave A: flush blob data durability (`fdatasync` / `F_FULLFSYNC`) + atomic `rename`
     // for all batch-staged local CAS temp files BEFORE directory `fsync` and SQL `COMMIT`!
     match store
         .publish_deferred_local_tickets_async(&batch_retained_tickets)
         .await
     {
-        Ok(extra_dirs) => batch_dir_syncs.merge(&extra_dirs),
+        Ok(extra_dirs) => {
+            batch_dir_syncs.merge(&extra_dirs);
+        }
         Err(pub_err) => {
             transaction.rollback().await;
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
             return BatchExecOutcome::AbortedBeforeCommit(pub_err);
@@ -2140,9 +2834,63 @@ async fn execute_batch_on_conn(
     // Coalesced Wave B: local CAS directory fsync BEFORE SQL COMMIT!
     if let Err(sync_err) = store.flush_pending_local_dirs_async(&batch_dir_syncs).await {
         transaction.rollback().await;
+        store
+            .unlink_uncommitted_local_publications_async(newly_published_local)
+            .await;
         drop(batch_retained_tickets);
         drop(batch_retained_guards);
+        drop(batch_authority_guards);
         return BatchExecOutcome::AbortedBeforeCommit(sync_err);
+    }
+
+    // Re-check every retained AuthorityGuard right before the outer SQL COMMIT
+    // so a revocation arriving during later batch slots or local CAS fsync
+    // never commits a revoked item.
+    if !batch_authority_guards.is_empty() {
+        let mut revoked_map: std::collections::HashMap<usize, PortError> =
+            std::collections::HashMap::new();
+        for &(slot_idx, ref guard) in &batch_authority_guards {
+            if let Err(err) = guard.check() {
+                revoked_map.insert(slot_idx, err);
+            }
+        }
+        if !revoked_map.is_empty() {
+            let conn_clean = transaction.rollback().await;
+            drop(after_commit);
+            store
+                .unlink_uncommitted_local_publications_async(newly_published_local)
+                .await;
+            drop(batch_retained_tickets);
+            drop(batch_retained_guards);
+            drop(batch_authority_guards);
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if let Some(err) = revoked_map.remove(&idx) {
+                    *slot = ItemOutcomeSlot::Failed(err);
+                } else if matches!(slot, ItemOutcomeSlot::Succeeded { .. }) {
+                    *slot = ItemOutcomeSlot::Failed(unavailable_retryable(
+                        "batch_aborted_peer_revoked",
+                        "coalesced batch rolled back before commit because a peer slot lost authority",
+                        Duration::from_millis(5),
+                    ));
+                }
+            }
+            let mut space_effective_cuts = BTreeMap::new();
+            for (sid, entry) in &space_states {
+                if let SpaceBatchEntry::Loaded {
+                    persisted_initial_seq,
+                    ..
+                } = entry
+                {
+                    space_effective_cuts.insert(sid.clone(), *persisted_initial_seq);
+                }
+            }
+            return BatchExecOutcome::Committed {
+                slots,
+                space_effective_cuts,
+                conn_clean,
+                visibility_windows: Vec::new(),
+            };
+        }
     }
 
     // Commit outer SQL transaction bracketed by SQLite's seqlock commit
@@ -2158,19 +2906,19 @@ async fn execute_batch_on_conn(
     });
     let commit_res = transaction.commit().await;
     if let Some(seq) = commit_seq {
-        store.inner.latch_sqlite_aux_tables_populated();
         seq.finish();
     }
     match commit_res {
         Ok(()) => {
             for action in after_commit {
-                action();
+                action.settle(true);
             }
             if let Some(wal) = store.inner.wal_coord.get() {
                 wal.note_writer_commit();
             }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
+            drop(batch_authority_guards);
             let mut space_effective_cuts = BTreeMap::new();
             // Publish broadcast hints strictly AFTER confirmed SQL durability!
             for (sid, entry) in &space_states {
@@ -2216,12 +2964,17 @@ async fn execute_batch_on_conn(
             BatchExecOutcome::Committed {
                 slots,
                 space_effective_cuts,
+                conn_clean: true,
                 visibility_windows: visibility_windows(store, &space_states),
             }
         }
         Err(commit_err) => {
+            for action in after_commit {
+                action.settle(false);
+            }
             drop(batch_retained_tickets);
             drop(batch_retained_guards);
+            drop(batch_authority_guards);
             BatchExecOutcome::UnknownCommit {
                 slots,
                 diag_reason: format!("{commit_err:?}"),
@@ -2239,7 +2992,8 @@ struct SingleItemSuccess {
     dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
-    after_commit: Option<Box<dyn FnOnce() + Send>>,
+    authority_guard: Option<AuthorityGuard>,
+    after_commit: Option<CommitAction>,
 }
 
 async fn execute_single_item_in_savepoint(
@@ -2248,6 +3002,7 @@ async fn execute_single_item_in_savepoint(
     intent: BatchWriteIntent,
     committed_at_ms: i64,
     expires_at_ms: i64,
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] faults: &WriterFaultState,
 ) -> Result<SingleItemSuccess, PortError> {
     let (space_rec, current_effective_cut) = match space_entry {
         SpaceBatchEntry::Missing => return Err(DomainError::ResourceNotFound.into()),
@@ -2263,6 +3018,7 @@ async fn execute_single_item_in_savepoint(
     let BatchWriteIntent {
         prepared: intent,
         room_wal,
+        canonical_effect,
     } = intent;
     space_rec.scope.check(&intent.scope)?;
     if expected_active_epoch.is_some_and(|epoch| epoch != space_rec.active_epoch) {
@@ -2270,13 +3026,33 @@ async fn execute_single_item_in_savepoint(
     }
     let effective_epoch = space_rec.active_epoch;
 
+    let item_guard = intent
+        .idempotency
+        .as_ref()
+        .and_then(CommandIdentitySpec::canonical_effect)
+        .or(canonical_effect.as_ref())
+        .cloned();
+    if let Some(guard) = &item_guard {
+        guard.check()?;
+    }
+    if let Some(idemp) = &intent.idempotency {
+        idemp
+            .authorize_confirmed_chat_step(tx, &intent.scope, true)
+            .await?;
+    }
+
     // 2. Idempotent command receipt lookup (`command_receipts`) BEFORE purge fence and stale head CAS
     //    so idempotent retries of Purge / MintAndPurge replay their sanitized receipt rather than ResourceNotFound!
     if let Some(idemp) = &intent.idempotency
-        && let Some(existing) = lookup_command_receipt_tx(tx, &intent.scope, idemp).await?
+        && let Some(existing) = lookup_active_command_receipt_tx(tx, &intent.scope, idemp).await?
     {
         if existing.command_hash != intent.idempotency.as_ref().unwrap().command_hash {
             return Err(DomainError::IdempotencyKeyReused.into());
+        }
+        #[cfg(feature = "test-support")]
+        maybe_pause_active_sql(faults, item_guard.as_ref()).await;
+        if let Some(guard) = &item_guard {
+            guard.check()?;
         }
         return match existing.status.as_str() {
             "completed" => Ok(SingleItemSuccess {
@@ -2288,6 +3064,7 @@ async fn execute_single_item_in_savepoint(
                 dir_syncs: PendingDirSyncs::default(),
                 retained_tickets: Vec::new(),
                 retained_guards: Vec::new(),
+                authority_guard: item_guard,
                 after_commit: None,
                 item_changes: crate::projection_fence::VisibilityChanges::default(),
             }),
@@ -2356,6 +3133,7 @@ async fn execute_single_item_in_savepoint(
             dir_syncs: item_ctx.pending_dir_syncs,
             retained_tickets: item_ctx.retained_tickets,
             retained_guards: item_ctx.retained_guards,
+            authority_guard: item_guard,
             after_commit: item_ctx.after_commit,
         });
     }
@@ -2427,6 +3205,11 @@ async fn execute_single_item_in_savepoint(
         .map(|ev| ev.space_seq)
         .max();
     let item_changes = crate::projection_fence::VisibilityChanges::from_events(&artifacts.events);
+    #[cfg(feature = "test-support")]
+    maybe_pause_active_sql(faults, item_guard.as_ref()).await;
+    if let Some(guard) = &item_guard {
+        guard.check()?;
+    }
 
     Ok(SingleItemSuccess {
         response_bytes: artifacts.response_bytes,
@@ -2437,6 +3220,7 @@ async fn execute_single_item_in_savepoint(
         dir_syncs: item_ctx.pending_dir_syncs,
         retained_tickets: item_ctx.retained_tickets,
         retained_guards: item_ctx.retained_guards,
+        authority_guard: item_guard,
         after_commit: item_ctx.after_commit,
     })
 }
@@ -2457,6 +3241,28 @@ pub(crate) struct StoredReceiptRow {
 type RawReceiptRow = (Vec<u8>, String, Option<String>, Vec<u8>, i64);
 
 pub(crate) async fn lookup_command_receipt_tx(
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] inner: &CanonicalInner,
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    idemp: &CommandIdentitySpec,
+) -> Result<Option<StoredReceiptRow>, PortError> {
+    if let Some(guard) = idemp.canonical_effect() {
+        guard.check()?;
+    }
+    let receipt = lookup_active_command_receipt_tx(tx, scope, idemp).await?;
+    #[cfg(feature = "test-support")]
+    if receipt.is_some()
+        && let Some(writer) = inner.writer_coord.get()
+    {
+        maybe_pause_active_sql(&writer.faults, idemp.canonical_effect()).await;
+    }
+    if let Some(guard) = idemp.canonical_effect() {
+        guard.check()?;
+    }
+    Ok(receipt)
+}
+
+async fn lookup_active_command_receipt_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
@@ -2510,7 +3316,7 @@ pub(crate) async fn lookup_command_receipt_tx(
         }
     };
 
-    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, canonical_seq)) = raw else {
+    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
         return Ok(None);
     };
     idemp.authorize_replay(tx, scope).await?;
@@ -2518,14 +3324,7 @@ pub(crate) async fn lookup_command_receipt_tx(
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
 
-    let hash = if idemp
-        .matches_receipt_hash(tx, scope, canonical_seq, &arr)
-        .await?
-    {
-        idemp.command_hash
-    } else {
-        ContentDigest::from_bytes(arr)
-    };
+    let hash = ContentDigest::from_bytes(arr);
     let require_detail = idemp.require_receipt_detail && idemp.command_hash == hash;
     let effective_blob = if let Some(pid) = resp_payload_id {
         let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
@@ -2570,15 +3369,21 @@ pub(crate) async fn lookup_command_receipt_tx(
         sanitized_blob
     };
 
-    Ok(Some(StoredReceiptRow {
-        command_hash: if idemp.matches_legacy_detail(&arr, &effective_blob) {
-            hash
-        } else {
-            ContentDigest::from_bytes(arr)
-        },
+    if hash == idemp.command_hash {
+        idemp
+            .authorize_replayed_placement(tx, scope, &status, &effective_blob)
+            .await?;
+    }
+
+    let receipt = StoredReceiptRow {
+        command_hash: hash,
         status,
         response_blob: effective_blob,
-    }))
+    };
+    idemp
+        .authorize_rollback_disclosures(tx, scope, &receipt)
+        .await?;
+    Ok(Some(receipt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3163,6 +3968,537 @@ mod tests {
             })
             .await
             .unwrap();
+        drop(store);
+        runtime.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_batch_slot_rolls_back_its_savepoint_without_disturbing_valid_peers() {
+        use notarium_core::{
+            auth::{
+                AuthenticatedCredential, EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman,
+            },
+            ids::{AuthSessionId, GrantId, PrincipalId},
+            ports::{
+                AccountContext, AuthorityGuard, CallBudget, Cancellation, RevocationLease,
+                SpaceContext,
+            },
+        };
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        struct ToggleLease(Arc<AtomicBool>);
+        impl RevocationLease for ToggleLease {
+            fn check(&self) -> Result<(), PortError> {
+                if self.0.load(AtomicOrdering::SeqCst) {
+                    Err(DomainError::AccessDenied.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("notarium-writer-peer-revoke-{}", hex::encode(id)));
+        let cfg =
+            CanonicalConfig::local_default(InstallationId::from_bytes(id), DataRoot::new(&root));
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+        let space_id = SpaceId::from_bytes([0xE1; 16]);
+        let owner = PrincipalId::from_bytes([0xE2; 16]);
+        let epoch = LeaseEpoch::new(1).unwrap();
+        let rec = store
+            .create_space(crate::CreateSpaceSpec {
+                space_id: space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0xE3; 16]),
+                root_folder_id: FolderId::from_bytes([0xE4; 16]),
+                slug: "peer-revoke".into(),
+                kind: notarium_core::auth::SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: epoch,
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        store
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    sqlx::query("CREATE TABLE batch_probe (v INTEGER NOT NULL)")
+                        .execute(&mut **conn)
+                        .await
+                        .unwrap();
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let revoked = Arc::new(AtomicBool::new(false));
+        let auth = EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner,
+                GrantId::from_bytes([0xE5; 16]),
+                BTreeMap::from([(
+                    space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )
+            .with_credential(AuthenticatedCredential::Session(
+                AuthSessionId::from_bytes([0xE9; 16]),
+            )),
+        );
+        let budget = CallBudget {
+            request: RequestId::from_bytes([0xE6; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let account = AccountContext::new(auth.clone(), budget.clone());
+        let guard = AuthorityGuard::new(
+            budget.cancellation.clone(),
+            None,
+            Arc::new(ToggleLease(Arc::clone(&revoked))),
+        );
+        let fenced = SpaceContext::new(auth, rec.scope.clone(), budget)
+            .unwrap()
+            .with_canonical_effect(&account, guard)
+            .unwrap();
+        let effect = fenced.canonical_effect().cloned();
+
+        // Slot 0: valid write persisting `v = 10`.
+        let slot0 = BatchWriteIntent::from(PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(|tx, item_ctx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    sqlx::query("INSERT INTO batch_probe(v) VALUES (10)")
+                        .execute(&mut **conn)
+                        .await
+                        .unwrap();
+                    let seq = item_ctx.alloc_next_seq()?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: "cmd_peer_ok_0".into(),
+                        command_kind: "test_peer_ok".into(),
+                        events: vec![BatchEventDraft {
+                            space_seq: seq,
+                            entity_type: "note".into(),
+                            entity_id: NoteId::from_bytes([0xE7; 16]).to_string(),
+                            op_kind: "edit".into(),
+                            rev_id: RevisionId::from_bytes([0xE7; 16]),
+                            lifecycle: Lifecycle::Active,
+                            doc_class: Some(DocClass::UserDoc),
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: Vec::new(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes: vec![10],
+                    })
+                })
+            }),
+        });
+        // Slot 1: guarded write whose authority is revoked during its own savepoint.
+        let staged_payload =
+            crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
+                .unwrap();
+        let staged_ticket = store
+            .stage_blob_for_batch(&rec.scope, epoch, &staged_payload)
+            .await
+            .unwrap();
+        let staged_pub_id = staged_ticket.publication_id().to_owned();
+        let revoked_flip = Arc::clone(&revoked);
+        let slot1 = BatchWriteIntent {
+            prepared: PreparedWriteIntent {
+                scope: rec.scope.clone(),
+                active_epoch: epoch,
+                idempotency: None,
+                source_note_ids: Vec::new(),
+                staged_bytes: staged_payload.raw_size,
+                required_semantic_cut: None,
+                execute: Box::new(move |tx, item_ctx| {
+                    Box::pin(async move {
+                        let BackendConn::Sqlite(conn) = tx else {
+                            unreachable!()
+                        };
+                        sqlx::query("INSERT INTO batch_probe(v) VALUES (42)")
+                            .execute(&mut **conn)
+                            .await
+                            .unwrap();
+                        item_ctx.record_staged_ticket(staged_ticket);
+                        revoked_flip.store(true, AtomicOrdering::SeqCst);
+                        let seq = item_ctx.alloc_next_seq()?;
+                        Ok(ItemCommitArtifacts {
+                            command_id: "cmd_peer_revoke".into(),
+                            command_kind: "test_peer_revoke".into(),
+                            events: vec![BatchEventDraft {
+                                space_seq: seq,
+                                entity_type: "note".into(),
+                                entity_id: NoteId::from_bytes([0xE8; 16]).to_string(),
+                                op_kind: "edit".into(),
+                                rev_id: RevisionId::from_bytes([0xE8; 16]),
+                                lifecycle: Lifecycle::Active,
+                                doc_class: Some(DocClass::UserDoc),
+                            }],
+                            change_payload: None,
+                            receipt_detail_blob: None,
+                            receipt_sanitized_blob: Vec::new(),
+                            receipt_owner_note_ids: Vec::new(),
+                            response_bytes: vec![1],
+                        })
+                    })
+                }),
+            },
+            room_wal: None,
+            canonical_effect: effect,
+        };
+        // Slot 2: valid peer write that must NOT see slot 1's rolled-back row.
+        let slot2 = BatchWriteIntent::from(PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(move |tx, item_ctx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batch_probe")
+                        .fetch_one(&mut **conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        seen, 1,
+                        "slot 2 must see only slot 0 after slot 1 savepoint rollback"
+                    );
+                    sqlx::query("INSERT INTO batch_probe(v) VALUES (20)")
+                        .execute(&mut **conn)
+                        .await
+                        .unwrap();
+                    let seq = item_ctx.alloc_next_seq()?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: "cmd_peer_ok_2".into(),
+                        command_kind: "test_peer_ok".into(),
+                        events: vec![BatchEventDraft {
+                            space_seq: seq,
+                            entity_type: "note".into(),
+                            entity_id: NoteId::from_bytes([0xEA; 16]).to_string(),
+                            op_kind: "edit".into(),
+                            rev_id: RevisionId::from_bytes([0xEA; 16]),
+                            lifecycle: Lifecycle::Active,
+                            doc_class: Some(DocClass::UserDoc),
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: Vec::new(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes: vec![20],
+                    })
+                })
+            }),
+        });
+
+        let outcome = {
+            let mut guard = match &store.inner.sql {
+                SqlDriverState::Sqlite { writer, .. } => writer.lock().await,
+                SqlDriverState::Postgres { .. } => unreachable!(),
+            };
+            let conn = guard.as_mut().expect("open sqlite writer");
+            let mut backend = BackendConn::Sqlite(conn);
+            execute_batch_on_conn(
+                &store,
+                &mut backend,
+                vec![slot0, slot1, slot2],
+                &[],
+                WriterConfig::default(),
+                &WriterFaultState::default(),
+            )
+            .await
+        };
+
+        let BatchExecOutcome::Committed { slots, .. } = outcome else {
+            panic!("expected Committed outcome with isolated savepoint rollback for revoked slot");
+        };
+        assert_eq!(slots.len(), 3);
+        assert!(matches!(
+            &slots[0],
+            ItemOutcomeSlot::Succeeded { response_bytes, .. } if response_bytes == &[10]
+        ));
+        assert!(matches!(
+            &slots[1],
+            ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            &slots[2],
+            ItemOutcomeSlot::Succeeded { response_bytes, .. } if response_bytes == &[20]
+        ));
+        let values: Vec<i64> = store
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    Ok(sqlx::query_scalar("SELECT v FROM batch_probe ORDER BY v")
+                        .fetch_all(&mut **conn)
+                        .await
+                        .unwrap())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(values, vec![10, 20]);
+        let leaked_blob_path = DataRoot::new(&root).blob(&space_id, &staged_pub_id);
+        assert!(
+            !leaked_blob_path.exists(),
+            "revoked savepoint must not publish local CAS file at {}",
+            leaked_blob_path.display()
+        );
+
+        // Startup orphan sweep MUST preserve live committed `<pub_id>.zst` files and unlink
+        // uncommitted orphan `<pub_id>.zst` files without blocking on concurrent tickets.
+        let live_payload =
+            crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
+                .unwrap();
+        let live_ticket = store
+            .stage_blob_for_batch(&rec.scope, epoch, &live_payload)
+            .await
+            .unwrap();
+        let live_pub_id = live_ticket.publication_id().to_owned();
+        let live_blob_path = DataRoot::new(&root).blob(&space_id, &live_pub_id);
+        let live_claim = crate::blobs::BlobReferenceClaim {
+            ticket: live_ticket.clone(),
+            owner_kind: crate::blobs::BlobOwnerKind::NoteRevision,
+            owner_id: "note-live-cas-guard".to_owned(),
+            owner_rev_id: "rev-live-cas-guard".to_owned(),
+            resource_key: "note-live-cas-guard".to_owned(),
+        };
+        let scope_live = rec.scope.clone();
+        store
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    crate::blobs::activate_and_bind_blob_ref_tx(
+                        tx,
+                        &scope_live,
+                        epoch,
+                        &live_claim,
+                        SpaceSeq::new(3).unwrap(),
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap();
+        let live_dirs = store
+            .publish_deferred_local_tickets_async(std::slice::from_ref(&live_ticket))
+            .await
+            .unwrap();
+        store
+            .flush_pending_local_dirs_async(&live_dirs)
+            .await
+            .unwrap();
+        drop(live_ticket);
+        assert!(
+            live_blob_path.exists(),
+            "committed live blob must exist at {}",
+            live_blob_path.display()
+        );
+
+        let orphan_payload = crate::blobs::PreparedBlobSource::prepare(
+            b"concurrent-orphan-blob",
+            store.blob_codec(),
+        )
+        .unwrap();
+        let orphan_ticket = store
+            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload)
+            .await
+            .unwrap();
+        let orphan_pub_id = orphan_ticket.publication_id().to_owned();
+        let orphan_blob_path = DataRoot::new(&root).blob(&space_id, &orphan_pub_id);
+        let orphan_dirs = store
+            .publish_deferred_local_tickets_async(std::slice::from_ref(&orphan_ticket))
+            .await
+            .unwrap();
+        store
+            .flush_pending_local_dirs_async(&orphan_dirs)
+            .await
+            .unwrap();
+        assert!(orphan_blob_path.exists());
+        let removed = store.sweep_local_cas_orphans_on_startup().await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            live_blob_path.exists(),
+            "startup orphan sweep must preserve live committed local CAS blob at {}",
+            live_blob_path.display()
+        );
+        assert!(
+            !orphan_blob_path.exists(),
+            "startup orphan sweep must unlink uncatalogued orphan blob at {}",
+            orphan_blob_path.display()
+        );
+        drop(orphan_ticket);
+
+        // Late revocation arriving AFTER slot 0 completes its savepoint (during
+        // a peer slot before outer COMMIT) must roll back the entire batch and
+        // never commit the revoked slot.
+        let late_revoked = Arc::new(AtomicBool::new(false));
+        let late_guard = AuthorityGuard::new(
+            Cancellation::default(),
+            None,
+            Arc::new(ToggleLease(Arc::clone(&late_revoked))),
+        );
+        let late_slot0 = BatchWriteIntent {
+            prepared: PreparedWriteIntent {
+                scope: rec.scope.clone(),
+                active_epoch: epoch,
+                idempotency: None,
+                source_note_ids: Vec::new(),
+                staged_bytes: 0,
+                required_semantic_cut: None,
+                execute: Box::new(|tx, item_ctx| {
+                    Box::pin(async move {
+                        let BackendConn::Sqlite(conn) = tx else {
+                            unreachable!()
+                        };
+                        sqlx::query("INSERT INTO batch_probe(v) VALUES (30)")
+                            .execute(&mut **conn)
+                            .await
+                            .unwrap();
+                        let seq = item_ctx.alloc_next_seq()?;
+                        Ok(ItemCommitArtifacts {
+                            command_id: "cmd_late_revoked_0".into(),
+                            command_kind: "test_late_revoked".into(),
+                            events: vec![BatchEventDraft {
+                                space_seq: seq,
+                                entity_type: "note".into(),
+                                entity_id: NoteId::from_bytes([0xEB; 16]).to_string(),
+                                op_kind: "edit".into(),
+                                rev_id: RevisionId::from_bytes([0xEB; 16]),
+                                lifecycle: Lifecycle::Active,
+                                doc_class: Some(DocClass::UserDoc),
+                            }],
+                            change_payload: None,
+                            receipt_detail_blob: None,
+                            receipt_sanitized_blob: Vec::new(),
+                            receipt_owner_note_ids: Vec::new(),
+                            response_bytes: vec![30],
+                        })
+                    })
+                }),
+            },
+            room_wal: None,
+            canonical_effect: Some(late_guard),
+        };
+        let late_revoked_trigger = Arc::clone(&late_revoked);
+        let late_slot1 = BatchWriteIntent::from(PreparedWriteIntent {
+            scope: rec.scope.clone(),
+            active_epoch: epoch,
+            idempotency: None,
+            source_note_ids: Vec::new(),
+            staged_bytes: 0,
+            required_semantic_cut: None,
+            execute: Box::new(move |tx, item_ctx| {
+                Box::pin(async move {
+                    // Simulate slot 0 losing authority while slot 1 runs.
+                    late_revoked_trigger.store(true, Ordering::SeqCst);
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    sqlx::query("INSERT INTO batch_probe(v) VALUES (40)")
+                        .execute(&mut **conn)
+                        .await
+                        .unwrap();
+                    let seq = item_ctx.alloc_next_seq()?;
+                    Ok(ItemCommitArtifacts {
+                        command_id: "cmd_late_peer_1".into(),
+                        command_kind: "test_late_peer".into(),
+                        events: vec![BatchEventDraft {
+                            space_seq: seq,
+                            entity_type: "note".into(),
+                            entity_id: NoteId::from_bytes([0xEC; 16]).to_string(),
+                            op_kind: "edit".into(),
+                            rev_id: RevisionId::from_bytes([0xEC; 16]),
+                            lifecycle: Lifecycle::Active,
+                            doc_class: Some(DocClass::UserDoc),
+                        }],
+                        change_payload: None,
+                        receipt_detail_blob: None,
+                        receipt_sanitized_blob: Vec::new(),
+                        receipt_owner_note_ids: Vec::new(),
+                        response_bytes: vec![40],
+                    })
+                })
+            }),
+        });
+        let late_outcome = {
+            let mut guard = match &store.inner.sql {
+                SqlDriverState::Sqlite { writer, .. } => writer.lock().await,
+                SqlDriverState::Postgres { .. } => unreachable!(),
+            };
+            let conn = guard.as_mut().expect("open sqlite writer");
+            let mut backend = BackendConn::Sqlite(conn);
+            execute_batch_on_conn(
+                &store,
+                &mut backend,
+                vec![late_slot0, late_slot1],
+                &[],
+                WriterConfig::default(),
+                &WriterFaultState::default(),
+            )
+            .await
+        };
+        let BatchExecOutcome::Committed {
+            slots: late_slots, ..
+        } = late_outcome
+        else {
+            panic!("expected pre-commit rollback returning per-slot outcomes");
+        };
+        assert!(matches!(
+            &late_slots[0],
+            ItemOutcomeSlot::Failed(PortError::Domain(DomainError::AccessDenied))
+        ));
+        assert!(matches!(
+            &late_slots[1],
+            ItemOutcomeSlot::Failed(PortError::Unavailable(failure))
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ));
+        let values_after_late: Vec<i64> = store
+            .with_write_tx(|tx| {
+                Box::pin(async move {
+                    let BackendConn::Sqlite(conn) = tx else {
+                        unreachable!()
+                    };
+                    Ok(sqlx::query_scalar("SELECT v FROM batch_probe ORDER BY v")
+                        .fetch_all(&mut **conn)
+                        .await
+                        .unwrap())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            values_after_late,
+            vec![10, 20],
+            "late pre-commit revocation must roll back both slot 0 and slot 1"
+        );
+
         drop(store);
         runtime.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();

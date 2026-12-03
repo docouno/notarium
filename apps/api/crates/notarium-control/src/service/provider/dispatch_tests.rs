@@ -27,15 +27,20 @@ use std::{
 #[derive(Default)]
 struct Egress {
     current: Mutex<Vec<ProviderCurrentContent>>,
+    verified_spaces: Mutex<Vec<notarium_core::auth::Space>>,
     deny: AtomicBool,
     active: Arc<AtomicUsize>,
+    admitted: Arc<AtomicUsize>,
     cancellations: Mutex<Vec<Cancellation>>,
 }
 struct EgressLease {
     project_folders: BTreeSet<FolderId>,
     current: Vec<ProviderCurrentContent>,
+    verified_spaces: Vec<notarium_core::auth::Space>,
     project: Option<FolderRef>,
     active: Arc<AtomicUsize>,
+    admitted: Arc<AtomicUsize>,
+    dispatched: bool,
     cancellation: Cancellation,
 }
 impl Drop for EgressLease {
@@ -52,6 +57,17 @@ impl ProviderEgressLease for EgressLease {
     }
     fn project_folders(&self) -> &BTreeSet<FolderId> {
         &self.project_folders
+    }
+    fn verified_spaces(&self) -> &[notarium_core::auth::Space] {
+        &self.verified_spaces
+    }
+    fn mark_dispatched(&mut self) -> PortFuture<'_, ()> {
+        assert!(!std::mem::replace(&mut self.dispatched, true));
+        self.admitted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&mut self) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
     fn check(&self) -> notarium_core::DomainResult<()> {
         if self.cancellation.is_cancelled() {
@@ -72,14 +88,21 @@ impl ProviderEgressCatalogPort for Egress {
             if self.deny.load(Ordering::SeqCst) {
                 return Err(DomainError::AccessDenied.into());
             }
-            let current = self
-                .current
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|item| request.origins.contains(&item.origin()))
-                .cloned()
-                .collect();
+            let current = {
+                let catalog = self.current.lock().unwrap();
+                request
+                    .origins
+                    .iter()
+                    .map(|origin| {
+                        catalog
+                            .iter()
+                            .find(|item| item.origin() == *origin)
+                            .cloned()
+                            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))
+                    })
+                    .collect::<Result<_, _>>()?
+            };
+            let verified_spaces = self.verified_spaces.lock().unwrap().clone();
             self.active.fetch_add(1, Ordering::SeqCst);
             self.cancellations
                 .lock()
@@ -88,8 +111,11 @@ impl ProviderEgressCatalogPort for Egress {
             Ok(Box::new(EgressLease {
                 project_folders: request.project_folders,
                 current,
+                verified_spaces,
                 project: request.project,
                 active: self.active.clone(),
+                admitted: self.admitted.clone(),
+                dispatched: false,
                 cancellation,
             }) as Box<dyn ProviderEgressLease>)
         })
@@ -117,17 +143,14 @@ struct TaintOnRegistration {
 }
 
 impl SessionRevocationPort for TaintOnRegistration {
-    fn register_provider(
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         Box::pin(async move {
-            let lease = self
-                .inner
-                .register_provider(ctx, selectors, cancellation)
-                .await?;
+            let lease = self.inner.register(ctx, selectors, cancellation).await?;
             if let Some(taint) = self.next.lock().unwrap().take() {
                 taint.mark_external_read();
             }
@@ -135,29 +158,22 @@ impl SessionRevocationPort for TaintOnRegistration {
         })
     }
 
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.inner.fence_provider(ctx, selectors)
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        self.inner.fence_inactive_provider(ctx, call)
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.inner.is_active(selector)
     }
 
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.inner.revoke(ctx, selector, reason)
+        self.inner.revoke(ctx, selector, authority_version, reason)
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>) {
+        self.inner.subscribe(subscriber);
     }
 }
 
@@ -387,9 +403,10 @@ impl Setup {
             ResourceFacts {
                 space: catalog.space,
                 class: DocClass::UserDoc,
+                project: None,
                 ancestor_folders: vec![],
                 folder_write_locked: false,
-                ability_package: None,
+                note: None,
             },
             Lifecycle::Active,
             "private source".into(),
@@ -531,6 +548,149 @@ async fn complete(
     }
     Ok(events)
 }
+
+async fn compacted_history_dispatches_only_with_its_transitive_proof(setup: &Setup) {
+    let note_meta = setup.document.metadata();
+    let space = note_meta.reference().space_id.clone();
+    let space_obj = ProviderCurrentContent::Note(note_meta.clone())
+        .space()
+        .unwrap()
+        .clone();
+    let thread = ChatThreadId::from_bytes([11; 16]);
+    let seq = ThreadEntrySeq::new(2).unwrap();
+    let text = "Current summary";
+    let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
+    let mut allowed_scope = BranchEgressScope::default();
+    allowed_scope.record_note_metadata(&note_meta);
+    let mut forbidden_scope = BranchEgressScope::default();
+    forbidden_scope.notes.insert(NoteEgressWitness {
+        reference: note_meta.reference().clone(),
+        class: DocClass::Skill,
+        project: None,
+    });
+    let make_pair = |scope: BranchEgressScope| {
+        let scope = std::sync::Arc::new(scope);
+        let current = ProviderCurrentContent::Chat {
+            space: space_obj.clone(),
+            thread: thread.clone(),
+            entry: seq,
+            digest,
+            project: None,
+            lifecycle: Lifecycle::Active,
+            tainted: false,
+            group_author: None,
+            egress_scope: Some(scope.clone()),
+        };
+        let content = CanonicalChatContent::from_canonical(
+            space_obj.clone(),
+            thread.clone(),
+            seq,
+            false,
+            text.into(),
+            digest,
+            None,
+        )
+        .with_egress_scope(Some(scope));
+        (current, content)
+    };
+    let (forbidden_current, forbidden_summary) = make_pair(forbidden_scope);
+    let (allowed_current, allowed_summary) = make_pair(allowed_scope);
+    setup
+        .egress
+        .verified_spaces
+        .lock()
+        .unwrap()
+        .push(space_obj.clone());
+    assert_eq!(space, space_obj.id);
+    let request = |key, summary: &CanonicalChatContent| {
+        let mut request = setup.completion(key);
+        request.messages[0].parts = vec![ProviderMessage::Chat(
+            ClassEgressFence::chat(summary.clone(), setup.ctx.auth(), &setup.selection.policy)
+                .unwrap(),
+        )];
+        request
+    };
+    // Unconsented class in branch scope must be rejected before upstream dispatch.
+    setup.egress.current.lock().unwrap().push(forbidden_current);
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(31, &forbidden_summary),
+        )
+        .await
+        .is_err()
+    );
+    // Consented class in branch scope dispatches without any extra chat_dependencies RPC.
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_current);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(32, &allowed_summary),
+        )
+        .await
+        .is_ok()
+    );
+    // Collapsed NoteBucketEgressWitness enforces the exact same class fence as individual witnesses.
+    let mut forbidden_bucket_scope = BranchEgressScope::default();
+    forbidden_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::Skill,
+            project: None,
+            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
+        });
+    let mut allowed_bucket_scope = BranchEgressScope::default();
+    allowed_bucket_scope
+        .note_buckets
+        .insert(notarium_core::ports::NoteBucketEgressWitness {
+            space_id: space_obj.id.clone(),
+            class: DocClass::UserDoc,
+            project: None,
+            verified_incarnation: HistoryIncarnation::from_bytes([0x55; 16]),
+            verified_at_seq: SpaceSeq::new(1).unwrap(),
+        });
+    let (forbidden_b_cur, forbidden_b_sum) = make_pair(forbidden_bucket_scope);
+    let (allowed_b_cur, allowed_b_sum) = make_pair(allowed_bucket_scope);
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(forbidden_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(33, &forbidden_b_sum),
+        )
+        .await
+        .is_err(),
+        "unconsented collapsed NoteBucketEgressWitness must be rejected"
+    );
+    {
+        let mut catalog = setup.egress.current.lock().unwrap();
+        catalog.pop();
+        catalog.push(allowed_b_cur);
+    }
+    assert!(
+        complete(
+            &setup.provider,
+            setup.space.clone(),
+            request(34, &allowed_b_sum),
+        )
+        .await
+        .is_ok(),
+        "consented collapsed NoteBucketEgressWitness must be admitted"
+    );
+}
+
 fn completion_reply(kind: ProviderWireKind, mode: u8) -> Reply {
     let input = if mode == 2 { 8193 } else { 7 };
     let output = if mode == 2 { 0 } else { 2 };
@@ -764,6 +924,9 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
             .is_ok(),
         "budget_mismatch records audit spend without cross-user 60s DoS lockout"
     );
+    let before_history = requests.lock().unwrap().len();
+    compacted_history_dispatches_only_with_its_transitive_proof(&setup).await;
+    assert_eq!(requests.lock().unwrap().len(), before_history + 2);
     let query = |intent, class| {
         EmbeddingRequest::query(
             CommandKey::from_bytes([intent; 16]),
@@ -896,6 +1059,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
                             name: None,
                         },
                         project_hint: None,
+                        active_role: None,
                     },
                 },
             )
@@ -1162,6 +1326,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
             ProjectInfo {
                 folder: project.clone(),
                 name: "Selected project".into(),
+                project_slug: "selected-project".into(),
             },
         );
     let space = setup
@@ -1170,16 +1335,19 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         .space(budget(), project.space_id.clone())
         .await
         .unwrap();
+    let nested = FolderId::from_bytes([18; 16]);
+    let inside_facts = ResourceFacts {
+        space: space.space,
+        class: DocClass::UserDoc,
+        project: Some(nested.clone()),
+        ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
+        folder_write_locked: false,
+        note: None,
+    };
     let inside = ClassifiedDocument::from_canonical(
         setup.document.reference().clone(),
         setup.document.revision().clone(),
-        ResourceFacts {
-            space: space.space,
-            class: DocClass::UserDoc,
-            ancestor_folders: vec![project.folder_id.clone()],
-            folder_write_locked: false,
-            ability_package: None,
-        },
+        inside_facts.clone(),
         Lifecycle::Active,
         setup
             .document
@@ -1189,18 +1357,48 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         setup.document.digest(),
     )
     .unwrap();
-    let mut scoped = setup.embedding(109, &inside);
-    scoped.project = Some(project.clone());
+    let scoped = |id| {
+        let mut request = setup.embedding(id, &inside);
+        request.project = Some(project.clone());
+        request
+    };
     let before = requests.lock().unwrap().len();
-    assert!(matches!(
-        setup.provider.embed(indexing.clone(), scoped).await,
-        Err(PortError::Domain(DomainError::AccessDenied))
-    ));
+    // A change to the nearest project invalidates the original disclosure witness.
+    let stale = setup.provider.embed(indexing.clone(), scoped(109)).await;
+    assert!(
+        matches!(&stale,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::SourceMismatch
+        ),
+        "{stale:?}"
+    );
+
+    // Moving the whole nested project preserves its identity while its notes
+    // cease to belong to the selected outer project.
+    let mut moved = inside.metadata();
+    moved
+        .bind_current(
+            ResourceFacts {
+                ancestor_folders: vec![nested],
+                ..inside_facts
+            },
+            Lifecycle::Active,
+        )
+        .unwrap();
+    assert_eq!(inside.origin(), moved.origin());
+    assert!(inside.in_project(&project));
+    assert!(!moved.in_project(&project));
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(moved)];
+    let outside = setup.provider.embed(indexing.clone(), scoped(130)).await;
+    assert!(
+        matches!(outside, Err(PortError::Domain(DomainError::AccessDenied))),
+        "{outside:?}"
+    );
     assert_eq!(requests.lock().unwrap().len(), before);
     *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(inside.metadata())];
-    let mut scoped = setup.embedding(110, &inside);
-    scoped.project = Some(project);
-    assert!(setup.provider.embed(indexing.clone(), scoped).await.is_ok());
+    let admitted = setup.provider.embed(indexing.clone(), scoped(110)).await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+    assert_eq!(requests.lock().unwrap().len(), before + 1);
     *setup.egress.current.lock().unwrap() =
         vec![ProviderCurrentContent::Note(setup.document.metadata())];
     let count = requests.lock().unwrap().len();
@@ -1367,6 +1565,34 @@ async fn sqlite_ollama_gateway() {
 #[tokio::test]
 async fn postgres_ollama_gateway() {
     gateway(true, ProviderWireKind::Ollama, "dispatch_ollama").await;
+}
+
+#[tokio::test]
+async fn leases_run_preserves_unknown_commit_effect_on_revocation() {
+    let runtime = Runtime::new(budget());
+    let revoked = Cancellation::default();
+    revoked.cancel();
+    let mut leases = Leases {
+        canonical: Some(Box::new(EgressLease {
+            project_folders: BTreeSet::new(),
+            current: Vec::new(),
+            project: None,
+            verified_spaces: Vec::new(),
+            active: Arc::new(AtomicUsize::new(1)),
+            admitted: Arc::new(AtomicUsize::new(0)),
+            dispatched: false,
+            cancellation: revoked,
+        })),
+        registration: None,
+    };
+    let err = leases
+        .run(&runtime, async { Ok::<(), PortError>(()) })
+        .await
+        .expect_err("revoked canonical lease must reject");
+    assert!(
+        is_unknown_effect(&err),
+        "post-submit revocation must report CommitEffect::Unknown, got {err:?}"
+    );
 }
 
 #[path = "admission_tests.rs"]

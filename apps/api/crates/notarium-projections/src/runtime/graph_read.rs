@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, future::Future};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 
 use croaring::Bitmap;
 use notarium_canonical::{
@@ -8,12 +8,12 @@ use notarium_canonical::{
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::NoteId,
+    ids::{NoteId, SpaceSeq},
     model::LifecycleMask,
     ports::{
-        CallBudget, ChatBacklink, ChatBacklinkCursor, ChatBacklinkPage, GraphQuery, GraphResult,
-        GraphTier, LinkReadPort, NoteLink, NoteLinkCursor, NoteLinkDirection, NoteLinkPage,
-        PageLimit, PortFuture, SpaceContext,
+        CallBudget, ChatBacklinkCursor, ChatBacklinkPage, GraphQuery, GraphResult, GraphTier,
+        LinkReadPort, NoteLink, NoteLinkCursor, NoteLinkDirection, NoteLinkPage, PageLimit,
+        PortFuture, SpaceContext,
     },
     receipt::CausalBasis,
 };
@@ -23,12 +23,12 @@ use crate::{
     derived::{LinkAddress, LinkPosition},
     graph::{SettledGraph, plan_graph},
     index::{IndexView, PostingKey},
-    query::{entry_folder, exact_filter, structural_universe},
+    query::{exact_filter, structural_universe},
 };
 
 use super::{
     ProjectionEngine, PublishedCut, checkpoint_error, graph_settle,
-    read::{authorize_entry, current_bitmap},
+    read::{authorize_space_entry, current_bitmap},
 };
 
 const MAX_ROWS: usize = 200;
@@ -44,19 +44,6 @@ impl LinkReadPort for ProjectionEngine {
     ) -> PortFuture<'_, NoteLinkPage> {
         Box::pin(async move {
             ProjectionEngine::note_links(self, ctx, &note, direction, after.as_ref(), limit).await
-        })
-    }
-
-    fn chat_backlinks(
-        &self,
-        ctx: SpaceContext,
-        note: NoteId,
-        causal: CausalBasis,
-    ) -> PortFuture<'_, Vec<ChatBacklink>> {
-        Box::pin(async move {
-            Ok(ProjectionEngine::chat_backlinks(self, ctx, &note, causal)
-                .await?
-                .links)
         })
     }
 
@@ -97,12 +84,98 @@ impl ProjectionEngine {
         ctx: &SpaceContext,
         query: &GraphQuery,
     ) -> Result<GraphResult, PortError> {
-        let cut = self.published_cut(ctx.scope())?;
+        let cut = if let Some(causal) = &query.causal {
+            if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let scope = ctx.scope();
+            if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
+                && let Ok(permit) = live.try_read()
+            {
+                super::read::authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+            }
+            let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
+            let base = match self.published_cut(scope) {
+                Ok(cut) => cut,
+                Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                    if matches!(
+                        diagnostic.reason,
+                        ValidationReason::CursorStale
+                            | ValidationReason::NotReady
+                            | ValidationReason::GenerationMismatch
+                    ) =>
+                {
+                    let wait = match causal {
+                        CausalBasis::Exact(_) => ctx.budget.remaining,
+                        CausalBasis::Await(_) => grace,
+                    };
+                    match self
+                        .wait_for_cut(scope, SpaceSeq::ZERO, &ctx.budget, wait)
+                        .await
+                    {
+                        Ok(cut) => cut,
+                        Err(PortError::DeadlineExceeded(_))
+                            if matches!(causal, CausalBasis::Await(_))
+                                && !ctx.budget.remaining.is_zero() =>
+                        {
+                            return Err(super::read::not_ready());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            match causal {
+                CausalBasis::Exact(receipts) => {
+                    let target = receipts
+                        .for_scope(scope)?
+                        .into_iter()
+                        .map(|receipt| receipt.seq())
+                        .max()
+                        .unwrap_or(SpaceSeq::ZERO);
+                    if target <= base.cut.projected_seq {
+                        base
+                    } else {
+                        self.wait_for_cut(scope, target, &ctx.budget, ctx.budget.remaining)
+                            .await?
+                    }
+                }
+                CausalBasis::Await(watermarks) => {
+                    let target = watermarks.required(scope)?;
+                    if target <= base.cut.projected_seq {
+                        base
+                    } else {
+                        match self.wait_for_cut(scope, target, &ctx.budget, grace).await {
+                            Ok(cut) => cut,
+                            Err(PortError::DeadlineExceeded(_))
+                                if !ctx.budget.remaining.is_zero() =>
+                            {
+                                self.published_cut(scope).unwrap_or(base)
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+        } else {
+            self.published_cut(ctx.scope())?
+        };
         let index = self.open_index_async(&cut).await?;
         let (head, authorized, lens, lens_tags_need_exact) = {
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
-            if matches!(query.tier, GraphTier::Superclusters) && !has_full_plain_graph_access(ctx) {
+            if matches!(
+                query.tier,
+                GraphTier::Superclusters
+                    | GraphTier::Lens {
+                        cluster: Some(_),
+                        ..
+                    }
+            ) && !has_full_plain_graph_access(ctx)
+            {
                 return Err(DomainError::AccessDenied.into());
             }
             query.filter.validate_declared(&cut.fields)?;
@@ -241,6 +314,9 @@ impl ProjectionEngine {
         // probing triggers BranchTaint even when the note ID is absent.
         let (head, dense, recorded_visible) = {
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
             let recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
@@ -283,6 +359,9 @@ impl ProjectionEngine {
             let last_scanned = rows.last().map(LinkPosition::from);
 
             let permit = cut.live.try_read()?;
+            if cut.cut.projected_seq < permit.required_erasure_seq() {
+                return Err(stale());
+            }
             authorize_graph_entry(&permit, ctx, &cut)?;
             authorize_plain_note(&permit, ctx, note)?;
             if permit.head() != head {
@@ -345,28 +424,27 @@ fn authorize_graph_entry(
     ctx: &SpaceContext,
     cut: &PublishedCut,
 ) -> Result<(), PortError> {
-    let grant = ctx
-        .auth()
-        .spaces()
-        .get(&ctx.scope().space_id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    authorize_entry(permit, ctx, entry_folder(grant, &cut.root_folder_id, None))
+    authorize_space_entry(permit, ctx, &cut.root_folder_id, true)
 }
 
 fn has_full_plain_graph_access(ctx: &SpaceContext) -> bool {
-    use notarium_core::classes::DocClass;
+    use notarium_core::{auth::PrincipalKind, classes::DocClass};
+    if matches!(ctx.auth().kind(), PrincipalKind::Keeper(_)) {
+        return false;
+    }
     let Some(grant) = ctx.auth().spaces().get(&ctx.scope().space_id) else {
         return false;
     };
+    const PLAIN_CLASSES: [DocClass; 4] = [
+        DocClass::UserDoc,
+        DocClass::AgentMemory,
+        DocClass::Skill,
+        DocClass::Profile,
+    ];
     grant.project_root.is_none()
-        && [
-            DocClass::UserDoc,
-            DocClass::AgentMemory,
-            DocClass::Skill,
-            DocClass::Profile,
-        ]
-        .iter()
-        .all(|class| grant.read_classes.contains(class))
+        && PLAIN_CLASSES
+            .iter()
+            .all(|class| grant.read_classes.contains(class))
 }
 
 fn lens_scope(

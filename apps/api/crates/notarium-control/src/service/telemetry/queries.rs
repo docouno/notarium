@@ -7,6 +7,18 @@ struct Cursor {
     started: i64,
     last: RequestId,
 }
+pub(crate) const LIST_AGENT_CALLS_SQLITE_SQL: &str = "SELECT * FROM agent_calls WHERE owner_id=$1 AND (started_at,call_id)>($2,$3) ORDER BY started_at,call_id LIMIT $4";
+pub(crate) const LIST_AGENT_CALLS_POSTGRES_SQL: &str = "SELECT * FROM v1_control.agent_calls WHERE owner_id=$1 AND (started_at,call_id)>($2,$3) ORDER BY started_at,call_id LIMIT $4";
+
+fn reject_restricted_telemetry_reader(
+    auth: &notarium_core::auth::EngineAuthContext,
+) -> Result<(), PortError> {
+    if !auth.is_external_principal() || auth.is_space_narrowed() || auth.taint().is_tainted() {
+        return Err(access_denied());
+    }
+    require_unpinned_human(auth)
+}
+
 impl ControlService {
     async fn call_info(
         &self,
@@ -27,7 +39,16 @@ impl ControlService {
                         self.catalog_folder(ctx, folder).await.map(|_| ())
                     }
                     TelemetryResource::Space(space) => {
-                        self.catalog_space(ctx, space).await.map(|_| ())
+                        if ctx
+                            .auth()
+                            .spaces()
+                            .get(space)
+                            .is_none_or(|grant| grant.read_classes.is_empty())
+                        {
+                            Err(DomainError::ResourceNotFound.into())
+                        } else {
+                            self.catalog_space(ctx, space).await.map(|_| ())
+                        }
                     }
                 };
                 match permitted {
@@ -68,10 +89,15 @@ impl ControlService {
         ctx: AccountContext,
         call: RequestId,
     ) -> Result<AgentCallInfo, PortError> {
+        reject_restricted_telemetry_reader(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        if let Err(err) = reject_restricted_telemetry_reader(&auth) {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(err);
+        }
         let (current, row, record) = budget.run(async{
             let current=AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
             let row=rows!(tx.inner_mut(),AgentCallsRow,fetch_optional,"SELECT * FROM agent_calls WHERE call_id=$1 AND owner_id=$2","SELECT * FROM v1_control.agent_calls WHERE call_id=$1 AND owner_id=$2";call.as_str(),current.auth().principal().as_str())?.ok_or(DomainError::ResourceNotFound)?;
@@ -91,17 +117,22 @@ impl ControlService {
         ctx: AccountContext,
         page: ControlPageRequest,
     ) -> Result<ControlPage<AgentCallInfo>, PortError> {
+        reject_restricted_telemetry_reader(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        if let Err(err) = reject_restricted_telemetry_reader(&auth) {
+            let _ = budget.run(tx.finish(), CommitEffect::NotCommitted).await;
+            return Err(err);
+        }
         let (current, scope, rows) = budget.run(async{
             let current=AccountContext::new(auth,budget.context(ctx.budget.request.clone()));
             let scope=digest(current.auth(),"agent-calls")?;
             let cursor:Option<Cursor>=page.continuation().map(parse).transpose()?;
             if cursor.as_ref().is_some_and(|v|v.version!=1 || v.scope!=scope){return Err(invalid(ValidationReason::CursorStale));}
             let started=cursor.as_ref().map_or(i64::MIN,|c|c.started);let last=cursor.as_ref().map_or("",|c|c.last.as_str());
-            let rows=rows!(tx.inner_mut(),AgentCallsRow,fetch_all,"SELECT * FROM agent_calls WHERE owner_id=$1 AND (started_at>$2 OR (started_at=$2 AND call_id>$3)) ORDER BY started_at,call_id LIMIT $4","SELECT * FROM v1_control.agent_calls WHERE owner_id=$1 AND (started_at>$2 OR (started_at=$2 AND call_id COLLATE \"C\">$3)) ORDER BY started_at,call_id COLLATE \"C\" LIMIT $4";current.auth().principal().as_str(),started,last,i64::from(page.limit())+1)?;
+            let rows=rows!(tx.inner_mut(),AgentCallsRow,fetch_all,LIST_AGENT_CALLS_SQLITE_SQL,LIST_AGENT_CALLS_POSTGRES_SQL;current.auth().principal().as_str(),started,last,i64::from(page.limit())+1)?;
             Ok((current, scope, rows))
         },CommitEffect::NotCommitted).await?;
         budget.run(tx.finish(), CommitEffect::NotCommitted).await?;

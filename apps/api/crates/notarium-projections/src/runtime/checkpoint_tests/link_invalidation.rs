@@ -130,6 +130,7 @@ async fn edits_reuse_folder_catalog_and_rename_reads_only_dependent_links() {
                         note: target.note.clone(),
                         slug: "renamed".into(),
                         title: Some("Renamed".into()),
+                        plan: None,
                     },
                 },
             )

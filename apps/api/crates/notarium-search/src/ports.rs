@@ -148,6 +148,19 @@ pub trait SearchCarrierReadPort: Send + Sync {
         targets: Vec<SearchDocumentTarget>,
     ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
 
+    /// Bounded variant that stops adding targets to a batch once cumulative
+    /// carrier `byte_size` exceeds `max_batch_bytes` (always fetching at least
+    /// the first target). Returns a prefix `1..=targets.len()`.
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+        let _ = max_batch_bytes;
+        self.read_authorized_documents_for_search(ctx, targets)
+    }
+
     fn visible_chat_hit_keys<'a>(
         &'a self,
         ctx: &'a SpaceContext,
@@ -217,6 +230,22 @@ impl SearchCarrierReadPort for CanonicalStore {
         Box::pin(CanonicalStore::read_authorized_documents_for_search(
             self, ctx, targets,
         ))
+    }
+
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
+        Box::pin(
+            CanonicalStore::read_authorized_documents_for_search_bounded(
+                self,
+                ctx,
+                targets,
+                Some(max_batch_bytes),
+            ),
+        )
     }
 
     fn visible_chat_hit_keys<'a>(

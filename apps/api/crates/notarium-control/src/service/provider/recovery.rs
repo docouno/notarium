@@ -23,9 +23,10 @@ struct Cursor {
     id: String,
 }
 impl ProviderService {
-    /// Startup/maintenance composition drains these bounded pages. A database
-    /// age alone never proves another process dead: the registry must atomically
-    /// fence an inactive call, and any live registration makes this pass skip it.
+    /// Startup/maintenance composition drains these bounded pages. Active
+    /// calls registered on this process are skipped via `revoker.is_active`,
+    /// while stale rows older than the 300s cutoff (well past the 120s call
+    /// timeout ceiling) are settled under a `FOR UPDATE` row lock.
     pub async fn recover_calls(
         &self,
         ctx: MaintenanceContext,
@@ -69,55 +70,58 @@ impl ProviderService {
         for observed in candidates.rows {
             cursor.created = observed.created_at;
             cursor.id = observed.call_id.clone();
-            let id = RequestId::parse(&observed.call_id)?;
-            let mut tx = self.control.store.write(budget.clone()).await?;
-            let row = budget
-                .run(
-                    accounting::call(tx.inner_mut(), &id),
-                    CommitEffect::NotCommitted,
-                )
-                .await?;
-            if row.delivery_state == "settled" || row.created_at > cursor.before {
-                budget
-                    .run(tx.rollback(), CommitEffect::NotCommitted)
+            let step = async {
+                let id = RequestId::parse(&observed.call_id)?;
+                let mut tx = self.control.store.write(budget.clone()).await?;
+                let row = budget
+                    .run(
+                        accounting::call(tx.inner_mut(), &id),
+                        CommitEffect::NotCommitted,
+                    )
                     .await?;
-                continue;
+                if row.delivery_state == "settled" || row.created_at > cursor.before {
+                    budget
+                        .run(tx.rollback(), CommitEffect::NotCommitted)
+                        .await?;
+                    return Ok(false);
+                }
+                if self
+                    .control
+                    .revoker
+                    .is_active(&RevocationSelector::ProviderCall(id))
+                {
+                    budget
+                        .run(tx.rollback(), CommitEffect::NotCommitted)
+                        .await?;
+                    return Ok(false);
+                }
+                budget
+                    .run(
+                        accounting::settle(
+                            tx.inner_mut(),
+                            row,
+                            ProviderUsage::Unknown,
+                            ProviderOutcome::Unknown,
+                            None,
+                            now,
+                        ),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await?;
+                budget.commit_tx(tx).await?;
+                Ok(true)
             }
-            let fence = budget
-                .run(
-                    self.control.revoker.fence_inactive_provider(
-                        MaintenanceContext {
-                            authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-                            budget: budget.context(id.clone()),
-                        },
-                        id,
-                    ),
-                    CommitEffect::NotCommitted,
-                )
-                .await?;
-            let Some(fence) = fence else {
-                budget
-                    .run(tx.rollback(), CommitEffect::NotCommitted)
-                    .await?;
-                continue;
-            };
-            fence.check()?;
-            tx.hold_revocation_fence(fence);
-            budget
-                .run(
-                    accounting::settle(
-                        tx.inner_mut(),
-                        row,
-                        ProviderUsage::Unknown,
-                        ProviderOutcome::Unknown,
-                        None,
-                        now,
-                    ),
-                    CommitEffect::NotCommitted,
-                )
-                .await?;
-            budget.run(tx.commit(), CommitEffect::Unknown).await?;
-            settled += 1;
+            .await
+            .map_err(|err| {
+                if settled > 0 {
+                    unknown_after_settlement(err)
+                } else {
+                    err
+                }
+            })?;
+            if step {
+                settled += 1;
+            }
         }
         let continuation = if candidates.has_more {
             Some(json(&cursor)?)
@@ -129,5 +133,34 @@ impl ProviderService {
             settled,
             continuation,
         })
+    }
+}
+
+fn unknown_after_settlement(error: PortError) -> PortError {
+    let make = || {
+        notarium_core::error::OperationalFailure::new(
+            ContentDigest::from_bytes(*blake3::hash(b"provider recovery partial").as_bytes()),
+            CommitEffect::Unknown,
+            notarium_core::error::RetryAdvice::Never,
+            false,
+        )
+        .expect("non-retryable failure")
+    };
+    match error {
+        PortError::Cancelled(f) if f.effect() == CommitEffect::Unknown => PortError::Cancelled(f),
+        PortError::DeadlineExceeded(f) if f.effect() == CommitEffect::Unknown => {
+            PortError::DeadlineExceeded(f)
+        }
+        PortError::Unavailable(f) if f.effect() == CommitEffect::Unknown => {
+            PortError::Unavailable(f)
+        }
+        PortError::Internal(f) if f.effect() == CommitEffect::Unknown => PortError::Internal(f),
+        PortError::Cancelled(_) => PortError::Cancelled(make()),
+        PortError::DeadlineExceeded(_) => PortError::DeadlineExceeded(make()),
+        PortError::Unavailable(_) => PortError::Unavailable(make()),
+        PortError::Internal(_) => PortError::Internal(make()),
+        PortError::Domain(_) => {
+            crate::error::unavailable("provider recovery partial", CommitEffect::Unknown)
+        }
     }
 }

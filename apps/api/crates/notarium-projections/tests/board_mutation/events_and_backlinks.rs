@@ -64,6 +64,7 @@ async fn project_note(
             mutation(
                 owner,
                 CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes(random_bytes()),
                     parent: Some(project.clone()),
                     slug: slug.into(),
@@ -160,6 +161,12 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             mutation(
                 &owner,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -239,8 +246,9 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     }
 
     let causal = CausalBasis::Exact(ReceiptSet::new([appended.receipt]).unwrap());
+    let limit = PageLimit::new(50).unwrap();
     let allowed_links = engine
-        .chat_backlinks(scoped_owner, &target, causal)
+        .chat_backlinks_page(scoped_owner, &target, causal, None, limit)
         .await
         .unwrap();
     assert_eq!(allowed_links.links.len(), 1);
@@ -282,7 +290,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         .unwrap();
     assert!(
         engine
-            .chat_backlinks(owner, &target, latest())
+            .chat_backlinks_page(owner, &target, latest(), None, limit)
             .await
             .unwrap()
             .links
@@ -361,6 +369,12 @@ pub(super) async fn exercise_restored_target(
             mutation(
                 &source_ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -390,8 +404,9 @@ pub(super) async fn exercise_restored_target(
     sync(store, runtime, &unrelated).await;
     let engine = runtime.engine();
     let latest = || CausalBasis::Await(AwaitWatermarks::default());
+    let limit = PageLimit::new(50).unwrap();
     let original = engine
-        .chat_backlinks(viewer_at(&target), &restored_note, latest())
+        .chat_backlinks_page(viewer_at(&target), &restored_note, latest(), None, limit)
         .await
         .unwrap();
     assert_eq!(original.links.len(), 1);
@@ -431,7 +446,7 @@ pub(super) async fn exercise_restored_target(
         .unwrap();
     assert!(
         engine
-            .chat_backlinks(viewer_at(&target), &restored_note, latest())
+            .chat_backlinks_page(viewer_at(&target), &restored_note, latest(), None, limit)
             .await
             .is_err()
     );
@@ -463,15 +478,149 @@ pub(super) async fn exercise_restored_target(
     );
 
     let reseeded = engine
-        .chat_backlinks(viewer_at(&replacement), &restored_note, latest())
+        .chat_backlinks_page(
+            viewer_at(&replacement),
+            &restored_note,
+            latest(),
+            None,
+            limit,
+        )
         .await
         .unwrap();
     assert_eq!(reseeded.links, original.links);
     let other = engine
-        .chat_backlinks(viewer_at(&unrelated), &unrelated_note, latest())
+        .chat_backlinks_page(
+            viewer_at(&unrelated),
+            &unrelated_note,
+            latest(),
+            None,
+            limit,
+        )
         .await
         .unwrap();
     assert_eq!(other.links, original.links);
+
+    // `chat_backlinks_page` must ignore archived foreign Spaces in caller-supplied
+    // `CausalBasis::Await` watermarks (neither disclosing head seq via causal-ahead
+    // errors nor tainting the caller), whereas an active foreign Space is checked.
+    let archived_source_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: SpaceId::from_bytes(random_bytes()),
+            incarnation: HistoryIncarnation::from_bytes(random_bytes()),
+            root_folder_id: FolderId::from_bytes(random_bytes()),
+            slug: format!("backlink-arch-{}", hex::encode(random_bytes())),
+            kind: SpaceKind::Shared,
+            owner: source_owner.auth().principal().clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let archived_source = archived_source_rec.scope;
+    sync(store, runtime, &archived_source).await;
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: source_owner.auth().principal().clone(),
+            actor: source_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        archived_source.clone(),
+        SpaceLifecycle::Archived,
+    )
+    .await
+    .unwrap();
+    let viewer_with_arch_grants = BTreeMap::from([
+        (
+            unrelated.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+        (
+            archived_source.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        ),
+    ]);
+    let viewer_with_arch = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            source_owner.auth().principal().clone(),
+            GrantId::from_bytes(random_bytes()),
+            viewer_with_arch_grants,
+            false,
+        )
+        .with_human_management(true),
+    );
+    let ahead_causal = CausalBasis::Await(AwaitWatermarks::at(
+        archived_source.clone(),
+        SpaceSeq::new(999_999).unwrap(),
+    ));
+    let archived_page = engine
+        .chat_backlinks_page(
+            SpaceContext::new(viewer_with_arch.clone(), unrelated.clone(), budget()).unwrap(),
+            &unrelated_note,
+            ahead_causal.clone(),
+            None,
+            limit,
+        )
+        .await
+        .expect("chat_backlinks_page must skip archived foreign Spaces in CausalBasis");
+    assert!(archived_page.links.is_empty());
+    assert!(
+        !viewer_with_arch.taint().is_tainted(),
+        "skipping an archived foreign Space in chat_backlinks_page must not taint caller"
+    );
+
+    // Unarchiving the foreign Space re-enables causal head verification on the same watermark.
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: source_owner.auth().principal().clone(),
+            actor: source_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        archived_source,
+        SpaceLifecycle::Active,
+    )
+    .await
+    .unwrap();
+    let active_ahead = engine
+        .chat_backlinks_page(
+            SpaceContext::new(viewer_with_arch, unrelated.clone(), budget()).unwrap(),
+            &unrelated_note,
+            ahead_causal,
+            None,
+            limit,
+        )
+        .await;
+    assert!(
+        matches!(
+            active_ahead,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
+        ),
+        "once active, ahead watermark on foreign Space must be checked and rejected with InvalidCutoff, got {active_ahead:?}"
+    );
+
     assert!(
         derived
             .chat_ref_page(

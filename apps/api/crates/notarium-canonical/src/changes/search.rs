@@ -19,7 +19,7 @@ use crate::{
 use notarium_core::{
     DomainError,
     auth::{EngineAuthContext, ResourceFacts, SpaceLifecycle},
-    classes::{ClassEgressFence, ClassifiedDocument, DocClass},
+    classes::{ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, SearchMetadata},
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, PrincipalId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle, NoteRef},
@@ -128,12 +128,8 @@ impl CanonicalStore {
                 }
                 let mut effects = Vec::with_capacity(selected.len());
                 for receipt in selected {
-                    let (kind, effect) =
+                    let (_kind, effect) =
                         super::resolve_receipt_effect_tx(tx, &scope, receipt.seq()).await?;
-                    // The package binding can change without a new note revision.
-                    if kind.as_deref() == Some("publish_ability_package") {
-                        return Ok(None);
-                    }
                     effects.push(TrustedMutationEffect { receipt, effect });
                 }
                 match plan_overlay(
@@ -172,7 +168,7 @@ impl CanonicalStore {
             .collect();
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
-        self.read_search_targets(ctx.budget, scope, targets, auth, Some(filter_cut))
+        self.read_search_targets(ctx.budget, scope, targets, auth, Some(filter_cut), None)
             .await?
             .into_iter()
             .map(|(key, row)| {
@@ -199,10 +195,69 @@ impl CanonicalStore {
             .collect()
     }
 
+    /// Recipient preflight needs the projected and current facts, without opening CAS for previews.
+    pub async fn read_search_candidate_metadata(
+        &self,
+        ctx: &SpaceContext,
+        cutoff: SpaceSeq,
+        notes: Vec<NoteId>,
+    ) -> Result<BTreeMap<NoteId, SearchMetadata>, PortError> {
+        if notes.len() > 200 {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+        }
+        let scope = ctx.scope().clone();
+        let auth = ctx.auth().clone();
+        self.with_read_tx_budget(Some(&ctx.budget), |tx| {
+            Box::pin(async move {
+                let space = active_space(tx, &scope).await?;
+                validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
+                let mut live = live_search_batch(tx, &space, &notes).await?;
+                live.retain(|_, (facts, active, _)| {
+                    *active && auth.can_view_resource(facts).is_ok()
+                });
+                let ids: Vec<_> = live.keys().cloned().collect();
+                let mut projected = BTreeMap::new();
+                load_projected_search_rows(tx, &space, cutoff, &ids, &auth, &mut projected).await?;
+                let mut metadata = BTreeMap::new();
+                for ((_, id), row) in projected {
+                    let Some((current, _, _)) = live.remove(&id) else {
+                        continue;
+                    };
+                    let mut card = ClassifiedMetadata::from_canonical(
+                        NoteRef {
+                            space_id: scope.space_id.clone(),
+                            note_id: id.clone(),
+                        },
+                        row.revision,
+                        row.facts,
+                        Lifecycle::Active,
+                        row.digest,
+                    )?;
+                    card.bind_current(current, Lifecycle::Active)?;
+                    if let Ok(card) = ClassEgressFence::search_preflight(card, &auth) {
+                        metadata.insert(id, card);
+                    }
+                }
+                Ok(metadata)
+            })
+        })
+        .await
+    }
+
     pub async fn read_authorized_documents_for_search(
         &self,
         ctx: SpaceContext,
         targets: Vec<SearchDocumentTarget>,
+    ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
+        self.read_authorized_documents_for_search_bounded(ctx, targets, None)
+            .await
+    }
+
+    pub async fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: Option<u64>,
     ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
         if targets.len() > 200 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -210,13 +265,20 @@ impl CanonicalStore {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
         let rows = self
-            .read_search_targets(ctx.budget, scope, targets, auth.clone(), None)
+            .read_search_targets(
+                ctx.budget,
+                scope,
+                targets,
+                auth.clone(),
+                None,
+                max_batch_bytes,
+            )
             .await?;
         Ok(rows
             .into_iter()
             .map(|(_, row)| {
                 row.and_then(|SearchTargetNote { note, .. }| {
-                    ClassEgressFence::search(note.document.clone(), &auth).ok()?;
+                    ClassEgressFence::check_search(&note.document, &auth).ok()?;
                     Some(Arc::new(note.document))
                 })
             })
@@ -225,11 +287,12 @@ impl CanonicalStore {
 
     async fn read_search_targets(
         &self,
-        mut budget: CallBudget,
+        budget: CallBudget,
         scope: HistoryScope,
         targets: Vec<SearchDocumentTarget>,
         auth: EngineAuthContext,
         filter_cut: Option<SpaceSeq>,
+        max_batch_bytes: Option<u64>,
     ) -> Result<Vec<(NoteId, Option<SearchTargetNote>)>, PortError> {
         let deadline = CommandDeadline::start(&budget, "read_search_targets");
         let mut tx_budget = budget.clone();
@@ -279,51 +342,15 @@ impl CanonicalStore {
                         validate_snapshot_cutoff_tx(tx, &scope_for_tx, Some(cutoff)).await?;
                         note_ids.sort();
                         note_ids.dedup();
-                        let revisions =
-                            notes_at_batch(tx, &scope_for_tx, cutoff, &note_ids).await?;
-                        let mut historical = FolderAncestryCache::at_cut(&scope_for_tx, cutoff);
-                        for (note_id, revision) in revisions {
-                            let meta = revision.metadata;
-                            if meta.lifecycle != Lifecycle::Active
-                                || meta.doc_class == DocClass::EncryptedNote
-                            {
-                                continue;
-                            }
-                            let digest = meta.content_digest.ok_or_else(|| {
-                                internal_not_committed(
-                                    "search_note_revision",
-                                    "active note is missing its carrier",
-                                )
-                            })?;
-                            let (facts, ancestry) = historical
-                                .build_resource_facts_tx(
-                                    tx,
-                                    &space.space,
-                                    &meta.parent_folder_id,
-                                    meta.doc_class,
-                                    meta.ability_id.clone(),
-                                    false,
-                                )
-                                .await?;
-                            if !historical.all_active(&ancestry.ancestors)
-                                || auth_for_tx.can_view_resource(&facts).is_err()
-                            {
-                                continue;
-                            }
-                            let project = historical.enclosing_project(&ancestry);
-                            projected_rows.insert(
-                                (cutoff, note_id),
-                                PendingNote {
-                                    meta,
-                                    revision: revision.revision_id,
-                                    actor: revision.revision_actor,
-                                    digest,
-                                    facts,
-                                    project,
-                                    active_ancestry: true,
-                                },
-                            );
-                        }
+                        load_projected_search_rows(
+                            tx,
+                            &space,
+                            cutoff,
+                            &note_ids,
+                            &auth_for_tx,
+                            &mut projected_rows,
+                        )
+                        .await?;
                     }
 
                     let mut slots = Vec::with_capacity(targets.len());
@@ -357,20 +384,60 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        let mut rows = Vec::with_capacity(pending.len());
-        for (key, row) in pending {
-            budget.remaining = deadline.remaining(&budget)?;
-            let row = match row {
-                Some((mut pending, path)) => {
-                    let fields = std::mem::take(&mut pending.meta.evaluated_fields);
-                    self.load_search_carrier(&scope, &budget, pending)
-                        .await?
-                        .map(|note| SearchTargetNote { note, path, fields })
+        let pending = if let Some(limit_bytes) = max_batch_bytes {
+            let mut bounded = Vec::with_capacity(pending.len());
+            let mut acc_bytes = 0u64;
+            for (key, row) in pending {
+                let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
+                if !bounded.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
+                    break;
                 }
-                None => None,
-            };
-            rows.push((key, row));
+                acc_bytes = acc_bytes.saturating_add(sz);
+                bounded.push((key, row));
+            }
+            bounded
+        } else {
+            pending
+        };
+        use futures_util::stream::{self, StreamExt};
+        const BLOB_FETCH_CONCURRENCY: usize = 8;
+        const MAX_INFLIGHT_BLOB_KIB: u32 = 16 * 1024;
+        let byte_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_BLOB_KIB as usize));
+        let mut rows: Vec<(NoteId, Option<SearchTargetNote>)> = Vec::with_capacity(pending.len());
+        let mut fetched = stream::iter(pending.into_iter().map(|(key, row)| {
+            let scope_cl = scope.clone();
+            let budget_cl = budget.clone();
+            let deadline_ref = &deadline;
+            let limiter_cl = Arc::clone(&byte_limiter);
+            async move {
+                let mut item_budget = budget_cl;
+                item_budget.remaining = deadline_ref.remaining(&item_budget)?;
+                let loaded = match row {
+                    Some((mut pending, path)) => {
+                        let permits = (pending.meta.byte_size.div_ceil(1024) as u32)
+                            .clamp(1, MAX_INFLIGHT_BLOB_KIB);
+                        let _permit =
+                            limiter_cl
+                                .acquire_many_owned(permits)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed("search_blob_byte_sem", err.to_string())
+                                })?;
+                        let fields = std::mem::take(&mut pending.meta.evaluated_fields);
+                        self.load_search_carrier(&scope_cl, &item_budget, pending)
+                            .await?
+                            .map(|note| SearchTargetNote { note, path, fields })
+                    }
+                    None => None,
+                };
+                Ok::<_, PortError>((key, loaded))
+            }
+        }))
+        .buffered(BLOB_FETCH_CONCURRENCY);
+        while let Some(item) = fetched.next().await {
+            rows.push(item?);
         }
+        drop(fetched);
         tx_budget.remaining = deadline.remaining(&budget)?.min(Duration::from_millis(250));
         self.with_read_tx_budget(Some(&tx_budget), |tx| {
             Box::pin(async move {
@@ -439,8 +506,9 @@ impl CanonicalStore {
                 Ok(live_search_facts(tx, &space, &note, &mut live)
                     .await?
                     .is_some_and(|facts| {
-                        live.all_active(&facts.ancestor_folders)
-                            && live.enclosing_project_in(&facts.ancestor_folders) == project
+                        live.all_active(&space.space.id, &facts.ancestor_folders)
+                            && live.enclosing_project_in(&space.space.id, &facts.ancestor_folders)
+                                == project
                     }))
             })
         })
@@ -605,7 +673,7 @@ impl CanonicalStore {
                                 &space.space,
                                 &meta.parent_folder_id,
                                 meta.doc_class,
-                                meta.ability_id.clone(),
+                                Some(meta.note_id.clone()),
                                 false,
                             )
                             .await?;
@@ -615,8 +683,9 @@ impl CanonicalStore {
                             actor: revision.revision_actor,
                             digest,
                             facts,
-                            project: historical.enclosing_project(&ancestry),
-                            active_ancestry: historical.all_active(&ancestry.ancestors),
+                            project: historical.enclosing_project(&space.space.id, &ancestry),
+                            active_ancestry: historical
+                                .all_active(&space.space.id, &ancestry.ancestors),
                         });
                     }
                     Ok((cutoff, keys, pending, next_after))
@@ -737,21 +806,6 @@ fn refresh_overlay_fields(
     }
 }
 
-// Package publications can change a skill's binding without a new note revision.
-async fn bind_search_ability(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    cutoff: SpaceSeq,
-    meta: &mut NoteRevisionMetadata,
-) -> Result<(), PortError> {
-    if matches!(meta.doc_class, DocClass::Skill | DocClass::Profile) {
-        meta.ability_id = crate::projection_read::note_at(tx, scope, cutoff, &meta.note_id)
-            .await?
-            .and_then(|note| note.metadata.ability_id);
-    }
-    Ok(())
-}
-
 const SEARCH_REDACTION_AFTER_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
     WHERE space_id = $1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $2)";
 
@@ -786,7 +840,7 @@ async fn load_exact_note(
     let Some((bytes, visibility, actor)) = row else {
         return Ok(None);
     };
-    let RevisionMetadataPayload::Note(mut meta) = RevisionMetadataEnvelope::decode(&bytes)?.payload
+    let RevisionMetadataPayload::Note(meta) = RevisionMetadataEnvelope::decode(&bytes)?.payload
     else {
         return Err(internal_not_committed(
             "search_exact_revision",
@@ -803,7 +857,6 @@ async fn load_exact_note(
         )
     })?;
     let cutoff = i64_to_space_seq(visibility)?;
-    bind_search_ability(tx, &space.scope, cutoff, &mut meta).await?;
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
     let (facts, ancestry) = history
         .build_resource_facts_tx(
@@ -811,11 +864,13 @@ async fn load_exact_note(
             &space.space,
             &meta.parent_folder_id,
             meta.doc_class,
-            meta.ability_id.clone(),
+            Some(meta.note_id.clone()),
             false,
         )
         .await?;
-    if !history.all_active(&ancestry.ancestors) || auth.can_view_resource(&facts).is_err() {
+    if !history.all_active(&space.space.id, &ancestry.ancestors)
+        || auth.can_view_resource(&facts).is_err()
+    {
         return Ok(None);
     }
     let path = if ancestry.folder_path.is_empty() {
@@ -823,7 +878,7 @@ async fn load_exact_note(
     } else {
         format!("{}/{}.md", ancestry.folder_path, meta.slug)
     };
-    let project = history.enclosing_project(&ancestry);
+    let project = history.enclosing_project(&space.space.id, &ancestry);
     Ok(Some((
         PendingNote {
             meta,
@@ -836,6 +891,56 @@ async fn load_exact_note(
         },
         path,
     )))
+}
+
+async fn load_projected_search_rows(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    cutoff: SpaceSeq,
+    notes: &[NoteId],
+    auth: &EngineAuthContext,
+    rows: &mut BTreeMap<(SpaceSeq, NoteId), PendingNote>,
+) -> Result<(), PortError> {
+    let revisions = notes_at_batch(tx, &space.scope, cutoff, notes).await?;
+    let mut historical = FolderAncestryCache::at_cut(&space.scope, cutoff);
+    for (note_id, revision) in revisions {
+        let meta = revision.metadata;
+        if meta.lifecycle != Lifecycle::Active || meta.doc_class == DocClass::EncryptedNote {
+            continue;
+        }
+        let digest = meta.content_digest.ok_or_else(|| {
+            internal_not_committed("search_note_revision", "active note is missing its carrier")
+        })?;
+        let (facts, ancestry) = historical
+            .build_resource_facts_tx(
+                tx,
+                &space.space,
+                &meta.parent_folder_id,
+                meta.doc_class,
+                Some(meta.note_id.clone()),
+                false,
+            )
+            .await?;
+        if !historical.all_active(&space.space.id, &ancestry.ancestors)
+            || auth.can_view_resource(&facts).is_err()
+        {
+            continue;
+        }
+        let project = historical.enclosing_project(&space.space.id, &ancestry);
+        rows.insert(
+            (cutoff, note_id),
+            PendingNote {
+                meta,
+                revision: revision.revision_id,
+                actor: revision.revision_actor,
+                digest,
+                facts,
+                project,
+                active_ancestry: true,
+            },
+        );
+    }
+    Ok(())
 }
 
 async fn active_space(
@@ -890,7 +995,7 @@ async fn live_search_batch(
                 &space.space,
                 &head.parent_folder_id,
                 head.doc_class,
-                head.ability_id,
+                Some(id.clone()),
                 false,
             )
             .await?;
@@ -898,8 +1003,8 @@ async fn live_search_batch(
             id,
             (
                 facts,
-                folders.all_active(&ancestry.ancestors),
-                folders.enclosing_project(&ancestry),
+                folders.all_active(&space.space.id, &ancestry.ancestors),
+                folders.enclosing_project(&space.space.id, &ancestry),
             ),
         );
     }
@@ -918,7 +1023,7 @@ async fn live_search_facts(
         .and_then(|(facts, lifecycle)| {
             (lifecycle == Lifecycle::Active
                 && facts.class != DocClass::EncryptedNote
-                && live.all_active(&facts.ancestor_folders))
+                && live.all_active(&space.space.id, &facts.ancestor_folders))
             .then_some(facts)
         }))
 }

@@ -15,13 +15,54 @@ use crate::{
     },
 };
 use notarium_core::{
-    auth::{SpaceKind, SpaceLifecycle},
+    auth::{Space, SpaceKind, SpaceLifecycle},
     error::{CommitEffect, PortError, ValidationReason},
     ids::*,
+    model::HistoryScope,
     ports::{control::*, *},
     receipt::AccountCommandIdentity,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct SpaceReceipt(
+    Space,
+    HistoryScope,
+    SpaceSeq,
+    #[serde(default)] Option<String>,
+);
+
+#[cfg(test)]
+#[test]
+fn old_space_receipts_decode_without_a_slug() {
+    let id = SpaceId::from_bytes([1; 16]);
+    let history = HistoryScope {
+        space_id: id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([2; 16]),
+    };
+    let space = Space {
+        id,
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let raw = serde_json::to_string(&(&space, &history, SpaceSeq::ZERO)).unwrap();
+    let SpaceReceipt(stored_space, stored_history, last_seq, slug) =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(stored_space, space);
+    assert_eq!(stored_history, history);
+    assert_eq!(last_seq, SpaceSeq::ZERO);
+    assert!(slug.is_none());
+}
+
+pub(super) fn save_space_receipt(value: &CatalogSpace) -> Result<String, PortError> {
+    serde_json::to_string(&SpaceReceipt(
+        value.space.clone(),
+        value.history.clone(),
+        value.last_seq,
+        Some(value.slug.clone()),
+    ))
+    .map_err(|_| invalid(ValidationReason::InvalidState))
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +87,16 @@ fn identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdentity {
         expected: ControlRevision::ZERO,
     }
 }
+fn instance_identity(user: &PrincipalId, space: &SpaceId) -> AccountCommandIdentity {
+    let bytes = token::digest(format!("notarium:instance-space:v1:{user}:{space}").as_bytes());
+    AccountCommandIdentity {
+        owner: user.clone(),
+        actor: user.clone(),
+        key: CommandKey::from_bytes(bytes[..16].try_into().expect("digest prefix")),
+        hash: ContentDigest::from_bytes(bytes),
+        expected: ControlRevision::ZERO,
+    }
+}
 fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
     let bytes = token::digest(
         format!(
@@ -55,6 +106,58 @@ fn operation_id(identity: &AccountCommandIdentity) -> RequestId {
         .as_bytes(),
     );
     RequestId::from_bytes(bytes[..16].try_into().expect("digest prefix"))
+}
+pub(super) async fn stage_instance(
+    tx: &mut Transaction,
+    current: &UsersRow,
+    space: SpaceId,
+    now: i64,
+) -> Result<RequestId, PortError> {
+    let owner = PrincipalId::parse(&current.user_id)?;
+    let identity = instance_identity(&owner, &space);
+    let id = operation_id(&identity);
+    let data = PendingSpace {
+        version: 1,
+        owner: identity.owner.clone(),
+        actor: identity.actor,
+        key: identity.key,
+        hash: identity.hash,
+        expected: identity.expected,
+        space: space.clone(),
+        kind: SpaceKind::Instance,
+        name: "Instance".into(),
+    };
+    let payload =
+        serde_json::to_string(&data).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let rows = [
+        TargetRecord::from(SpaceAdmissionRow {
+            space_id: space.to_string(),
+            state: "pending".into(),
+            admission_epoch: 0,
+            revision: 0,
+        }),
+        TargetRecord::from(InstanceSpaceRow {
+            singleton: 1,
+            space_id: space.to_string(),
+        }),
+        TargetRecord::from(ControlOperationsRow {
+            operation_id: id.to_string(),
+            command_key: id.to_string(),
+            kind: "create-space".into(),
+            target_space: space.to_string(),
+            state: "pending".into(),
+            payload_hash: blake3::hash(payload.as_bytes()).as_bytes().to_vec(),
+            payload,
+            canonical_receipt: None,
+            next_action: "ensure-space".into(),
+            updated_at: now,
+        }),
+    ];
+    for record in rows {
+        record.validate()?;
+        record.insert_or_conflict(tx).await?;
+    }
+    Ok(id)
 }
 pub(super) async fn stage_personal(
     tx: &mut Transaction,
@@ -135,6 +238,41 @@ pub(super) async fn stage_space(
     Ok(id)
 }
 impl ControlService {
+    pub(super) async fn load_space_receipt(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        expected_space: &SpaceId,
+        raw: Option<&str>,
+    ) -> Result<CatalogSpace, PortError> {
+        let SpaceReceipt(space, history, last_seq, slug) =
+            serde_json::from_str(raw.ok_or_else(|| invalid(ValidationReason::InvalidState))?)
+                .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        if space.id != *expected_space || history.space_id != *expected_space {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let slug = match slug {
+            Some(slug) => slug,
+            None => {
+                // Historical receipts predate Space slugs in this DTO.
+                let current = budget
+                    .run(
+                        self.catalog
+                            .space(budget.context(request.clone()), expected_space.clone()),
+                        CommitEffect::Unknown,
+                    )
+                    .await?;
+                current.history.check(&history)?;
+                current.slug
+            }
+        };
+        Ok(CatalogSpace {
+            space,
+            slug,
+            history,
+            last_seq,
+        })
+    }
     pub(super) async fn resume_pending_spaces(
         &self,
         budget: &OperationBudget,
@@ -145,11 +283,74 @@ impl ControlService {
                 "SELECT * FROM v1_control.control_operations WHERE state!='committed' AND kind='create-space' ORDER BY updated_at,operation_id LIMIT 1";)
             },CommitEffect::NotCommitted).await?;
             let Some(pending) = pending else {
-                return Ok(());
+                break;
             };
             self.finish_space_operation(budget, &RequestId::parse(&pending.operation_id)?)
                 .await?;
         }
+        // Idempotently provision the singleton Instance Space on upgraded
+        // installations that already have an admin account but predate `instance_space`.
+        let has_instance: Option<(String,)> = budget
+            .run(
+                async {
+                    read_rows!(
+                        &self.store.backend,
+                        (String,),
+                        fetch_optional,
+                        "SELECT space_id FROM instance_space WHERE singleton=1",
+                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
+                    )
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        if has_instance.is_some() {
+            return Ok(());
+        }
+        let mut tx = self.store.write(budget.clone()).await?;
+        let staged = budget
+            .run(
+                async {
+                    if let Transaction::Postgres(inner) = tx.inner_mut() {
+                        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                            .bind(0x4e54_424f_4f54_i64)
+                            .execute(&mut **inner)
+                            .await
+                            .map_err(database)?;
+                    }
+                    let existing: Option<(String,)> = rows!(
+                        tx.inner_mut(),
+                        (String,),
+                        fetch_optional,
+                        "SELECT space_id FROM instance_space WHERE singleton=1",
+                        "SELECT space_id FROM v1_control.instance_space WHERE singleton=1";
+                    )?;
+                    if existing.is_some() {
+                        return Ok(None);
+                    }
+                    let admin: Option<UsersRow> = rows!(
+                        tx.inner_mut(),
+                        UsersRow,
+                        fetch_optional,
+                        "SELECT * FROM users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1",
+                        "SELECT * FROM v1_control.users WHERE is_admin=1 ORDER BY created_at,user_id LIMIT 1";
+                    )?;
+                    let Some(admin) = admin else {
+                        return Ok(None);
+                    };
+                    let space_id = SpaceId::from_bytes(token::random()?);
+                    let now = self.clock.now_ms()?;
+                    let op = stage_instance(tx.inner_mut(), &admin, space_id, now).await?;
+                    Ok(Some(op))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget.commit_tx(tx).await?;
+        if let Some(op) = staged {
+            self.finish_space_operation(budget, &op).await?;
+        }
+        Ok(())
     }
     pub(super) async fn finish_space_operation(
         &self,
@@ -164,8 +365,7 @@ impl ControlService {
             let pending:PendingSpace=serde_json::from_str(&row.payload).map_err(|_|invalid(ValidationReason::InvalidState))?;
             if pending.version!=1 || pending.space.as_str()!=row.target_space {return Err(invalid(ValidationReason::InvalidState));}
             if row.state=="committed" {
-                let (space,history,last_seq)=serde_json::from_str(row.canonical_receipt.as_deref().ok_or_else(||invalid(ValidationReason::InvalidState))?).map_err(|_|invalid(ValidationReason::InvalidState))?;
-                let catalog=CatalogSpace{space,history,last_seq};
+                let catalog = self.load_space_receipt(budget, id, &pending.space, row.canonical_receipt.as_deref()).await?;
                 if catalog.space.id!=pending.space || catalog.history.space_id!=pending.space || catalog.space.kind!=pending.kind || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
                 return Ok(catalog);
             }
@@ -173,7 +373,7 @@ impl ControlService {
             if operation_id(&identity)!=*id {return Err(invalid(ValidationReason::InvalidState));}
             let catalog=budget.run(self.catalog.ensure_space(budget.context(id.clone()),EnsureCatalogSpace{identity,owner:pending.owner.clone(),space:CreateSpace{id:pending.space.clone(),kind:pending.kind,name:pending.name}}),CommitEffect::Unknown).await?;
             if catalog.space.id!=pending.space || catalog.history.space_id!=pending.space || catalog.space.kind!=pending.kind || catalog.space.lifecycle!=SpaceLifecycle::Active {return Err(invalid(ValidationReason::InvalidState));}
-            let receipt=serde_json::to_string(&(catalog.space.clone(),catalog.history.clone(),catalog.last_seq)).map_err(|_|invalid(ValidationReason::InvalidState))?;
+            let receipt=save_space_receipt(&catalog)?;
             let mut tx=self.store.write(budget.clone()).await?;
             budget.run(async {
                 // Recheck the durable operation after the external call. A
@@ -183,11 +383,13 @@ impl ControlService {
                 if current.state=="committed" {return Ok(());}
                 let changed=execute!(tx.inner_mut(),"UPDATE space_admission SET state='active' WHERE space_id=$1 AND state='pending'","UPDATE v1_control.space_admission SET state='active' WHERE space_id=$1 AND state='pending'";pending.space.as_str())?;
                 if changed!=1 {return Err(invalid(ValidationReason::InvalidState));}
-                execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
+                if pending.kind!=SpaceKind::Instance {
+                    execute!(tx.inner_mut(),"UPDATE space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'","UPDATE v1_control.space_members SET admission='active' WHERE space_id=$1 AND user_id=$2 AND admission='pending'";pending.space.as_str(),pending.owner.as_str())?;
+                }
                 execute!(tx.inner_mut(),"UPDATE control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3","UPDATE v1_control.control_operations SET state='committed',canonical_receipt=$1,next_action='done',updated_at=$2 WHERE operation_id=$3";&receipt,self.clock.now_ms()?,id.as_str())?;
                 Ok(())
             },CommitEffect::Unknown).await?;
-            budget.run(tx.commit(),CommitEffect::Unknown).await?;
+            budget.commit_tx(tx).await?;
             Ok(catalog)
         }.await;
         work.map_err(|_: PortError| {
@@ -240,7 +442,7 @@ impl ControlService {
             }
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let (account,operation,auth_version,original_hash)=budget.run(async {
+        let (account,operation,instance_operation,auth_version,original_hash)=budget.run(async {
             if let Transaction::Postgres(inner)=tx.inner_mut() {
                 sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(0x4e54_424f_4f54_i64).execute(&mut **inner).await.map_err(database)?;
             }
@@ -251,10 +453,14 @@ impl ControlService {
             record.validate()?;
             record.insert_or_conflict(tx.inner_mut()).await?;
             let operation=stage_personal(tx.inner_mut(),&row,row.created_at).await?;
-            Ok((account_info(&row)?,operation,row.auth_version,row.password_hash))
+            let instance_space_id=SpaceId::from_bytes(token::random()?);
+            let instance_operation=stage_instance(tx.inner_mut(),&row,instance_space_id,row.created_at).await?;
+            Ok((account_info(&row)?,operation,instance_operation,row.auth_version,row.password_hash))
         },CommitEffect::NotCommitted).await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         self.finish_space_operation(&budget, &operation).await?;
+        self.finish_space_operation(&budget, &instance_operation)
+            .await?;
         let session = if matches!(self.config.authentication, AuthenticationMode::Password) {
             let work = async {
                 let mut tx = self.store.write(budget.clone()).await?;
@@ -273,7 +479,7 @@ impl ControlService {
                         CommitEffect::Unknown,
                     )
                     .await?;
-                budget.run(tx.commit(), CommitEffect::Unknown).await?;
+                budget.commit_tx(tx).await?;
                 Ok(issued)
             }
             .await;
@@ -325,7 +531,7 @@ impl ControlService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             Ok((revision,saved))
         },CommitEffect::NotCommitted).await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         let space = saved
             .value
             .personal_space

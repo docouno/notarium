@@ -468,7 +468,7 @@ impl ProviderService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.run(tx.commit(), CommitEffect::Unknown).await?;
+        budget.commit_tx(tx).await?;
         Ok(status)
     }
     pub async fn inspect_call(
@@ -476,11 +476,25 @@ impl ProviderService {
         ctx: AccountContext,
         id: RequestId,
     ) -> Result<ProviderCallStatus, PortError> {
+        let check = |auth: &notarium_core::auth::EngineAuthContext| -> Result<(), PortError> {
+            if !auth.is_external_principal()
+                || auth.is_space_narrowed()
+                || auth.taint().is_tainted()
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
+            super::super::authority::require_unpinned_human(auth)
+        };
+        check(ctx.auth())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut tx, auth) = self
             .control
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
+        if let Err(err) = check(&auth) {
+            let _ = budget.run(tx.rollback(), CommitEffect::NotCommitted).await;
+            return Err(err);
+        }
         let status = budget
             .run(
                 async {

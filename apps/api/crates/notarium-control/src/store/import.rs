@@ -3,7 +3,7 @@ use super::{
     lease::{LeasedTransaction, OperationBudget, TransactionLease},
     target::TargetRecord,
 };
-use crate::error::{database, invalid, unavailable};
+use crate::error::{database, invalid};
 use notarium_core::{
     error::{CommitEffect, PortError, ValidationReason},
     ids::InstallationId,
@@ -28,7 +28,6 @@ impl ControlStore {
         let epoch = budget
             .run(
                 async {
-                    budget.configure(tx.inner_mut()).await?;
                     match tx.inner_mut() {
                         Transaction::Sqlite(tx) => sqlx::query_as::<_, (i64, String)>(
                             "SELECT epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
@@ -61,7 +60,6 @@ impl ControlStore {
                 budget,
                 Arc::new(|| Ok(())),
                 None,
-                None,
             ),
         })
     }
@@ -79,13 +77,13 @@ impl ControlStore {
 }
 impl TargetImport {
     pub async fn append(&mut self, records: &[TargetRecord]) -> Result<(), PortError> {
-        let operation = self.lease.operation();
-        let result = self
-            .lease
-            .budget
+        let mut active = self.lease.take_for_operation().await?;
+        let budget = self.lease.budget.clone();
+        let checker = self.lease.checker();
+        let has_epoch = self.has_epoch;
+        let result = budget
             .run(
                 async {
-                    self.lease.check()?;
                     if records.is_empty() || records.len() > 200 {
                         return Err(invalid(ValidationReason::InvalidLimit));
                     }
@@ -109,60 +107,84 @@ impl TargetImport {
                             InstallationId::parse(installation_id)?;
                         }
                     }
-                    if !self.has_epoch
+                    if !has_epoch
                         && !matches!(records.first(), Some(TargetRecord::V1StorageEpoch { .. }))
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    let mut state = self.lease.state.lock().await;
-                    self.lease.check()?;
-                    let tx = state
-                        .as_mut()
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?
-                        .inner();
                     for record in records {
-                        self.lease.check()?;
-                        record.insert(tx).await?;
+                        checker.check()?;
+                        record.insert(active.tx.inner()).await?;
                     }
-                    self.lease.check()
+                    checker.check()
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
         if result.is_err() {
-            self.lease.close().await?;
+            let _ = active.rollback().await;
         } else {
             self.has_epoch = true;
-            operation.complete();
+            self.lease.restore(active);
         }
         result
     }
     pub async fn finish(mut self) -> Result<(), PortError> {
-        let result = self
+        let mut active = self.lease.take_for_operation().await?;
+        if !self.has_epoch {
+            let _ = active.rollback().await;
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let conflict = self
             .lease
             .budget
             .run(
                 async {
-                    let mut state = self.lease.state.lock().await;
-                    self.lease.check()?;
-                    if !self.has_epoch {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    let Some(LeasedTransaction::Write(tx)) = state.take() else {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    };
-                    // Spawn before yielding: cancellation from this point is an unknown
-                    // commit outcome, and the transaction keeps its writer fence.
-                    let commit = tokio::spawn(async move { tx.commit().await });
-                    drop(state);
-                    commit
+                    match active.tx.inner() {
+                        Transaction::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
+                            "SELECT EXISTS(\
+                                SELECT 1 FROM provider_attachments a \
+                                JOIN provider_attachments b \
+                                  ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
+                                WHERE a.target_kind='space' AND a.state<>'revoked' \
+                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                            )",
+                        )
+                        .fetch_one(&mut **conn)
                         .await
-                        .map_err(|_| unavailable("control import commit", CommitEffect::Unknown))?
+                        .map_err(database),
+                        Transaction::Postgres(conn) => sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(\
+                                SELECT 1 FROM v1_control.provider_attachments a \
+                                JOIN v1_control.provider_attachments b \
+                                  ON a.resource_id=b.resource_id AND a.target_space=b.target_space \
+                                WHERE a.target_kind='space' AND a.state<>'revoked' \
+                                  AND b.target_kind='project' AND b.state<>'revoked'\
+                            )",
+                        )
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map(i64::from)
+                        .map_err(database),
+                    }
                 },
-                CommitEffect::Unknown,
+                CommitEffect::NotCommitted,
             )
             .await;
-        self.lease.close().await?;
-        result
+        match conflict {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = active.rollback().await;
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            Err(error) => {
+                let _ = active.rollback().await;
+                return Err(error);
+            }
+        }
+        let LeasedTransaction::Write(tx) = active.into_tx() else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        self.lease.budget.commit_tx(tx).await
     }
 }

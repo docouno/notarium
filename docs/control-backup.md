@@ -69,8 +69,9 @@ Backend metric mismatches fail closed. Exceeding retention aborts the backup
 and releases its cut; it does not throttle interactive writers.
 
 The witness contains installation ID, schema version, and key ID, generation,
-active/readable state and canary digest. Control leaves `histories` empty:
-acknowledgement cursors cannot substitute for authoritative canonical histories.
+active/readable state and canary digest. Control leaves `histories` empty
+because canonical storage owns authoritative Space history incarnations and
+sequence ceilings.
 The canonical participant supplies restored history and per-Space ceilings.
 Raw key files, their pointer file and plaintext credentials are excluded from
 database artifacts. Encrypted database values and canaries are included; recovery
@@ -110,12 +111,12 @@ references in its transaction; stream parsing alone does not publish a ready epo
 
 ## Restore cursors
 
-`restore_cursors` rejects duplicate Space IDs, then changes owner and episode
-acknowledgements in one admitted control transaction. For each supplied Space,
-the new acknowledgement is `MIN(old, restored ceiling)` and the history incarnation
-is replaced. It does not create missing cursors or modify unmentioned Spaces.
-Repeating the same restore input is idempotent. The caller must supply authoritative
-canonical ceilings and perform the surrounding offline cutover.
+`restore_cursors` validates `ServicePurpose::Restore` authority and rejects
+duplicate Space IDs. Because control storage does not persist per-owner or
+per-session delta cursors, no cursor rows are mutated during restore; repeating
+the same restore input is idempotent. External clients using stateless
+`recent_activity(since)` detect history incarnation shifts or sequence rewinds
+automatically via `resyncRequired: true`.
 
 ## Verification
 
@@ -136,5 +137,7 @@ slow commits nor outliers. PostgreSQL uses an isolated local Unix socket, not a
 production network profile. The paired release benchmark uses both control
 and canonical participants. It reports the inclusive coordination interval
 and the interval from the first
-acknowledged safe point through both resume acknowledgements. The latter has
-a p95 target below one millisecond. See [Canonical storage and CAS](storage.md).
+acknowledged safe point through both resume acknowledgements. Target pause
+budgets are defined per backend and hardware tier in
+[Canonical storage and CAS](storage.md) and
+[Storage performance and integration targets](storage-performance.md).

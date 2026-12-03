@@ -136,12 +136,15 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     };
     let control = GenerationControl::open_sqlite(&root).await.unwrap();
     let old_descriptor = control.active().await.unwrap().unwrap();
+    assert_eq!(
+        canonical
+            .live_visibility_fence()
+            .required_erasure_seq(&scope),
+        head,
+        "offline SQLite purge immediately advances required_erasure_seq on the fence"
+    );
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        assert!(
-            !contains_victim(&db),
-            "offline SQLite purge removes purged rows even after ProjectorRuntime stops"
-        );
         db.execute("UPDATE derived_schema_meta SET schema_version = 999", [])
             .unwrap();
     }
@@ -224,8 +227,20 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         assert!(!contains_abandoned(&db));
     }
     assert_eq!(old.cut().generation, initial);
-    assert!(old.lookup(&created.note).unwrap().is_some());
-    assert!(old.lookup(&victim.note).unwrap().is_none());
+    // `old` was acquired before the offline purge; even after the new
+    // generation catches up and re-admits the Space, the pre-purge snapshot
+    // stays fail-closed (CursorStale) while still pinning its obsolete files
+    // until dropped.
+    assert!(matches!(
+        old.lookup(&created.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    assert!(matches!(
+        old.lookup(&victim.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
     assert!(old_db.exists(), "the held snapshot pins its old files");
     drop(old);
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -243,7 +258,6 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
 #[tokio::test]
 async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
     let fixture = PgFixture::required();
-    let blobs = Scratch::new();
     let cache = Scratch::new();
     let other_cache = Scratch::new();
     let id = hex::encode(&random_bytes()[..6]);
@@ -252,9 +266,7 @@ async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
     let config = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
@@ -389,7 +401,6 @@ async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
 #[tokio::test]
 async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     let fixture = PgFixture::required();
-    let blobs = Scratch::new();
     let cache = Scratch::new();
     let id = hex::encode(&random_bytes()[..6]);
     let canonical_schema = format!("test_pg_recovery_{id}");
@@ -397,9 +408,7 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     let config = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),

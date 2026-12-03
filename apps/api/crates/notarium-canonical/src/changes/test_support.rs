@@ -77,7 +77,7 @@ impl CanonicalStore {
             };
             let prep = self.prepare_blob(spec.carrier.as_bytes())?;
             let ticket = self
-                .stage_blob_for_batch_prechecked(scope, active_epoch, &prep)
+                .stage_blob_for_batch(scope, active_epoch, &prep)
                 .await?;
             total_staged_bytes = total_staged_bytes.saturating_add(ticket.compressed_size);
             staged_items.push((spec, prep.digest, ticket, raw_fields, diagnostics));
@@ -191,12 +191,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -254,12 +254,12 @@ impl CanonicalStore {
                                 sqlx::query(
                                     "INSERT INTO note_heads (
                                         space_id, note_id, parent_folder_id, slug, slug_fold,
-                                        title, title_fold, doc_class, ability_id, head_rev_id,
+                                        title, title_fold, doc_class, head_rev_id,
                                         content_blake3, byte_size, lifecycle_state, visibility_mask,
                                         settlement_successor_id, created_seq, updated_seq,
                                         created_at_sec, created_at_nsec, updated_at_sec, updated_at_nsec,
                                         last_actor_id
-                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
+                                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, NULL, $13, $13, $14, $15, $14, $15, $16)",
                                 )
                                 .bind(ctx.scope.space_id.as_str())
                                 .bind(spec.note_id.as_str())
@@ -314,6 +314,7 @@ impl CanonicalStore {
 
                         let meta = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(
                             NoteRevisionMetadata {
+                                folder_page: false,
                                 note_id: spec.note_id.clone(),
                                 parent_folder_id: parent_id,
                                 is_root_child,
@@ -321,7 +322,6 @@ impl CanonicalStore {
                                 slug_fold,
                                 title: spec.title,
                                 doc_class: spec.doc_class,
-                                ability_id: None,
                                 lifecycle: spec.lifecycle,
                                 visibility_mask: 0,
                                 byte_size,
@@ -330,6 +330,7 @@ impl CanonicalStore {
                                 raw_fields,
                                 evaluated_fields: spec.fields.clone(),
                                 diagnostics,
+                                logical_updated_at: None,
                             },
                         ))
                         .encode()?;

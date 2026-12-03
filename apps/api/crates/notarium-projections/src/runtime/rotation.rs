@@ -1,13 +1,10 @@
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use notarium_canonical::{
-    LiveReadPermit,
-    codec::{
-        cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
-    },
+use notarium_canonical::codec::{
+    cancelled_not_committed, deadline_not_committed, encode_msgpack, unknown_commit_outcome,
 };
 use notarium_core::{
     DomainError,
@@ -63,11 +60,11 @@ impl ProjectorRuntime {
                 }
                 return previous;
             }
-            if self.engine.publication_closed.load(Ordering::Acquire) {
+            if !self.engine.is_publication_serving() {
                 return previous;
             }
         }
-        if self.engine.publication_closed.load(Ordering::Acquire) {
+        if !self.engine.is_publication_serving() {
             return Err(not_ready());
         }
         if candidate == self.descriptor.generation {
@@ -110,9 +107,7 @@ impl ProjectorRuntime {
         let completed = (&mut rotation.task).await;
         self.local_rotation = None;
         let outcome = completed.map_err(|_| {
-            self.engine
-                .publication_closed
-                .store(true, Ordering::Release);
+            self.engine.close_publication_permanently();
             unknown_switch()
         })?;
         let LocalOutcome {
@@ -277,18 +272,20 @@ async fn rotate_local(
         }
         Err(error) => {
             worker.stop().await;
-            engine
-                .known_generations
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&reservation.generation);
-            drop(candidate);
-            if let Err(error) = coordinator.cancel_candidate(&reservation).await {
-                // A failed cleanup is resumable at retry or at owner restart.
-                tracing::warn!(
-                    error = error.code(),
-                    "projection reservation cleanup deferred"
-                );
+            if !commit_unknown(&error) {
+                engine
+                    .known_generations
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&reservation.generation);
+                drop(candidate);
+                if let Err(error) = coordinator.cancel_candidate(&reservation).await {
+                    // A failed cleanup is resumable at retry or at owner restart.
+                    tracing::warn!(
+                        error = error.code(),
+                        "projection reservation cleanup deferred"
+                    );
+                }
             }
             engine
                 .activation
@@ -312,6 +309,7 @@ async fn prepare_local(
     owners: RuntimeOwners,
 ) -> Result<(Arc<Generation>, GenerationDescriptor, LocalWorker), PortError> {
     let started = Instant::now();
+    let discovery = engine.discovery.subscribe();
     let catalog = engine
         .canonical
         .subscribe_projection_catalog(&engine.projection_context)?;
@@ -394,6 +392,7 @@ async fn prepare_local(
             worker_candidate,
             spaces,
             catalog,
+            discovery,
             worker_stop,
         )
         .await
@@ -461,7 +460,7 @@ async fn wait_for_handoff(
             let exact = fingerprint(&catalog)?;
             if fingerprint(&current)? == exact
                 && let Some(cuts) = matching_cuts(&active, candidate, &current)
-                && let Some(permits) = cuts.iter().map(handoff_permit).collect::<Option<Vec<_>>>()
+                && cuts.iter().all(handoff_permit_matches)
             {
                 if stop.is_cancelled() || budget.cancellation.is_cancelled() {
                     return Err(handoff_cancelled());
@@ -482,7 +481,6 @@ async fn wait_for_handoff(
                     stop,
                 )
                 .await?;
-                drop(permits);
                 apply::activate_generation(engine, candidate);
                 drop(publication);
                 // `activation` wakes every open `EventStream` to rebind and emit
@@ -524,11 +522,27 @@ pub(super) async fn commit_rotation(
     };
     loop {
         if engine.control.is_postgres() {
-            match engine.control.active().await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
+                engine.close_publication_permanently();
+                return Err(unknown_switch());
+            }
+            let witness = tokio::select! {
+                _ = stop.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                _ = budget.cancellation.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                result = engine.control.postgres_rotation_witness(left) => result,
+            };
+            match witness {
                 Ok(active) if active.as_ref() == Some(next) => return Ok(Ok(())),
                 Ok(active) if active.as_ref() == Some(old) => return Err(uncertain),
                 Ok(_) => {
-                    engine.publication_closed.store(true, Ordering::Release);
+                    engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
                 Err(_) => {}
@@ -546,7 +560,7 @@ pub(super) async fn commit_rotation(
                 }
                 Ok(observed) if observed.active.as_ref() == Some(old) => return Err(uncertain),
                 Ok(_) => {
-                    engine.publication_closed.store(true, Ordering::Release);
+                    engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
                 Err(_) => {}
@@ -554,16 +568,16 @@ pub(super) async fn commit_rotation(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
-            engine.publication_closed.store(true, Ordering::Release);
+            engine.close_publication_permanently();
             return Err(unknown_switch());
         }
         tokio::select! {
             _ = stop.cancelled() => {
-                engine.publication_closed.store(true, Ordering::Release);
+                engine.close_publication_permanently();
                 return Err(unknown_switch());
             }
             _ = budget.cancellation.cancelled() => {
-                engine.publication_closed.store(true, Ordering::Release);
+                engine.close_publication_permanently();
                 return Err(unknown_switch());
             }
             _ = tokio::time::sleep(left.min(Duration::from_millis(50))) => {}
@@ -571,9 +585,15 @@ pub(super) async fn commit_rotation(
     }
 }
 
-fn commit_unknown(error: &PortError) -> bool {
-    matches!(error, PortError::Unavailable(failure) | PortError::Internal(failure)
-        if failure.effect() == CommitEffect::Unknown)
+pub(super) fn commit_unknown(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::Unavailable(failure)
+            | PortError::Internal(failure)
+            | PortError::Cancelled(failure)
+            | PortError::DeadlineExceeded(failure)
+            if failure.effect() == CommitEffect::Unknown
+    )
 }
 
 fn unknown_switch() -> PortError {
@@ -629,9 +649,10 @@ fn matching_cuts(
     ready.then_some(cuts)
 }
 
-fn handoff_permit(cut: &Arc<PublishedCut>) -> Option<LiveReadPermit> {
-    let permit = cut.live.try_read().ok()?;
-    (permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope).then_some(permit)
+fn handoff_permit_matches(cut: &Arc<PublishedCut>) -> bool {
+    cut.live.try_read().ok().is_some_and(|permit| {
+        permit.head() == cut.cut.projected_seq && permit.scope() == &cut.cut.scope
+    })
 }
 
 pub(super) fn fingerprint(catalog: &Catalog) -> Result<ContentDigest, PortError> {

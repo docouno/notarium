@@ -77,13 +77,16 @@ async fn exercise(pg: bool) {
         .await
         .unwrap()
         .items
-        .pop()
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
         .unwrap();
     let space_ctx =
         SpaceContext::new(ctx.auth().clone(), personal.history.clone(), budget()).unwrap();
     let role = AbilityRef {
-        id: AbilityId::from_bytes([7; 16]),
-        placement: AbilityPlacement::System,
+        identity: AbilityIdentity::System {
+            name: "scheduled-guide".into(),
+        },
+        scope: AbilityScope::System,
         revision: RevisionId::from_bytes([7; 16]),
     };
     fixture
@@ -91,18 +94,15 @@ async fn exercise(pg: bool) {
         .ability_entries
         .lock()
         .unwrap()
-        .push(AbilityDescriptor {
+        .push(AbilitySummary {
             reference: role.clone(),
             kind: AbilityKind::Role,
             name: "scheduled-guide".into(),
-            enabled: true,
+            description: None,
             healthy: true,
             lifecycle: Lifecycle::Active,
-            entrypoint: NoteRef {
-                space_id: personal.space.id.clone(),
-                note_id: NoteId::from_bytes([7; 16]),
-            },
-            auxiliary_files: vec![],
+            skill_links: vec![],
+            metadata: None,
         });
     let now = fixture.clock.0.load(Ordering::SeqCst);
     let definition = ScheduleDefinition {
@@ -121,6 +121,7 @@ async fn exercise(pg: bool) {
         input: CreateSchedule {
             id: ScheduleId::from_bytes([1; 16]),
             definition: definition.clone(),
+            approved_skills: vec![],
             next_slot: tick(now),
             paused: false,
         },
@@ -138,7 +139,46 @@ async fn exercise(pg: bool) {
     assert_eq!(created.id, replay.id);
     let mut reused = request.clone();
     reused.input.definition.init_prompt.push('!');
-    assert!(service.create_schedule(ctx.clone(), reused).await.is_err());
+    assert!(matches!(
+        service.create_schedule(ctx.clone(), reused).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    // Reusing a committed CommandKey with an invalid cron must still return
+    // IdempotencyKeyReused rather than failing pre-command validation.
+    let mut reused_invalid = request.clone();
+    reused_invalid.input.definition.cron = "not a cron".into();
+    assert!(matches!(
+        service.create_schedule(ctx.clone(), reused_invalid).await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+    // Idempotent replay of an already-committed create_schedule must succeed even
+    // after deployment `schedule_limits` are tightened below the original limits.
+    let tighter = ControlService::open(
+        fixture.store.clone(),
+        fixture.catalog.clone(),
+        fixture.revoker.clone(),
+        fixture.clock.clone(),
+        notarium_control::service::ControlConfig {
+            authentication: AuthenticationMode::Password,
+            resource_uri: "https://resource.example/".into(),
+            max_auth_spaces: 100,
+            schedule_limits: RunLimits {
+                max_steps: 5,
+                max_tokens: 100_000,
+                timeout_ms: 300_000,
+            },
+        },
+        budget(),
+    )
+    .await
+    .unwrap();
+    let tightened_replay = tighter
+        .create_schedule(ctx.clone(), request.clone())
+        .await
+        .expect("replaying committed create_schedule must succeed after tightening schedule_limits")
+        .value;
+    assert_eq!(tightened_replay.id, created.id);
+    drop(tighter);
     let due = service
         .list_due_schedules(
             scheduler(),
@@ -194,7 +234,6 @@ async fn exercise(pg: bool) {
         slot: tick(now),
         current_role: role.clone(),
         expected: created.revision,
-        next_slot: tick(now + 60_000),
     };
     let mut workers = Vec::new();
     for _ in 0..3 {
@@ -226,13 +265,13 @@ async fn exercise(pg: bool) {
     assert!(receipts.iter().all(|r| r.run == run && r.lease == lease));
     assert_eq!(keeper.auth().kind(), &PrincipalKind::Keeper(run.clone()));
     assert!(!keeper.auth().has_cap(Cap::AbilityWrite));
-    assert_eq!(keeper.auth().spaces().len(), 1);
+    assert_eq!(keeper.auth().spaces().len(), 2);
+    assert!(keeper.auth().instance_space().is_some());
     assert_eq!(
         keeper
             .auth()
             .spaces()
-            .values()
-            .next()
+            .get(&space_ctx.scope().space_id)
             .unwrap()
             .write_classes,
         BTreeSet::from([DocClass::AgentMemory])
@@ -265,14 +304,7 @@ async fn exercise(pg: bool) {
             .status,
         ScheduleRunStatus::Claimed
     );
-    let mut different = claim.clone();
-    different.next_slot = tick(now + 120_000);
-    assert!(
-        restarted
-            .claim_schedule(scheduler(), different)
-            .await
-            .is_err()
-    );
+    assert_eq!(advanced.next_slot, Some(tick(now + 60_000)));
     fixture.clock.0.store(now + 60_000, Ordering::SeqCst);
     let (run2, lease2, keeper2) = match service
         .claim_schedule(
@@ -282,7 +314,6 @@ async fn exercise(pg: bool) {
                 slot: tick(now + 60_000),
                 current_role: role.clone(),
                 expected: advanced.revision,
-                next_slot: tick(now + 120_000),
             },
         )
         .await
@@ -368,6 +399,7 @@ async fn exercise(pg: bool) {
             schedule: created.id.clone(),
             expected: current.revision,
             definition: definition.clone(),
+            approved_skills: None,
             next_slot: current.next_slot,
             paused: true,
         },
@@ -375,36 +407,28 @@ async fn exercise(pg: bool) {
     let cancelled = Cancellation::default();
     let registration = fixture
         .revoker
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![RevocationSelector::Schedule(created.id.clone())],
+            vec![VersionedSelector::new(
+                RevocationSelector::Schedule(created.id.clone()),
+                created.config_revision.get(),
+            )],
             cancelled.clone(),
         )
         .await
         .unwrap();
     fixture.catalog.ability_entries.lock().unwrap()[0].healthy = false;
-    let task = {
-        let service = service.clone();
-        let ctx = ctx.clone();
-        let update = update.clone();
-        tokio::spawn(async move { service.update_schedule(ctx, update).await })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !cancelled.is_cancelled() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(
-        !task.is_finished(),
-        "mutation must wait for registration shutdown acknowledgement"
-    );
+    let paused = service
+        .update_schedule(ctx.clone(), update.clone())
+        .await
+        .unwrap()
+        .value;
+    assert!(cancelled.is_cancelled());
+    assert!(registration.check().is_err());
     drop(registration);
-    let paused = task.await.unwrap().unwrap().value;
     fixture.catalog.ability_entries.lock().unwrap()[0].healthy = true;
     assert_eq!(paused.paused_reason, Some(SchedulePauseReason::Manual));
     assert!(
@@ -423,7 +447,8 @@ async fn exercise(pg: bool) {
                     schedule: created.id.clone(),
                     expected: paused.revision,
                     definition: definition.clone(),
-                    next_slot: tick(now + 120_000),
+                    approved_skills: None,
+                    next_slot: Some(tick(now + 120_000)),
                     paused: false,
                 },
             },
@@ -443,7 +468,6 @@ async fn exercise(pg: bool) {
                 slot: tick(now + 120_000),
                 current_role: role.clone(),
                 expected: resumed.revision,
-                next_slot: tick(now + 180_000),
             },
         )
         .await
@@ -478,7 +502,8 @@ async fn exercise(pg: bool) {
                     schedule: created.id.clone(),
                     expected: changed.revision,
                     definition: definition.clone(),
-                    next_slot: tick(now + 120_000),
+                    approved_skills: None,
+                    next_slot: Some(tick(now + 120_000)),
                     paused: false,
                 },
             },
@@ -494,7 +519,6 @@ async fn exercise(pg: bool) {
                 slot: tick(now + 120_000),
                 current_role: role.clone(),
                 expected: active.revision,
-                next_slot: tick(now + 180_000),
             },
         )
         .await
@@ -611,6 +635,7 @@ async fn exercise(pg: bool) {
                         input: CreateSchedule {
                             id: ScheduleId::from_bytes([i; 16]),
                             definition: def,
+                            approved_skills: vec![],
                             next_slot: tick(now),
                             paused: false
                         }
@@ -692,6 +717,7 @@ async fn authority_changes(
         ProjectInfo {
             folder: project.clone(),
             name: "Scheduled project".into(),
+            project_slug: "scheduled-project".into(),
         },
     );
     let now = fixture.clock.0.load(Ordering::SeqCst);
@@ -713,6 +739,7 @@ async fn authority_changes(
                 input: CreateSchedule {
                     id: ScheduleId::from_bytes([30; 16]),
                     definition,
+                    approved_skills: vec![],
                     next_slot: tick(now),
                     paused: false,
                 },
@@ -727,7 +754,6 @@ async fn authority_changes(
             ClaimSchedule {
                 schedule: created.id.clone(),
                 slot: tick(now),
-                next_slot: tick(now + 60_000),
                 current_role: role.clone(),
                 expected: created.revision,
             },
@@ -796,7 +822,6 @@ async fn authority_changes(
                 ClaimSchedule {
                     schedule: created.id.clone(),
                     slot: tick(now + 60_000),
-                    next_slot: tick(now + 120_000),
                     current_role: role.clone(),
                     expected: advanced.revision
                 }
@@ -841,6 +866,7 @@ async fn authority_changes(
                 input: CreateSchedule {
                     id: ScheduleId::from_bytes([31; 16]),
                     definition,
+                    approved_skills: vec![],
                     next_slot: tick(now + 60_000),
                     paused: false,
                 },
@@ -855,7 +881,6 @@ async fn authority_changes(
             ClaimSchedule {
                 schedule: created.id,
                 slot: tick(now + 60_000),
-                next_slot: tick(now + 120_000),
                 current_role: role,
                 expected: created.revision,
             },
@@ -905,7 +930,7 @@ async fn postgres_schedule_claims_and_authority() {
 
 async fn role_placement_scope_and_run_inspection_access(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(pg, "schedules_role_scope").await;
+    let mut fixture = Fixture::new(pg, "schedules_role_scope").await;
     let control = fixture.service(AuthenticationMode::Password).await.unwrap();
     let boot = control
         .bootstrap(
@@ -981,66 +1006,65 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             ProjectInfo {
                 folder: proj.clone(),
                 name: title.into(),
+                project_slug: title.to_ascii_lowercase().replace(' ', "-"),
             },
         );
     }
 
-    let seed_role = |space: &Space,
-                     placement: AbilityPlacement,
-                     id: u8,
-                     name: &str,
-                     ancestors: Vec<FolderId>| {
-        let reference = AbilityRef {
-            id: AbilityId::from_bytes([id; 16]),
-            placement,
-            revision: RevisionId::from_bytes([id; 16]),
-        };
-        let note = NoteRef {
-            space_id: space.id.clone(),
-            note_id: NoteId::from_bytes([id; 16]),
-        };
-        fixture
-            .catalog
-            .ability_entries
-            .lock()
-            .unwrap()
-            .push(AbilityDescriptor {
-                reference: reference.clone(),
-                kind: AbilityKind::Role,
-                name: name.into(),
-                enabled: true,
-                healthy: true,
-                lifecycle: Lifecycle::Active,
-                entrypoint: note.clone(),
-                auxiliary_files: vec![],
-            });
-        fixture.catalog.note_entries.lock().unwrap().insert(
-            (space.id.clone(), note.note_id.clone()),
-            CatalogNote {
-                reference: note,
-                lifecycle: Lifecycle::Active,
-                facts: ResourceFacts {
-                    space: space.clone(),
-                    class: DocClass::Skill,
-                    ancestor_folders: ancestors,
-                    folder_write_locked: false,
-                    ability_package: Some(reference.id.clone()),
+    let seed_role =
+        |space: &Space, scope: AbilityScope, id: u8, name: &str, ancestors: Vec<FolderId>| {
+            let note = NoteRef {
+                space_id: space.id.clone(),
+                note_id: NoteId::from_bytes([id; 16]),
+            };
+            let reference = AbilityRef {
+                identity: AbilityIdentity::Note { note: note.clone() },
+                scope,
+                revision: RevisionId::from_bytes([id; 16]),
+            };
+            fixture
+                .catalog
+                .ability_entries
+                .lock()
+                .unwrap()
+                .push(AbilitySummary {
+                    reference: reference.clone(),
+                    kind: AbilityKind::Role,
+                    name: name.into(),
+                    description: None,
+                    healthy: true,
+                    lifecycle: Lifecycle::Active,
+                    skill_links: vec![],
+                    metadata: None,
+                });
+            fixture.catalog.note_entries.lock().unwrap().insert(
+                (space.id.clone(), note.note_id.clone()),
+                CatalogNote {
+                    reference: note.clone(),
+                    lifecycle: Lifecycle::Active,
+                    facts: ResourceFacts {
+                        space: space.clone(),
+                        class: DocClass::Skill,
+                        project: None,
+                        ancestor_folders: ancestors,
+                        folder_write_locked: false,
+                        note: Some(note.note_id),
+                    },
                 },
-            },
-        );
-        reference
-    };
+            );
+            reference
+        };
 
     let role_pa1 = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedProject(project_a1.clone()),
+        AbilityScope::Project(project_a1.clone()),
         50,
         "role-pa1",
         vec![project_a1.folder_id.clone()],
     );
     let role_space_a = seed_role(
         &shared_a.space,
-        AbilityPlacement::OwnedSpace(shared_a.space.id.clone()),
+        AbilityScope::Space(shared_a.space.id.clone()),
         51,
         "role-space-a",
         vec![],
@@ -1059,6 +1083,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         name: Some("scope-ep".into()),
                     },
                     project_hint: None,
+                    active_role: None,
                 },
             },
         )
@@ -1071,14 +1096,12 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                 ctx.clone(),
                 AccountMutation {
                     identity: identity(&control, &ctx, 4).await,
-                    input: EpisodeUpdate {
+                    input: EpisodeMutation::Full(EpisodeUpdate {
                         episode: ep_id.clone(),
-                        expected: ControlRevision::new(1).unwrap(),
                         name: Some("scope-ep".into()),
                         active_role: Some(role_pa1.clone()),
                         project_hint: bad_project,
-                        lifecycle: EpisodeLifecycle::Active,
-                    },
+                    }),
                 },
             )
             .await
@@ -1093,14 +1116,12 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             ctx.clone(),
             AccountMutation {
                 identity: identity(&control, &ctx, 5).await,
-                input: EpisodeUpdate {
+                input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: ep_id.clone(),
-                    expected: ControlRevision::new(1).unwrap(),
                     name: Some("scope-ep".into()),
-                    active_role: Some(role_space_a),
+                    active_role: Some(role_space_a.clone()),
                     project_hint: Some(project_b),
-                    lifecycle: EpisodeLifecycle::Active,
-                },
+                }),
             },
         )
         .await
@@ -1115,14 +1136,12 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             ctx.clone(),
             AccountMutation {
                 identity: identity(&control, &ctx, 6).await,
-                input: EpisodeUpdate {
+                input: EpisodeMutation::Full(EpisodeUpdate {
                     episode: ep_id,
-                    expected: ControlRevision::new(1).unwrap(),
                     name: Some("scope-ep".into()),
                     active_role: Some(role_pa1.clone()),
                     project_hint: Some(project_a1.clone()),
-                    lifecycle: EpisodeLifecycle::Active,
-                },
+                }),
             },
         )
         .await
@@ -1149,6 +1168,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         approved_role: role_pa1.clone(),
                         limits: RunLimits::default(),
                     },
+                    approved_skills: vec![],
                     next_slot: now_ts,
                     paused: false,
                 },
@@ -1174,7 +1194,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     id: good_sched_id.clone(),
                     definition: ScheduleDefinition {
                         space: shared_a.space.id.clone(),
-                        project: Some(project_a1),
+                        project: Some(project_a1.clone()),
                         title: "Project A1 schedule".into(),
                         init_prompt: "Check".into(),
                         cron: "0 */5 * * * *".into(),
@@ -1182,6 +1202,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         approved_role: role_pa1.clone(),
                         limits: RunLimits::default(),
                     },
+                    approved_skills: vec![],
                     next_slot: Timestamp::parse("2023-11-14T22:15:00Z").unwrap(),
                     paused: false,
                 },
@@ -1196,7 +1217,6 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
             ClaimSchedule {
                 schedule: good_sched_id.clone(),
                 slot: Timestamp::parse("2023-11-14T22:15:00Z").unwrap(),
-                next_slot: Timestamp::parse("2023-11-14T22:20:00Z").unwrap(),
                 current_role: role_pa1,
                 expected: ControlRevision::ZERO,
             },
@@ -1216,6 +1236,33 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         .await
         .unwrap();
     assert_eq!(run_receipt.run, claimed_run);
+
+    // A Keeper auth context pinned to a different AgentRunId for the same schedule
+    // must NOT read another run's receipt.
+    let foreign_run_keeper_auth = ctx
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([74; 16]),
+            shared_a.space.id.clone(),
+            Some(project_a1.folder_id.clone()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let foreign_run_err = control
+        .get_schedule_run(
+            ScheduleRunContext::Owner(Box::new(AccountContext::new(
+                foreign_run_keeper_auth,
+                budget(),
+            ))),
+            good_sched_id.clone(),
+            claimed_run.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        foreign_run_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    ));
 
     let pat_shared_b = ctx
         .auth()
@@ -1241,8 +1288,8 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         .auth()
         .for_keeper(
             AgentRunId::from_bytes([73; 16]),
-            shared_a.space.id,
-            Some(project_a2.folder_id),
+            shared_a.space.id.clone(),
+            Some(project_a2.folder_id.clone()),
             BTreeSet::new(),
         )
         .unwrap();
@@ -1259,6 +1306,520 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         PortError::Domain(DomainError::ResourceNotFound)
     ));
 
+    // An ordinary schedule owner can review and explicitly approve current
+    // dependency tips without authority to edit the Role or Skill.
+    let interactive = AccountContext::new(
+        control
+            .resolve(evidence(AuthEvidenceKind::Session, raw_token.expose()))
+            .await
+            .unwrap(),
+        budget(),
+    );
+    assert!(!interactive.auth().has_cap(Cap::AbilityWrite));
+    let skill = seed_role(
+        &shared_a.space,
+        AbilityScope::Space(shared_a.space.id.clone()),
+        63,
+        "schedule-skill",
+        vec![],
+    );
+    let skill_note = skill.note_ref().unwrap().clone();
+    {
+        let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
+        abilities
+            .iter_mut()
+            .find(|entry| entry.reference == skill)
+            .unwrap()
+            .kind = AbilityKind::Skill;
+        abilities
+            .iter_mut()
+            .find(|entry| entry.reference == role_space_a)
+            .unwrap()
+            .skill_links = vec![AbilitySkillLink::Note {
+            space_id: Some(skill_note.space_id.clone()),
+            note_id: skill_note.note_id.clone(),
+        }];
+    }
+    let selection = ScheduleAbilitySelection {
+        space: shared_a.space.id.clone(),
+        project: Some(project_a1.clone()),
+        role: role_space_a.identity.clone(),
+    };
+    let reviewed = control
+        .schedule_ability_candidate(interactive.clone(), selection.clone())
+        .await
+        .unwrap();
+    assert_eq!(reviewed.approved_skills, vec![skill.clone()]);
+    let id = ScheduleId::from_bytes([78; 16]);
+    let definition = ScheduleDefinition {
+        space: selection.space.clone(),
+        project: selection.project.clone(),
+        title: "Review project memory".into(),
+        init_prompt: "Review".into(),
+        cron: "0 */5 * * * *".into(),
+        timezone: "UTC".into(),
+        approved_role: reviewed.approved_role.clone(),
+        limits: RunLimits::default(),
+    };
+    let created = control
+        .create_schedule(
+            interactive.clone(),
+            AccountMutation {
+                identity: command(
+                    interactive.auth().principal(),
+                    interactive.auth().principal(),
+                    91,
+                    reviewed.account_revision,
+                ),
+                input: CreateSchedule {
+                    id: id.clone(),
+                    definition: definition.clone(),
+                    approved_skills: reviewed.approved_skills,
+                    next_slot: now_ts,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let next_slot = Timestamp::parse("2023-11-14T22:20:00Z").unwrap();
+    let first = control
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: id.clone(),
+                slot: now_ts,
+                current_role: role_space_a.clone(),
+                expected: created.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        run,
+        lease,
+        schedule: advanced,
+        context,
+    } = first
+    else {
+        panic!("approved run was not claimed");
+    };
+    let log_a1 = context.auth().keeper_log().unwrap().clone();
+    assert!(context.auth().readonly_abilities().contains(&skill_note));
+    control
+        .record_schedule_result(
+            scheduler(),
+            ScheduleResult {
+                schedule: id.clone(),
+                run: run.clone(),
+                lease,
+                outcome: ScheduleOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap();
+
+    let change_skill = |revision: u8| {
+        let mut abilities = fixture.catalog.ability_entries.lock().unwrap();
+        let reference = &mut abilities
+            .iter_mut()
+            .find(|entry| entry.reference.identity == skill.identity)
+            .unwrap()
+            .reference;
+        reference.revision = RevisionId::from_bytes([revision; 16]);
+        reference.clone()
+    };
+    let skill2 = change_skill(64);
+    fixture
+        .clock
+        .0
+        .store(next_slot.unix_seconds() * 1000, Ordering::SeqCst);
+    assert!(matches!(
+        control
+            .claim_schedule(
+                scheduler(),
+                ClaimSchedule {
+                    schedule: id.clone(),
+                    slot: next_slot,
+                    current_role: role_space_a.clone(),
+                    expected: advanced.revision,
+                }
+            )
+            .await
+            .unwrap(),
+        ScheduleClaim::Paused(SchedulePauseReason::RoleChanged)
+    ));
+
+    let scope_ctx = SpaceContext::new(
+        interactive.auth().clone(),
+        shared_a.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let paused = control.get_schedule(scope_ctx, id.clone()).await.unwrap();
+    let selection = ScheduleAbilitySelection {
+        project: Some(project_a2.clone()),
+        ..selection
+    };
+    let reviewed = control
+        .schedule_ability_candidate(interactive.clone(), selection.clone())
+        .await
+        .unwrap();
+    assert_eq!(reviewed.approved_skills, vec![skill2]);
+    let skill3 = change_skill(65);
+    let mut definition = definition;
+    definition.project = Some(project_a2.clone());
+    let update = |key, reviewed: ScheduleAbilityCandidate| AccountMutation {
+        identity: command(
+            interactive.auth().principal(),
+            interactive.auth().principal(),
+            key,
+            reviewed.account_revision,
+        ),
+        input: UpdateSchedule {
+            schedule: id.clone(),
+            expected: paused.revision,
+            definition: definition.clone(),
+            approved_skills: Some(reviewed.approved_skills),
+            next_slot: paused.next_slot,
+            paused: false,
+        },
+    };
+    assert!(
+        control
+            .update_schedule(interactive.clone(), update(92, reviewed))
+            .await
+            .is_err()
+    );
+    let reviewed = control
+        .schedule_ability_candidate(interactive.clone(), selection)
+        .await
+        .unwrap();
+    assert_eq!(reviewed.approved_skills, vec![skill3.clone()]);
+    let reapproved = control
+        .update_schedule(interactive.clone(), update(93, reviewed))
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(reapproved.approved_skills, vec![skill3]);
+    let second = control
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: id.clone(),
+                slot: next_slot,
+                current_role: role_space_a,
+                expected: reapproved.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        run: second,
+        context,
+        ..
+    } = second
+    else {
+        panic!("reapproved run was not claimed");
+    };
+    assert_ne!(context.auth().keeper_log(), Some(&log_a1));
+    assert!(matches!(
+        control
+            .get_schedule_run(
+                ScheduleRunContext::Owner(Box::new(AccountContext::new(
+                    context.auth().clone(),
+                    budget(),
+                ))),
+                id.clone(),
+                run.clone(),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let keeper_runs = control
+        .list_schedule_runs(
+            ScheduleRunContext::Owner(Box::new(AccountContext::new(
+                context.auth().clone(),
+                budget(),
+            ))),
+            id.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        keeper_runs
+            .items
+            .iter()
+            .map(|r| r.run.clone())
+            .collect::<Vec<_>>(),
+        vec![second.clone()],
+        "Keeper run listing must only return its own run"
+    );
+    let mut project_a2_grant = interactive
+        .auth()
+        .spaces()
+        .get(&shared_a.space.id)
+        .unwrap()
+        .clone();
+    project_a2_grant.project_root = Some(project_a2.folder_id.clone());
+    let project_a2_pat = interactive
+        .auth()
+        .for_pat(BTreeMap::from([(
+            shared_a.space.id.clone(),
+            project_a2_grant,
+        )]))
+        .unwrap();
+    let old = control
+        .get_schedule_run(
+            ScheduleRunContext::Owner(Box::new(AccountContext::new(project_a2_pat, budget()))),
+            id,
+            run,
+        )
+        .await
+        .unwrap();
+    assert!(
+        old.keeper_log.is_none(),
+        "the project grant cannot disclose the former project's log"
+    );
+
+    let expired_at = next_slot.unix_seconds() * 1000 + 300_000;
+    fixture.clock.0.store(expired_at, Ordering::SeqCst);
+    let expired = control
+        .list_expired_schedule_runs(
+            scheduler(),
+            tick(expired_at),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let second = expired
+        .items
+        .into_iter()
+        .find(|item| item.run == second)
+        .unwrap();
+    assert_eq!(second.keeper_log.as_ref(), context.auth().keeper_log());
+    control
+        .record_schedule_result(
+            scheduler(),
+            ScheduleResult {
+                schedule: second.schedule.clone(),
+                run: second.run,
+                lease: second.lease,
+                outcome: ScheduleOutcome::Unknown,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Delete must scrub schedule `title` and `init_prompt` to empty strings.
+    let del_rev = control
+        .get_schedule(
+            SpaceContext::new(
+                interactive.auth().clone(),
+                shared_a.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            second.schedule.clone(),
+        )
+        .await
+        .unwrap()
+        .revision;
+    let del_acct_rev = control
+        .account(interactive.clone(), interactive.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    control
+        .delete_schedule(
+            interactive.clone(),
+            AccountMutation {
+                identity: command(
+                    interactive.auth().principal(),
+                    interactive.auth().principal(),
+                    94,
+                    del_acct_rev,
+                ),
+                input: DeleteSchedule {
+                    schedule: second.schedule,
+                    expected: del_rev,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .observer
+            .count(
+                "SELECT count(*) FROM agent_schedules WHERE deleted_at IS NOT NULL AND (title <> '' OR init_prompt <> '')"
+            )
+            .await,
+        0,
+        "delete_schedule must scrub both title and init_prompt on soft-deleted schedules"
+    );
+
+    // 2. Project-pinned owner must be able to review and approve a role inside their own project.
+    let proj_a1_role = seed_role(
+        &shared_a.space,
+        AbilityScope::Project(project_a1.clone()),
+        66,
+        "proj-a1-role",
+        vec![project_a1.folder_id.clone()],
+    );
+    let proj_a1_auth = interactive.auth().restrict_to_project(&project_a1).unwrap();
+    let pinned_candidate = control
+        .schedule_ability_candidate(
+            AccountContext::new(proj_a1_auth.clone(), budget()),
+            ScheduleAbilitySelection {
+                space: shared_a.space.id.clone(),
+                project: Some(project_a1.clone()),
+                role: proj_a1_role.identity.clone(),
+            },
+        )
+        .await
+        .expect("project-pinned owner must approve a role living inside their project");
+    assert_eq!(pinned_candidate.approved_role, proj_a1_role);
+
+    // 3. Narrowed caller missing `DocClass::UserDoc` read class must not mint a wider ScheduledRun.
+    let narrow_read_auth = proj_a1_auth
+        .restrict_read_classes(&shared_a.space.id, &BTreeSet::from([DocClass::AgentMemory]))
+        .unwrap();
+    let narrow_acct_rev = control
+        .account(interactive.clone(), interactive.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    let narrow_create = control
+        .create_schedule(
+            AccountContext::new(narrow_read_auth, budget()),
+            AccountMutation {
+                identity: command(
+                    interactive.auth().principal(),
+                    interactive.auth().principal(),
+                    95,
+                    narrow_acct_rev,
+                ),
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([79; 16]),
+                    definition: ScheduleDefinition {
+                        space: shared_a.space.id.clone(),
+                        project: Some(project_a1.clone()),
+                        title: "Narrow mint blocked".into(),
+                        init_prompt: "Blocked".into(),
+                        cron: "0 */5 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: proj_a1_role,
+                        limits: RunLimits::default(),
+                    },
+                    approved_skills: vec![],
+                    next_slot: Timestamp::parse("2023-11-14T22:35:00Z").unwrap(),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        narrow_create.is_err(),
+        "narrowed read_classes caller must not mint wider ScheduledRun, got {narrow_create:?}"
+    );
+
+    // 4. Claiming a schedule with a System role must NOT insert anything into
+    // `readonly_abilities`, keeping system abilities isolated from note-backed abilities.
+    let sys_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "sys-role-collision-check".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([67; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: sys_role.clone(),
+            kind: AbilityKind::Role,
+            name: "sys-role-collision-check".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    let sys_acct_rev = control
+        .account(interactive.clone(), interactive.auth().principal().clone())
+        .await
+        .unwrap()
+        .revision;
+    let sys_slot = Timestamp::parse("2023-11-14T22:40:00Z").unwrap();
+    let sys_sched_id = ScheduleId::from_bytes([80; 16]);
+    let sys_sched = control
+        .create_schedule(
+            interactive.clone(),
+            AccountMutation {
+                identity: command(
+                    interactive.auth().principal(),
+                    interactive.auth().principal(),
+                    96,
+                    sys_acct_rev,
+                ),
+                input: CreateSchedule {
+                    id: sys_sched_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared_a.space.id.clone(),
+                        project: Some(project_a1.clone()),
+                        title: "System role isolation".into(),
+                        init_prompt: "Run".into(),
+                        cron: "0 */5 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: sys_role.clone(),
+                        limits: RunLimits::default(),
+                    },
+                    approved_skills: vec![],
+                    next_slot: sys_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    fixture
+        .clock
+        .0
+        .store(sys_slot.unix_seconds() * 1000, Ordering::SeqCst);
+    let ScheduleClaim::Claimed {
+        context: sys_ctx, ..
+    } = control
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: sys_sched_id,
+                slot: sys_slot,
+                current_role: sys_role.clone(),
+                expected: sys_sched.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("system-role schedule was not claimed");
+    };
+    assert!(
+        sys_ctx.auth().readonly_abilities().is_empty(),
+        "System ability must never be inserted into readonly_abilities"
+    );
+    assert!(
+        sys_ctx
+            .auth()
+            .readonly_system_abilities()
+            .contains("sys-role-collision-check")
+    );
+
     drop(control);
     fixture.close().await;
 }
@@ -1270,4 +1831,1021 @@ async fn sqlite_role_placement_scope_and_run_inspection_access() {
 #[tokio::test]
 async fn postgres_role_placement_scope_and_run_inspection_access() {
     role_placement_scope_and_run_inspection_access(true).await;
+}
+
+async fn terminal_slots_and_migrated_folds(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new(pg, "schedule_civil_windows").await;
+    let mode = AuthenticationMode::TrustedNone {
+        owner: PrincipalId::from_bytes([177; 16]),
+    };
+    let service = fixture.service(mode.clone()).await.unwrap();
+    service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "owner".into(),
+                email: None,
+                display_name: "Owner".into(),
+                password: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ctx = AccountContext::new(
+        service
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let space = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap()
+        .space
+        .id;
+    let role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "calendar-test".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([173; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: role.clone(),
+            kind: AbilityKind::Role,
+            name: "calendar-test".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+    let parse = |date| Timestamp::parse(date).unwrap();
+    let first = parse("2026-11-01T05:30:00Z");
+    let next = parse("2026-11-08T06:30:00Z");
+    let terminal = parse("2026-12-01T12:00:00Z");
+    let calendars = [
+        (
+            "Repeated local hour",
+            "0 30 1 * * Sun *",
+            "America/New_York",
+            first,
+        ),
+        ("Finite UTC calendar", "0 0 12 1 12 * 2026", "UTC", terminal),
+    ];
+    let mut schedules = Vec::new();
+    for (key, (title, cron, timezone, slot)) in (81..).zip(calendars) {
+        let created = service
+            .create_schedule(
+                ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, key).await,
+                    input: CreateSchedule {
+                        id: ScheduleId::from_bytes([key; 16]),
+                        definition: ScheduleDefinition {
+                            space: space.clone(),
+                            project: None,
+                            title: title.into(),
+                            init_prompt: "Review space".into(),
+                            cron: cron.into(),
+                            timezone: timezone.into(),
+                            approved_role: role.clone(),
+                            limits: RunLimits::default(),
+                        },
+                        approved_skills: Vec::new(),
+                        next_slot: slot,
+                        paused: false,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        schedules.push(created);
+    }
+    let first_time = first.unix_seconds() * 1000;
+    fixture.clock.0.store(first_time + 15_000, Ordering::SeqCst);
+    let make_claim =
+        |schedule: &AgentSchedule, slot, _next_slot: Option<Timestamp>| ClaimSchedule {
+            schedule: schedule.id.clone(),
+            expected: schedule.revision,
+            slot,
+            current_role: role.clone(),
+        };
+    let first_claim = service
+        .claim_schedule(scheduler(), make_claim(&schedules[0], first, Some(next)))
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        schedule: advanced, ..
+    } = first_claim
+    else {
+        panic!("early civil occurrence was not retained");
+    };
+    assert_eq!(
+        advanced.next_slot,
+        Some(next),
+        "autumn DST fold must advance directly past the late fold to next week"
+    );
+
+    fixture
+        .clock
+        .0
+        .store(terminal.unix_seconds() * 1000 + 15_000, Ordering::SeqCst);
+    let final_claim = make_claim(&schedules[1], terminal, None);
+    let last = service
+        .claim_schedule(scheduler(), final_claim.clone())
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        run,
+        context,
+        schedule,
+        lease,
+    } = last
+    else {
+        panic!("finite calendar lost its final due");
+    };
+    assert!(schedule.next_slot.is_none());
+    let restarted = fixture.service(mode).await.unwrap();
+    restarted
+        .whoami(AccountContext::new(context.auth().clone(), budget()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.claim_schedule(scheduler(), final_claim).await.unwrap(),
+        ScheduleClaim::AlreadyClaimed(previous) if previous.run == run && previous.reserved_next_slot.is_none()
+    ));
+    restarted
+        .record_schedule_result(
+            scheduler(),
+            ScheduleResult {
+                schedule: schedule.id.clone(),
+                run: run.clone(),
+                lease,
+                outcome: ScheduleOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap();
+    let owner_scope =
+        SpaceContext::new(ctx.auth().clone(), context.scope().clone(), budget()).unwrap();
+    fixture.clock.0.fetch_add(91 * 86_400_000, Ordering::SeqCst);
+    let maintenance = || MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+        budget: budget(),
+    };
+    let receipts = "SELECT COUNT(*) FROM agent_schedule_runs WHERE slot_utc_ms=1796126400000";
+    restarted
+        .cleanup_telemetry(maintenance(), 200)
+        .await
+        .unwrap();
+    assert_eq!(fixture.observer.count(receipts).await, 0);
+
+    let current = restarted
+        .get_schedule(owner_scope, schedule.id.clone())
+        .await
+        .unwrap();
+    let rewind = restarted
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&restarted, &ctx, 90).await,
+                input: UpdateSchedule {
+                    schedule: current.id,
+                    expected: current.revision,
+                    definition: current.definition,
+                    approved_skills: None,
+                    next_slot: Some(terminal),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(rewind, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+        if diagnostic.reason == ValidationReason::InvalidTimestamp)
+    );
+    drop(restarted);
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_terminal_slots_and_migrated_folds() {
+    terminal_slots_and_migrated_folds(false).await;
+}
+
+#[tokio::test]
+async fn postgres_terminal_slots_and_migrated_folds() {
+    terminal_slots_and_migrated_folds(true).await;
+}
+
+async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(pg, "schedules_pinned_cursors").await;
+    let t0 = 1_767_225_600_000_i64; // 2026-01-01T00:00:00Z
+    fixture.clock.0.store(t0, Ordering::SeqCst);
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "cursor-owner".into(),
+                email: None,
+                display_name: "Cursor Owner".into(),
+                password: Some(SecretString::new("cursor password fixture".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let token = bootstrap.session.unwrap().token;
+    let auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    let ctx = AccountContext::new(auth, budget());
+    let personal = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "pinned-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x52; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: role.clone(),
+            kind: AbilityKind::Role,
+            name: "pinned-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+
+    let mut created = Vec::new();
+    for idx in 1u8..=3 {
+        let sched = service
+            .create_schedule(
+                ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 200 + idx).await,
+                    input: CreateSchedule {
+                        id: ScheduleId::from_bytes([0x40 + idx; 16]),
+                        definition: ScheduleDefinition {
+                            space: personal.space.id.clone(),
+                            project: None,
+                            title: format!("Pinned {idx}"),
+                            init_prompt: "Run checks".into(),
+                            cron: "0 */5 * * * * *".into(),
+                            timezone: "UTC".into(),
+                            approved_role: role.clone(),
+                            limits: RunLimits::default(),
+                        },
+                        approved_skills: vec![],
+                        next_slot: tick(t0),
+                        paused: false,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        created.push(sched);
+    }
+
+    // 1. Paginate `list_due_schedules` with `requested > control_now` and advance Control's
+    //    clock between page 1 and page 2: cursor pins page-1 cutoff and must NOT return CursorStale.
+    let requested = tick(t0 + 120_000);
+    let mut seen_due = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = service
+            .list_due_schedules(
+                scheduler(),
+                requested,
+                ControlPageRequest::new(1, cursor).unwrap(),
+            )
+            .await
+            .expect("due schedule page must stay valid as Control clock advances");
+        seen_due.extend(page.items.into_iter().map(|s| s.id));
+        if page.continuation.is_none() {
+            break;
+        }
+        cursor = page.continuation;
+        // Advance Control clock between pages!
+        fixture.clock.0.fetch_add(15_000, Ordering::SeqCst);
+    }
+    assert_eq!(seen_due.len(), 3);
+
+    // 2. Claim all 3 schedules when Control clock is 7 minutes ahead of `slot` (t0):
+    //    Control must authoritatively compute `next_slot` strictly after Control's clock (t0 + 10m).
+    let ahead = t0 + 7 * 60_000;
+    fixture.clock.0.store(ahead, Ordering::SeqCst);
+    let mut claimed_runs = Vec::new();
+    for sched in &created {
+        let ScheduleClaim::Claimed { run, schedule, .. } = service
+            .claim_schedule(
+                scheduler(),
+                ClaimSchedule {
+                    schedule: sched.id.clone(),
+                    slot: tick(t0),
+                    current_role: role.clone(),
+                    expected: sched.revision,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        assert_eq!(
+            schedule.next_slot,
+            Some(tick(t0 + 10 * 60_000)),
+            "Control must compute next_slot from max(slot, control_now)"
+        );
+        claimed_runs.push(run);
+    }
+
+    // 3. Advance past run expiry and paginate `list_expired_schedule_runs` while clock keeps
+    //    advancing between pages (with `requested > control_now`): must not fail CursorStale.
+    let after_expiry = ahead + 400_000;
+    fixture.clock.0.store(after_expiry, Ordering::SeqCst);
+    let expired_cutoff = tick(after_expiry + 120_000);
+    let mut seen_expired = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = service
+            .list_expired_schedule_runs(
+                scheduler(),
+                expired_cutoff,
+                ControlPageRequest::new(1, cursor).unwrap(),
+            )
+            .await
+            .expect("expired run page must stay valid as Control clock advances");
+        seen_expired.extend(page.items.into_iter().map(|r| r.run));
+        if page.continuation.is_none() {
+            break;
+        }
+        cursor = page.continuation;
+        fixture.clock.0.fetch_add(10_000, Ordering::SeqCst);
+    }
+    assert_eq!(seen_expired.len(), claimed_runs.len());
+
+    // 4. Config edit after a claim must fail with IdempotencyKeyReused when
+    //    re-claiming the same slot with a stale revision:
+    //    claim(T1, rev=0) -> update_schedule(rev=1 -> rev=2) -> claim(T1, rev=1).
+    let mut updated_def = created[0].definition.clone();
+    updated_def.title = "Pinned 1 renamed".into();
+    let updated = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 210).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: ControlRevision::new(1).unwrap(),
+                    definition: updated_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 20 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(updated.revision, ControlRevision::new(2).unwrap());
+    assert!(matches!(
+        service
+            .claim_schedule(
+                scheduler(),
+                ClaimSchedule {
+                    schedule: created[0].id.clone(),
+                    slot: tick(t0),
+                    current_role: role.clone(),
+                    expected: ControlRevision::new(1).unwrap(),
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+    ));
+
+    // 5. Concurrent schedule edit between precheck (`observe_schedule` + `pin_schedule_abilities`)
+    //    and the write transaction must be rejected with `ControlRevisionConflict` even if the
+    //    caller's `expected` revision matches the post-race revision.
+    let mut def_race_a = updated.definition.clone();
+    def_race_a.title = "Race A stale precheck".into();
+    let mut def_race_b = updated.definition.clone();
+    def_race_b.title = "Race B winner".into();
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let svc_a = service.clone();
+    let ctx_a = ctx.clone();
+    let id_a = identity(&service, &ctx, 211).await;
+    let sched_id = created[0].id.clone();
+    let task_a = tokio::spawn(async move {
+        svc_a
+            .update_schedule(
+                ctx_a,
+                AccountMutation {
+                    identity: id_a,
+                    input: UpdateSchedule {
+                        schedule: sched_id,
+                        expected: ControlRevision::new(3).unwrap(),
+                        definition: def_race_a,
+                        approved_skills: None,
+                        next_slot: Some(tick(t0 + 30 * 60_000)),
+                        paused: false,
+                    },
+                },
+            )
+            .await
+    });
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .entered
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+    // Commit B (rev 2 -> rev 3) while A is paused after observing rev 2.
+    let winner_b = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 212).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: ControlRevision::new(2).unwrap(),
+                    definition: def_race_b,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 25 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(winner_b.revision, ControlRevision::new(3).unwrap());
+    fixture.catalog.pin_schedule_gate.release.add_permits(1);
+    let race_a_res = task_a.await.unwrap();
+    assert!(
+        matches!(
+            race_a_res,
+            Err(PortError::Domain(
+                DomainError::ControlRevisionConflict { .. }
+            ))
+        ),
+        "update_schedule whose observed (revision, config_revision) changed before write lock must fail ControlRevisionConflict, got {race_a_res:?}"
+    );
+    fixture
+        .catalog
+        .pin_schedule_gate
+        .enabled
+        .store(false, Ordering::SeqCst);
+
+    // 6. Non-concurrent failing `update_schedule` must return its exact validation / scope error
+    //    rather than a spurious `ControlRevisionConflict` when no concurrent writer raced.
+    let mut bad_cron_def = winner_b.definition.clone();
+    bad_cron_def.cron = "not-a-valid-cron".into();
+    let bad_cron_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 213).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: bad_cron_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_cron_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "non-concurrent invalid cron update_schedule must return InvalidQuery (not ControlRevisionConflict), got {bad_cron_res:?}"
+    );
+    let mut wrong_space_def = winner_b.definition.clone();
+    wrong_space_def.space = SpaceId::from_bytes([0xFE; 16]);
+    let wrong_space_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 214).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: wrong_space_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            wrong_space_res,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "non-concurrent inaccessible-space update_schedule must return ResourceNotFound (not ControlRevisionConflict), got {wrong_space_res:?}"
+    );
+    let mut role_changed_def = winner_b.definition.clone();
+    role_changed_def.approved_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "different-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x53; 16]),
+    };
+    let role_change_res = service
+        .update_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 215).await,
+                input: UpdateSchedule {
+                    schedule: created[0].id.clone(),
+                    expected: winner_b.revision,
+                    definition: role_changed_def,
+                    approved_skills: None,
+                    next_slot: Some(tick(t0 + 35 * 60_000)),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            role_change_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "non-concurrent role change with approved_skills=None must return InvalidState (not ControlRevisionConflict), got {role_change_res:?}"
+    );
+
+    // 7. `get_schedule`, `list_schedules`, `get_schedule_run`, and `list_schedule_runs` must
+    //    reject `InAppProvider`, `ProposalHumanAccess::ReadOnly`, and tainted callers.
+    let tainted_auth = ctx.auth().with_staged_taint();
+    tainted_auth.taint().mark_external_read();
+    let tainted_space =
+        SpaceContext::new(tainted_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let tainted_acc = AccountContext::new(tainted_auth, budget());
+    let mut verified_prop = VerifiedHuman::attest(
+        ctx.auth().principal().clone(),
+        ctx.auth().grant().clone(),
+        ctx.auth().spaces().clone(),
+        false,
+    )
+    .with_human_management(ctx.auth().human_management())
+    .with_instance_space(ctx.auth().instance_space().cloned());
+    if let Some(cred) = ctx.auth().credential().cloned() {
+        verified_prop = verified_prop.with_credential(cred);
+    }
+    let prop_ro_auth = EngineAuthContext::for_proposal_human(
+        ctx.auth(),
+        verified_prop,
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let prop_ro_space =
+        SpaceContext::new(prop_ro_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let prop_ro_acc = AccountContext::new(prop_ro_auth, budget());
+    let mut all_consented = BTreeMap::new();
+    for (sp, grant) in ctx.auth().spaces() {
+        if !ctx.auth().is_instance_space(sp) {
+            all_consented.insert(
+                sp.clone(),
+                ProviderSpaceGrant {
+                    read_classes: grant.read_classes.clone(),
+                    project_root: None,
+                },
+            );
+        }
+    }
+    let iap_auth = ctx
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x76; 16]),
+            personal.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x77; 16]),
+                model: ModelProfileId::from_bytes([0x78; 16]),
+                primary_space: personal.history.space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            all_consented,
+        )
+        .unwrap();
+    let iap_space =
+        SpaceContext::new(iap_auth.clone(), personal.history.clone(), budget()).unwrap();
+    let iap_acc = AccountContext::new(iap_auth, budget());
+
+    fn check_err<T: std::fmt::Debug>(
+        label: &str,
+        expect_tainted: bool,
+        res: Result<T, PortError>,
+        op: &str,
+    ) {
+        if expect_tainted {
+            assert!(
+                matches!(res, Err(PortError::Domain(DomainError::CrossSpaceTainted))),
+                "{label} {op} must fail CrossSpaceTainted, got {res:?}"
+            );
+        } else {
+            assert!(
+                matches!(res, Err(PortError::Domain(DomainError::AccessDenied))),
+                "{label} {op} must fail AccessDenied, got {res:?}"
+            );
+        }
+    }
+
+    for (label, sp_ctx, acc_ctx, expect_tainted) in [
+        ("tainted", tainted_space, tainted_acc, true),
+        ("proposal_ro", prop_ro_space, prop_ro_acc, false),
+        ("in_app_provider", iap_space, iap_acc, false),
+    ] {
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .get_schedule(sp_ctx.clone(), created[0].id.clone())
+                .await,
+            "get_schedule",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .list_schedules(sp_ctx, ControlPageRequest::new(10, None).unwrap())
+                .await,
+            "list_schedules",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .get_schedule_run(
+                    ScheduleRunContext::Owner(Box::new(acc_ctx.clone())),
+                    created[0].id.clone(),
+                    claimed_runs[0].clone(),
+                )
+                .await,
+            "get_schedule_run",
+        );
+        check_err(
+            label,
+            expect_tainted,
+            service
+                .list_schedule_runs(
+                    ScheduleRunContext::Owner(Box::new(acc_ctx)),
+                    created[0].id.clone(),
+                    ControlPageRequest::new(10, None).unwrap(),
+                )
+                .await,
+            "list_schedule_runs",
+        );
+    }
+
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_pinned_schedule_cursors_and_control_next_slot() {
+    pinned_schedule_cursors_and_control_next_slot(false).await;
+}
+
+#[tokio::test]
+async fn postgres_pinned_schedule_cursors_and_control_next_slot() {
+    pinned_schedule_cursors_and_control_next_slot(true).await;
+}
+
+async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
+    let _serial = AUTH_TEST_LOCK.lock().await;
+    let fixture = Fixture::new(pg, "schedules_instance_and_empty_read").await;
+    let t0 = 1_767_225_600_000_i64;
+    fixture.clock.0.store(t0, Ordering::SeqCst);
+    let service = fixture.service(AuthenticationMode::Password).await.unwrap();
+    let bootstrap = service
+        .bootstrap(
+            empty(),
+            budget(),
+            BootstrapAccount {
+                username: "inst-guard-owner".into(),
+                email: None,
+                display_name: "Inst Guard Owner".into(),
+                password: Some(SecretString::new("inst guard password".into())),
+            },
+        )
+        .await
+        .unwrap();
+    let token = bootstrap.session.unwrap().token;
+    let auth = service
+        .resolve(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    let inst_id = auth
+        .instance_space()
+        .cloned()
+        .expect("bootstrap fixture provisions active Instance space");
+    let ctx = AccountContext::new(auth.clone(), budget());
+    let personal = service
+        .list_spaces(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "inst-guard-role".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x61; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: role.clone(),
+            kind: AbilityKind::Role,
+            name: "inst-guard-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+
+    let base_def = ScheduleDefinition {
+        space: personal.space.id.clone(),
+        project: None,
+        title: "Guarded".into(),
+        init_prompt: "Check".into(),
+        cron: "0 */10 * * * * *".into(),
+        timezone: "UTC".into(),
+        approved_role: role.clone(),
+        limits: RunLimits::default(),
+    };
+    let existing = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 230).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x62; 16]),
+                    definition: base_def.clone(),
+                    approved_skills: vec![],
+                    next_slot: tick(t0),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 1. Caller stripped of Instance Skill read cannot mint/update schedules that spawn Keepers.
+    let no_inst_empty = auth
+        .restrict_read_classes(&inst_id, &BTreeSet::new())
+        .unwrap();
+    let no_inst_spaces = auth.restrict_to_spaces(&BTreeSet::from([personal.space.id.clone()]));
+    for (label, narrowed, key_offset) in [
+        ("empty_inst_read", no_inst_empty, 0u8),
+        ("excluded_inst_space", no_inst_spaces, 10u8),
+    ] {
+        let n_ctx = AccountContext::new(narrowed, budget());
+        let create_err = service
+            .create_schedule(
+                n_ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 231 + key_offset).await,
+                    input: CreateSchedule {
+                        id: ScheduleId::from_bytes([0x63 + key_offset; 16]),
+                        definition: base_def.clone(),
+                        approved_skills: vec![],
+                        next_slot: tick(t0 + 600_000),
+                        paused: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                create_err,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "pg={pg} {label}: create_schedule without Instance Skill read must fail AccessDenied, got {create_err:?}"
+        );
+        let mut edited_def = base_def.clone();
+        edited_def.title = format!("Edited {label}");
+        let update_err = service
+            .update_schedule(
+                n_ctx.clone(),
+                AccountMutation {
+                    identity: identity(&service, &ctx, 232 + key_offset).await,
+                    input: UpdateSchedule {
+                        schedule: existing.id.clone(),
+                        expected: existing.revision,
+                        definition: edited_def,
+                        approved_skills: None,
+                        next_slot: existing.next_slot,
+                        paused: false,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                update_err,
+                Err(PortError::Domain(DomainError::AccessDenied))
+            ),
+            "pg={pg} {label}: non-pause update_schedule without Instance Skill read must fail AccessDenied, got {update_err:?}"
+        );
+    }
+
+    // Positive control: `restrict_to_space` preserves readonly Instance grant and may mint.
+    let space_only = auth.restrict_to_space(&personal.space.id).unwrap();
+    let space_only_ctx = AccountContext::new(space_only, budget());
+    let created_ok = service
+        .create_schedule(
+            space_only_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 245).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x6F; 16]),
+                    definition: base_def.clone(),
+                    approved_skills: vec![],
+                    next_slot: tick(t0 + 600_000),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        created_ok.is_ok(),
+        "pg={pg}: restrict_to_space preserving readonly Instance grant must succeed, got {created_ok:?}"
+    );
+
+    // 2. Claim a live run on `existing`, then verify empty-read_classes hides Space across
+    //    list_schedules (matching & wrong epoch), ensure_run_inactive, pause_only update, and delete.
+    let ScheduleClaim::Claimed {
+        run,
+        schedule: after_claim,
+        ..
+    } = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: existing.id.clone(),
+                slot: tick(t0),
+                current_role: role.clone(),
+                expected: existing.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Claimed");
+    };
+    let empty_read = auth
+        .restrict_read_classes(&personal.space.id, &BTreeSet::new())
+        .unwrap();
+    assert!(
+        !empty_read.spaces().contains_key(&personal.space.id) && empty_read.is_space_narrowed(),
+        "pg={pg}: empty read_classes must drop the Space and mark spaces_narrowed"
+    );
+    let empty_ctx = AccountContext::new(empty_read.clone(), budget());
+    for (label, scope) in [
+        ("matching_epoch", personal.history.clone()),
+        (
+            "wrong_epoch",
+            HistoryScope {
+                space_id: personal.space.id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([0xAA; 16]),
+            },
+        ),
+    ] {
+        let ctx_err = SpaceContext::new(empty_read.clone(), scope, budget());
+        assert!(
+            matches!(ctx_err, Err(DomainError::ResourceNotFound)),
+            "pg={pg} {label}: SpaceContext::new must reject dropped empty-read_classes Space, got {ctx_err:?}"
+        );
+    }
+    let inactive_err = service
+        .ensure_run_inactive(empty_ctx.clone(), personal.space.id.clone(), run)
+        .await;
+    assert!(
+        matches!(
+            inactive_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes ensure_run_inactive must return ResourceNotFound, got {inactive_err:?}"
+    );
+    let pause_err = service
+        .update_schedule(
+            empty_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 246).await,
+                input: UpdateSchedule {
+                    schedule: after_claim.id.clone(),
+                    expected: after_claim.revision,
+                    definition: after_claim.definition.clone(),
+                    approved_skills: None,
+                    next_slot: after_claim.next_slot,
+                    paused: true,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pause_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes pause_only update_schedule must return ResourceNotFound, got {pause_err:?}"
+    );
+    let del_err = service
+        .delete_schedule(
+            empty_ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 247).await,
+                input: DeleteSchedule {
+                    schedule: after_claim.id.clone(),
+                    expected: after_claim.revision,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            del_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty read_classes delete_schedule must return ResourceNotFound, got {del_err:?}"
+    );
+
+    drop(service);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_schedule_instance_mint_and_empty_read_hiding() {
+    schedule_instance_mint_and_empty_read_hiding(false).await;
+}
+
+#[tokio::test]
+async fn postgres_schedule_instance_mint_and_empty_read_hiding() {
+    schedule_instance_mint_and_empty_read_hiding(true).await;
 }

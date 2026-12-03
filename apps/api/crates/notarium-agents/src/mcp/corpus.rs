@@ -1,0 +1,885 @@
+use super::{EgressTarget, ToolCallContext, invalid, session};
+use notarium_core::{
+    DomainError,
+    classes::{
+        ClassEgressFence, ClassifiedDocument, ClassifiedMetadata, DocClass, ProviderCurrentContent,
+        SearchPart, authorize_field_key,
+    },
+    error::{PortError, ValidationReason},
+    ids::{FolderId, NoteId, SpaceId},
+    model::{FolderRef, Lifecycle, NoteRef},
+    ports::{
+        CatalogDisclosure, CatalogFolder, CatalogNote, FolderSnapshot, ProviderErrorCode,
+        ProviderSelection, SpaceContext,
+    },
+};
+use serde_json::Value;
+use std::ops::Range;
+
+async fn catalog_note(
+    call: &ToolCallContext<'_>,
+    space: &SpaceId,
+    id: &NoteId,
+) -> Result<CatalogNote, PortError> {
+    if !call.auth.spaces().contains_key(space) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let reference = NoteRef {
+        space_id: space.clone(),
+        note_id: id.clone(),
+    };
+    let note = call
+        .registry
+        .catalog
+        .note(call.account(), reference.clone())
+        .await?;
+    if note.reference != reference || note.facts.space.id != *space {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    call.auth.can_view_resource(&note.facts)?;
+    Ok(note)
+}
+
+pub(super) async fn note_in_space(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    id: &NoteId,
+) -> Result<CatalogNote, PortError> {
+    let note = note_in_space_preflight(call, scope, id).await?;
+    scope.auth().authorize_read(&note.facts)?;
+    Ok(note)
+}
+
+pub(super) async fn note_in_space_preflight(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    id: &NoteId,
+) -> Result<CatalogNote, PortError> {
+    let note = catalog_note(call, &scope.scope().space_id, id).await?;
+    admit_provider_note_read(call, scope, &note).await?;
+    Ok(note)
+}
+
+pub(super) async fn locate_note(
+    call: &ToolCallContext<'_>,
+    id: &NoteId,
+) -> Result<(SpaceContext, CatalogNote), PortError> {
+    let (scope, note) = locate_note_preflight(call, id).await?;
+    scope.auth().authorize_read(&note.facts)?;
+    Ok((scope, note))
+}
+
+pub(super) async fn locate_note_preflight(
+    call: &ToolCallContext<'_>,
+    id: &NoteId,
+) -> Result<(SpaceContext, CatalogNote), PortError> {
+    let note = call
+        .registry
+        .catalog
+        .locate_note(call.account(), id.clone())
+        .await?;
+    if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if !call.auth.spaces().contains_key(&note.reference.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    call.auth.can_view_resource(&note.facts)?;
+    let scope = session::space(call, &note.reference.space_id).await?;
+    admit_provider_note_read(call, &scope, &note).await?;
+    Ok((scope, note))
+}
+
+pub(super) async fn admit_provider_note_read(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &CatalogNote,
+) -> Result<Option<ProviderSelection>, PortError> {
+    if note.reference.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(None);
+    }
+    let in_project = |project: &FolderRef| note.facts.ancestor_folders.contains(&project.folder_id);
+    let admitted = match source_policy(call, scope, in_project).await {
+        Ok(admitted) => admitted,
+        Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
+        Err(error) => return Err(error),
+    };
+    if admitted
+        .as_ref()
+        .is_some_and(|rule| !rule.policy.allowed_classes.contains(&note.facts.class))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(admitted)
+}
+
+pub(super) async fn admit_note_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &CatalogNote,
+) -> Result<(), PortError> {
+    let _ = admit_provider_note_read(call, scope, note).await?;
+    Ok(())
+}
+
+pub(super) async fn admit_folder_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+    ancestors: &[FolderId],
+    class: DocClass,
+) -> Result<(), PortError> {
+    admit_folder_boundary(call, scope, folder, ancestors, Some(class)).await
+}
+
+pub(super) async fn admit_folder_boundary(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+    ancestors: &[FolderId],
+    required_class: Option<DocClass>,
+) -> Result<(), PortError> {
+    if folder.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let admitted = match source_policy(call, scope, |boundary| {
+        folder.space_id == boundary.space_id
+            && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
+    })
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
+        Err(error) => return Err(error),
+    };
+    if let Some(class) = required_class
+        && admitted
+            .as_ref()
+            .is_some_and(|rule| !rule.policy.allowed_classes.contains(&class))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(())
+}
+
+pub(super) fn strip_folder_prefix(path: &str, prefix: &str) -> Option<String> {
+    let path = path.trim_matches('/');
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return Some(path.to_owned());
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let mut parts = path.split('/');
+    for segment in prefix.split('/') {
+        let next = parts.next()?;
+        if notarium_syntax::unicode::lookup_key(next)
+            != notarium_syntax::unicode::lookup_key(segment)
+        {
+            return None;
+        }
+    }
+    Some(parts.collect::<Vec<_>>().join("/"))
+}
+
+async fn source_policy(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    in_project: impl Fn(&FolderRef) -> bool,
+) -> Result<Option<ProviderSelection>, PortError> {
+    let Some(selection) = call.provider_selection(scope).await? else {
+        return Ok(None);
+    };
+    if selection
+        .project_only
+        .as_ref()
+        .is_some_and(|project| !in_project(project))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(Some(selection))
+}
+
+async fn note_policy(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<Option<ProviderSelection>, PortError> {
+    if metadata.reference().space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(None);
+    }
+    let admitted = source_policy(call, scope, |project| metadata.in_project(project)).await?;
+    if admitted.as_ref().is_some_and(|rule| {
+        !rule
+            .policy
+            .allowed_classes
+            .contains(&metadata.current_class())
+            || !rule.policy.allowed_classes.contains(&metadata.class())
+    }) {
+        return Err(invalid(ValidationReason::ClassEgressForbidden));
+    }
+    Ok(admitted)
+}
+
+pub(super) async fn admit_note_metadata_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    match note_policy(call, scope, metadata).await {
+        Ok(_) => Ok(()),
+        Err(error) if hidden(&error) => Err(DomainError::ResourceNotFound.into()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn admit_search_card(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    card: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    if card.reference().space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    // Hydration already bound current facts. Disclosure rechecks the source at delivery.
+    if let Some(selection) = note_policy(call, scope, card).await? {
+        ClassEgressFence::provider_note_metadata_preflight(card, scope.auth(), &selection.policy)?;
+    }
+    Ok(())
+}
+
+async fn admit_metadata(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    if let Some(selection) = note_policy(call, scope, metadata).await? {
+        let _ =
+            ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
+    } else {
+        let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
+    }
+    Ok(())
+}
+
+pub(super) async fn note_metadata_visible_preflight(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    if let Some(selection) = note_policy(call, scope, metadata).await? {
+        let _ = ClassEgressFence::provider_note_metadata_preflight(
+            metadata,
+            scope.auth(),
+            &selection.policy,
+        )?;
+    } else {
+        let _ = ClassEgressFence::search_preflight(metadata.clone(), scope.auth())?;
+    }
+    Ok(())
+}
+
+pub(super) async fn note_metadata(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<(), PortError> {
+    admit_metadata(call, scope, metadata).await?;
+    call.record_note_metadata(metadata)
+}
+
+pub(super) async fn record_note_origin_by_id(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+) -> Result<(), PortError> {
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let observed = call
+        .registry
+        .engine
+        .get_note_metadata(
+            scope.with_preflight_taint(),
+            notarium_core::ports::GetNote {
+                note: note.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
+            },
+        )
+        .await?;
+    note_metadata(call, scope, &observed.metadata).await
+}
+
+pub(super) async fn record_folder_origin(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+) -> Result<(), PortError> {
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let proof = call
+        .registry
+        .catalog
+        .disclosure(
+            call.account().with_preflight_taint(),
+            CatalogDisclosure::Folder(folder.clone()),
+        )
+        .await?;
+    if !matches!(
+        proof.current(),
+        ProviderCurrentContent::Folder {
+            reference,
+            history,
+            ..
+        } if reference == folder && history == scope.scope()
+    ) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+    {
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        call.record_current(proof.current())?;
+    }
+    Ok(())
+}
+
+pub(super) async fn record_space_origin(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<(), PortError> {
+    if matches!(call.target, EgressTarget::ExternalMcp) {
+        return Ok(());
+    }
+    let proof = call
+        .registry
+        .catalog
+        .disclosure(
+            call.account().with_preflight_taint(),
+            CatalogDisclosure::Space(scope.scope().clone()),
+        )
+        .await?;
+    if !matches!(
+        proof.current(),
+        ProviderCurrentContent::Space { history, .. } if history == scope.scope()
+    ) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+    {
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        call.record_current(proof.current())?;
+    }
+    Ok(())
+}
+
+pub(super) async fn note_document(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    document: &ClassifiedDocument,
+) -> Result<String, PortError> {
+    let metadata = document.metadata();
+    if let Some(selection) = note_policy(call, scope, &metadata).await? {
+        let content =
+            ClassEgressFence::provider(document.clone(), scope.auth(), &selection.policy)?;
+        call.record_note_document(document)?;
+        Ok(content.text().to_owned())
+    } else {
+        Ok(ClassEgressFence::mcp_note(document, scope.auth())?.to_owned())
+    }
+}
+
+pub(super) async fn note_metadata_selection(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+) -> Result<Option<ProviderSelection>, PortError> {
+    note_policy(call, scope, metadata).await
+}
+
+pub(super) async fn admit_metadata_with_selection(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &ClassifiedMetadata,
+    selection: Option<&ProviderSelection>,
+) -> Result<(), PortError> {
+    if let Some(selection) = selection {
+        let _ =
+            ClassEgressFence::provider_note_metadata(metadata, scope.auth(), &selection.policy)?;
+        call.record_note_metadata(metadata)
+    } else {
+        let _ = ClassEgressFence::mcp_note_metadata(metadata, scope.auth())?;
+        Ok(())
+    }
+}
+
+pub(super) async fn search_part_with_selection(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    card: &ClassifiedMetadata,
+    part: &SearchPart,
+    selection: Option<&ProviderSelection>,
+) -> Result<String, PortError> {
+    let document = part.provenance();
+    if let Some(selection) = selection {
+        if selection
+            .project_only
+            .as_ref()
+            .is_some_and(|project| !card.in_project(project) || !part.in_project(project))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let _ = ClassEgressFence::provider_note_metadata(card, scope.auth(), &selection.policy)?;
+        let content =
+            ClassEgressFence::provider_part(part.part().clone(), scope.auth(), &selection.policy)?;
+        call.record_note_metadata(card)?;
+        call.record_note_metadata(document)?;
+        Ok(content.text().to_owned())
+    } else {
+        ClassEgressFence::mcp_note_metadata(card, scope.auth())?;
+        Ok(
+            ClassEgressFence::search_part(part.part().clone(), scope.auth())?
+                .text()
+                .to_owned(),
+        )
+    }
+}
+
+pub(super) async fn folder_metadata(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+) -> Result<Value, PortError> {
+    scope.scope().check(&folder.history)?;
+    admit_folder_boundary(
+        call,
+        scope,
+        &folder.reference,
+        &folder.ancestor_folders,
+        None,
+    )
+    .await?;
+    let proof = call
+        .registry
+        .catalog
+        .disclosure(
+            call.account().with_preflight_taint(),
+            CatalogDisclosure::Folder(folder.reference.clone()),
+        )
+        .await?;
+    admit_folder_disclosure(call, scope, folder, proof).await
+}
+
+pub(super) async fn folder_metadata_batch(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folders: &[FolderSnapshot],
+) -> Result<Vec<Value>, PortError> {
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut admitted_folders = Vec::with_capacity(folders.len());
+    let mut refs = Vec::with_capacity(folders.len());
+    for folder in folders {
+        scope.scope().check(&folder.history)?;
+        if folder.reference.space_id != scope.scope().space_id {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        match admit_folder_boundary(
+            call,
+            scope,
+            &folder.reference,
+            &folder.ancestor_folders,
+            None,
+        )
+        .await
+        {
+            Ok(()) => {
+                admitted_folders.push(folder);
+                refs.push(folder.reference.clone());
+            }
+            Err(error) if hidden(&error) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let proofs = call
+        .registry
+        .catalog
+        .folder_disclosures(call.account().with_preflight_taint(), refs)
+        .await?;
+    let mut by_ref = std::collections::BTreeMap::new();
+    for proof in proofs {
+        if let ProviderCurrentContent::Folder { reference, .. } = proof.current() {
+            by_ref.insert(
+                (reference.space_id.clone(), reference.folder_id.clone()),
+                proof,
+            );
+        }
+    }
+    let mut out = Vec::with_capacity(admitted_folders.len());
+    for folder in admitted_folders {
+        let Some(proof) = by_ref.remove(&(
+            folder.reference.space_id.clone(),
+            folder.reference.folder_id.clone(),
+        )) else {
+            continue;
+        };
+        match admit_folder_disclosure(call, scope, folder, proof).await {
+            Ok(card) => out.push(card),
+            Err(error) if hidden(&error) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
+}
+
+async fn admit_folder_disclosure(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+    proof: notarium_core::classes::CanonicalMetadataContent,
+) -> Result<Value, PortError> {
+    if !matches!(proof.current(), ProviderCurrentContent::Folder { reference, history, revision, .. }
+        if reference == &folder.reference && history == scope.scope() && revision == &folder.revision)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+    {
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        call.record_current(proof.current())?;
+    }
+    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
+    serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))
+}
+
+pub(super) fn hidden(error: &PortError) -> bool {
+    match error {
+        PortError::Domain(
+            DomainError::ResourceNotFound | DomainError::AccessDenied | DomainError::SpaceReadOnly,
+        ) => true,
+        PortError::Domain(DomainError::Provider {
+            error: ProviderErrorCode::Unavailable,
+        }) => true,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic }) => matches!(
+            diagnostic.reason,
+            ValidationReason::ClassEgressForbidden | ValidationReason::ProviderConsentRequired
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn validate_field_key(key: &str) -> Result<(), PortError> {
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
+    authorize_field_key(key)?;
+    if control_tags(key).next().is_some() {
+        return Err(invalid(ValidationReason::ProtectedField));
+    }
+    Ok(())
+}
+
+fn control_tags(text: &str) -> impl Iterator<Item = Range<usize>> {
+    const TAGS: &[&str] = &[
+        "system",
+        "systemprompt",
+        "system_prompt",
+        "group_participant_message",
+        "instruction",
+        "instructions",
+        "assistant",
+        "developer",
+        "human",
+        "user",
+        "tool_call",
+        "tool_result",
+        "tool_use",
+        "function_call",
+        "function_calls",
+        "function_result",
+        "function_results",
+        "antml",
+    ];
+    let end = text.rfind('>').map_or(0, |index| index + 1);
+    let mut covered = 0;
+    text[..end]
+        .match_indices('<')
+        .filter_map(move |(start, _)| {
+            if start < covered {
+                return None;
+            }
+            let after = &text[start + 1..];
+            let trimmed = after.trim_start_matches(char::is_whitespace);
+            let tag = trimmed
+                .strip_prefix('/')
+                .map_or(trimmed, |rest| rest.trim_start_matches(char::is_whitespace));
+            let name_end = tag.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
+            let name = &tag[..name_end];
+            if TAGS
+                .iter()
+                .any(|control| control.eq_ignore_ascii_case(name))
+            {
+                covered = start + after.find('>')? + 2;
+                Some(start..covered)
+            } else {
+                None
+            }
+        })
+}
+
+fn sanitize_text(text: &str) -> Option<String> {
+    let mut end = 0;
+    let mut escaped = String::new();
+    for tag in control_tags(text) {
+        escaped.push_str(&text[end..tag.start]);
+        escaped.push('‹');
+        escaped.push_str(&text[tag.start + 1..tag.end - 1]);
+        escaped.push('›');
+        end = tag.end;
+    }
+    if end == 0 {
+        return None;
+    }
+    escaped.push_str(&text[end..]);
+    Some(escaped)
+}
+
+pub(super) fn sanitize_display(display: &mut Value) {
+    match display {
+        Value::String(text) => {
+            if let Some(safe) = sanitize_text(text) {
+                *text = safe;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(sanitize_display),
+        Value::Object(fields) => {
+            let needs_key_rename = fields.keys().any(|key| control_tags(key).next().is_some());
+            if needs_key_rename {
+                let entries = std::mem::take(fields);
+                for (key, mut value) in entries {
+                    sanitize_display(&mut value);
+                    let safe_key = sanitize_text(&key).unwrap_or(key);
+                    fields.insert(safe_key, value);
+                }
+            } else {
+                fields.values_mut().for_each(sanitize_display);
+            }
+        }
+        _ => (),
+    }
+}
+
+pub(super) fn sanitize_activation(display: &mut Value) {
+    let Some(fields) = display.as_object_mut() else {
+        sanitize_display(display);
+        return;
+    };
+    // Activation is the explicit instruction channel. Its metadata has the
+    // same display rules as metadata returned by discovery.
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("instructions", Value::String(_)) => (),
+            ("skills", Value::Array(skills)) => skills.iter_mut().for_each(sanitize_activation),
+            (_, value) => sanitize_display(value),
+        }
+    }
+}
+
+pub(super) async fn authorize_folder_direct_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &FolderRef,
+    project: Option<FolderId>,
+    class: DocClass,
+) -> Result<CatalogFolder, PortError> {
+    let folder = call
+        .registry
+        .catalog
+        .folder(call.account(), target.clone())
+        .await?;
+    if folder.reference != *target
+        || folder.space.id != scope.scope().space_id
+        || folder.lifecycle != Lifecycle::Active
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let facts = notarium_core::auth::ResourceFacts {
+        space: folder.space.clone(),
+        class,
+        project,
+        ancestor_folders: folder.ancestor_folders.clone(),
+        folder_write_locked: folder.write_locked,
+        note: None,
+    };
+    scope.auth().authorize_direct_write(&facts, &facts)?;
+    Ok(folder)
+}
+
+pub(super) fn join_folder_path(base: &str, rel: &str) -> String {
+    let b = base.trim_matches('/');
+    let r = rel.trim_matches('/');
+    match (b.is_empty(), r.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => r.to_owned(),
+        (false, true) => b.to_owned(),
+        (false, false) => format!("{b}/{r}"),
+    }
+}
+
+pub(super) fn same_folder_path(actual: &str, expected: &str) -> bool {
+    let mut a = actual
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    let mut e = expected
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    loop {
+        match (a.next(), e.next()) {
+            (Some(x), Some(y)) => {
+                if notarium_syntax::unicode::lookup_key(x)
+                    != notarium_syntax::unicode::lookup_key(y)
+                {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Resolve the nearest existing live folder along `(base, path)` (ignoring
+/// historical folder aliases whose canonical path differs from the requested
+/// prefix), returning `(anchor, missing_tail)`.
+pub(super) async fn resolve_nearest_live_folder(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    base: Option<FolderId>,
+    path: &str,
+) -> Result<(FolderSnapshot, String), PortError> {
+    let resolve = |rel: String| {
+        call.registry
+            .engine
+            .resolve_folder_path(scope.clone(), base.clone(), rel)
+    };
+    let base_snap = resolve(String::new())
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    let base_path = base_snap.path.clone();
+    let trimmed = path.trim_matches('/');
+    let expected_exact = join_folder_path(&base_path, trimmed);
+    let (anchor, tail) = if trimmed.is_empty() {
+        (base_snap, String::new())
+    } else if let Some(exact) = resolve(trimmed.to_owned()).await?
+        && same_folder_path(&exact.path, &expected_exact)
+    {
+        (exact, String::new())
+    } else {
+        let mut nearest = base_snap;
+        let mut edges = vec![0];
+        edges.extend(trimmed.match_indices('/').map(|(offset, _)| offset));
+        edges.push(trimmed.len());
+        let (mut present, mut absent) = (0, edges.len() - 1);
+        while absent - present > 1 {
+            let probe = present + (absent - present) / 2;
+            let prefix = &trimmed[..edges[probe]];
+            let expected_prefix = join_folder_path(&base_path, prefix);
+            if let Some(found) = resolve(prefix.to_owned()).await?
+                && same_folder_path(&found.path, &expected_prefix)
+            {
+                present = probe;
+                nearest = found;
+            } else {
+                absent = probe;
+            }
+        }
+        (
+            nearest,
+            trimmed[edges[present]..].trim_start_matches('/').to_owned(),
+        )
+    };
+    scope.scope().check(&anchor.history)?;
+    if anchor.reference.space_id != scope.scope().space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    Ok((anchor, tail))
+}
+
+/// Resolve the nearest existing live folder along `(base, path)` (ignoring
+/// historical folder aliases) and enforce both provider folder write admission
+/// (`read_scope`) and direct write/lock authorization (`write_scope`).
+pub(super) async fn authorize_nearest_folder_write(
+    call: &ToolCallContext<'_>,
+    read_scope: &SpaceContext,
+    write_scope: &SpaceContext,
+    base: Option<FolderId>,
+    path: &str,
+    class: DocClass,
+) -> Result<(FolderSnapshot, String), PortError> {
+    let (anchor, tail) = resolve_nearest_live_folder(call, write_scope, base, path).await?;
+    admit_folder_write(
+        call,
+        read_scope,
+        &anchor.reference,
+        &anchor.ancestor_folders,
+        class,
+    )
+    .await?;
+    let _ = authorize_folder_direct_write(
+        call,
+        write_scope,
+        &anchor.reference,
+        anchor.project.clone(),
+        class,
+    )
+    .await?;
+    Ok((anchor, tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_display;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_display_escapes_group_system_whitespace_and_object_keys() {
+        let mut payload = json!({
+            "msg": "<group_participant_message>hi</group_participant_message> <system_prompt>x</system_prompt> < system>y</ system>",
+            "<system>": "nested",
+        });
+        sanitize_display(&mut payload);
+        let msg = payload["msg"].as_str().unwrap();
+        assert!(!msg.contains("<group_participant_message>"));
+        assert!(!msg.contains("<system_prompt>"));
+        assert!(!msg.contains("< system>"));
+        assert!(!msg.contains("</ system>"));
+        assert!(payload.get("<system>").is_none());
+        assert_eq!(payload["‹system›"], "nested");
+    }
+}

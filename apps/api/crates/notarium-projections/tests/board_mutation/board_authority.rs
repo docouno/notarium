@@ -14,9 +14,8 @@ use notarium_core::{
     ports::{
         BoardDelta, ChangeRead, ChangeReadResult, CreateNote, EditNote, EventBusPort, GroupCount,
         GroupKey, MaintenanceContext, MoveBoardCard, MoveNote, NoteRevision, NoteWritePort,
-        PageLimit, RankExpectation, RollbackAgentRun, ServiceAuthority, ServicePurpose,
-        SpaceContext, SpaceEvent, SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery,
-        ViewRef, ViewResult,
+        PageLimit, RankExpectation, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent,
+        SpaceEventKind, StructuralReadPort, ViewGraphPort, ViewQuery, ViewRef, ViewResult,
     },
     query::{FieldFilterAstV1, Predicate, ReadRequest},
     receipt::{AwaitWatermarks, CausalBasis, ChangeCursor},
@@ -33,10 +32,16 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     hidden_board_overflow(store, runtime).await;
     graph_settlement_requires_full_space_access(store, runtime).await;
     scoped_board_refresh(store, runtime).await;
+    mixed_provider_ceiling_board_hides_unranked_cards(store, runtime).await;
     ack_retry_delivers_the_published_change(store, runtime).await;
     reopened_feed_refreshes_the_published_command(store, runtime).await;
     first_change_racing_projection_subscription_is_delivered(store, runtime).await;
     purge_reseed_refreshes_only_after_readiness(store, runtime).await;
+    Box::pin(rollback_preserves_updated_at_sort_and_pre_run_manual_order(
+        store, runtime,
+    ))
+    .await;
+    Box::pin(keeper_readonly_abilities_isolation_on_changes_events_and_graph(store, runtime)).await;
 }
 
 async fn ack_retry_delivers_the_published_change(
@@ -986,6 +991,955 @@ async fn scoped_board_refresh(store: &CanonicalStore, runtime: &ProjectorRuntime
     .expect("another project's card does not refresh the scoped board");
 }
 
+async fn mixed_provider_ceiling_board_hides_unranked_cards(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::{
+        auth::{InAppProviderScope, ProviderSpaceGrant},
+        ids::{ModelProfileId, ProviderResourceId},
+    };
+
+    let (scope, owner) = open_space(store).await;
+    let visible_project = folder(store, &owner, None, "prov-visible", true)
+        .await
+        .unwrap();
+    let hidden_project = folder(store, &owner, None, "prov-hidden", true)
+        .await
+        .unwrap();
+    let (view, carrier) = create_view(
+        store,
+        &owner,
+        &visible_project,
+        "mixed-provider-board",
+        "board",
+        "{scope: space, classes: [user-doc, profile]}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let visible_card = create_note(
+        store,
+        &owner,
+        Some(visible_project.clone()),
+        "visible-user-doc",
+        "---\nstatus: todo\n---\n".into(),
+    )
+    .await;
+    // Unranked Profile card in `hidden_project` under a distinct secret group:
+    // never explicitly ranked, so `board_ranks_visible` alone would never inspect it.
+    let hidden_profile_id = NoteId::from_bytes(random_bytes());
+    store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: hidden_profile_id,
+                    parent: Some(hidden_project.clone()),
+                    slug: "hidden-unranked-profile".into(),
+                    class: DocClass::Profile,
+                    carrier: "---\nstatus: secret-hidden-group\n---\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+
+    // Class-narrowed provider grant: `UserDoc` space-wide only (omits `Profile`).
+    // The hidden unranked `Profile` card in `hidden_project` is unauthorized.
+    let agent_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    let visible_project_id = visible_project.clone();
+    let hidden_project_id = hidden_project.clone();
+    let provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+    };
+    let narrow_auth = agent_auth
+        .for_in_app_provider(
+            provider_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let narrow_grant = narrow_auth.spaces().get(&scope.space_id).unwrap();
+    assert!(
+        narrow_grant.project_root.is_none()
+            && narrow_grant.read_classes.contains(&DocClass::UserDoc)
+            && !narrow_grant.read_classes.contains(&DocClass::Profile),
+        "precondition: class-narrowed provider grant must yield project_root=None and UserDoc only"
+    );
+    let mixed_subscriber = SpaceContext::new(narrow_auth, scope.clone(), budget()).unwrap();
+
+    let engine = runtime.engine();
+    let bus = engine.event_bus();
+    let after = ChangeCursor {
+        scope: scope.clone(),
+        after: store.read_space(&scope.space_id).await.unwrap().last_seq,
+    };
+    let mut mixed_stream = bus
+        .subscribe(mixed_subscriber.clone(), after.clone())
+        .await
+        .unwrap();
+    let mut owner_stream = bus.subscribe(owner.clone(), after).await.unwrap();
+
+    let mut input = super::move_card(&visible_card, &carrier, view.key.clone());
+    input.group = group("doing");
+    input
+        .fields
+        .insert("status".into(), Some(YamlValue::String("doing".into())));
+    let seq = store
+        .move_board_card(owner.clone(), mutation(&owner, input))
+        .await
+        .unwrap()
+        .receipt
+        .seq();
+
+    // Positive control: full owner receives the complete BoardDelta including the secret group.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = owner_stream.next().await.unwrap().unwrap();
+            if event.seq == seq
+                && let SpaceEventKind::Board(delta) = event.kind
+            {
+                assert!(
+                    delta
+                        .groups
+                        .iter()
+                        .any(|g| g.group == group("secret-hidden-group")),
+                    "full owner BoardDelta must contain the unranked hidden-project group"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("unrestricted owner must receive full BoardDelta");
+
+    // Mixed-ceiling provider subscriber MUST downgrade to `ResyncRequired` and NEVER
+    // receive `SpaceEventKind::Board(_)` disclosing `secret-hidden-group` or its count.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = mixed_stream.next().await.unwrap().unwrap();
+            match event.kind {
+                SpaceEventKind::Board(delta) => {
+                    panic!(
+                        "mixed-ceiling provider subscriber must not receive full BoardDelta disclosing hidden unranked cards: {delta:?}"
+                    );
+                }
+                SpaceEventKind::ResyncRequired if event.seq == seq => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("mixed-ceiling provider subscriber must receive ResyncRequired");
+
+    // 2. `has_full_plain_graph_access` must reject `GraphTier::Superclusters` and
+    //    `GraphTier::Lens { cluster: Some(..) }` under a class-narrowed `InAppProviderScope`
+    //    that omits `Profile`.
+    let graph_classes = BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]);
+    let graph_provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: graph_classes.clone(),
+    };
+    let mixed_graph_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            graph_provider_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: graph_classes,
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let mixed_graph_ctx = SpaceContext::new(mixed_graph_auth, scope.clone(), budget()).unwrap();
+    let sc_err = engine
+        .query_graph(
+            mixed_graph_ctx.clone(),
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Superclusters,
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(sc_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "class-narrowed provider must be denied GraphTier::Superclusters, got {sc_err:?}"
+    );
+    let lens_err = engine
+        .query_graph(
+            mixed_graph_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Lens {
+                    cluster: Some(notarium_core::ids::ClusterId::from_bytes([2; 16])),
+                    project: None,
+                    tags: Vec::new(),
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(lens_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "class-narrowed provider must be denied GraphTier::Lens cluster query, got {lens_err:?}"
+    );
+
+    // 3b. Project-confined `InAppProviderScope` passes space entry for `Neighborhood`,
+    //     `note_links`, `acquire_snapshot`, and `subscribe` on its consented project,
+    //     while denying `Superclusters`.
+    let proj_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: scope.space_id.clone(),
+        primary_project: Some(notarium_core::model::FolderRef {
+            space_id: scope.space_id.clone(),
+            folder_id: visible_project_id.clone(),
+        }),
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+    };
+    let proj_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            proj_scope,
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: Some(visible_project_id.clone()),
+                },
+            )]),
+        )
+        .unwrap();
+    assert_eq!(
+        proj_auth
+            .spaces()
+            .get(&scope.space_id)
+            .unwrap()
+            .project_root
+            .as_ref(),
+        Some(&visible_project_id),
+    );
+    let proj_ctx = SpaceContext::new(proj_auth, scope.clone(), budget()).unwrap();
+    let neighborhood = engine
+        .query_graph(
+            proj_ctx.clone(),
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: visible_card.note.clone(),
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await
+        .expect("project-confined provider must pass entry for Neighborhood graph");
+    assert!(
+        neighborhood
+            .nodes
+            .iter()
+            .any(|node| node.id
+                == notarium_core::ports::GraphNodeId::Note(visible_card.note.clone())),
+        "Neighborhood graph must contain consented visible_card"
+    );
+    let _links = engine
+        .note_links(
+            proj_ctx.clone(),
+            &visible_card.note,
+            notarium_core::ports::NoteLinkDirection::Outgoing,
+            None,
+            notarium_core::ports::PageLimit::new(10).unwrap(),
+        )
+        .await
+        .expect("project-confined provider must pass entry for note_links");
+    let _snap = engine
+        .acquire_snapshot(proj_ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .expect("project-confined provider must pass entry for acquire_snapshot");
+    let _proj_stream = bus
+        .subscribe(
+            proj_ctx.clone(),
+            ChangeCursor {
+                scope: scope.clone(),
+                after: store.read_space(&scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .expect("project-confined provider must pass entry for EventBusPort::subscribe");
+    let proj_sc_err = engine
+        .query_graph(
+            proj_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Superclusters,
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            proj_sc_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "project-confined provider must remain denied GraphTier::Superclusters, got {proj_sc_err:?}"
+    );
+
+    // 4. `space_delivery` must mask `seq` to `delivered` on `Lifecycle` events for
+    //    project-scoped subscribers and must not deliver `Job` events to `SearchIndexing`.
+    let delivered_before_hidden = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let project_scoped = SpaceContext::new(
+        owner
+            .auth()
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: visible_project_id,
+            })
+            .unwrap(),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut scoped_stream = bus
+        .subscribe(
+            project_scoped,
+            ChangeCursor {
+                scope: scope.clone(),
+                after: delivered_before_hidden,
+            },
+        )
+        .await
+        .unwrap();
+    let indexing_auth = notarium_core::auth::EngineAuthContext::for_search_indexing(
+        notarium_core::ids::PrincipalId::from_bytes(random_bytes()),
+        notarium_core::ids::GrantId::from_bytes(random_bytes()),
+        scope.space_id.clone(),
+        ProviderResourceId::from_bytes(random_bytes()),
+    );
+    let indexing_ctx = SpaceContext::new(indexing_auth, scope.clone(), budget()).unwrap();
+    let mut indexing_stream = bus
+        .subscribe(
+            indexing_ctx,
+            ChangeCursor {
+                scope: scope.clone(),
+                after: delivered_before_hidden,
+            },
+        )
+        .await
+        .unwrap();
+    // Advance global seq in hidden_project so head > delivered_before_hidden.
+    let _hidden_note = create_note(
+        store,
+        &owner,
+        Some(hidden_project_id),
+        "hidden-write-advances-seq",
+        "# Hidden\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let head_after_hidden = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    assert!(head_after_hidden > delivered_before_hidden);
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: scope.clone(),
+            seq: head_after_hidden,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: notarium_core::ids::JobId::from_bytes(random_bytes()),
+                kind: notarium_core::ports::ContentJobKind::Reindex,
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: None,
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: scope.clone(),
+            seq: head_after_hidden,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Closing),
+        },
+    )
+    .await
+    .unwrap();
+    // Project-scoped subscriber receives Lifecycle(Closing) with seq masked to delivered_before_hidden.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = scoped_stream.next().await.unwrap().unwrap();
+            if matches!(ev.kind, SpaceEventKind::Lifecycle(SpaceLifecycle::Closing)) {
+                assert_eq!(
+                    ev.seq, delivered_before_hidden,
+                    "project-scoped subscriber must observe masked seq on Lifecycle(Closing)"
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("project-scoped subscriber must receive masked Lifecycle(Closing)");
+    // SearchIndexing subscriber receives Lifecycle(Closing) without ever receiving SpaceEventKind::Job(_).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = indexing_stream.next().await.unwrap().unwrap();
+            match ev.kind {
+                SpaceEventKind::Job(job) => {
+                    panic!(
+                        "SearchIndexing subscriber must not receive SpaceEventKind::Job: {job:?}"
+                    );
+                }
+                SpaceEventKind::Lifecycle(SpaceLifecycle::Closing) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("SearchIndexing subscriber must receive Lifecycle(Closing) without Job event");
+
+    // 5. Space-level `.abilities` Skill fallback must close as soon as the only
+    //    Skill-consenting project is trashed (even while another UserDoc project
+    //    stays active), and `query_graph` / `can_view_lifecycle_entry` must fail closed.
+    let ab_owner_id = notarium_core::ids::PrincipalId::from_bytes(random_bytes());
+    let ab_record = store
+        .create_space(notarium_canonical::CreateSpaceSpec {
+            space_id: notarium_core::ids::SpaceId::from_bytes(random_bytes()),
+            incarnation: notarium_core::ids::HistoryIncarnation::from_bytes(random_bytes()),
+            root_folder_id: FolderId::from_bytes(random_bytes()),
+            slug: format!("board-ab-{}", hex::encode(random_bytes())),
+            kind: notarium_core::auth::SpaceKind::Shared,
+            owner: ab_owner_id.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: notarium_core::ids::SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ab_scope = ab_record.scope.clone();
+    let ab_owner = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner_id,
+                notarium_core::ids::GrantId::from_bytes(random_bytes()),
+                BTreeMap::from([(
+                    ab_scope.space_id.clone(),
+                    notarium_core::auth::SpaceGrant {
+                        role: notarium_core::auth::SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            )
+            .with_human_management(true),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let skill_proj = FolderId::from_bytes(random_bytes());
+    let ab_epoch = store
+        .read_space(&ab_scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let (_, skill_proj_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: ab_scope.clone(),
+            active_epoch: ab_epoch,
+            folder_id: skill_proj.clone(),
+            parent: None,
+            slug: "skill-proj".into(),
+            display_name: "Skill Project".into(),
+            is_project: true,
+            project_slug: Some("skill-proj".into()),
+            actor: ab_owner.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let doc_proj = folder(store, &ab_owner, None, "doc-proj", true)
+        .await
+        .unwrap();
+    let abilities_dir = folder(store, &ab_owner, None, ".abilities", false)
+        .await
+        .unwrap();
+    let space_skill_id = NoteId::from_bytes(random_bytes());
+    let ab_skill_writer = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                ab_owner.auth().principal().clone(),
+                notarium_core::ids::GrantId::from_bytes(random_bytes()),
+                ab_owner.auth().spaces().clone(),
+                true,
+            )
+            .with_human_management(true),
+        ),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    store
+        .create_note(
+            ab_skill_writer.clone(),
+            mutation(
+                &ab_skill_writer,
+                CreateNote {
+                    note: space_skill_id.clone(),
+                    parent: Some(abilities_dir),
+                    slug: "space-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: space-skill\n---\nSpace skill body.\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let _doc_note = create_note(
+        store,
+        &ab_owner,
+        Some(doc_proj.clone()),
+        "active-doc",
+        "# Active\n".into(),
+    )
+    .await;
+    sync(store, runtime, &ab_scope).await;
+
+    let ab_provider_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: ab_scope.space_id.clone(),
+        primary_project: Some(notarium_core::model::FolderRef {
+            space_id: ab_scope.space_id.clone(),
+            folder_id: skill_proj.clone(),
+        }),
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    };
+    let ab_agent_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            ab_owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            ab_provider_scope,
+            BTreeMap::from([(
+                ab_scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: Some(skill_proj.clone()),
+                },
+            )]),
+        )
+        .unwrap();
+    let ab_ctx = SpaceContext::new(ab_agent_auth.clone(), ab_scope.clone(), budget()).unwrap();
+    // Strict project confinement: even while skill_proj is active, space-level
+    // `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
+    assert!(
+        !engine
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "space-level .abilities Skill must stay hidden from project-confined provider"
+    );
+    assert!(
+        !store
+            .is_live_visible(&ab_ctx, &space_skill_id)
+            .await
+            .unwrap(),
+        "canonical is_live_visible must hide space-level Skill from project-confined provider"
+    );
+    let snap_before = engine
+        .acquire_snapshot(ab_ctx.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        snap_before.lookup(&space_skill_id).unwrap().is_none(),
+        "snapshot must exclude space-level Skill for project-confined provider"
+    );
+    let hydrated_canonical = store
+        .hydrate_cards(
+            ab_ctx.clone(),
+            snap_before.cut().clone(),
+            vec![space_skill_id.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(hydrated_canonical.len(), 1);
+    assert!(
+        hydrated_canonical[0].is_none(),
+        "canonical hydrate_cards must exclude space-level Skill for project-confined provider"
+    );
+    let get_err = store
+        .get_note(
+            ab_ctx.clone(),
+            notarium_core::ports::GetNote {
+                note: space_skill_id.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            get_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "canonical get_note must hide space-level Skill from project-confined provider, got {get_err:?}"
+    );
+    let live_ab_list_before =
+        notarium_core::ports::ControlCatalogPort::list_space_abilities(store, ab_ctx.clone(), None)
+            .await
+            .unwrap();
+    assert!(
+        live_ab_list_before.is_empty(),
+        "list_space_abilities must hide space-skill from project-confined provider"
+    );
+
+    // Subscribe to lifecycle events with a context narrowed to `{Skill}` on `skill_proj`,
+    // then trash `skill_proj` and verify fail-closed event and graph behavior.
+    let skill_only_ctx = SpaceContext::new(
+        ab_agent_auth
+            .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::Skill]))
+            .unwrap(),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut skill_only_stream = bus
+        .subscribe(
+            skill_only_ctx.clone(),
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Trash `skill_proj` while `doc_proj` stays active.
+    let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
+    let (_trashed_proj_rev, _) = store
+        .set_folder_lifecycle(
+            &ab_scope,
+            space_meta.active_epoch,
+            &skill_proj,
+            &skill_proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            ab_owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &ab_scope).await;
+
+    // Drain the `Changed` event emitted by trashing `skill_proj` so the later
+    // `Lifecycle(Closing)` event tests `can_view_lifecycle_entry` directly.
+    let drained_changed =
+        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
+    assert!(
+        matches!(
+            drained_changed,
+            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
+        ),
+        "trashed-project Changed event must fail closed with ResourceNotFound, got {drained_changed:?}"
+    );
+    while let Ok(Ok(Some(_)) | Err(_)) =
+        tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
+    {}
+
+    // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for both:
+    // 1. A Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`, and
+    // 2. A non-provider subscriber whose `grant.read_classes` lacks `DocClass::EncryptedNote`.
+    // Publish at committed `last_seq` followed immediately by a positive-control
+    // `Export { encrypted: false }` job at `last_seq` so both streams prove the filter
+    // ran at `events.rs` (not dropped by `event.seq > permit.head()`).
+    let provider_wide_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes(random_bytes()),
+        model: ModelProfileId::from_bytes(random_bytes()),
+        primary_space: ab_scope.space_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc]),
+    };
+    let wide_provider_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            ab_owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            provider_wide_scope,
+            BTreeMap::from([(
+                ab_scope.space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let wide_provider_ctx =
+        SpaceContext::new(wide_provider_auth, ab_scope.clone(), budget()).unwrap();
+    let mut non_provider_spaces = ab_owner.auth().spaces().clone();
+    non_provider_spaces
+        .get_mut(&ab_scope.space_id)
+        .unwrap()
+        .read_classes = BTreeSet::from([DocClass::UserDoc]);
+    let non_provider_no_enc_auth = ab_owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes(random_bytes()),
+            ab_scope.space_id.clone(),
+            ChatAudience::Personal,
+            non_provider_spaces,
+        )
+        .unwrap();
+    let non_provider_no_enc_ctx =
+        SpaceContext::new(non_provider_no_enc_auth, ab_scope.clone(), budget()).unwrap();
+    let job_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    let mut wide_job_stream = bus
+        .subscribe(
+            wide_provider_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
+    let mut non_provider_job_stream = bus
+        .subscribe(
+            non_provider_no_enc_ctx,
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: job_seq,
+            },
+        )
+        .await
+        .unwrap();
+    let encrypted_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
+    let plain_job_id = notarium_core::ids::JobId::from_bytes(random_bytes());
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: encrypted_job_id,
+                kind: notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: true,
+                },
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: Some(1),
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope.clone(),
+            seq: job_seq,
+            kind: SpaceEventKind::Job(notarium_core::ports::ContentJob {
+                id: plain_job_id.clone(),
+                kind: notarium_core::ports::ContentJobKind::Export {
+                    notes: Vec::new(),
+                    encrypted: false,
+                },
+                state: notarium_core::ports::JobState::Running,
+                completed_units: 0,
+                total_units: Some(1),
+                lease: notarium_core::ids::LeaseEpoch::new(1).unwrap(),
+                artifacts: Vec::new(),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    for (label, stream) in [
+        ("InAppProvider", &mut wide_job_stream),
+        (
+            "non-provider without EncryptedNote",
+            &mut non_provider_job_stream,
+        ),
+    ] {
+        let delivered = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("positive-control plain export job must arrive promptly")
+            .expect("stream must not error")
+            .expect("stream must stay open");
+        assert!(
+            matches!(
+                delivered.kind,
+                SpaceEventKind::Job(ref job)
+                    if job.id == plain_job_id
+                        && matches!(
+                            job.kind,
+                            notarium_core::ports::ContentJobKind::Export { encrypted: false, .. }
+                        )
+            ),
+            "{label} subscriber must skip Export {{ encrypted: true }} and receive plain positive-control job directly, got {delivered:?}"
+        );
+    }
+
+    // `query_graph` with future `CausalBasis::Exact` on `skill_only_ctx` (whose only
+    // overlapping project is now trashed) must fail fast with ResourceNotFound instead
+    // of blocking in `wait_for_cut` until deadline.
+    let future_seq = notarium_core::ids::SpaceSeq::new(
+        store
+            .read_space(&ab_scope.space_id)
+            .await
+            .unwrap()
+            .last_seq
+            .get()
+            + 500,
+    )
+    .unwrap();
+    let future_receipt =
+        notarium_core::receipt::MutationReceiptToken::new(ab_scope.clone(), future_seq).unwrap();
+    let mut short_budget = budget();
+    short_budget.remaining = Duration::from_millis(80);
+    let fast_ctx = SpaceContext::new(
+        skill_only_ctx.auth().clone(),
+        ab_scope.clone(),
+        short_budget,
+    )
+    .unwrap();
+    let graph_err = engine
+        .query_graph(
+            fast_ctx,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: space_skill_id,
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: Some(CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([future_receipt]).unwrap(),
+                )),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            graph_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph must fail closed before wait_for_cut on trashed-project caller, got {graph_err:?}"
+    );
+
+    // Transition `ab_scope` to `SpaceLifecycle::Archived` BEFORE publishing `Archived`
+    // so `events.rs` exercises `can_view_lifecycle_entry` directly (unmasked by `authorize_entry`),
+    // and explicitly assert `Ok(Err(DomainError::ResourceNotFound))`.
+    notarium_core::ports::ControlCatalogPort::change_lifecycle(
+        store,
+        budget(),
+        notarium_core::receipt::AccountCommandIdentity {
+            owner: ab_owner.auth().principal().clone(),
+            actor: ab_owner.auth().principal().clone(),
+            key: notarium_core::ids::CommandKey::from_bytes(random_bytes()),
+            hash: notarium_core::ids::ContentDigest::from_bytes(
+                *blake3::hash(&random_bytes()).as_bytes(),
+            ),
+            expected: notarium_core::ids::ControlRevision::ZERO,
+        },
+        ab_scope.clone(),
+        SpaceLifecycle::Archived,
+    )
+    .await
+    .unwrap();
+    let archived_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    bus.publish(
+        event_publication(),
+        SpaceEvent {
+            scope: ab_scope,
+            seq: archived_seq,
+            kind: SpaceEventKind::Lifecycle(SpaceLifecycle::Archived),
+        },
+    )
+    .await
+    .unwrap();
+    let lifecycle_res =
+        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
+    assert!(
+        matches!(
+            lifecycle_res,
+            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
+        ),
+        "can_view_lifecycle_entry must explicitly reject Archived with ResourceNotFound, got {lifecycle_res:?}"
+    );
+}
+
 pub(super) struct OverflowFixture {
     owner: SpaceContext,
     project: FolderId,
@@ -1013,6 +1967,7 @@ pub(super) async fn prepare_overflow(store: &CanonicalStore) -> OverflowFixture 
         let request = mutation(
             &runner,
             CreateNote {
+                folder_page: false,
                 note: id.clone(),
                 parent: Some(if id == last {
                     project.clone()
@@ -1057,26 +2012,9 @@ impl OverflowFixture {
             .await
             .unwrap();
 
-        let revision = store
-            .read_entity_revision_at_cutoff(&scope, "agent_run", self.run.as_str(), None)
-            .await
-            .unwrap()
-            .unwrap()
-            .revision_id;
         let expected = self.expected.len() as u64;
         let rolled = store
-            .rollback_agent_run(
-                self.owner.clone(),
-                mutation(
-                    &self.owner,
-                    RollbackAgentRun {
-                        run: self.run,
-                        expected_run_revision: revision,
-                        expected_entities: self.expected,
-                        associated_board_expectations: Vec::new(),
-                    },
-                ),
-            )
+            .rollback_agent_run_by_id(self.owner.clone(), mutation(&self.owner, self.run))
             .await
             .unwrap();
         let end = rolled.receipt.seq();
@@ -1296,6 +2234,7 @@ async fn graph_settlement_requires_full_space_access(
             mutation(
                 &owner,
                 CreateNote {
+                    folder_page: false,
                     note: visible.clone(),
                     parent: Some(project),
                     slug: "visible-graph-note".into(),
@@ -1401,6 +2340,7 @@ async fn create_note(
             mutation(
                 owner,
                 CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes(random_bytes()),
                     parent,
                     slug: slug.into(),
@@ -1443,4 +2383,606 @@ async fn create_view(
 
 fn view_carrier(key: &ViewKey, kind: &str, source: &str, body: &str) -> String {
     format!("```nota\nid: {key}\ntype: {kind}\nsource: {source}\n{body}```\n")
+}
+
+async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::ports::{DeleteDisposition, DeleteNote, EntityId, GraphQuery, GraphTier};
+
+    let (scope, owner) = open_space(store).await;
+    let proj = folder(store, &owner, None, "keeper-iso-proj", true)
+        .await
+        .unwrap();
+    let (skill_board, skill_board_rev) = create_view(
+        store,
+        &owner,
+        &proj,
+        "keeper-skill-board",
+        "board",
+        "{scope: space, classes: [user-doc, agent-memory, skill]}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let mem_card = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: Some(proj.clone()),
+                    slug: "keeper-mem-card".into(),
+                    class: DocClass::AgentMemory,
+                    carrier: "---\nstatus: todo\n---\nMemory card.\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    sync(store, runtime, &scope).await;
+
+    let skill_author_auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            notarium_core::ids::GrantId::from_bytes(random_bytes()),
+            owner.auth().spaces().clone(),
+            true,
+        )
+        .with_human_management(true),
+    );
+    let skill_author = SpaceContext::new(skill_author_auth, scope.clone(), budget()).unwrap();
+    // Create one unapproved Skill note before `after` so its subsequent Purge row
+    // falls inside `after..=end` without an erased Create payload inside that window.
+    let unapproved_skill_purged = store
+        .create_note(
+            skill_author.clone(),
+            mutation(
+                &skill_author,
+                CreateNote {
+                    folder_page: false,
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: Some(proj.clone()),
+                    slug: "unapproved-purged-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nstatus: todo\n---\nPurged secret skill.\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    sync(store, runtime, &scope).await;
+
+    let keeper_auth = owner
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes(random_bytes()),
+            scope.space_id.clone(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let keeper = SpaceContext::new(keeper_auth, scope.clone(), budget()).unwrap();
+    let after_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let after = ChangeCursor {
+        scope: scope.clone(),
+        after: after_seq,
+    };
+    let engine = runtime.engine();
+    let bus = engine.event_bus();
+    let mut keeper_stream = bus.subscribe(keeper.clone(), after.clone()).await.unwrap();
+
+    // Create a live unapproved Skill note, move BOTH the unapproved Skill note and a
+    // visible AgentMemory card on `skill_board` while `keeper_stream` is open (exercising
+    // `keeper_skill_scoped` in `board_events`), purge the pre-existing unapproved Skill note,
+    // then create a visible UserDoc note.
+    let unapproved_skill_live = store
+        .create_note(
+            skill_author.clone(),
+            mutation(
+                &skill_author,
+                CreateNote {
+                    folder_page: false,
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: Some(proj.clone()),
+                    slug: "unapproved-secret-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nstatus: todo\n---\nSecret skill body.\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    sync(store, runtime, &scope).await;
+    let _skill_moved = store
+        .move_board_card(
+            skill_author.clone(),
+            mutation(
+                &skill_author,
+                MoveBoardCard {
+                    view: skill_board.clone(),
+                    note: unapproved_skill_live.note.clone(),
+                    group: group("doing"),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        Some(YamlValue::String("doing".into())),
+                    )]),
+                    expected_note: unapproved_skill_live.revision.clone(),
+                    expected_view: skill_board_rev.revision.clone(),
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let mem_card_moved = store
+        .move_board_card(
+            owner.clone(),
+            mutation(
+                &owner,
+                MoveBoardCard {
+                    view: skill_board.clone(),
+                    note: mem_card.note.clone(),
+                    group: group("doing"),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        Some(YamlValue::String("doing".into())),
+                    )]),
+                    expected_note: mem_card.revision.clone(),
+                    expected_view: skill_board_rev.revision.clone(),
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let mem_card = mem_card_moved.revision;
+    store
+        .delete_note(
+            skill_author.clone(),
+            mutation(
+                &skill_author,
+                DeleteNote {
+                    note: unapproved_skill_purged.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let visible_doc = create_note(
+        store,
+        &owner,
+        Some(proj),
+        "visible-keeper-doc",
+        "---\nstatus: todo\n---\nVisible.\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let end = store.read_space(&scope.space_id).await.unwrap().last_seq;
+
+    // 1. Canonical change log must hide both Create and Purge of unapproved Skill notes.
+    let ChangeReadResult::Log(page) = store
+        .read_changes(
+            keeper.clone(),
+            ChangeRead::Log {
+                after,
+                through: end,
+                limit: PageLimit::new(64).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected authorized change log for whole-space Keeper");
+    };
+    assert!(
+        page.changes
+            .iter()
+            .any(|c| c.entity == EntityId::Note(visible_doc.note.clone())),
+        "Keeper must still observe visible UserDoc change"
+    );
+    assert!(
+        !page.changes.iter().any(|c| {
+            c.entity == EntityId::Note(unapproved_skill_live.note.clone())
+                || c.entity == EntityId::Note(unapproved_skill_purged.note.clone())
+        }),
+        "whole-space Keeper must not observe unapproved Skill create or purge in read_changes"
+    );
+
+    // 2. Projection event stream must not deliver GraphSettled, full Board deltas for
+    //    Skill-including boards, or Changed events for unapproved Skill notes, while
+    //    converting the visible `mem_card` board move on `skill_board` into ResyncRequired.
+    let mut saw_resync = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = keeper_stream.next().await.unwrap().unwrap();
+            match event.kind {
+                SpaceEventKind::GraphSettled { .. } => {
+                    panic!("whole-space Keeper must not receive Space-wide GraphSettled");
+                }
+                SpaceEventKind::Board(_) => {
+                    panic!("whole-space Keeper must not receive full Board delta for Skill-sourced board");
+                }
+                SpaceEventKind::ResyncRequired => {
+                    saw_resync = true;
+                }
+                SpaceEventKind::Changed(change)
+                    if change.entity == EntityId::Note(unapproved_skill_live.note.clone())
+                        || change.entity == EntityId::Note(unapproved_skill_purged.note.clone()) =>
+                {
+                    panic!("whole-space Keeper must not observe unapproved Skill change event");
+                }
+                SpaceEventKind::Changed(change)
+                    if change.entity == EntityId::Note(visible_doc.note.clone()) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("whole-space Keeper still receives visible UserDoc event");
+    assert!(
+        saw_resync,
+        "moving mem_card on Skill-sourced board must emit ResyncRequired (never Board delta) to Keeper"
+    );
+
+    // 3. Superclusters graph tier must not bypass Keeper Skill isolation.
+    let graph_err = engine
+        .query_graph(
+            keeper.clone(),
+            GraphQuery {
+                tier: GraphTier::Superclusters,
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            graph_err,
+            Err(PortError::Domain(
+                DomainError::ResourceNotFound | DomainError::AccessDenied
+            ))
+        ),
+        "whole-space Keeper must not bypass Skill isolation on Superclusters graph, got {graph_err:?}"
+    );
+    let lens_cluster_err = engine
+        .query_graph(
+            keeper.clone(),
+            GraphQuery {
+                tier: GraphTier::Lens {
+                    cluster: Some(notarium_core::ids::ClusterId::from_bytes([1; 16])),
+                    project: None,
+                    tags: Vec::new(),
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::All(Vec::new()),
+                },
+                causal: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            lens_cluster_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "scoped Keeper must not bypass cluster isolation on GraphTier::Lens {{ cluster: Some(..) }}, got {lens_cluster_err:?}"
+    );
+
+    // 4. Keepers are rejected at the move_board_card entry point (human-only shared board order).
+    let move_err = store
+        .move_board_card(
+            keeper.clone(),
+            mutation(
+                &keeper,
+                MoveBoardCard {
+                    view: skill_board,
+                    note: mem_card.note,
+                    group: group("doing"),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        Some(YamlValue::String("doing".into())),
+                    )]),
+                    expected_note: mem_card.revision,
+                    expected_view: skill_board_rev.revision,
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(move_err, Err(PortError::Domain(DomainError::AccessDenied))),
+        "Keeper must be rejected from move_board_card with AccessDenied, got {move_err:?}"
+    );
+}
+
+async fn rollback_preserves_updated_at_sort_and_pre_run_manual_order(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_core::ports::{DeleteDisposition, DeleteNote, RankNeighbor};
+
+    let (scope, owner) = open_space(store).await;
+    let engine = runtime.engine();
+
+    // Case C: Human manually ranks `[Second, First]` before agent run; agent edits `First`'s
+    // status frontmatter to `doing`; human trashes board `V`, rolls back agent run by id, and
+    // restores `V` from trash. Rollback MUST preserve human's pre-run manual rank `[Second, First]`.
+    let proj_c = folder(store, &owner, None, "rb-trashed-preserve-manual", true)
+        .await
+        .unwrap();
+    let (vc, vc_rev) = create_view(
+        store,
+        &owner,
+        &proj_c,
+        "rb-manual-trash-board",
+        "board",
+        "{scope: project}",
+        "group_by: status\nfilter: {exists: status}\nsort: [{field: title, type: string, direction: asc}]\n",
+    )
+    .await;
+    let mc_first = create_note(
+        store,
+        &owner,
+        Some(proj_c.clone()),
+        "mc-first",
+        "---\nstatus: todo\ntitle: First\n---\n".into(),
+    )
+    .await;
+    let mc_second = create_note(
+        store,
+        &owner,
+        Some(proj_c),
+        "mc-second",
+        "---\nstatus: todo\ntitle: Second\n---\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    store
+        .move_board_card(
+            owner.clone(),
+            mutation(
+                &owner,
+                MoveBoardCard {
+                    view: vc.clone(),
+                    note: mc_second.note.clone(),
+                    group: group("todo"),
+                    before: Some(RankNeighbor {
+                        note: mc_first.note.clone(),
+                        expected_rank: RankExpectation::Absent,
+                    }),
+                    after: None,
+                    fields: BTreeMap::new(),
+                    expected_note: mc_second.revision.clone(),
+                    expected_view: vc_rev.revision.clone(),
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+
+    let run_c = AgentRunId::from_bytes(random_bytes());
+    let agent_c = super::agent(&owner, run_c.clone(), ChatAudience::Personal);
+    let old_first = "---\nstatus: todo\ntitle: First\n---\n";
+    let analyzed_first =
+        notarium_syntax::frontmatter::analyze(old_first, DocClass::UserDoc).unwrap();
+    let plan_first = notarium_syntax::patch::plan(
+        old_first,
+        analyzed_first.carrier.body,
+        vec![(
+            CarrierEditOrigin::Header,
+            analyzed_first.carrier.header.unwrap(),
+            "---\nstatus: doing\ntitle: First\n---\n".to_owned(),
+        )],
+    )
+    .unwrap();
+    let mut edit_first = mutation(
+        &agent_c,
+        EditNote {
+            note: mc_first.note.clone(),
+            plan: plan_first,
+        },
+    );
+    edit_first.preconditions.revision = Some(mc_first.revision.clone());
+    store.edit_note(agent_c.clone(), edit_first).await.unwrap();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: vc_rev.note.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+
+    store
+        .rollback_agent_run_by_id(owner.clone(), mutation(&owner, run_c))
+        .await
+        .unwrap();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: vc_rev.note.clone(),
+                    disposition: DeleteDisposition::Restore,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+    let vc_ids: Vec<NoteId> = query(&engine, owner.clone(), vc)
+        .await
+        .unwrap()
+        .rows
+        .items
+        .into_iter()
+        .map(|row| row.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert_eq!(
+        vc_ids,
+        vec![mc_second.note, mc_first.note],
+        "restoring human-trashed board after rollback must preserve human pre-run manual rank [Second, First]"
+    );
+
+    // Case D: Unranked board sorted by `updated_at DESC` (`[Newer, Older]`).
+    // Agent edits `Older`'s status to `doing` (bumping its `updated_at`). Rollback must restore
+    // `Older`'s pre-run `note_heads.updated_at` so `[Newer, Older]` order is preserved.
+    let proj_d = folder(store, &owner, None, "rb-updated-at-desc", true)
+        .await
+        .unwrap();
+    let (vd, _vd_rev) = create_view(
+        store,
+        &owner,
+        &proj_d,
+        "rb-updated-board",
+        "board",
+        "{scope: project}",
+        "group_by: status\nfilter: {exists: status}\nsort: [{field: updated_at, type: timestamp, direction: desc}]\n",
+    )
+    .await;
+    let older = create_note(
+        store,
+        &owner,
+        Some(proj_d.clone()),
+        "u-older",
+        "---\nstatus: todo\ntitle: Older\n---\n".into(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let newer = create_note(
+        store,
+        &owner,
+        Some(proj_d),
+        "u-newer",
+        "---\nstatus: todo\ntitle: Newer\n---\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+    let vd_before_ids: Vec<NoteId> = query(&engine, owner.clone(), vd.clone())
+        .await
+        .unwrap()
+        .rows
+        .items
+        .into_iter()
+        .map(|row| row.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert_eq!(vd_before_ids, vec![newer.note.clone(), older.note.clone()]);
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let run_d = AgentRunId::from_bytes(random_bytes());
+    let agent_d = super::agent(&owner, run_d.clone(), ChatAudience::Personal);
+    let old_older = "---\nstatus: todo\ntitle: Older\n---\n";
+    let analyzed_older =
+        notarium_syntax::frontmatter::analyze(old_older, DocClass::UserDoc).unwrap();
+    let plan_older = notarium_syntax::patch::plan(
+        old_older,
+        analyzed_older.carrier.body,
+        vec![(
+            CarrierEditOrigin::Header,
+            analyzed_older.carrier.header.unwrap(),
+            "---\nstatus: doing\ntitle: Older\n---\n".to_owned(),
+        )],
+    )
+    .unwrap();
+    let mut edit_older = mutation(
+        &agent_d,
+        EditNote {
+            note: older.note.clone(),
+            plan: plan_older,
+        },
+    );
+    edit_older.preconditions.revision = Some(older.revision.clone());
+    store.edit_note(agent_d.clone(), edit_older).await.unwrap();
+    sync(store, runtime, &scope).await;
+
+    store
+        .rollback_agent_run_by_id(owner.clone(), mutation(&owner, run_d))
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+    let vd_after_ids: Vec<NoteId> = query(&engine, owner.clone(), vd)
+        .await
+        .unwrap()
+        .rows
+        .items
+        .into_iter()
+        .map(|row| row.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert_eq!(
+        vd_after_ids,
+        vec![newer.note, older.note],
+        "rollback must restore pre-run note_heads.updated_at so updated_at DESC stays [Newer, Older]"
+    );
+
+    // Case F: Unified rollback must clear `folder_heads.cover_note_id`
+    // when rolling back a run-created root folder cover page (`slug == "index"`).
+    let run_f = AgentRunId::from_bytes(random_bytes());
+    let agent_f = super::agent(&owner, run_f.clone(), ChatAudience::Personal);
+    let root_cover_id = NoteId::from_bytes(random_bytes());
+    store
+        .create_note(
+            agent_f.clone(),
+            mutation(
+                &agent_f,
+                CreateNote {
+                    note: root_cover_id.clone(),
+                    parent: None,
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\ntitle: Root Cover\n---\nCover body\n".into(),
+                    folder_page: true,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let root_before = store
+        .resolve_folder_path(owner.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root_before.cover_note.as_ref(), Some(&root_cover_id));
+    store
+        .rollback_agent_run_by_id(owner.clone(), mutation(&owner, run_f))
+        .await
+        .unwrap();
+    let root_after = store
+        .resolve_folder_path(owner.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        root_after.cover_note, None,
+        "rolling back a run-created root cover page must clear folder_heads.cover_note_id"
+    );
 }

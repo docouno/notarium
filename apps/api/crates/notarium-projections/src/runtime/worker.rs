@@ -29,11 +29,13 @@ pub(super) async fn supervise(
     generation: Arc<Generation>,
     initial: Vec<(Space, HistoryScope, FolderId, SpaceSeq)>,
     mut catalog: ProjectionCatalogSubscription,
+    mut discovery: tokio::sync::watch::Receiver<u64>,
     stop: Cancellation,
 ) -> Result<(), PortError> {
     let mut workers = JoinSet::<SpaceId>::new();
     let mut known = BTreeMap::<SpaceId, (HistoryScope, Cancellation, tokio::task::Id)>::new();
     let seed_slots = Arc::new(Semaphore::new(4));
+    let mut retry_refresh = false;
 
     refresh_workers(
         &engine,
@@ -44,41 +46,49 @@ pub(super) async fn supervise(
         initial,
     );
     loop {
-        let refresh = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            notice = catalog.next() => match notice {
-                Some(_) => true,
-                None => break,
-            },
-            _ = engine.discovery.notified() => true,
-            result = workers.join_next_with_id(), if !workers.is_empty() => {
-                match result {
-                    Some(Err(error)) => {
-                        let failed_id = error.id();
-                        tracing::error!(error = %error, "projection worker panicked; scheduling restart");
-                        let crashed = known
-                            .iter()
-                            .find_map(|(space, (_, _, id))| (*id == failed_id).then(|| space.clone()));
-                        if let Some(space) = crashed {
+        let refresh = if retry_refresh {
+            retry_refresh = false;
+            true
+        } else {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                notice = catalog.next() => match notice {
+                    Some(_) => true,
+                    None => break,
+                },
+                changed = discovery.changed() => match changed {
+                    Ok(()) => true,
+                    Err(_) => break,
+                },
+                result = workers.join_next_with_id(), if !workers.is_empty() => {
+                    match result {
+                        Some(Err(error)) => {
+                            let failed_id = error.id();
+                            tracing::error!(error = %error, "projection worker panicked; scheduling restart");
+                            let crashed = known
+                                .iter()
+                                .find_map(|(space, (_, _, id))| (*id == failed_id).then(|| space.clone()));
+                            if let Some(space) = crashed {
+                                known.remove(&space);
+                            }
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                            true
+                        }
+                        Some(Ok((finished_id, space)))
+                            if known
+                                .get(&space)
+                                .is_some_and(|(_, _, id)| *id == finished_id) =>
+                        {
                             known.remove(&space);
+                            !stop.is_cancelled()
                         }
-                        tokio::select! {
-                            _ = stop.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                        }
-                        true
+                        Some(Ok(_)) => false,
+                        None => false,
                     }
-                    Some(Ok((finished_id, space)))
-                        if known
-                            .get(&space)
-                            .is_some_and(|(_, _, id)| *id == finished_id) =>
-                    {
-                        known.remove(&space);
-                        !stop.is_cancelled()
-                    }
-                    Some(Ok(_)) => false,
-                    None => false,
                 }
             }
         };
@@ -100,7 +110,9 @@ pub(super) async fn supervise(
                     tracing::warn!(error = error.code(), "projection catalog refresh deferred");
                     tokio::select! {
                         _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => engine.discovery.notify_one(),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            retry_refresh = true;
+                        }
                     }
                 }
             }
@@ -254,7 +266,7 @@ async fn run_space(
                         engine.reads.invalidate_history(&scope);
                     }
                 }
-                engine.discovery.notify_one();
+                engine.notify_discovery();
             }
             Err(error) => {
                 if engine.control.is_postgres() && check_writer(&engine, &scope).is_err() {
@@ -342,10 +354,15 @@ async fn run_feed(
         }
         _ => None,
     };
+    let required_erasure = engine
+        .canonical
+        .live_visibility_fence()
+        .required_erasure_seq(scope);
     let usable = slot.cut.load_full().filter(|cut| {
         required_through.is_none()
             && cut.cut.scope == *scope
             && !cut.base.repair_pending()
+            && cut.cut.projected_seq >= required_erasure
             && stored.as_ref().is_some_and(|row| {
                 row.scope == cut.cut.scope
                     && row.projected_seq == cut.cut.projected_seq

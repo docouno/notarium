@@ -86,7 +86,6 @@ fn row<'a>(
         trashed_ancestor,
         fields,
         tags: &[],
-        ability: None,
     }
 }
 
@@ -818,7 +817,6 @@ fn andnot_posting_inplace_rejects_bucketed_tag() {
                 trashed_ancestor: false,
                 fields: &fields,
                 tags: &tags,
-                ability: None,
             })
             .unwrap();
     }

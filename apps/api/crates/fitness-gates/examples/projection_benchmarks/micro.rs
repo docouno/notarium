@@ -13,8 +13,8 @@ use notarium_core::{
     epoch::DataRoot,
     error::Diagnostic,
     ids::{
-        AbilityId, ClusterId, ContentDigest, FolderId, GrantId, HistoryIncarnation, LeaseEpoch,
-        NoteId, PrincipalId, ProjectionGeneration, RevisionId, SpaceId, SpaceSeq, ViewKey,
+        ClusterId, ContentDigest, FolderId, GrantId, HistoryIncarnation, LeaseEpoch, NoteId,
+        PrincipalId, ProjectionGeneration, RevisionId, SpaceId, SpaceSeq, ViewKey,
     },
     model::{HistoryScope, Lifecycle},
     ports::{GroupKey, PageLimit, ViewQuery, ViewRef},
@@ -120,7 +120,6 @@ impl Fixture {
             rev_id: revision.clone(),
             parent_folder_id: self.folders[doc.folder as usize].clone(),
             dense_folder_id: doc.folder,
-            ability_id: doc.ability,
             slug: format!("task-{index:06}"),
             slug_fold: format!("task-{index:06}"),
             title: format!("Task {index:06}"),
@@ -156,13 +155,10 @@ impl Fixture {
             1
         };
         let package = index < 64 && index.is_multiple_of(7) && !matches_board(index);
-        let (class, ability) = if package {
-            (
-                DocClass::Skill,
-                Some(AbilityId::from_bytes((index as u128).to_be_bytes())),
-            )
+        let class = if package {
+            DocClass::Skill
         } else {
-            (DocClass::UserDoc, None)
+            DocClass::UserDoc
         };
         SyntheticNote {
             dense: index as u32,
@@ -175,7 +171,6 @@ impl Fixture {
                 _ => &[3, 0],
             },
             class,
-            ability,
             fields: BTreeMap::from([
                 (
                     "status".into(),
@@ -259,7 +254,6 @@ impl Fixture {
                     note.note_id,
                     self.folders[note.folder as usize].clone(),
                     note.class,
-                    note.ability,
                 )
                 .unwrap();
         }
@@ -274,7 +268,6 @@ struct SyntheticNote {
     folder: u32,
     ancestors: &'static [u32],
     class: DocClass,
-    ability: Option<AbilityId>,
     fields: BTreeMap<String, FieldObservation<FieldValue>>,
     tags: Vec<String>,
 }
@@ -295,7 +288,6 @@ impl SyntheticNote {
             trashed_ancestor: false,
             fields: &self.fields,
             tags: &self.tags,
-            ability: self.ability.as_ref(),
         }
     }
 }
@@ -370,7 +362,6 @@ pub(crate) async fn run(path: &Path) -> Microprofile {
                 note.note_id,
                 fixture.folders[note.folder as usize].clone(),
                 note.class,
-                note.ability,
             )
             .unwrap();
     }
@@ -630,7 +621,7 @@ async fn measure_board(fixture: &Fixture, root: &DataRoot, index: &IndexView) ->
     for run in 0..MINIMUM_SAMPLES + 5 {
         let started = Instant::now();
         let plan = plan_view(descriptor, &request, &revision, None, &schema).unwrap();
-        let universe = structural_universe(index, &fixture.space, &auth).unwrap();
+        let universe = structural_universe(index, &fixture.space, &auth, None).unwrap();
         let candidates = view_source_candidates(
             index,
             &descriptor.source,

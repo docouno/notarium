@@ -1,0 +1,363 @@
+# MCP tools, chat runs and Keepers
+
+`notarium-agents` implements the tool registry, chat supervisor and Keeper
+scheduler as Rust library services. They consume core ports for control,
+canonical storage, projections and search. Product MCP, HTTP and SSE routing,
+browser permission checks and application startup belong to the transport and
+composition layers.
+
+## Tool registry
+
+`ToolRegistry` uses one set of input schemas for discovery, validation and
+provider tools. An external read PAT or OAuth token discovers 12 of the 28
+names, including full inspection of visible abilities. A write token
+discovers all 28. Invocation by name uses the same scope check. Authoring,
+editing and deleting ability notes (`.abilities/*.md`, `DocClass::Skill`) also
+require live `Cap::AbilityWrite`.
+That capability requires a separate interactive attestation or a durable
+write-token opt-in, and is unavailable to chat runs and Keepers. See the
+[tool name and port mapping](core-contracts.md#port-operation-coverage).
+
+Use the same command key when retrying a logical request within the seven-day
+tool journal window. The registry binds it to the credential and normalized
+arguments. Invocation keys stay committed to enforce `IdempotencyKeyReused` on
+mismatched payloads, while compound actions journal tentative content-free plans
+(`tentative -> shared -> committed`) that are aborted by their owning call on
+deterministic pre-commit domain rejections and promoted to `shared` once
+observed by another retry, using canonical receipts for individual effects. Each
+external corpus mutation registers its
+credential and target Space with Control, including intermediate folder creation
+inside atomic `create_note_at` and `move_note_to` commands.
+The canonical writer checks the synchronous `AuthorityGuard` (covering live
+cancellation and the earlier of the call deadline and credential expiry) at
+mailbox admission, receipt replay, savepoints and immediately before outer SQL
+commit without holding cross-service revocation locks. Tool
+telemetry records typed operations, references and counters. Each result
+includes self-contained Markdown in `content[0].text` and machine-readable
+fields in `structuredContent`. The text contains the revision and cursor
+values needed for the next call and escapes untrusted control tags. Explicit
+role and skill activation preserves the selected instruction bodies.
+
+`create_note` creates missing intermediate folders atomically with the note in
+one canonical command (`create_note_at`), requires an unused destination and
+accepts the legacy optional `versionToken`. `create_notes` commits each item
+independently and returns outcomes in input order. A `toTitle` link becomes a
+stable ID when exactly one other committed item matches the title (a
+self-reference to the note being created remains authored by title). Otherwise,
+the link remains authored by title. The tool journals each item's link decision
+before the edit, so retries recover the same receipt even when another item
+later succeeds. Operational or rate-limit failures during link upgrades
+propagate with `CommitEffect::Unknown` and `RetryAdvice::RetrySameCommand` so
+callers retry with the same key; a `linkError` on a successful item reports a
+deterministic domain failure of the link upgrade.
+Confirmed creation proposals persist the title links shown during review.
+
+`start_session` resumes an existing flat session by `session.id`, finds or
+creates a session by unique `(owner, session.name)`, or opens a fresh unnamed
+session when no selector (or only `task`) is supplied, and returns profile,
+project/context pointers and visible abilities without server-side delta cursors
+or bootstrap continuations. Pass the returned `session.id` on subsequent calls
+to reuse the session's bound project and role. Folder listing, moves and renames
+resolve relative paths using the explicit project, then the project bound to the
+session.
+`list_notes` cursors bind the caller, folder, filter criteria and cut
+(`cursor_scope_mismatch` on same-Space scope mismatch, `ResourceNotFound` when
+the target resolves in a different Space, `cursor_stale` on expiry or failover)
+and live in bounded per-instance memory with per-principal quotas inside the
+global cap. Multi-instance MCP deployments should use sticky session routing
+for `list_notes` paging; when a `list_notes` cursor misses after failover or
+expiry, callers receive `cursor_stale` and restart from the page start.
+`recent_activity` is stateless and accepts an optional `since` parameter: either
+an RFC-3339 timestamp or, when the caller has unpinned Space-wide visibility
+(no `project_root` on any grant and not a project-scoped in-app provider call),
+an opaque multi-Space `ra1:` watermark cursor returned by an earlier
+`recent_activity` call. Project-pinned callers omit `cursor` and
+`resyncRequired` (reporting only visible-limit `truncated`) and receive
+`InvalidQuery` if they pass an `ra1:` cursor. When Space-wide `since` carries an
+`ra1:` cursor, `recent_activity` reads a bounded change-log window per Space,
+orders the returned page in ascending `(space_id, seq)` order without missing
+entries across small page limits, emits the next `cursor` and `truncated` flag,
+and sets `resyncRequired: true` if any Space's history incarnation shifted,
+rewound, or required resync. Read-scoped
+bearer tokens (`BearerScope::Read`) passing `role` to `start_session` render
+the role inline without persisting a session role binding, and `use_role` with
+`session` returns `AccessDenied`.
+Tools return `versionToken` for optimistic-concurrency preconditions on
+subsequent mutations (`edit_note`, `edit_ability`, `remember_*`), while
+read-only provenance records (`start_session` profile, `recent_activity`)
+report the observed `revision`.
+`edit_note.view` accepts nested YAML mappings (such as `nota` `filter:` trees)
+and validates the resulting `nota` view specification against the Space schema
+before committing.
+
+`SystemAbilityCatalog` exposes the shipped `research` and `grooming` roles and
+their supporting skills. Supply the same decorated catalog to control inventory
+and provider disclosure. User-authored roles and skills are ordinary Markdown
+notes under `.abilities/*.md` (`DocClass::Skill`) living in a project folder, a
+Space root (Personal or Shared), or the singleton instance-wide Space
+(`SpaceKind::Instance`), with per-user suppression stored in `ability_mutes`.
+Each structural `.abilities/` folder enforces a 512-ability active cap
+atomically on write, `edit_ability` separates canonical content edits from
+per-user `muted` toggles and applies combined rename-plus-edit updates in one
+atomic canonical `RenameNote` command, and `start_session` validates role
+activation budgets and persists `active_role` atomically inside `StartEpisode`.
+Effective precedence is project, Space, Instance, then System; runtime
+activation pins exact canonical note revisions. Under in-app provider execution,
+project-confined providers stay strictly inside their consented project (plus
+`Instance` and `System` abilities when `Skill` is consented) without reading
+Space-root `.abilities/`, unscoped `list_abilities` and bare-name or bare-ID
+lookups stay local to the primary Space, `Instance`, and `System`, and explicit
+foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
+`Skill` consent and commit taint and egress witness upfront before probing the
+foreign catalog. Directory browsing uses canonical folder paths and cover notes. Search, recall and detailed note views
+delegate to the injected ports. Recall budgets apply to approved chunks, with
+a per-source token cap that defaults to half the requested budget.
+External results use the current class and read fences and revalidate live
+credential and Space visibility before returning results. Provider results also
+require consent for the actual source and its project placement; reading
+instance-level abilities from `SpaceKind::Instance` is exempt from cross-space
+branch taint while still enforcing `DocClass::Skill` egress consent. Encrypted
+notes are excluded from both surfaces.
+
+Search and recall use the configured embedding provider for clean query text
+within a run's pinned Space under the same provider, project and class consent
+as external MCP calls, with an additional disclosure ceiling for model-authored
+queries: for in-app chat runs and Keepers, the remote embedding provider must
+also be consented for every non-encrypted `DocClass` previously disclosed to
+that run (recorded on its provider call log) and for every class allowed to its
+active completion provider, and a project-only remote embedder also requires
+that every prior non-query disclosure in the run (and its active completion
+provider) stayed confined to that same project; otherwise remote query embedding
+degrades cleanly to lexical search with `provider_unavailable` (and direct
+embedding calls fail with `ClassEgressForbidden`). `SearchEngine` keeps
+projection and candidate preflight untainted until a surviving hit is delivered
+(after live visibility and recall packing), while remote query embedding remains
+confined to the run's pinned Space (`authorize_remote_embedding_query`); direct
+projection opens (`StructuralReadPort::acquire_snapshot` / `hydrate`) still
+taint on open. An unavailable remote embedding leaves
+full-text matches available and reports `provider_unavailable`. A scheduled
+Keeper's approved role and skills must still be current at dispatch. The
+embedding request carries only the query text.
+
+## Chat runs and confirmation
+
+`AgentRunSupervisor` drives completion and tool calls for a canonical branch.
+A Personal run pins writes to its thread's Space (Personal or Shared). External
+content reads from other Spaces taint that branch and its descendants. In a
+Personal chat anchored in a Personal Space (`SpaceKind::Personal`), a
+reversible note or memory action with a tainted branch or an out-of-Space
+target can produce a proposal when the interactive owner has permission on the
+target; Personal threads anchored in a Shared Space reject tainted or
+out-of-Space writes directly rather than emitting proposals. The tool entry
+records the proposed action and observed revision or expected absence without
+applying the write.
+
+The owner inspects and applies the proposal with current interactive authority
+through typed `ProposedDiffPreview` and `ConfirmedDiffOutcome` responses.
+Proposal payloads live in the typed `chat_proposals` SQL table without
+sentinel framing inside message text, are read via `ChatPort::read_chat_proposal`
+under interactive `DirectHuman` personal-owner authority (separate from
+`ChatPort::read_chat`, which reads chat entries), and are verified at commit by
+canonical storage.
+Confirmation identifies its thread, entry and digest, and enforces the typed
+canonical effect kind recorded on the proposal row. Control revalidates
+the credential independently for read and write, so reading the tainted
+branch cannot taint the write context. Under `InAppProvider`, proposal
+preparation verifies live provider consent before reading target bodies or
+titles and marks external taint prior to planning. Canonical storage checks the exact
+proposal and its model turn before applying each step. The observed revision
+or absence guards the effect and a repeated confirmation returns its receipt.
+Applying a proposal requires no provider call. Revocation covers the
+credential and both the proposal source and destination Spaces through a
+synchronous `AuthorityGuard` checked at mailbox admission, receipt replay,
+savepoints and immediately before outer SQL commit.
+
+A SpaceGroup run is confined to its shared Space. The queue admits up to 16
+pending inputs per thread. Enqueue and run completion serialize on the current
+run, so an accepted input remains reachable during handoff. The supervisor
+revalidates the queued sender and preserves their selected run options. If the
+first append to an idle thread loses its acknowledgement, a retry with the same
+identity can start the reply once while the original sender registration is
+live. Completed submissions return their original receipt. A
+queued input after an intervening peer message is materialized as an ordinary
+Human entry from its sender. Starting a new run requires a separate activation.
+Redaction erases the peer body and retains the minimum author and turn
+classification needed for this rule. Repeating a committed redaction preserves
+streams opened against the updated history. Peer messages reach the model with their
+canonical author and an untrusted-content marker. The initiating principal
+can stop its run. Stopping another participant's run requires current Owner
+or Editor access to the Space. `stop` checks the caller's `AuthorityGuard`
+before cancelling that specific run, while `rollback_run` performs
+stop-and-drain for an authorized local active run.
+
+Provider dispatch rechecks every canonical source referenced by the prompt
+alongside the branch's monotonic `BranchEgressScope` (accumulated disclosed
+document classes, project confinement and bounded note/folder egress witnesses).
+Admission uses current membership, document classes, source projects and the
+selected provider's consent. A note disclosure binds the note class and nearest
+project at disclosure; moving a note can invalidate its prior disclosures even
+when its revision and bytes stay the same. If admission fails, choose an
+authorized provider or an earlier clean branch. Redaction stamps
+`chat_entries.redacted_at_seq` and invalidates all descendant `Compaction`
+summaries on the branch, while provider egress verifies that no derived entry
+has an ancestor redacted after its `created_space_seq` rather than traversing
+per-edge provenance proofs.
+Automatic compaction records `compacts_through` on the `Compaction` entry and
+keeps newer turns in the next prompt using a pure `select_compaction_cut`
+selector that preserves tool-call/result groups and skips prior checkpoints.
+When a group accumulates more than 200 entries between AI activations, the
+supervisor summarizes the oldest remaining prefix in bounded windows before
+answering the latest message. Tombstones contribute no content to a summary,
+and retained entries keep their canonical `BranchEgressScope` and
+`chat_entry_note_refs` witnesses across compaction.
+If a run stops between tool results, the next prompt replays only calls with
+recorded responses and includes unpaired tool output as labelled historical
+data. The full parent chain remains available through `read_chat`.
+Run rollback uses canonical mutation provenance to undo eligible note effects
+while preserving later manual edits. Retrying the same run and command key
+returns the original rollback receipt under current authorization. The writer checks every
+note named in the stored response against current access, including
+notes skipped because of manual edits or an active room. Purging a referenced
+note erases new receipt details. The remaining envelope contains the receipt
+token and empty result lists.
+
+## Stream replay and runtime ownership
+
+Each active run publishes canonical progress through a `tokio::sync::watch`
+channel backed by `StreamSnapshot` (`run`, `committed_leaf`, `revision`,
+`redacted`, `incomplete_step`, `terminal`) and a bounded `EphemeralStep` buffer
+(`256 KiB` per step, chunked into `16 KiB` `EphemeralStepEvent` deltas).
+Viewers resume with `StreamCursor { run, committed_leaf, revision }`. When a
+viewer lags behind, reconnects, or observes a thread redaction via the
+`ThreadRedactionState` watch channel, the stream emits a `StreamRead::Snapshot`
+carrying the latest committed leaf, `redacted` flag and any `incomplete_step`
+to discard before consuming subsequent live deltas or terminal status. Use
+canonical entry sequence numbers to reconcile committed events.
+Disconnecting a viewer releases its subscription while the admitted run
+continues. A viewer's own credential expiry or revocation closes both catch-up
+and live delivery, including while waiting for the next update. A provider
+token limit or content filter preserves the partial model text and the
+interruption reason in the model entry and ends the run with a failure event.
+
+Local composition supplies an exclusive open data-root writer and shares a
+`RevocationHub` (backed by `CancellationRegistry`) across the supervisor and
+control/provider services. Post-commit revocations cancel matching admissions,
+active provider calls and viewer subscriptions immediately without blocking
+cross-service fences.
+
+Clustered composition supplies `ClusterRunAuthority` tied to the active
+Space writer. Enroll each serving instance's local hub in the shared
+`SessionRevocationPort` (`CancellationRegistry`), and use that same registry
+for control's post-commit revocations.
+`RunOwnershipRequest.transition` distinguishes `Vacant` admission from
+`Handoff` to a successor under the current writer and `Recover` after
+`LiveRunOwner::prior_owner_fenced` confirms the predecessor is fenced during
+`register_owner`. When human chat input arrives for an orphaned `active_run`,
+`ClusterRunAuthority::fence_orphan` returns positive ownership evidence and
+blocks replacement ownership while the orphan is cleared before recording the
+input. Losing the writer lease cancels the run and closes the writer's viewer
+subscriptions. `ClusterRunAuthority::admit_chat_write` checks the active run
+owner or the idle Space writer before looking up an existing input receipt or
+committing human chat input (`ChatInput`) or redaction (`ChatRedaction`), and
+losing the route cancels the command. Active chat runs and scheduled Keepers
+fence their runtime chat and corpus writes with `AgentRuntimeWrite`.
+
+## Scheduled Keepers
+
+`KeeperScheduler` polls durable due slots and runs with an admitted
+`ScheduledRun` credential. Applications drive `poll` with their clock and
+cancellation token. Polling admits newly due schedules while earlier runs are
+active, up to the shared worker limit. `tick(now)` waits for the runs from one
+due scan. Each slot has one winner. When the provider truncates or filters a
+reply, the log retains the partial model text and its interruption reason, and
+the receipt records failure.
+Reconciliation records expired unfinished runs as `Unknown` after ownership
+checks. Clustered composition supplies `ClusterKeeperAuthority` for slot
+leases and positive evidence that an expired run has no live owner.
+
+A missed series of slots results in one catch-up run. The cron calendar uses
+IANA timezones and chooses the earlier UTC instant of a repeated local time.
+A skipped local time has no slot. A finite calendar issues its final run and
+records exhaustion.
+
+The schedule pins an approved role and its nested skill revisions. A mismatch
+pauses the schedule with `RoleChanged` before a provider request. The owner
+reviews the new references before re-approval. The run has no browser session
+or episode. It uses the owner's provider budget, can write AgentMemory in its
+admitted scope and appends only to the Keeper log bound to its schedule and
+exact Space/project. Changing that scope chooses a separate log.
+
+See [control schedule authority](control.md#schedule-persistence-and-run-authority)
+for the durable claim and credential contracts.
+
+## Verification
+
+`make test` runs unit tests for tool schemas, cursor boundaries, stream framing,
+permission fences and calendar behavior. The
+`fitness-gates` integration suite in `tests/agents_runtime.rs` composes the
+registry and runtimes with SQLite and PostgreSQL 16 storage and offline
+loopback providers. The project-scoped MCP tests run the projection and
+search engines against SQLite and PostgreSQL 16, then check listing, inline
+views, search and recall after canonical writes. Fault-injection fixtures exercise retries
+and lost acknowledgements. Canonical and control tests cover database receipts,
+storage schemas and recovery. HTTP transport and production cluster authority have separate
+integration requirements.
+
+### First Keeper rollback
+
+The release integration test times the first public supervisor rollback of nine
+changed memory notes. It includes live authorization, the registered collaboration
+hub and the durable commit. Each test also verifies all nine restored digests
+and the receipt returned by a retry after the timer stops.
+
+Choose the [High or Medium reference](storage-performance.md#storage-acceptance-by-hardware-class)
+before running the benchmark. The table gives the per-series latency limits for
+each 20-sample run (`p95` detects ordinary regressions while tolerating a single
+host I/O spike; `max` bounds worst-case tail latency on a quiet host) alongside
+the observed distribution. All values are milliseconds.
+
+| Reference | Database | Observed median | Observed p95 | Series p95 limit | Series max limit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| High (pre-hardening baseline) | SQLite | 2.685 | 3.295 | <6 | <25 |
+| High (pre-hardening baseline) | PostgreSQL | 4.716 | 5.650 | <10 | <35 |
+| Medium | SQLite | 9.165 | 11.272 | <13 | <19 |
+| Medium | PostgreSQL | 15.959 | 19.367 | <24 | <50 |
+
+The Medium observed medians and p95 values come from three quiet 20-call series
+per database on the current hardened rollback path (max observed `13.503 ms`
+Medium SQLite and `22.541 ms` Medium PostgreSQL; per-series p95 `10.794–11.272 ms`
+SQLite and `18.130–20.726 ms` PostgreSQL). Two additional runs on the same host
+encountered isolated single-sample host I/O spikes (`74–117 ms`) while keeping
+ordinary medians steady (`9.0–16.8 ms`). The High rows still reflect the earlier
+three-series quiet baseline (`max` observed `3.409 ms` High SQLite, `7.700 ms`
+High PostgreSQL) captured before the final durability and rollback hardening
+pass and should be recalibrated on a quiet High reference host when available.
+As in earlier calibration runs (`61–122 ms` isolated spikes), a series affected
+by external host I/O pressure should be rerun on a quiet host rather than
+loosening regression budgets. Compare median and p95 across runs to detect
+shifts in ordinary latency. The component benchmark measures the p95 of 1,000
+canonical storage commands separately.
+
+Run the following command from the checkout root on a quiet reference system.
+Use a disk-backed Cargo target for SQLite WAL with `synchronous=FULL` and a
+disk-backed Docker data volume for PostgreSQL 16 with `fsync`, `full_page_writes`
+and `synchronous_commit` enabled. Each invocation starts a new PostgreSQL volume
+and runs both backends sequentially. Sample 0 warms the fixture. Samples 1–20
+use fresh state; each 20-sample series must stay strictly below both the `p95`
+(19th fastest of 20) and `max` limits for its database. Qualify a reference with
+three complete invocations, retaining all individual timings and test outcomes.
+
+```sh
+sh docker/storage-fixtures/with-storage-fixtures.sh exec-custom \
+  sh scripts/control-db-fixture.sh run-durable sh .devkit/runtime/devkit.sh cli exec \
+  --component apps/api --network none -- sh -ec '
+    for sample in $(seq 0 20); do
+      echo "ROLLBACK_SAMPLE $sample"
+      cargo test --release --locked --offline -p fitness-gates --test agents_runtime \
+        keeper_turn_cases:: -- --nocapture --test-threads=1
+    done'
+```
+
+Each sample must report two passing tests and a `Product rollback sample` in
+microseconds for each database with nine restored memories. Cargo checks the
+restored state and replay. Compare the reported times with the selected row.

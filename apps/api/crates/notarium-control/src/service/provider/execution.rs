@@ -7,7 +7,11 @@ use notarium_core::{
     model::{FolderRef, HistoryScope},
     ports::{control::*, *},
 };
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    time::Duration,
+};
 
 pub(super) struct Runtime {
     pub budget: OperationBudget,
@@ -69,6 +73,29 @@ impl Runtime {
         self.check(effect)?;
         Ok(result)
     }
+    pub async fn await_commit_handle(
+        &self,
+        pending: &mut Option<tokio::task::JoinHandle<Result<(), PortError>>>,
+    ) -> Result<(), PortError> {
+        self.budget
+            .run(
+                async {
+                    let handle = pending.as_mut().expect("spawned commit handle");
+                    tokio::select! {
+                        biased;
+                        () = self.cancelled.cancelled() => Err(cancelled(CommitEffect::Unknown)),
+                        value = handle => {
+                            *pending = None;
+                            value.map_err(|_| crate::error::unavailable("control commit worker", CommitEffect::Unknown))?
+                        }
+                    }
+                },
+                CommitEffect::Unknown,
+            )
+            .await?;
+        self.check(CommitEffect::Unknown)?;
+        Ok(())
+    }
     pub fn context(&self) -> CallBudget {
         self.budget.context(self.request.clone())
     }
@@ -100,7 +127,7 @@ impl Runtime {
     }
 }
 pub(super) enum Request {
-    Completion(CompletionRequest),
+    Completion(Box<CompletionRequest>),
     Embedding(EmbeddingRequest),
     Check(CheckProviderConnection),
 }
@@ -114,7 +141,7 @@ impl Job {
         Self {
             ctx: AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
             scope: Some(ctx.scope().clone()),
-            request: Request::Completion(request),
+            request: Request::Completion(Box::new(request)),
         }
     }
     pub fn embedding(ctx: SpaceContext, request: EmbeddingRequest) -> Self {
@@ -210,16 +237,34 @@ impl Job {
     }
     pub fn egress(&self, parts: &[ProviderMessage]) -> Result<ProviderEgressRequest, PortError> {
         let mut origins = BTreeMap::new();
+        let mut extra_spaces = BTreeSet::new();
+        let primary = self
+            .scope
+            .clone()
+            .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
+        let mut seen_scope_ptrs = std::collections::HashSet::new();
         for part in parts {
             let origin = part.origin();
             origins.insert(json(&origin)?, origin);
+            if let Some(scope) = part.egress_scope_arc()
+                && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+            {
+                scope.validate(BranchEgressScope::MAX_WITNESSES)?;
+                for space in scope.spaces() {
+                    if space != primary.space_id {
+                        extra_spaces.insert(space);
+                    }
+                }
+            }
         }
-        if origins.len() > 4096 {
+        if origins.len() > MAX_PROVIDER_ORIGINS || extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
         Ok(ProviderEgressRequest {
             origins: origins.into_values().collect(),
+            primary,
             project: self.project().cloned(),
+            extra_spaces,
             project_folders: self
                 .embedding_inputs()
                 .iter()

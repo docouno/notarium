@@ -1,4 +1,4 @@
-//! Control snapshots, bounded stable spools, and offline cursor rebinding.
+//! Control snapshots and bounded stable spools.
 mod artifacts;
 mod postgres;
 mod protocol;
@@ -11,10 +11,7 @@ pub use spool::SpoolReader;
 use crate::{
     error::{invalid, unavailable},
     keyring::Keyring,
-    store::{
-        Backend, ControlStore, lease::OperationBudget, statements::execute,
-        target::TARGET_SCHEMA_VERSION,
-    },
+    store::{Backend, ControlStore, lease::OperationBudget, target::TARGET_SCHEMA_VERSION},
 };
 use notarium_core::{
     DomainError,
@@ -28,7 +25,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 fn failure() -> PortError {
@@ -261,27 +258,10 @@ impl BackupParticipantPort for ControlBackup {
                     return Err(invalid(ValidationReason::DuplicateKey));
                 }
             }
-            let now = i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| failure())?
-                    .as_millis(),
-            )
-            .map_err(|_| failure())?;
-            let mut transaction = self.store.write(budget.clone()).await?;
-            budget.run(async{
-   for cursor in restored {
-    budget.check(CommitEffect::NotCommitted)?;
-    let ceiling=i64::try_from(cursor.after.get()).map_err(|_|invalid(ValidationReason::InvalidLimit))?;
-    let history=cursor.scope.incarnation.as_bytes().as_slice();let space=cursor.scope.space_id.as_str();
-    execute!(transaction.inner_mut(),"UPDATE mcp_delta_owner_cursors SET acked_space_seq=MIN(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4","UPDATE v1_control.mcp_delta_owner_cursors SET acked_space_seq=LEAST(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4";ceiling,history,now,space)?;
-    execute!(transaction.inner_mut(),"UPDATE mcp_delta_session_cursors SET acked_space_seq=MIN(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4","UPDATE v1_control.mcp_delta_session_cursors SET acked_space_seq=LEAST(acked_space_seq,$1),history_incarnation=$2,updated_at=$3 WHERE space_id=$4";ceiling,history,now,space)?;
-   }
-   Ok(())
-  },CommitEffect::NotCommitted).await?;
-            budget
-                .run(transaction.commit(), CommitEffect::Unknown)
-                .await
+            // Control no longer stores per-Space delta acknowledgement cursors;
+            // clients hold stateless watermarks and detect incarnation shifts via
+            // `recent_activity(since)` -> `resyncRequired: true`.
+            Ok(())
         })
     }
 }

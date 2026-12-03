@@ -1,9 +1,11 @@
+use super::{ChatProposalWitness, RevocationLease};
 use crate::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, SecretString},
-    error::ValidationReason,
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::*,
-    model::HistoryScope,
+    model::{FolderRef, HistoryScope},
+    receipt::CommandIdentity,
 };
 use std::{
     fmt,
@@ -173,7 +175,7 @@ impl AuthEvidence {
     pub fn human_management(&self) -> bool {
         self.human_management
     }
-    /// Trusted interactive transport explicitly admits ability package authoring
+    /// Trusted interactive transport explicitly admits ability note authoring
     /// independently from ordinary account/Space management mutations.
     pub fn with_ability_write(mut self) -> Self {
         self.ability_write = true;
@@ -207,6 +209,12 @@ impl AccountContext {
     pub fn auth(&self) -> &EngineAuthContext {
         &self.auth
     }
+    pub fn with_preflight_taint(&self) -> Self {
+        Self {
+            auth: self.auth.with_preflight_taint(),
+            budget: self.budget.clone(),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 /// Account authority cannot stand in for a specific Space/history admission.
@@ -217,6 +225,8 @@ impl AccountContext {
 pub struct SpaceContext {
     auth: EngineAuthContext,
     scope: HistoryScope,
+    confirmed_chat_step: Option<Arc<ConfirmedChatStep>>,
+    canonical_effect: Option<AuthorityGuard>,
     pub budget: CallBudget,
 }
 impl SpaceContext {
@@ -225,12 +235,16 @@ impl SpaceContext {
         scope: HistoryScope,
         budget: CallBudget,
     ) -> DomainResult<Self> {
-        if !auth.spaces().contains_key(&scope.space_id) {
+        if !auth.spaces().contains_key(&scope.space_id)
+            && auth.inactive_management_space() != Some(&scope.space_id)
+        {
             return Err(DomainError::ResourceNotFound);
         }
         Ok(Self {
             auth,
             scope,
+            confirmed_chat_step: None,
+            canonical_effect: None,
             budget,
         })
     }
@@ -240,9 +254,210 @@ impl SpaceContext {
     pub fn scope(&self) -> &HistoryScope {
         &self.scope
     }
+    /// Bind one explicitly confirmed step to this independently authenticated
+    /// write context. Cloning the proposal read context cannot clear its taint.
+    pub fn with_confirmed_chat_step(
+        mut self,
+        witness: ChatProposalWitness,
+        identity: &CommandIdentity,
+    ) -> DomainResult<Self> {
+        self.scope.check(&identity.scope)?;
+        witness.authorize_writer(&self.auth)?;
+        if identity.actor != *self.auth.principal() || self.confirmed_chat_step.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        self.confirmed_chat_step = Some(Arc::new(ConfirmedChatStep {
+            witness,
+            identity: identity.clone(),
+            destination: None,
+        }));
+        Ok(self)
+    }
+    pub fn confirmed_chat_step(&self) -> Option<&Arc<ConfirmedChatStep>> {
+        self.confirmed_chat_step.as_ref()
+    }
+    pub fn with_confirmed_note_destination(
+        mut self,
+        destination: ConfirmedNoteDestination,
+    ) -> DomainResult<Self> {
+        if self.scope.space_id != destination.anchor.space_id {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        let step = self
+            .confirmed_chat_step
+            .as_mut()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
+        let step = Arc::make_mut(step);
+        if step.destination.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        step.destination = Some(destination);
+        Ok(self)
+    }
+    /// Bind freshly revalidated Control authority for one bounded operation.
+    /// Canonical checks this guard synchronously at each storage boundary.
+    pub fn with_canonical_effect(
+        mut self,
+        current: &AccountContext,
+        guard: AuthorityGuard,
+    ) -> DomainResult<Self> {
+        if self.canonical_effect.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        self.auth = self.auth.intersect_current(current.auth())?;
+        if !self.auth.spaces().contains_key(&self.scope.space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.budget = current.budget.clone();
+        self.canonical_effect = Some(guard);
+        Ok(self)
+    }
+    pub fn canonical_effect(&self) -> Option<&AuthorityGuard> {
+        self.canonical_effect.as_ref()
+    }
+    pub fn restrict_to_project(mut self, project: &FolderRef) -> DomainResult<Self> {
+        if self.scope.space_id != project.space_id {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        self.auth = self.auth.restrict_to_project(project)?;
+        if !self.auth.spaces().contains_key(&self.scope.space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(self)
+    }
+    pub fn restrict_read_classes(
+        mut self,
+        allowed: &std::collections::BTreeSet<crate::classes::DocClass>,
+    ) -> DomainResult<Self> {
+        self.auth = self
+            .auth
+            .restrict_read_classes(&self.scope.space_id, allowed)?;
+        if !self.auth.spaces().contains_key(&self.scope.space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(self)
+    }
+    pub fn with_preflight_taint(&self) -> Self {
+        Self {
+            auth: self.auth.with_preflight_taint(),
+            scope: self.scope.clone(),
+            confirmed_chat_step: None,
+            canonical_effect: None,
+            budget: self.budget.clone(),
+        }
+    }
     pub fn check_current(&self, current: &HistoryScope) -> DomainResult<()> {
         current.check(&self.scope)
     }
+}
+
+/// Carry the freshly registered revocation lease and deadline to each
+/// Canonical storage boundary for synchronous O(1) validity checks.
+#[derive(Clone)]
+pub struct AuthorityGuard {
+    cancellation: Cancellation,
+    deadline: Option<std::time::Instant>,
+    lease: Arc<dyn RevocationLease>,
+}
+
+impl AuthorityGuard {
+    pub fn new(
+        cancellation: Cancellation,
+        deadline: Option<std::time::Instant>,
+        lease: Arc<dyn RevocationLease>,
+    ) -> Self {
+        Self {
+            cancellation,
+            deadline,
+            lease,
+        }
+    }
+
+    pub fn cancellation(&self) -> &Cancellation {
+        &self.cancellation
+    }
+
+    /// Check authority synchronously without blocking on cross-service locks.
+    pub fn check(&self) -> Result<(), PortError> {
+        self.lease.check()?;
+        if self.cancellation.is_cancelled() {
+            return Err(PortError::Cancelled(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xA1; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("non-retryable operational failure"),
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            return Err(PortError::DeadlineExceeded(
+                OperationalFailure::new(
+                    ContentDigest::from_bytes([0xA2; 32]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("non-retryable operational failure"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for AuthorityGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorityGuard").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CanonicalEffect {
+    ExternalCorpusWrite,
+    AgentRuntimeWrite,
+    AbilityAuthoring,
+    ConfirmedProposal,
+    ChatInput,
+    ChatClaim,
+    ChatRollback,
+    ChatRedaction,
+    ChatStop,
+}
+
+/// The step identity and source witness travel together on the trusted writer
+/// context. Neither is accepted from transport payloads.
+#[derive(Clone, Debug)]
+pub struct ConfirmedChatStep {
+    witness: ChatProposalWitness,
+    identity: CommandIdentity,
+    destination: Option<ConfirmedNoteDestination>,
+}
+impl ConfirmedChatStep {
+    pub fn witness(&self) -> &ChatProposalWitness {
+        &self.witness
+    }
+    pub fn identity(&self) -> &CommandIdentity {
+        &self.identity
+    }
+    pub fn destination(&self) -> Option<&ConfirmedNoteDestination> {
+        self.destination.as_ref()
+    }
+}
+
+/// The exact approved folder anchor and the path components observed absent.
+/// A move also guards its source before any missing folders can be created.
+#[derive(Clone, Debug)]
+pub struct ConfirmedNoteDestination {
+    pub anchor: FolderRef,
+    pub anchor_revision: RevisionId,
+    pub anchor_path: String,
+    pub anchor_ancestors: Vec<FolderId>,
+    pub missing_suffix: String,
+    pub move_source: Option<(NoteId, RevisionId)>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServicePurpose {

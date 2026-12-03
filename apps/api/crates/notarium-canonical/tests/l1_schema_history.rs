@@ -124,9 +124,10 @@ async fn postgres_open_rejects_fsync_off_before_creating_the_schema() {
             .unwrap();
     assert_eq!((sync.as_str(), fsync.as_str()), ("on", "off"));
 
-    let temp = TempDataRoot::new("pg-durability");
     let schema = fixtures.fresh_pg_schema();
-    let cfg = fixtures.pg_local_config(sample_installation_id(53), &schema, temp.data_root());
+    let cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(53), &schema)
+        .await;
     let Err(failure) = CanonicalRuntime::open(cfg).await else {
         panic!("fsync-off startup must fail");
     };
@@ -201,25 +202,10 @@ async fn l1_sqlite_bootstrap_witness_owner_lock_and_fail_closed_guards() {
 
     runtime.shutdown().await.expect("clean SQLite shutdown");
 
-    {
-        let mut raw = temp.open_raw_sqlite().await;
-        sqlx::raw_sql("DROP TABLE collab_checkpoints;
-            ALTER TABLE backup_holds DROP COLUMN owner_generation;
-            UPDATE schema_meta SET schema_version=2,
-                manifest_checksum=X'4375964FA9CF7DE29749E52C6387A9F72D1A4538FB9F97240A9FE356061BDBDF'")
-            .execute(&mut raw).await.unwrap();
-        raw.close().await.unwrap();
-    }
     assert_eq!(
         observe_sqlite_canonical_witness(&temp.data_root()).await,
         observed
     );
-
-    // Opening the older DataRoot through the normal runtime upgrades it in place.
-    let (_store2, runtime2) = CanonicalRuntime::open(cfg.clone())
-        .await
-        .expect("upgrade SQLite predecessor");
-    runtime2.shutdown().await.expect("shutdown after upgrade");
     let (_, reopened) = CanonicalRuntime::open(cfg.clone())
         .await
         .expect("reopen current SQLite schema");
@@ -309,10 +295,9 @@ async fn l1_sqlite_bootstrap_witness_owner_lock_and_fail_closed_guards() {
 async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     let fixtures = StorageTestFixtures::load_required();
     let schema = fixtures.fresh_pg_schema();
-    let blob_temp = TempDataRoot::new("l1-pg-blobs");
     let install = sample_installation_id(3);
 
-    let cfg = fixtures.pg_local_config(install.clone(), &schema, blob_temp.data_root());
+    let cfg = fixtures.open_pg_s3_config(install.clone(), &schema).await;
     let (_store, runtime) = CanonicalRuntime::open(cfg.clone())
         .await
         .expect("initial PostgreSQL 16 canonical open");
@@ -322,49 +307,14 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     assert_eq!(runtime.witness().state, DatabaseState::Ready);
     runtime.shutdown().await.expect("clean PG shutdown");
 
-    const CONSTRAINTS: &str = "SELECT t.relname::text, c.conname::text, pg_get_constraintdef(c.oid)
-        FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid
-        WHERE t.relnamespace=current_schema()::regnamespace ORDER BY t.relname, c.conname";
-    // Reopen the recognized previous manifest through the startup migration.
-    let fresh_constraints: Vec<(String, String, String)>;
-    {
-        let mut raw = fixtures.open_raw_pg().await;
-        let path = format!("SET search_path TO \"{schema}\"");
-        sqlx::query(sqlx::AssertSqlSafe(path))
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        fresh_constraints = sqlx::query_as(CONSTRAINTS)
-            .fetch_all(&mut raw)
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "DROP TABLE collab_checkpoints; ALTER TABLE backup_holds DROP COLUMN owner_generation",
-        )
-        .execute(&mut raw)
-        .await
-        .unwrap();
-        sqlx::query("DROP TABLE account_catalog_receipts")
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        sqlx::query("ALTER TABLE chat_pending_inputs DROP COLUMN ext_space_tainted")
-            .execute(&mut raw)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE schema_meta SET schema_version=1, manifest_checksum=decode('3992ad6e8c888cc7ed98c9dd45e9463bf3334c5617b9c7c416334bc312398c69','hex') WHERE singleton_id=1").execute(&mut raw).await.unwrap();
-        raw.close().await.unwrap();
-    }
-
     // Reopen same schema idempotently.
-    let blob_temp2 = TempDataRoot::new("l1-pg-blobs-2");
-    let cfg2 = fixtures.pg_local_config(install.clone(), &schema, blob_temp2.data_root());
+    let cfg2 = fixtures.open_pg_s3_config(install.clone(), &schema).await;
     let (_store2, runtime2) = CanonicalRuntime::open(cfg2.clone())
         .await
         .expect("idempotent PG reopen");
     runtime2.shutdown().await.expect("second PG shutdown");
 
-    // Exercise the v2 predecessor with its early misplaced size constraint.
+    // Verify full blob_references indexes and payload size constraints on clean v1 PG DDL.
     let mut raw = fixtures.open_raw_pg().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET search_path TO \"{schema}\""
@@ -372,21 +322,6 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     .execute(&mut raw)
     .await
     .unwrap();
-    sqlx::raw_sql("DROP TABLE collab_checkpoints;
-        ALTER TABLE backup_holds DROP COLUMN owner_generation;
-        ALTER TABLE account_catalog_receipts DROP CONSTRAINT account_catalog_receipts_result_msgpack_check;
-        ALTER TABLE content_jobs ADD CHECK (length(result_msgpack) BETWEEN 1 AND 4096);
-        UPDATE schema_meta SET schema_version=2,
-            manifest_checksum=decode('4375964fa9cf7de29749e52c6387a9f72d1a4538fb9f97240a9fe356061bdbdf','hex')")
-        .execute(&mut raw).await.unwrap();
-    sqlx::raw_sql(include_str!("fixtures/legacy-collab.sql"))
-        .execute(&mut raw)
-        .await
-        .unwrap();
-    // Bootstrap directly so ordinary runtime recovery does not reconcile the old hold.
-    notarium_canonical::schema::bootstrap_postgres_schema(&mut raw, &schema, &install)
-        .await
-        .unwrap();
     let reference_indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema()
          AND tablename='blob_references' ORDER BY indexname",
@@ -403,35 +338,15 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             "missing full index on {key}"
         );
     }
-    let upgraded_constraints: Vec<(String, String, String)> = sqlx::query_as(CONSTRAINTS)
-        .fetch_all(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(upgraded_constraints, fresh_constraints);
-    let checkpoints: Vec<(String,i64,i64,i64)> = sqlx::query_as(
-        "SELECT note_id,snapshot_lease_epoch,snapshot_update_seq,carrier_dirty FROM collab_checkpoints ORDER BY note_id"
-    ).fetch_all(&mut raw).await.unwrap();
-    assert_eq!(
-        checkpoints,
-        vec![
-            ("checkpoint".into(), 7, i64::MAX, 1),
-            ("delta-only".into(), 0, 0, 1)
-        ]
-    );
-    let delta_count: i64 = sqlx::query_scalar("SELECT count(*) FROM collab_update_log")
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(delta_count, 2);
-    let generation: String = sqlx::query_scalar("SELECT owner_generation FROM backup_holds")
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-    assert!(generation.is_empty());
-    sqlx::raw_sql("INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
-        VALUES ('legacy-collab','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
-        INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))")
-        .execute(&mut raw).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,'{}',0,0);
+         INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
+         VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
+         INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
+    )
+    .execute(&mut raw)
+    .await
+    .unwrap();
     let oversized = sqlx::query(
         "UPDATE account_catalog_receipts SET result_msgpack=decode(repeat('aa',4097),'hex')",
     )
@@ -445,9 +360,9 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
     raw.close().await.unwrap();
 
     // Wrong installation fails closed.
-    let blob_temp3 = TempDataRoot::new("l1-pg-blobs-3");
-    let wrong_cfg =
-        fixtures.pg_local_config(sample_installation_id(4), &schema, blob_temp3.data_root());
+    let wrong_cfg = fixtures
+        .open_pg_s3_config(sample_installation_id(4), &schema)
+        .await;
     assert!(CanonicalRuntime::open(wrong_cfg).await.is_err());
 
     // Newer schema_version fails closed on PG.
@@ -462,15 +377,10 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             .expect("bump PG schema_version");
         let _ = raw.close().await;
     }
-    let blob_temp4 = TempDataRoot::new("l1-pg-blobs-4");
     assert!(
-        CanonicalRuntime::open(fixtures.pg_local_config(
-            install.clone(),
-            &schema,
-            blob_temp4.data_root()
-        ))
-        .await
-        .is_err()
+        CanonicalRuntime::open(fixtures.open_pg_s3_config(install.clone(), &schema).await)
+            .await
+            .is_err()
     );
 
     // Restore schema_version, test migration_state = 'migrating' fails closed on PG.
@@ -486,9 +396,8 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
             .expect("set PG migrating");
         let _ = raw.close().await;
     }
-    let blob_temp5 = TempDataRoot::new("l1-pg-blobs-5");
     assert!(
-        CanonicalRuntime::open(fixtures.pg_local_config(install, &schema, blob_temp5.data_root()))
+        CanonicalRuntime::open(fixtures.open_pg_s3_config(install, &schema).await)
             .await
             .is_err()
     );
@@ -514,9 +423,9 @@ async fn l1_semantic_parity_sqlite_and_postgres() {
     {
         let fixtures = StorageTestFixtures::load_required();
         let schema = fixtures.fresh_pg_schema();
-        let blob_temp = TempDataRoot::new("l1-sem-pg-blobs");
-        let cfg =
-            fixtures.pg_local_config(sample_installation_id(11), &schema, blob_temp.data_root());
+        let cfg = fixtures
+            .open_pg_s3_config(sample_installation_id(11), &schema)
+            .await;
         let (store, runtime) = CanonicalRuntime::open(cfg)
             .await
             .expect("open PostgreSQL 16 for semantic L1");
@@ -1086,4 +995,818 @@ async fn verify_postgres_mid_command_and_purge_fence(
         fenced_read,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+}
+
+#[tokio::test]
+async fn l1_long_incompressible_title_fold_succeeds_in_sqlite_and_postgres_v9_index() {
+    use notarium_core::ids::{CommandKey, ContentDigest, GrantId, RequestId};
+    use notarium_core::ports::{CreateNote, Mutation, NoteWritePort, Preconditions, SpaceContext};
+    use notarium_core::receipt::CommandIdentity;
+
+    // 8192 incompressible hex characters (128 distinct blake3 chunks): exceeds PG16's 8 KiB
+    // B-tree item limit if indexed verbatim, but fits cleanly in the bounded 256-char prefix index.
+    let mut long_title = String::with_capacity(8192);
+    for i in 0u16..128 {
+        let digest = blake3::hash(&i.to_be_bytes());
+        long_title.push_str(&digest.to_hex());
+    }
+    assert_eq!(long_title.len(), 8192);
+    let body = format!("# {long_title}\n\nbody\n");
+
+    let run_case = |store: CanonicalStore| {
+        let body = body.clone();
+        async move {
+            let owner = sample_principal_id(41);
+            let space_id = sample_space_id(41);
+            let inc = sample_incarnation(41);
+            let root = sample_folder_id(41);
+            let scope = HistoryScope {
+                space_id: space_id.clone(),
+                incarnation: inc,
+            };
+            store
+                .create_space(CreateSpaceSpec {
+                    space_id: space_id.clone(),
+                    incarnation: inc,
+                    root_folder_id: root.clone(),
+                    slug: "long-title-space".to_owned(),
+                    kind: SpaceKind::Personal,
+                    owner: owner.clone(),
+                    active_epoch: LeaseEpoch::new(1).unwrap(),
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .expect("create space");
+            let auth = notarium_core::auth::EngineAuthContext::for_human(
+                notarium_core::auth::VerifiedHuman::attest(
+                    owner.clone(),
+                    GrantId::from_bytes([41; 16]),
+                    std::collections::BTreeMap::from([(
+                        space_id.clone(),
+                        notarium_core::auth::SpaceGrant {
+                            role: notarium_core::auth::SpaceRole::Owner,
+                            read_classes: std::collections::BTreeSet::from([
+                                notarium_core::classes::DocClass::UserDoc,
+                            ]),
+                            write_classes: std::collections::BTreeSet::from([
+                                notarium_core::classes::DocClass::UserDoc,
+                            ]),
+                            project_root: None,
+                        },
+                    )]),
+                    false,
+                ),
+            );
+            let ctx = SpaceContext::new(
+                auth,
+                scope.clone(),
+                notarium_core::ports::CallBudget {
+                    request: RequestId::from_bytes([41; 16]),
+                    cancellation: notarium_core::ports::Cancellation::default(),
+                    remaining: std::time::Duration::from_secs(10),
+                },
+            )
+            .unwrap();
+            store
+                .create_note(
+                    ctx,
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope,
+                            actor: owner,
+                            key: CommandKey::from_bytes([41; 16]),
+                            hash: ContentDigest::from_bytes(
+                                *blake3::hash(body.as_bytes()).as_bytes(),
+                            ),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: CreateNote {
+                            note: sample_note_id(41),
+                            parent: None,
+                            slug: "long-h1".to_owned(),
+                            class: notarium_core::classes::DocClass::UserDoc,
+                            carrier: body,
+                            folder_page: false,
+                        },
+                    },
+                )
+                .await
+                .expect("active note with 8 KiB incompressible H1 must fit v9 title_fold index");
+        }
+    };
+
+    {
+        let temp = TempDataRoot::new("l1-long-title-sqlite");
+        let cfg = CanonicalConfig::local_default(sample_installation_id(41), temp.data_root());
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open SQLite");
+        run_case(store).await;
+        runtime.shutdown().await.expect("shutdown SQLite");
+    }
+    {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let cfg = fixtures
+            .open_pg_s3_config(sample_installation_id(42), &schema)
+            .await;
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open PG16");
+        run_case(store).await;
+        runtime.shutdown().await.expect("shutdown PG16");
+        fixtures.drop_pg_schema(&schema).await;
+    }
+}
+
+#[tokio::test]
+async fn canonical_open_rejects_hybrid_storage_profiles() {
+    use notarium_canonical::{
+        BlobBackendConfig, S3BucketModePolicy, SqlBackendConfig, WriterConfig,
+        config::{default_backup_budget, default_postgres_backup_budget},
+    };
+    use notarium_core::error::ValidationReason;
+    use std::time::Duration;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let temp = TempDataRoot::new("hybrid-profiles");
+    let schema = fixtures.fresh_pg_schema();
+
+    // Hybrid 1: PostgreSQL + Local CAS must be rejected before opening sockets or locks.
+    let pg_local = CanonicalConfig {
+        installation_id: sample_installation_id(91),
+        sql: SqlBackendConfig::postgres_default(fixtures.pg_connect_config(), &schema),
+        blobs: BlobBackendConfig::Local {
+            data_root: temp.data_root(),
+        },
+        writer: WriterConfig::default(),
+        snapshot_retention: Duration::from_secs(60),
+        default_backup_budget: default_postgres_backup_budget(),
+    };
+    assert_validation_err(
+        &CanonicalRuntime::open(pg_local).await,
+        ValidationReason::InvalidState,
+    );
+
+    // Hybrid 2: SQLite + S3 CAS must be rejected before opening sockets or locks.
+    let s3_cfg = fixtures.s3_config(
+        "notarium-hybrid-unused",
+        S3BucketModePolicy::DetectFromBucket,
+    );
+    let sqlite_s3 = CanonicalConfig {
+        installation_id: sample_installation_id(92),
+        sql: SqlBackendConfig::sqlite_default(temp.data_root()),
+        blobs: BlobBackendConfig::S3(Box::new(s3_cfg)),
+        writer: WriterConfig::default(),
+        snapshot_retention: Duration::from_secs(60),
+        default_backup_budget: default_backup_budget(),
+    };
+    assert_validation_err(
+        &CanonicalRuntime::open(sqlite_s3).await,
+        ValidationReason::InvalidState,
+    );
+}
+
+#[tokio::test]
+async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dialects() {
+    use sqlx::Connection;
+
+    let body_32k = "b".repeat(32 * 1024);
+    let body_32k_plus_1 = "c".repeat(32 * 1024 + 1);
+
+    // SQLite v1 checks.
+    let temp = TempDataRoot::new("v1-baseline-checks");
+    let sqlite_install = sample_installation_id(81);
+    let (_, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sqlite_install,
+        temp.data_root(),
+    ))
+    .await
+    .unwrap();
+    runtime.shutdown().await.unwrap();
+    let mut sq = temp.open_raw_sqlite().await;
+    let sid_sq = sample_space_id(81);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+         INSERT INTO chat_threads(
+             space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
+             title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
+             ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
+             created_at_nsec, updated_at_sec, updated_at_nsec
+         ) VALUES ('{}',zeroblob(16),'thread','personal','owner',NULL,'Chat',1,'r1',2,NULL,0,1,2,0,0,0,0);",
+        sid_sq.as_str(),
+        sid_sq.as_str(),
+    )))
+    .execute(&mut sq)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES (?,'thread',1,NULL,'r1','model','owner',?,'[]',0,1,0,1,0,0)",
+    )
+    .bind(sid_sq.as_str())
+    .bind(&body_32k)
+    .execute(&mut sq)
+    .await
+    .expect("SQLite v1 must accept 32 KiB inline chat_entries");
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES (?,'thread',2,1,'r2','model','owner',?,'[]',0,1,1,2,0,0)",
+        )
+        .bind(sid_sq.as_str())
+        .bind(&body_32k_plus_1)
+        .execute(&mut sq)
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO blob_references VALUES(?,'staged_chat','lease1','r0','body',zeroblob(32),'pub1',1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await
+        .is_err(),
+        "SQLite v1 must reject obsolete staged_chat owner_kind"
+    );
+    let assert_sqlite_check_err = |res: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
+                                   msg: &str| {
+        let err = res.expect_err(msg).to_string();
+        assert!(
+            err.contains("CHECK constraint failed"),
+            "{msg}: expected CHECK constraint failure, got {err}"
+        );
+    };
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES (?,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject obsolete body_format = 2 on chat_entries",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_proposals(
+                space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                effect_kind, envelope_json, envelope_blake3, created_space_seq
+             ) VALUES (?,'thread',1,1,'c1','create_note','{}',zeroblob(32),1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject model_entry_seq >= entry_seq in chat_proposals",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES (?,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject compaction entry without compacts_through",
+    );
+    assert_sqlite_check_err(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES (?,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+        )
+        .bind(sid_sq.as_str())
+        .execute(&mut sq)
+        .await,
+        "SQLite v1 must reject compacts_through on non-compaction entry",
+    );
+    let _ = sq.close().await;
+
+    // PostgreSQL v1 checks.
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let pg_install = sample_installation_id(82);
+    let (_, runtime) =
+        CanonicalRuntime::open(fixtures.open_pg_s3_config(pg_install, &schema).await)
+            .await
+            .unwrap();
+    runtime.shutdown().await.unwrap();
+    let mut raw = fixtures.open_raw_pg().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    let sid_pg = sample_space_id(82);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+         INSERT INTO chat_threads(
+             space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
+             title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
+             ext_space_tainted_mask, created_seq, updated_seq, created_at_sec,
+             created_at_nsec, updated_at_sec, updated_at_nsec
+         ) VALUES ('{}',decode('00000000000000000000000000000000','hex'),'thread','personal','owner',NULL,'Chat',1,'r1',2,NULL,0,1,2,0,0,0,0);",
+        sid_pg.as_str(),
+        sid_pg.as_str(),
+    )))
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES ($1,'thread',1,NULL,'r1','model','owner',$2,'[]',0,1,0,1,0,0)",
+    )
+    .bind(sid_pg.as_str())
+    .bind(&body_32k)
+    .execute(&mut raw)
+    .await
+    .expect("PG v1 must accept 32 KiB inline chat_entries");
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES ($1,'thread',2,1,'r2','model','owner',$2,'[]',0,1,1,2,0,0)",
+        )
+        .bind(sid_pg.as_str())
+        .bind(&body_32k_plus_1)
+        .execute(&mut raw)
+        .await
+        .is_err()
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO blob_references VALUES($1,'staged_chat','lease1','r0','body',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),'pub1',1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject obsolete staged_chat owner_kind"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format
+             ) VALUES ($1,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject obsolete body_format = 2 on chat_entries"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_proposals(
+                space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                effect_kind, envelope_json, envelope_blake3, created_space_seq
+             ) VALUES ($1,'thread',1,1,'c1','create_note','{}',decode('0000000000000000000000000000000000000000000000000000000000000000','hex'),1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject model_entry_seq >= entry_seq in chat_proposals"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES ($1,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject compaction entry without compacts_through"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO chat_entries(
+                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                branch_depth, created_space_seq, human_origin, body_format, compacts_through
+             ) VALUES ($1,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+        )
+        .bind(sid_pg.as_str())
+        .execute(&mut raw)
+        .await
+        .is_err(),
+        "PG v1 must reject compacts_through on non-compaction entry"
+    );
+    let _ = raw.close().await;
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+async fn l1_seed_space(
+    store: &CanonicalStore,
+    seed: u8,
+) -> (
+    HistoryScope,
+    LeaseEpoch,
+    notarium_core::ids::PrincipalId,
+    notarium_core::ports::SpaceContext,
+) {
+    let owner = sample_principal_id(seed);
+    let space_id = sample_space_id(seed);
+    let inc = sample_incarnation(seed);
+    let root = sample_folder_id(seed);
+    let active_epoch = LeaseEpoch::new(1).unwrap();
+    let scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: inc,
+    };
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: inc,
+            root_folder_id: root,
+            slug: format!("l1-space-{seed}"),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let auth = notarium_core::auth::EngineAuthContext::for_human(
+        notarium_core::auth::VerifiedHuman::attest(
+            owner.clone(),
+            notarium_core::ids::GrantId::from_bytes([seed; 16]),
+            std::collections::BTreeMap::from([(
+                space_id,
+                notarium_core::auth::SpaceGrant {
+                    role: notarium_core::auth::SpaceRole::Owner,
+                    read_classes: notarium_core::classes::DocClass::all(),
+                    write_classes: notarium_core::classes::DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        ),
+    );
+    let ctx = notarium_core::ports::SpaceContext::new(
+        auth,
+        scope.clone(),
+        notarium_core::ports::CallBudget {
+            request: notarium_core::ids::RequestId::from_bytes([seed; 16]),
+            cancellation: notarium_core::ports::Cancellation::default(),
+            remaining: std::time::Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    (scope, active_epoch, owner, ctx)
+}
+
+#[tokio::test]
+async fn folder_move_and_restore_enforce_max_depth_including_trashed_descendants() {
+    use notarium_core::{
+        ids::FolderId,
+        ports::{MoveFolder, Mutation, NoteWritePort, Preconditions},
+    };
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for pg in [false, true] {
+        let root = TempDataRoot::new("l1-trashed-depth");
+        let cfg = if pg {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(16), &schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(16), root.data_root())
+        };
+        let (store, rt) = CanonicalRuntime::open(cfg).await.unwrap();
+        let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 16).await;
+
+        // Build target chain of depth 250 (root = 0, nodes 1..=250; MAX_FOLDER_DEPTH = 256).
+        let mut target_parent = None;
+        for i in 1u16..=250 {
+            let fid = FolderId::from_bytes([
+                0xA0,
+                (i >> 8) as u8,
+                (i & 0xff) as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+            ]);
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: target_parent,
+                    slug: format!("t-{i}"),
+                    display_name: format!("T{i}"),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            target_parent = Some(fid);
+        }
+        let deep_target = target_parent.unwrap();
+
+        // Build source subtree of depth 7 (s1 -> s2 -> ... -> s7), then trash s2..s7 via s2.
+        let mut src_ids = Vec::new();
+        let mut src_revs = Vec::new();
+        let mut src_parent = None;
+        for i in 1u8..=7 {
+            let fid = FolderId::from_bytes([0xB0, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            let (_, rev, _) = store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: src_parent,
+                    slug: format!("s-{i}"),
+                    display_name: format!("S{i}"),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            src_ids.push(fid.clone());
+            src_revs.push(rev);
+            src_parent = Some(fid);
+        }
+        // Trash s2 (making s2..s7 trashed descendants under active s1).
+        let (trashed_rev, _) = store
+            .set_folder_lifecycle(
+                &scope,
+                active_epoch,
+                &src_ids[1],
+                &src_revs[1],
+                Lifecycle::Trashed,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Moving active s1 under depth-250 target would place trashed s7 at depth 257 (>256).
+        // Must be rejected with InvalidState!
+        let mv = store
+            .move_folder(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xB1; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xB1; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: MoveFolder {
+                        folder: src_ids[0].clone(),
+                        new_parent: Some(deep_target),
+                    },
+                },
+            )
+            .await;
+        assert_validation_err(&mv, ValidationReason::InvalidState);
+
+        // Restoring s2 at its valid original position (depth 7 <= 256) succeeds.
+        store
+            .set_folder_lifecycle(
+                &scope,
+                active_epoch,
+                &src_ids[1],
+                &trashed_rev,
+                Lifecycle::Active,
+                &owner,
+                None,
+            )
+            .await
+            .unwrap();
+        let meta = store
+            .resolve_folder_path(ctx, Some(src_ids[1].clone()), String::new())
+            .await
+            .unwrap();
+        assert!(
+            meta.is_some(),
+            "pg={pg}: restored folder s2 must resolve again"
+        );
+
+        rt.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling() {
+    use notarium_core::{
+        auth::{InAppProviderScope, ProviderSpaceGrant, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{FolderId, ModelProfileId, NoteId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            ChangeKind, ChangeRead, ChangeReadResult, CreateNote, DeleteDisposition, DeleteNote,
+            Mutation, NoteWritePort, PageLimit, Preconditions, SpaceContext,
+        },
+        receipt::ChangeCursor,
+    };
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for pg in [false, true] {
+        let root = TempDataRoot::new("l1-purge-project-ceiling");
+        let cfg = if pg {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(17), &schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(17), root.data_root())
+        };
+        let (store, rt) = CanonicalRuntime::open(cfg).await.unwrap();
+        let (scope, active_epoch, owner, ctx) = l1_seed_space(&store, 17).await;
+        let sid = scope.space_id.clone();
+
+        let proj_a = FolderId::from_bytes([0xC1; 16]);
+        let proj_b = FolderId::from_bytes([0xC2; 16]);
+        for (fid, slug) in [(&proj_a, "proj-a"), (&proj_b, "proj-b")] {
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch,
+                    folder_id: fid.clone(),
+                    parent: None,
+                    slug: slug.into(),
+                    display_name: slug.into(),
+                    is_project: true,
+                    project_slug: Some(slug.into()),
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        }
+        let note_b = NoteId::from_bytes([0xC3; 16]);
+        let created_b = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xC3; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xC3; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note_b.clone(),
+                        parent: Some(proj_b.clone()),
+                        slug: "secret-b".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Secret B\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let purged = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: notarium_core::receipt::CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: notarium_core::ids::CommandKey::from_bytes([0xC4; 16]),
+                        hash: notarium_core::ids::ContentDigest::from_bytes([0xC4; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note_b.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Build an InAppProviderScope pinned to proj_a (space_wide = None).
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let verified = VerifiedHuman::attest(
+            owner.clone(),
+            notarium_core::ids::GrantId::from_bytes([0xC5; 16]),
+            std::collections::BTreeMap::from([(sid.clone(), grant)]),
+            true,
+        );
+        let mut allowed = DocClass::all();
+        allowed.remove(&DocClass::EncryptedNote);
+        let human_auth = notarium_core::auth::EngineAuthContext::for_human(verified);
+        let ceiling_auth = human_auth
+            .for_agent_run(
+                notarium_core::ids::AgentRunId::from_bytes([0xC9; 16]),
+                sid.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                human_auth.spaces().clone(),
+            )
+            .unwrap()
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([0xC6; 16]),
+                    model: ModelProfileId::from_bytes([0xC7; 16]),
+                    primary_space: sid.clone(),
+                    primary_project: Some(FolderRef {
+                        space_id: sid.clone(),
+                        folder_id: proj_a.clone(),
+                    }),
+                    primary_classes: allowed.clone(),
+                },
+                std::collections::BTreeMap::from([(
+                    sid.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: allowed,
+                        project_root: Some(proj_a.clone()),
+                    },
+                )]),
+            )
+            .unwrap();
+        let ceiling_ctx = SpaceContext::new(
+            ceiling_auth,
+            scope.clone(),
+            notarium_core::ports::CallBudget {
+                request: notarium_core::ids::RequestId::from_bytes([0xC8; 16]),
+                cancellation: notarium_core::ports::Cancellation::default(),
+                remaining: std::time::Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+        let log_read = ChangeRead::Log {
+            after: ChangeCursor {
+                scope: scope.clone(),
+                after: created_b.receipt.seq(),
+            },
+            through: purged.receipt.seq(),
+            limit: PageLimit::new(50).unwrap(),
+        };
+        let ChangeReadResult::Log(owner_page) =
+            store.read_changes(ctx, log_read.clone()).await.unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(
+            owner_page
+                .changes
+                .iter()
+                .any(|c| c.kind == ChangeKind::Purge),
+            "pg={pg}: space-wide owner must observe Purge change in (create_seq, purge_seq]: {:?}",
+            owner_page.changes
+        );
+
+        let ChangeReadResult::Log(page) = store.read_changes(ceiling_ctx, log_read).await.unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(
+            !page.changes.iter().any(|c| c.kind == ChangeKind::Purge),
+            "pg={pg}: project-only provider grant must NOT observe space-wide Purge changes: {:?}",
+            page.changes
+        );
+
+        rt.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
 }

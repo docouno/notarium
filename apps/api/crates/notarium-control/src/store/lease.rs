@@ -1,6 +1,6 @@
-//! Transaction lifetimes remain bounded even when the consumer stops polling.
+//! Bounded operation budgets and single-owner transaction leases.
 use super::{Transaction, WriteTransaction};
-use crate::error::{database, invalid};
+use crate::error::{database, database_not_committed, invalid};
 use notarium_core::{
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::ContentDigest,
@@ -8,13 +8,10 @@ use notarium_core::{
 };
 use std::{
     future::Future,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 
 fn budget_failure(effect: CommitEffect) -> OperationalFailure {
     OperationalFailure::new(
@@ -76,6 +73,33 @@ impl OperationBudget {
             result = operation => result,
         }
     }
+    /// Commits a write transaction under the operation budget. If the budget is
+    /// already cancelled or expired before `COMMIT`, the transaction rolls back
+    /// on drop with `CommitEffect::NotCommitted`; once `COMMIT` begins,
+    /// cancellation or timeout reports `CommitEffect::Unknown`. Ordinary writes
+    /// run inline; transactions carrying revocation fences or schedule pins keep
+    /// their leases held through DB completion.
+    pub async fn commit_tx(&self, tx: WriteTransaction) -> Result<(), PortError> {
+        self.check(CommitEffect::NotCommitted)?;
+        if tx.has_attached_leases() {
+            let handle = tx.spawn_commit();
+            return self.await_spawned(handle, "control commit worker").await;
+        }
+        self.run(tx.commit(), CommitEffect::Unknown).await
+    }
+    pub async fn await_spawned<T>(
+        &self,
+        handle: tokio::task::JoinHandle<Result<T, PortError>>,
+        worker: &'static str,
+    ) -> Result<T, PortError> {
+        let sleep_for = self.remaining_now();
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => Err(PortError::Cancelled(budget_failure(CommitEffect::Unknown))),
+            () = tokio::time::sleep(sleep_for) => Err(PortError::DeadlineExceeded(budget_failure(CommitEffect::Unknown))),
+            result = handle => result.map_err(|_| crate::error::unavailable(worker, CommitEffect::Unknown))?,
+        }
+    }
     pub async fn configure(&self, tx: &mut Transaction) -> Result<(), PortError> {
         // Override pool-default 250ms statement_timeout as well as idle timeout
         // so bounded cuts/imports/exports honour their explicit operation budget.
@@ -83,8 +107,6 @@ impl OperationBudget {
             let millis = self
                 .remaining
                 .saturating_sub(self.started.elapsed())
-                // Give the local watchdog time to acknowledge ROLLBACK before the
-                // server kills the connection as a process-failure fallback.
                 .saturating_add(Duration::from_secs(1))
                 .as_millis()
                 .clamp(1, i32::MAX as u128);
@@ -95,7 +117,7 @@ impl OperationBudget {
             .bind(&setting)
             .execute(&mut **tx)
             .await
-            .map_err(database)?;
+            .map_err(database_not_committed)?;
         }
         Ok(())
     }
@@ -112,7 +134,7 @@ impl LeasedTransaction {
             Self::Write(tx) => tx.inner_mut(),
         }
     }
-    async fn rollback(self) -> Result<(), PortError> {
+    pub async fn rollback(self) -> Result<(), PortError> {
         match self {
             Self::Read(Transaction::Sqlite(tx)) => tx.rollback().await.map_err(database),
             Self::Read(Transaction::Postgres(tx)) => tx.rollback().await.map_err(database),
@@ -121,128 +143,106 @@ impl LeasedTransaction {
     }
 }
 type RetentionCheck = Arc<dyn Fn() -> Result<(), PortError> + Send + Sync>;
-struct Shared {
-    stopped: AtomicBool,
-    notify: Notify,
-    failure: StdMutex<Option<PortError>>,
+
+#[derive(Clone)]
+pub(super) struct LeaseCheck {
+    budget: OperationBudget,
     retention: RetentionCheck,
 }
+impl LeaseCheck {
+    pub fn check(&self) -> Result<(), PortError> {
+        self.budget.check(CommitEffect::NotCommitted)?;
+        (self.retention)()
+    }
+}
+
+/// Active in-flight operation ownership moved out of `TransactionLease`.
+/// Field drop order is significant: `tx` drops before `slot` so a dropped
+/// future begins rolling back its transaction and immediately releases any
+/// export semaphore permit; explicit `rollback()` awaits rollback completion
+/// strictly before dropping `slot`.
+pub(super) struct InFlightLease {
+    pub tx: LeasedTransaction,
+    slot: Option<OwnedSemaphorePermit>,
+}
+impl InFlightLease {
+    pub async fn rollback(self) -> Result<(), PortError> {
+        let Self { tx, slot } = self;
+        let result = tx.rollback().await;
+        drop(slot);
+        result
+    }
+    pub fn into_tx(self) -> LeasedTransaction {
+        let Self { tx, slot } = self;
+        drop(slot);
+        tx
+    }
+}
+
+/// Single-owner transaction lease for multi-page export/import cuts. Taking the
+/// transaction and slot together for an in-flight operation guarantees that
+/// dropping that future immediately rolls back the database transaction,
+/// releases any export slot, and poisons the handle so subsequent calls cannot
+/// continue or commit a partial cut.
 pub(super) struct TransactionLease {
-    pub state: Arc<Mutex<Option<LeasedTransaction>>>,
+    tx: Option<LeasedTransaction>,
     pub budget: OperationBudget,
-    shared: Arc<Shared>,
-    worker: Option<tokio::task::JoinHandle<Result<(), PortError>>>,
-}
-/// An active page operation owns the right to keep the cut usable. Dropping its
-/// future (without signalling Cancellation) must also abort the entire cut.
-pub(super) struct OperationGuard {
-    shared: Arc<Shared>,
-    completed: bool,
-}
-impl OperationGuard {
-    pub fn complete(mut self) {
-        self.completed = true;
-    }
-}
-impl Drop for OperationGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.shared.stopped.store(true, Ordering::SeqCst);
-            self.shared.notify.notify_one();
-        }
-    }
+    retention: RetentionCheck,
+    slot: Option<OwnedSemaphorePermit>,
 }
 impl TransactionLease {
-    pub fn operation(&self) -> OperationGuard {
-        OperationGuard {
-            shared: self.shared.clone(),
-            completed: false,
-        }
-    }
     pub fn new(
         value: LeasedTransaction,
         budget: OperationBudget,
         retention: RetentionCheck,
         slot: Option<OwnedSemaphorePermit>,
-        retention_poll: Option<Duration>,
     ) -> Self {
-        let state = Arc::new(Mutex::new(Some(value)));
-        let shared = Arc::new(Shared {
-            stopped: AtomicBool::new(false),
-            notify: Notify::new(),
-            failure: StdMutex::new(None),
-            retention,
-        });
-        let worker_state = state.clone();
-        let worker_shared = shared.clone();
-        let worker_budget = budget.clone();
-        let worker = tokio::spawn(async move {
-            let _slot = slot;
-            loop {
-                if worker_shared.stopped.load(Ordering::SeqCst) {
-                    break;
-                }
-                let result = worker_budget
-                    .check(CommitEffect::NotCommitted)
-                    .and_then(|()| (worker_shared.retention)());
-                if let Err(error) = result {
-                    *worker_shared.failure.lock().expect("lease failure lock") = Some(error);
-                    break;
-                }
-                let wait_for = match retention_poll {
-                    Some(interval) => worker_budget.remaining_now().min(interval),
-                    None => worker_budget.remaining_now(),
-                };
-                tokio::select! {
-                    biased;
-                    _ = worker_shared.notify.notified() => {},
-                    () = worker_budget.cancellation().cancelled() => {},
-                    () = tokio::time::sleep(wait_for) => {},
-                }
-            }
-            let value = worker_state.lock().await.take();
-            if let Some(value) = value {
-                value.rollback().await?;
-            }
-            Ok(())
-        });
         Self {
-            state,
+            tx: Some(value),
             budget,
-            shared,
-            worker: Some(worker),
+            retention,
+            slot,
+        }
+    }
+    pub fn checker(&self) -> LeaseCheck {
+        LeaseCheck {
+            budget: self.budget.clone(),
+            retention: self.retention.clone(),
         }
     }
     pub fn check(&self) -> Result<(), PortError> {
         self.budget.check(CommitEffect::NotCommitted)?;
-        if let Some(error) = self
-            .shared
-            .failure
-            .lock()
-            .expect("lease failure lock")
-            .as_ref()
-        {
-            return Err(error.clone());
+        (self.retention)()
+    }
+    pub async fn take_for_operation(&mut self) -> Result<InFlightLease, PortError> {
+        if let Err(err) = self.check() {
+            let _ = self.close().await;
+            return Err(err);
         }
-        if self.shared.stopped.load(Ordering::SeqCst) {
-            return Err(invalid(ValidationReason::InvalidState));
+        match self.tx.take() {
+            Some(tx) => Ok(InFlightLease {
+                tx,
+                slot: self.slot.take(),
+            }),
+            None => {
+                self.slot = None;
+                Err(invalid(ValidationReason::InvalidState))
+            }
         }
-        (self.shared.retention)()
+    }
+    pub fn restore(&mut self, active: InFlightLease) {
+        self.tx = Some(active.tx);
+        self.slot = active.slot;
     }
     pub async fn close(&mut self) -> Result<(), PortError> {
-        self.shared.stopped.store(true, Ordering::SeqCst);
-        self.shared.notify.notify_one();
-        if let Some(worker) = self.worker.take() {
-            worker.await.map_err(|_| {
-                crate::error::unavailable("control lease worker", CommitEffect::Unknown)
-            })??;
-        }
-        Ok(())
-    }
-}
-impl Drop for TransactionLease {
-    fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::SeqCst);
-        self.shared.notify.notify_one();
+        let slot = self.slot.take();
+        let tx = self.tx.take();
+        let result = if let Some(tx) = tx {
+            tx.rollback().await
+        } else {
+            Ok(())
+        };
+        drop(slot);
+        result
     }
 }

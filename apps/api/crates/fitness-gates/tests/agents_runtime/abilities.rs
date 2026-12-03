@@ -1,0 +1,1554 @@
+use super::{
+    runtime_ability_cases::{approve_disclosure, identity, loopback_provider},
+    *,
+};
+use notarium_agents::mcp::runtime_abilities;
+use notarium_canonical::CreateFolderSpec;
+use notarium_core::{
+    auth::{ChatAudience, SpaceKind, SpaceRole},
+    classes::{DocClass, ProviderMessage},
+    error::ValidationReason,
+    model::{FolderRef, NoteRef},
+    ports::{
+        AbilityIdentity, AbilityScope, AccountMutation, ClaimSchedule, CreateSchedule, CreateSpace,
+        MembershipChange, NewAccount, PreferenceModelKind, ProviderAttachmentTarget,
+        ScheduleAbilitySelection, ScheduleClaim, ScheduleDefinition, SelectProvider,
+    },
+    value::Timestamp,
+};
+use tokio::net::TcpListener;
+
+/// Verifies plain `.abilities/*.md` (`DocClass::Skill`) across all four scopes
+/// (`System`, `Instance`, `Space`, `Project`), precedence (`Project > Space >
+/// Instance > System`), many-to-many `Role -> [Skill]` attachment with
+/// directional `can_attach`, `ability_mutes`, `budgetTokens` skill omission,
+/// and deletion/system-protection rules.
+pub(super) async fn overrides_and_promotion(fixture: &RuntimeFixture) {
+    let shared = fixture
+        .control
+        .create_space(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: identity(fixture, &fixture.human, 180).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([180; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Abilities Scope Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let storage = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let project = FolderRef {
+        space_id: shared.history.space_id.clone(),
+        folder_id: FolderId::from_bytes([181; 16]),
+    };
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: storage.active_epoch,
+            folder_id: project.folder_id.clone(),
+            parent: None,
+            slug: "alpha".into(),
+            display_name: "Alpha".into(),
+            is_project: true,
+            project_slug: Some("alpha".into()),
+            actor: human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let project_handle = format!("{}/alpha", shared.slug);
+
+    // 1. Create a shared Instance skill and verify many-to-many attachment across two roles.
+    let inst_skill = call(
+        fixture,
+        &human,
+        181,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "engineering-culture",
+            "description": "Shared culture across spaces",
+            "instructions": "Verify invariants with tests before shipping.",
+            "scope": { "kind": "instance" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inst_skill.structured_content["scope"]["kind"], "instance");
+    let inst_skill_ref = inst_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let space_role = call(
+        fixture,
+        &human,
+        182,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "rust-dev",
+            "description": "Rust engineer",
+            "instructions": "Write safe idiomatic Rust.",
+            "scope": { "kind": "space", "space": shared.slug },
+            "skills": [inst_skill_ref.clone(), "system:research-evidence"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        space_role.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let project_role = call(
+        fixture,
+        &human,
+        183,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "python-dev",
+            "description": "Python engineer",
+            "instructions": "Write typed Python.",
+            "scope": { "kind": "project", "project": project_handle },
+            "skills": [inst_skill_ref.clone()]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        project_role.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Both roles activate the shared Instance skill.
+    let rust_act = call(
+        fixture,
+        &human,
+        184,
+        "use_role",
+        json!({ "role": "rust-dev", "space": shared.slug }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rust_act.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let py_act = call(
+        fixture,
+        &human,
+        185,
+        "use_role",
+        json!({ "role": "python-dev", "project": project_handle }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        py_act.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        py_act.structured_content["skills"][0]["name"],
+        "engineering-culture"
+    );
+
+    // 2. Directional `can_attach`: Instance role cannot attach Space/Project skill;
+    //    Space role cannot attach Project skill; Skill cannot attach skills.
+    let proj_skill = call(
+        fixture,
+        &human,
+        186,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "alpha-only-skill",
+            "description": "Local to alpha",
+            "instructions": "Alpha secret recipe.",
+            "scope": { "kind": "project", "project": project_handle }
+        }),
+    )
+    .await
+    .unwrap();
+    let proj_skill_ref = proj_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            187,
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "bad-instance-role",
+                "instructions": "Must fail",
+                "scope": { "kind": "instance" },
+                "skills": [proj_skill_ref.clone()]
+            })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::ScopeMismatch
+    ));
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            188,
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "bad-space-role",
+                "instructions": "Must fail",
+                "scope": { "kind": "space", "space": shared.slug },
+                "skills": [proj_skill_ref.clone()]
+            })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::ScopeMismatch
+    ));
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            189,
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "nested-skill",
+                "instructions": "Must fail",
+                "scope": { "kind": "space", "space": shared.slug },
+                "skills": [inst_skill_ref.clone()]
+            })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+
+    // 3. Precedence: Project > Space > Instance.
+    call(
+        fixture,
+        &human,
+        190,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "layered-guide",
+            "instructions": "INSTANCE_LAYER_BODY",
+            "scope": { "kind": "instance" }
+        }),
+    )
+    .await
+    .unwrap();
+    let space_layer = call(
+        fixture,
+        &human,
+        191,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "layered-guide",
+            "instructions": "SPACE_LAYER_BODY",
+            "scope": { "kind": "space", "space": shared.slug }
+        }),
+    )
+    .await
+    .unwrap();
+    let proj_layer = call(
+        fixture,
+        &human,
+        192,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "layered-guide",
+            "instructions": "PROJECT_LAYER_BODY",
+            "scope": { "kind": "project", "project": project_handle }
+        }),
+    )
+    .await
+    .unwrap();
+    let at_project = call(
+        fixture,
+        &human,
+        193,
+        "use_skill",
+        json!({ "skill": "layered-guide", "project": project_handle }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        at_project.structured_content["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("PROJECT_LAYER_BODY")
+    );
+    let at_space = call(
+        fixture,
+        &human,
+        194,
+        "use_skill",
+        json!({ "skill": "layered-guide", "space": shared.slug }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        at_space.structured_content["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("SPACE_LAYER_BODY")
+    );
+    let personal_slug = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.kind == SpaceKind::Personal)
+        .unwrap()
+        .slug;
+    let at_personal = call(
+        fixture,
+        &human,
+        195,
+        "use_skill",
+        json!({ "skill": "layered-guide", "space": personal_slug }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        at_personal.structured_content["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("INSTANCE_LAYER_BODY")
+    );
+
+    // 4. Mute / unmute via edit_ability hides in runtime, preserves in authoring,
+    //    and falls through precedence to the next unmuted layer.
+    call(
+        fixture,
+        &human,
+        196,
+        "edit_ability",
+        json!({ "ref": proj_layer.structured_content["ref"], "muted": true }),
+    )
+    .await
+    .unwrap();
+    let after_mute = call(
+        fixture,
+        &human,
+        197,
+        "use_skill",
+        json!({ "skill": "layered-guide", "project": project_handle }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        after_mute.structured_content["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("SPACE_LAYER_BODY"),
+        "muting Project layer must fall through to Space layer"
+    );
+    let authoring_list = call(
+        fixture,
+        &human,
+        198,
+        "list_abilities",
+        json!({ "view": "authoring", "q": "layered-guide", "project": project_handle }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        authoring_list.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    call(
+        fixture,
+        &human,
+        199,
+        "edit_ability",
+        json!({ "ref": proj_layer.structured_content["ref"], "muted": false }),
+    )
+    .await
+    .unwrap();
+
+    // 5. System abilities can be muted/unmuted, but cannot be edited or deleted.
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            200,
+            "edit_ability",
+            json!({ "ref": "system:research", "instructions": "tamper" })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            201,
+            "delete_ability",
+            json!({ "ref": "system:research" })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+    ));
+    let muted_sys = call(
+        fixture,
+        &human,
+        202,
+        "edit_ability",
+        json!({ "ref": "system:grooming", "muted": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(muted_sys.structured_content["muted"], true);
+    assert!(matches!(
+        call(
+            fixture,
+            &human,
+            203,
+            "use_role",
+            json!({ "role": "grooming" })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    call(
+        fixture,
+        &human,
+        204,
+        "edit_ability",
+        json!({ "ref": "system:grooming", "muted": false }),
+    )
+    .await
+    .unwrap();
+
+    // 6. Budget omission: an oversized attached skill lands in `omittedSkills`.
+    let big_body = "Detailed checklist item. ".repeat(120);
+    let big_skill = call(
+        fixture,
+        &human,
+        205,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "big-checklist",
+            "description": "Large skill",
+            "instructions": big_body,
+            "scope": { "kind": "space", "space": shared.slug }
+        }),
+    )
+    .await
+    .unwrap();
+    call(
+        fixture,
+        &human,
+        206,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "compact-role",
+            "instructions": "Short role prompt.",
+            "scope": { "kind": "space", "space": shared.slug },
+            "skills": [big_skill.structured_content["ref"]]
+        }),
+    )
+    .await
+    .unwrap();
+    let tight = call(
+        fixture,
+        &human,
+        207,
+        "use_role",
+        json!({ "role": "compact-role", "space": shared.slug, "budgetTokens": 120 }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        tight.structured_content["skills"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        tight.structured_content["omittedSkills"][0]["name"],
+        "big-checklist"
+    );
+
+    // 7. Deleting a Space-layer ability note removes it from runtime discovery.
+    let del = call(
+        fixture,
+        &human,
+        208,
+        "delete_ability",
+        json!({ "ref": space_layer.structured_content["ref"] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del.structured_content["deleted"], true);
+}
+
+async fn instance_space_taint_admin_and_keeper(pg: bool) {
+    let mut fixture = RuntimeFixture::open_named(pg, "instance_space_abilities").await;
+    let admin = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared = fixture
+        .control
+        .create_space(
+            admin.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin, 1).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([190; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "Team Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // Create a non-admin member with AbilityWrite who is Editor in Team Space.
+    let created_bob = fixture
+        .control
+        .create_account(
+            admin.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin, 2).await,
+                input: NewAccount {
+                    username: "bob".into(),
+                    email: None,
+                    display_name: "Bob".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bob_id = created_bob.value.id.clone();
+    let bob_token =
+        notarium_control::auth::token::mint(notarium_control::auth::token::TokenKind::Session)
+            .unwrap();
+    fixture
+        .storage
+        .observer
+        .seed_session(
+            &bob_id,
+            &AuthSessionId::from_bytes([191; 16]),
+            &bob_token,
+            fixture
+                .storage
+                .clock
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+    let shared_space_ctx = SpaceContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        shared.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .control
+        .change_membership(
+            shared_space_ctx,
+            MembershipChange {
+                command: CommandKey::from_bytes([193; 16]),
+                member: bob_id.clone(),
+                role: Some(SpaceRole::Editor),
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+
+    let bob_auth = fixture
+        .control
+        .resolve(notarium_core::ports::PreAuthContext {
+            evidence: notarium_core::ports::AuthEvidence::new(
+                notarium_core::ports::AuthEvidenceKind::Session,
+                bob_token.secret.expose().to_owned(),
+            )
+            .with_human_management()
+            .with_ability_write(),
+            budget: budget(),
+        })
+        .await
+        .unwrap();
+    let bob = AccountContext::new(bob_auth, budget());
+
+    // Admin creates an Instance skill + Instance role.
+    let inst_skill = call(
+        &fixture,
+        &admin,
+        4,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "global-policy",
+            "instructions": "GLOBAL_POLICY_TEXT",
+            "scope": { "kind": "instance" }
+        }),
+    )
+    .await
+    .unwrap();
+    let inst_skill_ref = inst_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inst_role = call(
+        &fixture,
+        &admin,
+        5,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "global-reviewer",
+            "instructions": "GLOBAL_REVIEWER_TEXT",
+            "scope": { "kind": "instance" },
+            "skills": [inst_skill_ref.clone()]
+        }),
+    )
+    .await
+    .unwrap();
+    let inst_role_ref = inst_role.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Non-admin cannot create, edit, or delete Instance abilities, but CAN read/use them.
+    assert!(matches!(
+        call(
+            &fixture,
+            &bob,
+            6,
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "bob-instance-skill",
+                "instructions": "denied",
+                "scope": { "kind": "instance" }
+            })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    assert!(matches!(
+        call(
+            &fixture,
+            &bob,
+            7,
+            "edit_ability",
+            json!({ "ref": inst_role_ref.clone(), "instructions": "tamper" })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    assert!(matches!(
+        call(
+            &fixture,
+            &bob,
+            8,
+            "delete_ability",
+            json!({ "ref": inst_role_ref.clone() })
+        )
+        .await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    let bob_used = call(
+        &fixture,
+        &bob,
+        9,
+        "use_role",
+        json!({ "role": "global-reviewer" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bob_used.structured_content["skills"][0]["name"],
+        "global-policy"
+    );
+
+    // In-app Shared chat loads Instance role + skill WITHOUT cross-space BranchTaint.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &admin, &listener, 10, false).await;
+    let admin_refreshed = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    approve_disclosure(
+        &fixture,
+        &admin_refreshed,
+        &local,
+        20,
+        ProviderAttachmentTarget::Personal {
+            owner: admin_refreshed.auth().principal().clone(),
+            space: shared.history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &admin_refreshed,
+        &local,
+        30,
+        ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+        [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
+    )
+    .await;
+
+    let shared_ep = EpisodeId::from_bytes([191; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 40).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: shared_ep.clone(),
+                        name: None,
+                    },
+                    project_hint: None,
+                    active_role: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let shared_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([191; 16]),
+            shared.history.space_id.clone(),
+            ChatAudience::Shared,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(shared_ep.clone());
+    let shared_ctx =
+        SpaceContext::new(shared_run.clone(), shared.history.clone(), budget()).unwrap();
+    let selection = local
+        .provider
+        .select_provider(
+            shared_ctx.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    notarium_agents::mcp::bind_chat_role_for_test(
+        &local.registry,
+        admin_refreshed.clone(),
+        shared_ctx.clone(),
+        &selection,
+        &shared_ep,
+        "global-reviewer",
+        None,
+        &AgentRunId::from_bytes([191; 16]),
+    )
+    .await
+    .unwrap();
+    let loaded =
+        runtime_abilities::interactive(&local.registry, &shared_ctx, &selection, &shared_ep)
+            .await
+            .unwrap();
+    assert!(
+        !shared_run.taint().is_tainted(),
+        "reading Instance role and skill in Shared chat must not taint the branch"
+    );
+    assert!(matches!(
+        loaded.parts.as_slice(),
+        [ProviderMessage::Document(_), ProviderMessage::Document(_)]
+    ));
+
+    // Keeper schedule approved for the Instance role + skill claims cleanly and
+    // pauses with RoleChanged once the Instance role note is edited.
+    let role_identity = AbilityIdentity::parse_mute_key(&inst_role_ref).unwrap();
+    let approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: role_identity,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(approval.approved_role.scope, AbilityScope::Instance);
+    assert_eq!(approval.approved_skills.len(), 1);
+    assert_eq!(approval.approved_skills[0].scope, AbilityScope::Instance);
+
+    let orig_clock = fixture
+        .storage
+        .clock
+        .0
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let slot1 = Timestamp::parse("2026-11-01T00:00:00Z").unwrap();
+    fixture.storage.clock.0.store(
+        slot1.unix_seconds() * 1000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let schedule_id = ScheduleId::from_bytes([192; 16]);
+    let created_sched = fixture
+        .control
+        .create_schedule(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 50).await,
+                input: CreateSchedule {
+                    id: schedule_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: None,
+                        title: "Instance Role Keeper".into(),
+                        init_prompt: "Run review.".into(),
+                        cron: "0 0 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: approval.approved_role.clone(),
+                        limits: notarium_core::ports::control::RunLimits::default(),
+                    },
+                    approved_skills: approval.approved_skills.clone(),
+                    next_slot: slot1,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let sched_maint = MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+        budget: budget(),
+    };
+    let claimed = fixture
+        .control
+        .claim_schedule(
+            sched_maint.clone(),
+            ClaimSchedule {
+                schedule: schedule_id.clone(),
+                slot: slot1,
+                current_role: approval.approved_role.clone(),
+                expected: created_sched.value.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        context: keeper_ctx,
+        schedule: after_claim,
+        ..
+    } = claimed
+    else {
+        panic!("expected keeper claim to succeed with Instance role and skill");
+    };
+    let keeper_sel = local
+        .provider
+        .select_provider(
+            (*keeper_ctx).clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    let keeper_loaded = runtime_abilities::keeper(
+        &local.registry,
+        &keeper_ctx,
+        &keeper_sel,
+        &approval.approved_role,
+        &approval.approved_skills,
+    )
+    .await
+    .unwrap();
+    assert_eq!(keeper_loaded.parts.len(), 2);
+    assert!(!keeper_ctx.auth().taint().is_tainted());
+
+    // Muting either an approved attached skill or the approved role mid-run must
+    // immediately block `runtime_abilities::keeper` (live control-plane Keeper
+    // revalidation fails closed with `AuthenticationFailed`).
+    for (idx, muted_target) in [
+        (51u8, approval.approved_skills[0].identity.clone()),
+        (53u8, approval.approved_role.identity.clone()),
+    ] {
+        fixture
+            .control
+            .set_ability_mute(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: notarium_core::receipt::AccountCommandIdentity {
+                        actor: admin_refreshed.auth().principal().clone(),
+                        owner: admin_refreshed.auth().principal().clone(),
+                        key: CommandKey::from_bytes([idx; 16]),
+                        hash: ContentDigest::from_bytes([idx; 32]),
+                        expected: ControlRevision::ZERO,
+                    },
+                    input: SetAbilityMute {
+                        ability: muted_target.clone(),
+                        muted: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let muted_err = runtime_abilities::keeper(
+            &local.registry,
+            &keeper_ctx,
+            &keeper_sel,
+            &approval.approved_role,
+            &approval.approved_skills,
+        )
+        .await;
+        assert!(
+            matches!(
+                muted_err,
+                Err(PortError::Domain(DomainError::AuthenticationFailed))
+            ),
+            "runtime_abilities::keeper must reject muted role/skill during an active run with AuthenticationFailed, got {:?}",
+            muted_err.err()
+        );
+        fixture
+            .control
+            .set_ability_mute(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: notarium_core::receipt::AccountCommandIdentity {
+                        actor: admin_refreshed.auth().principal().clone(),
+                        owner: admin_refreshed.auth().principal().clone(),
+                        key: CommandKey::from_bytes([idx + 1; 16]),
+                        hash: ContentDigest::from_bytes([idx + 1; 32]),
+                        expected: ControlRevision::ZERO,
+                    },
+                    input: SetAbilityMute {
+                        ability: muted_target,
+                        muted: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime_abilities::keeper(
+                &local.registry,
+                &keeper_ctx,
+                &keeper_sel,
+                &approval.approved_role,
+                &approval.approved_skills,
+            )
+            .await
+            .expect("unmuting role/skill must restore runtime_abilities::keeper")
+            .parts
+            .len(),
+            2
+        );
+    }
+
+    // 1. Author a Space role linking the Instance skill by bare NoteId (no space prefix) and
+    //    verify schedule_ability_candidate resolves and pins it cleanly via Instance fallback.
+    let inst_skill_note_id = inst_skill.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shared_write_ctx = SpaceContext::new(
+        admin_refreshed.auth().clone(),
+        shared.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let bare_role_note = NoteId::from_bytes([194; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_write_ctx.clone(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared_write_ctx.scope().clone(),
+                    actor: shared_write_ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([194; 16]),
+                    hash: ContentDigest::from_bytes([194; 32]),
+                },
+                preconditions: notarium_core::ports::Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: bare_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "bare-inst-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: bare-inst-role\nskills:\n  - {inst_skill_note_id}\n---\n\nBare Instance skill link role.\n"
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bare_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: bare_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("bare NoteId link to Instance skill must pass schedule approval");
+    assert_eq!(bare_approval.approved_skills.len(), 1);
+    assert_eq!(
+        bare_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+
+    // 2. Author a slug-linked Space role (`skills: [global-policy]`) and verify that creating
+    //    a higher-precedence Space skill with slug `global-policy` triggers slug-shadowing
+    //    rejection during pin_schedule_abilities, while muting that shadowing Space skill lets
+    //    the approved Instance skill pin cleanly.
+    let slug_role_note = NoteId::from_bytes([195; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_write_ctx.clone(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared_write_ctx.scope().clone(),
+                    actor: shared_write_ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([195; 16]),
+                    hash: ContentDigest::from_bytes([195; 32]),
+                },
+                preconditions: notarium_core::ports::Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: slug_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "slug-reviewer".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: slug-reviewer\nskills:\n  - global-policy\n---\n\nSlug-linked role.\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: slug_role_note.clone(),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(slug_approval.approved_skills.len(), 1);
+    assert_eq!(
+        slug_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+
+    let space_shadow = call(
+        &fixture,
+        &admin_refreshed,
+        55,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "global-policy",
+            "instructions": "SPACE_OVERRIDE_TEXT",
+            "scope": { "kind": "space", "space": shared.history.space_id.as_str() }
+        }),
+    )
+    .await
+    .unwrap();
+    let space_shadow_ref = space_shadow.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let space_shadow_id = AbilityIdentity::parse_mute_key(&space_shadow_ref).unwrap();
+    let slug_keeper_auth = admin_refreshed
+        .auth()
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([195; 16]),
+            shared.history.space_id.clone(),
+            None,
+            std::collections::BTreeSet::from([
+                NoteRef {
+                    space_id: shared.history.space_id.clone(),
+                    note_id: slug_role_note.clone(),
+                },
+                slug_approval.approved_skills[0].note_ref().unwrap().clone(),
+            ]),
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    let pinned_refs = vec![
+        slug_approval.approved_role.clone(),
+        slug_approval.approved_skills[0].clone(),
+    ];
+    let shadow_pin = fixture
+        .canonical
+        .pin_schedule_abilities(
+            AccountContext::new(slug_keeper_auth.clone(), budget()),
+            pinned_refs.clone(),
+            std::collections::BTreeSet::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            shadow_pin,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "unpinned Space skill shadowing slug-linked Instance skill must reject pin_schedule_abilities"
+    );
+    let mut muted_lease = fixture
+        .canonical
+        .pin_schedule_abilities(
+            AccountContext::new(slug_keeper_auth, budget()),
+            pinned_refs,
+            std::collections::BTreeSet::from([space_shadow_id]),
+        )
+        .await
+        .expect(
+            "muting the shadowing Space skill must let the approved Instance skill pin cleanly",
+        );
+    muted_lease.close().await.unwrap();
+    call(
+        &fixture,
+        &admin_refreshed,
+        56,
+        "delete_ability",
+        json!({ "ref": space_shadow_ref }),
+    )
+    .await
+    .unwrap();
+
+    // Edit the Instance role note -> Keeper runtime loader fails RoleModifiedReconsent
+    // and next claim pauses the schedule with RoleChanged.
+    call(
+        &fixture,
+        &admin_refreshed,
+        60,
+        "edit_ability",
+        json!({ "ref": inst_role_ref, "instructions": "CHANGED_ROLE_BODY" }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        runtime_abilities::keeper(
+            &local.registry,
+            &keeper_ctx,
+            &keeper_sel,
+            &approval.approved_role,
+            &approval.approved_skills,
+        )
+        .await,
+        Err(PortError::Domain(DomainError::RoleModifiedReconsent { .. }))
+    ));
+    let slot2 = Timestamp::parse("2026-11-01T01:00:00Z").unwrap();
+    fixture.storage.clock.0.store(
+        slot2.unix_seconds() * 1000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let paused = fixture
+        .control
+        .claim_schedule(
+            sched_maint,
+            ClaimSchedule {
+                schedule: schedule_id,
+                slot: slot2,
+                current_role: approval.approved_role,
+                expected: after_claim.revision,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        paused,
+        ScheduleClaim::Paused(notarium_core::ports::SchedulePauseReason::RoleChanged)
+    ));
+    // Mid-run Slug skill shadowing & unmute shadowing must fail closed inside
+    // `precheck_keeper_catalog` / `runtime_abilities::keeper` (not only at claim time).
+    let slug_role_note = NoteId::from_bytes([197; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([197; 16]),
+                    hash: ContentDigest::from_bytes([197; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: slug_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "slug-shadow-role".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: slug-shadow-role\nskills:\n  - global-policy\n---\nSLUG_SHADOW_ROLE_BODY\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_role_id = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: shared.history.space_id.clone(),
+            note_id: slug_role_note,
+        },
+    };
+    let slug_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: slug_role_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(slug_approval.approved_skills.len(), 1);
+    assert_eq!(
+        slug_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+    let slug_sched_id = ScheduleId::from_bytes([198; 16]);
+    let slug_sched = fixture
+        .control
+        .create_schedule(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 60).await,
+                input: CreateSchedule {
+                    id: slug_sched_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: None,
+                        title: "Slug Shadow Keeper".into(),
+                        init_prompt: "Check mid-run slug shadowing.".into(),
+                        cron: "0 0 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: slug_approval.approved_role.clone(),
+                        limits: notarium_core::ports::control::RunLimits::default(),
+                    },
+                    approved_skills: slug_approval.approved_skills.clone(),
+                    next_slot: slot2,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_claimed = fixture
+        .control
+        .claim_schedule(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+                budget: budget(),
+            },
+            ClaimSchedule {
+                schedule: slug_sched_id,
+                slot: slot2,
+                current_role: slug_approval.approved_role.clone(),
+                expected: slug_sched.value.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        context: slug_keeper_ctx,
+        ..
+    } = slug_claimed
+    else {
+        panic!("expected slug shadow keeper schedule claim to succeed");
+    };
+    let slug_keeper_sel = local
+        .provider
+        .select_provider(
+            (*slug_keeper_ctx).clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime_abilities::keeper(
+            &local.registry,
+            &slug_keeper_ctx,
+            &slug_keeper_sel,
+            &slug_approval.approved_role,
+            &slug_approval.approved_skills,
+        )
+        .await
+        .unwrap()
+        .parts
+        .len(),
+        2
+    );
+    // Create higher-precedence Space skill shadowing `global-policy` mid-run -> must fail closed.
+    let space_shadow_note = NoteId::from_bytes([199; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([199; 16]),
+                    hash: ContentDigest::from_bytes([199; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: space_shadow_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "global-policy-space-shadow".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: global-policy\n---\nSPACE_SHADOW_OVERRIDE\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let shadowed_err = runtime_abilities::keeper(
+        &local.registry,
+        &slug_keeper_ctx,
+        &slug_keeper_sel,
+        &slug_approval.approved_role,
+        &slug_approval.approved_skills,
+    )
+    .await;
+    assert!(
+        matches!(
+            shadowed_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "mid-run Space skill shadowing a Slug link must reject active Keeper run, got {:?}",
+        shadowed_err.err()
+    );
+    // Muting the Space shadowing skill restores active Keeper execution; unmuting blocks it again.
+    let shadow_identity = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: shared.history.space_id.clone(),
+            note_id: space_shadow_note,
+        },
+    };
+    fixture
+        .control
+        .set_ability_mute(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: notarium_core::receipt::AccountCommandIdentity {
+                    actor: admin_refreshed.auth().principal().clone(),
+                    owner: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([201; 16]),
+                    hash: ContentDigest::from_bytes([201; 32]),
+                    expected: ControlRevision::ZERO,
+                },
+                input: SetAbilityMute {
+                    ability: shadow_identity.clone(),
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime_abilities::keeper(
+            &local.registry,
+            &slug_keeper_ctx,
+            &slug_keeper_sel,
+            &slug_approval.approved_role,
+            &slug_approval.approved_skills,
+        )
+        .await
+        .expect("muting higher-precedence shadowing Space skill must restore active Keeper")
+        .parts
+        .len(),
+        2
+    );
+    fixture
+        .control
+        .set_ability_mute(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: notarium_core::receipt::AccountCommandIdentity {
+                    actor: admin_refreshed.auth().principal().clone(),
+                    owner: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([202; 16]),
+                    hash: ContentDigest::from_bytes([202; 32]),
+                    expected: ControlRevision::ZERO,
+                },
+                input: SetAbilityMute {
+                    ability: shadow_identity,
+                    muted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let unmuted_shadow_err = runtime_abilities::keeper(
+        &local.registry,
+        &slug_keeper_ctx,
+        &slug_keeper_sel,
+        &slug_approval.approved_role,
+        &slug_approval.approved_skills,
+    )
+    .await;
+    assert!(
+        matches!(
+            unmuted_shadow_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "unmuting higher-precedence shadowing Space skill mid-run must reject active Keeper, got {:?}",
+        unmuted_shadow_err.err()
+    );
+
+    fixture
+        .storage
+        .clock
+        .0
+        .store(orig_clock, std::sync::atomic::Ordering::SeqCst);
+
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_instance_space_taint_admin_and_keeper() {
+    instance_space_taint_admin_and_keeper(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_instance_space_taint_admin_and_keeper() {
+    instance_space_taint_admin_and_keeper(true).await;
+}

@@ -30,7 +30,7 @@ use notarium_core::{
         DeleteNote, EditNote, EventBusPort, GroupCount, GroupKey, JobState, LinkReadPort,
         MaintenanceContext, MoveBoardCard, MoveFolder, Mutation, NoteQuery, NoteReadPort,
         NoteRevision, NoteWritePort, PageLimit, Preconditions, RankExpectation, RankNeighbor,
-        RenameFolder, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
+        RenameProject, ServiceAuthority, ServicePurpose, SpaceContext, SpaceEvent, SpaceEventKind,
         StructuralReadPort, ViewGraphPort, ViewQuery, ViewRef,
     },
     query::{
@@ -190,6 +190,7 @@ async fn create_note(
             mutation(
                 ctx,
                 CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes(rand16()),
                     parent,
                     slug: slug.to_owned(),
@@ -287,9 +288,12 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         .unwrap();
     assert!(checkpoint.is_file());
 
-    // Stop the projector while leaving canonical running with its registered eraser.
+    // Stop the projector while canonical commits an offline Purge. Canonical
+    // advances required_erasure_seq immediately without synchronous derived
+    // cleanup hooks; restarting the projector must gate stale visibility and
+    // scrub both the derived SQLite table and the stale mmap checkpoint.
     runtime.shutdown().await.unwrap();
-    store
+    let purged = store
         .delete_note(
             owner.clone(),
             mutation(
@@ -302,6 +306,21 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
         )
         .await
         .unwrap();
+    assert!(
+        store.live_visibility_fence().required_erasure_seq(&scope) >= purged.receipt.seq(),
+        "offline SQLite purge must advance required_erasure_seq immediately"
+    );
+
+    let reopened = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        gen1,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &reopened, &scope).await;
 
     // Both the SQLite derived table and the local mmap checkpoint must be erased.
     let db = rusqlite::Connection::open(root.derived(gen1)).unwrap();
@@ -315,8 +334,9 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
     assert_eq!(remaining, 0);
     assert!(
         !checkpoint.exists(),
-        "offline SQLite purge must remove stale mmap checkpoints"
+        "offline SQLite purge must remove stale mmap checkpoints on restart"
     );
+    reopened.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }
 
@@ -523,6 +543,14 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                     requested,
                 )
                 .unwrap();
+            if !allowed {
+                assert!(matches!(
+                    SpaceContext::new(auth.clone(), scope_b.clone(), budget()),
+                    Err(DomainError::ResourceNotFound)
+                ));
+                assert!(!auth.taint().is_tainted());
+                continue;
+            }
             let ctx = SpaceContext::new(auth, scope_b.clone(), budget()).unwrap();
             let filter = FieldFilterAstV1 {
                 version: 1,
@@ -537,6 +565,7 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                         ctx.clone(),
                         ReadRequest::Open {
                             query: NoteQuery {
+                                tag: None,
                                 folder: None,
                                 recursive: true,
                                 classes: DocClass::all(),
@@ -561,6 +590,7 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                         GraphQuery {
                             tier: GraphTier::Superclusters,
                             filter,
+                            causal: None,
                         },
                     )
                     .await
@@ -605,7 +635,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         )
         .await
         .unwrap();
-    let (live_dir, live_rev) = create_folder(&store, &owner, None, "docs", false).await;
+    let (live_dir, live_rev) = create_folder(&store, &owner, None, "docs", true).await;
     let cover = create_note(
         &store,
         &owner,
@@ -621,7 +651,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         Some(live_dir.clone()),
         "item",
         DocClass::UserDoc,
-        "---\ntitle: Item\nstatus: ok\n---\nBody\n".into(),
+        "---\ntitle: Item\ntags: [Visible]\nstatus: ok\n---\nBody\n".into(),
     )
     .await;
     // Attach cover_note_id to the folder and issue a canonical folder mutation so the
@@ -640,13 +670,14 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
     }
     let mut rename = mutation(
         &owner,
-        RenameFolder {
+        RenameProject {
             folder: live_dir.clone(),
             name: "docs".into(),
+            display_name: None,
         },
     );
     rename.preconditions.revision = Some(live_rev);
-    store.rename_folder(owner.clone(), rename).await.unwrap();
+    store.rename_project(owner.clone(), rename).await.unwrap();
 
     // Board/table view addressing the folder by path "/docs" must resolve cleanly
     // despite the trashed folder that previously held the same path.
@@ -706,6 +737,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
     // ProjectedNoteReadPort::list_notes populates FolderPage.page for a visible cover note.
     let read_port = ProjectedNoteReadPort::new(engine.clone());
     let query = NoteQuery {
+        tag: None,
         folder: Some(live_dir.clone()),
         recursive: false,
         classes: DocClass::all(),
@@ -728,6 +760,38 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         )
         .await
         .unwrap();
+    assert_eq!(folder_page.total, 1);
+    assert_eq!(folder_page.children.items.len(), 1);
+    assert_eq!(folder_page.children.items[0].tags, ["visible"]);
+    let project = notarium_core::model::FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: live_dir.clone(),
+    };
+    let counts = read_port
+        .project_note_counts(
+            owner.clone(),
+            project.clone(),
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.counts.get(&DocClass::UserDoc), Some(&2));
+    assert_eq!(counts.known_tags, ["visible"]);
+    let mut filtered = query.clone();
+    filtered.tag = Some("missing".to_owned());
+    let empty = read_port
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: filtered,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.total, 0);
+    assert!(empty.children.items.is_empty());
+
     let cover_snapshot = folder_page
         .page
         .expect("visible folder cover note must be hydrated in FolderPage.page");
@@ -781,13 +845,14 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         .unwrap();
     }
     store
-        .rename_folder(
+        .rename_project(
             owner.clone(),
             mutation(
                 &owner,
-                RenameFolder {
+                RenameProject {
                     folder: live_dir.clone(),
                     name: "docs".into(),
+                    display_name: None,
                 },
             ),
         )
@@ -928,6 +993,7 @@ async fn lagged_folder_visibility_yields_to_writers_and_rejects_a_mixed_head() {
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -944,6 +1010,7 @@ async fn lagged_folder_visibility_yields_to_writers_and_rejects_a_mixed_head() {
             tags: Vec::new(),
         },
         filter: empty_filter(),
+        causal: None,
     };
     let cancelled = SpaceContext::new(reader.auth().clone(), scope.clone(), budget()).unwrap();
     let mut pending = engine.query_graph(cancelled.clone(), graph.clone());
@@ -1603,6 +1670,12 @@ async fn shared_space_personal_chat_does_not_leak_and_exact_number_board_parity(
             mutation(
                 &owner_a,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -1948,6 +2021,12 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
             mutation(
                 &owner_a,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2020,6 +2099,12 @@ async fn personal_chat_audience_isolation_and_deferred_backlink_taint() {
             mutation(
                 &owner_a_cross,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: cross_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2342,6 +2427,12 @@ async fn event_scrub_on_redact_chat_and_restricted_subscriber_floor() {
             mutation(
                 &owner,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: thread.clone(),
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -2518,7 +2609,12 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
         if row.metadata.note_id != victim.note
             && let Some(digest) = row.metadata.content_digest
         {
-            let path = root.blob(&scope.space_id, digest);
+            let pub_id = store
+                .active_blob_publication_id_for_test(&scope.space_id, digest)
+                .await
+                .unwrap()
+                .expect("active local publication id");
+            let path = root.blob(&scope.space_id, &pub_id);
             let backup = path.with_extension("hidden-during-incremental-purge");
             std::fs::rename(&path, &backup).unwrap();
             hidden_blobs.push((path, backup));
@@ -2575,12 +2671,8 @@ async fn live_single_purge_recovers_incrementally_without_reading_surviving_blob
 }
 
 #[tokio::test]
-async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() {
-    use notarium_canonical::StoppedProjectionDeployment;
-    use notarium_core::{
-        error::ValidationReason,
-        ports::{GraphNodeId, GraphQuery, GraphTier},
-    };
+async fn root_non_recursive_listing_supercluster_csprng_and_standalone_purge() {
+    use notarium_core::ports::{GraphNodeId, GraphQuery, GraphTier};
 
     let scratch = Scratch::new();
     let root = scratch.root();
@@ -2630,6 +2722,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             mutation(
                 &owner2,
                 CreateNote {
+                    folder_page: false,
                     note: proj_note.note.clone(),
                     parent: None,
                     slug: "n1".into(),
@@ -2646,6 +2739,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             mutation(
                 &owner2,
                 CreateNote {
+                    folder_page: false,
                     note: sub_note.note.clone(),
                     parent: None,
                     slug: "n2".into(),
@@ -2676,6 +2770,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             owner.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: false,
                     classes: DocClass::all(),
@@ -2722,6 +2817,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             proj_ctx.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: false,
                     classes: DocClass::all(),
@@ -2749,6 +2845,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2764,6 +2861,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2783,6 +2881,7 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: empty_filter(),
+                causal: None,
             },
         )
         .await
@@ -2796,38 +2895,16 @@ async fn root_non_recursive_listing_supercluster_csprng_and_decommission_gate() 
         "fresh ClusterId must be 128-bit CSPRNG, not derived from anchor NoteId"
     );
 
-    let cache_id = std::fs::read_to_string(root.root().join("v1/projection_cache_id"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let revocation = MaintenanceContext {
-        authority: ServiceAuthority::admit(ServicePurpose::Revocation),
-        budget: budget(),
-    };
-    let witness = StoppedProjectionDeployment::attest(cache_id.clone()).unwrap();
-    let attached_err = store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        attached_err,
-        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-            if diagnostic.reason == ValidationReason::NotReady
-    ));
-
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
     drop(store);
 
+    // Reopening canonical standalone without a projector must allow immediate purge
+    // without requiring any external deployment decommission attestation.
     let (reopened_store, reopened_canonical) =
         CanonicalRuntime::open(CanonicalConfig::local_default(installation, root.clone()))
             .await
             .unwrap();
-    let witness = StoppedProjectionDeployment::attest(cache_id).unwrap();
-    reopened_store
-        .confirm_projection_cleanup_decommissioned(&revocation, witness)
-        .await
-        .unwrap();
     reopened_store
         .delete_note(
             owner.clone(),
@@ -2919,6 +2996,7 @@ async fn hydrate_older_snapshot_checks_recorded_facts_and_schema_move_updates_fe
             public_ctx.clone(),
             ReadRequest::Open {
                 query: NoteQuery {
+                    tag: None,
                     folder: None,
                     recursive: true,
                     classes: DocClass::all(),
@@ -3119,6 +3197,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &owner_local,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: local_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3185,6 +3269,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &owner_foreign_cross,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: foreign_thread,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3336,6 +3426,12 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
             mutation(
                 &b_ctx,
                 AppendChat {
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    egress_delta: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
                     thread: private_in_shared,
                     parent: ThreadEntrySeq::ZERO,
                     kind: ChatEntryKind::Human,
@@ -3560,6 +3656,550 @@ async fn snapshot_outgoing_and_incoming_enforce_live_fence_and_propagate_not_rea
         Err(DomainError::ValidationFailed { ref diagnostic })
             if diagnostic.reason == ValidationReason::NotReady
     ));
+}
+
+#[tokio::test]
+async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memory_suffix_ignored()
+{
+    let scratch = Scratch::new();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        scratch.root(),
+    ))
+    .await
+    .unwrap();
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        scratch.root(),
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    let engine = runtime.engine();
+
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes(rand16()),
+        incarnation: HistoryIncarnation::from_bytes(rand16()),
+    };
+    let root_folder = FolderId::from_bytes(rand16());
+    let actor = PrincipalId::from_bytes(rand16());
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: scope.space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: root_folder.clone(),
+            slug: "cover-trash".into(),
+            kind: SpaceKind::Personal,
+            owner: actor.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let owner = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes(rand16()),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )),
+        scope.clone(),
+        budget(),
+    )
+    .unwrap();
+
+    let project_id = FolderId::from_bytes(rand16());
+    let (_, proj_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: project_id.clone(),
+            parent: None,
+            slug: "proj".into(),
+            display_name: "Project".into(),
+            is_project: true,
+            project_slug: Some("proj".into()),
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let folder_id = FolderId::from_bytes(rand16());
+    let (_, folder_rev, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: folder_id.clone(),
+            parent: Some(project_id.clone()),
+            slug: "docs".into(),
+            display_name: "Docs".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+
+    let cover_id = NoteId::from_bytes(rand16());
+    let child_id = NoteId::from_bytes(rand16());
+    let blank_mem_id = NoteId::from_bytes(rand16());
+    let mut receipts = Vec::new();
+    for (note_id, parent, slug, class, folder_page, body) in [
+        (
+            cover_id.clone(),
+            folder_id.clone(),
+            "index",
+            DocClass::UserDoc,
+            true,
+            "# Docs Cover\nCover body.\n",
+        ),
+        (
+            child_id.clone(),
+            folder_id.clone(),
+            "child",
+            DocClass::UserDoc,
+            false,
+            "# Child\nChild body.\n",
+        ),
+        (
+            blank_mem_id.clone(),
+            project_id.clone(),
+            "memory-",
+            DocClass::AgentMemory,
+            false,
+            "# Blank Memory\nBody.\n",
+        ),
+    ] {
+        let committed = store
+            .create_note(
+                owner.clone(),
+                mutation(
+                    &owner,
+                    CreateNote {
+                        note: note_id,
+                        parent: Some(parent),
+                        slug: slug.into(),
+                        class,
+                        carrier: body.into(),
+                        folder_page,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        receipts.push(committed.receipt);
+    }
+    sync(&store, &runtime, &scope).await;
+
+    // Active listing separates cover note into `FolderPage.page` and leaves only `child_id` in `children`.
+    let active_query = NoteQuery {
+        folder: Some(folder_id.clone()),
+        recursive: false,
+        classes: BTreeSet::from([DocClass::UserDoc]),
+        lifecycle: LifecycleMask::Active,
+        filter: empty_filter(),
+        tag: None,
+        sort: SortSpec::default(),
+        limit: PageLimit::new(20).unwrap(),
+    };
+    let active_page = engine
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: active_query,
+                causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts)),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        active_page
+            .page
+            .as_ref()
+            .map(|doc| doc.document.reference().note_id.clone()),
+        Some(cover_id.clone())
+    );
+    assert_eq!(active_page.total, 1);
+    assert_eq!(active_page.children.items.len(), 1);
+    assert_eq!(
+        active_page.children.items[0].document.reference().note_id,
+        child_id
+    );
+
+    // Literal `memory-` slug must not insert an empty category string into `known_categories`.
+    let counts = engine
+        .note_reads()
+        .project_note_counts(
+            owner.clone(),
+            notarium_core::model::FolderRef {
+                space_id: scope.space_id.clone(),
+                folder_id: project_id.clone(),
+            },
+            CausalBasis::Await(Default::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts.counts.get(&DocClass::AgentMemory),
+        Some(&1),
+        "literal memory- note must still be counted under AgentMemory"
+    );
+    assert!(
+        !counts.known_categories.iter().any(|c| c.is_empty()),
+        "known_categories must omit empty suffix from literal memory- slug: {:?}",
+        counts.known_categories
+    );
+
+    // Trash `folder_id` (canonical preserves `cover_note_id = Some(cover_id)`).
+    let _ = (proj_rev, folder_rev);
+    let current_folder_rev = store
+        .resolve_folder_path(owner.clone(), Some(folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let (_, trash_seq) = store
+        .set_folder_lifecycle(
+            &scope,
+            LeaseEpoch::new(1).unwrap(),
+            &folder_id,
+            &current_folder_rev,
+            Lifecycle::Trashed,
+            &actor,
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = trash_seq;
+    // Wait until projection catches up past the folder trash.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = engine
+                .list_notes(
+                    owner.clone(),
+                    ReadRequest::Open {
+                        query: NoteQuery {
+                            folder: Some(folder_id.clone()),
+                            recursive: false,
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                            lifecycle: LifecycleMask::Trashed,
+                            filter: empty_filter(),
+                            tag: None,
+                            sort: SortSpec::default(),
+                            limit: PageLimit::new(20).unwrap(),
+                        },
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+                .unwrap();
+            if page.total == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("trashed folder listing should include both cover note and child note");
+
+    for mask in [LifecycleMask::Trashed, LifecycleMask::ActiveAndTrashed] {
+        let trashed_page = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: NoteQuery {
+                        folder: Some(folder_id.clone()),
+                        recursive: false,
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                        lifecycle: mask,
+                        filter: empty_filter(),
+                        tag: None,
+                        sort: SortSpec::default(),
+                        limit: PageLimit::new(20).unwrap(),
+                    },
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            trashed_page.page.is_none(),
+            "trashed folder must not return an active FolderPage.page ({mask:?})"
+        );
+        assert_eq!(
+            trashed_page.total, 2,
+            "trashed folder total must include cover note ({mask:?})"
+        );
+        let ids: BTreeSet<_> = trashed_page
+            .children
+            .items
+            .iter()
+            .map(|row| row.document.reference().note_id.clone())
+            .collect();
+        assert!(ids.contains(&cover_id), "cover note missing ({mask:?})");
+        assert!(ids.contains(&child_id), "child note missing ({mask:?})");
+    }
+
+    // `folder_subtree_nodes` and `filter_note_nodes` must verify visibility through the
+    // live bitmap delta path when canonical commits advance past `snapshot.cut.canonical_seq`,
+    // retaining surviving notes while filtering newly trashed ones.
+    let schema_note_id = NoteId::from_bytes(rand16());
+    let schema_committed = store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id,
+                    parent: None,
+                    slug: "snapshot-delta-schema".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::from([(
+                        "status".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::String),
+                            nullable: false,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let keep_note_id = NoteId::from_bytes(rand16());
+    let drop_note_id = NoteId::from_bytes(rand16());
+    let keep_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: keep_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-keep".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Keep\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let drop_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: drop_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-drop".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Drop\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::from_receipts([
+                schema_committed.receipt,
+                keep_committed.receipt,
+                drop_committed.receipt,
+            ])),
+        )
+        .await
+        .unwrap();
+    let keep_dense = snapshot
+        .lookup(&keep_note_id)
+        .unwrap()
+        .expect("keep_note in snapshot");
+    let drop_dense = snapshot
+        .lookup(&drop_note_id)
+        .unwrap()
+        .expect("drop_note in snapshot");
+    let mut del_drop = mutation(
+        &owner,
+        DeleteNote {
+            note: drop_note_id.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    del_drop.preconditions.revision = Some(drop_committed.value.revision);
+    store.delete_note(owner.clone(), del_drop).await.unwrap();
+
+    let subtree_nodes = snapshot.folder_subtree_nodes(&project_id).await.unwrap();
+    assert!(
+        subtree_nodes.contains(&keep_dense),
+        "surviving note must remain in folder_subtree_nodes after concurrent write"
+    );
+    assert!(
+        !subtree_nodes.contains(&drop_dense),
+        "trashed note must be filtered out of folder_subtree_nodes via live delta check"
+    );
+    let open_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "status".into(),
+            value: ScalarValue::String("open".into()),
+        },
+    };
+    let filtered_nodes = snapshot
+        .filter_note_nodes(&open_filter)
+        .await
+        .unwrap()
+        .expect("indexed status predicate must return bitmap result");
+    assert!(
+        filtered_nodes.contains(&keep_dense),
+        "surviving matching note must remain in filter_note_nodes after concurrent write"
+    );
+    assert!(
+        !filtered_nodes.contains(&drop_dense),
+        "trashed matching note must be filtered out of filter_note_nodes via live delta check"
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let keep = create_note(
+        &store,
+        &owner,
+        None,
+        "keep-note",
+        DocClass::UserDoc,
+        "# Keep\n".into(),
+    )
+    .await;
+    let purge_me = create_note(
+        &store,
+        &owner,
+        None,
+        "purge-me",
+        DocClass::UserDoc,
+        "# Purge Me\n".into(),
+    )
+    .await;
+
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+
+    // 1. Snapshot taken before a hard purge must fail `hydrate` with `CursorStale`
+    //    instead of falling back to canonical and returning cards across the erasure fence.
+    let pre_purge_snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::default()),
+        )
+        .await
+        .unwrap();
+    let descriptor = pre_purge_snapshot.cut().clone();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: purge_me.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let hydrate_err = engine
+        .hydrate(owner.clone(), descriptor, vec![keep.note.clone()])
+        .await;
+    assert!(
+        matches!(
+            hydrate_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "hydrate across a hard-purge erasure fence must fail CursorStale, got {:?}",
+        hydrate_err.err()
+    );
+
+    // 2. Permanent publication close while `stopped` remains live (uncertain rotation
+    //    commit path) must wake an actively parked EventStream and fail fast with
+    //    exact `ValidationReason::NotReady` (not via `shutdown()` cancelling `stopped`).
+    let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let bus = engine.event_bus();
+    let mut stream = bus
+        .subscribe(
+            owner.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: scope.clone(),
+                after: head,
+            },
+        )
+        .await
+        .unwrap();
+    let mut parked_next = tokio::spawn(async move {
+        let outcome = stream.next().await;
+        drop(stream);
+        outcome
+    });
+    // Confirm the stream is actively parked waiting for new events before closing publication.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut parked_next)
+            .await
+            .is_err(),
+        "EventStream::next must remain parked while runtime is Serving and idle"
+    );
+    engine.close_publication_permanently_for_test();
+    let closed_outcome = tokio::time::timeout(Duration::from_secs(3), parked_next)
+        .await
+        .expect("EventStream::next must wake promptly on close_publication_permanently()")
+        .unwrap();
+    assert!(
+        matches!(
+            closed_outcome,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+        ),
+        "permanently closed EventStream (with live stopped token) must fail exact ValidationReason::NotReady, got {closed_outcome:?}"
+    );
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
 }
 
 #[path = "projection_regressions/read_windows.rs"]

@@ -1,0 +1,1074 @@
+//! Account addressing and lightweight session bootstrap.
+mod address;
+
+use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
+use address::visible_projects;
+pub(super) use address::{
+    admit_in_app_address, project_for_folder, project_handle, readable_space, readable_spaces,
+    resolve_project, resolve_project_for_direct_write, resolve_space, resolve_space_for_project,
+    resolve_space_raw, space, space_by_slug,
+};
+
+use notarium_core::{
+    DomainError,
+    auth::{PrincipalKind, SpaceKind, SpaceRole},
+    classes::{ClassEgressFence, DocClass, ProviderCurrentContent},
+    error::{PortError, ValidationReason},
+    ids::{ControlRevision, EpisodeId},
+    model::{FolderRef, NoteRef},
+    ports::{
+        AbilityRef, AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure,
+        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, GetNote,
+        MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot, NoteSnapshot, PageLimit,
+        ProviderErrorCode, SpaceContext, StartEpisode,
+    },
+    receipt::CausalBasis,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    session: Option<EpisodeId>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    #[default]
+    Concise,
+    Detailed,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StartArgs {
+    project: Option<String>,
+    role: Option<String>,
+    #[allow(dead_code)]
+    task: Option<String>,
+    session: Option<SessionLocator>,
+    #[serde(default)]
+    response_format: Format,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionLocator {
+    id: Option<EpisodeId>,
+    name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartPlan {
+    expected: ControlRevision,
+    requested: EpisodeId,
+    project: Option<FolderRef>,
+    #[serde(default)]
+    role: Option<AbilityRef>,
+}
+
+pub(super) async fn handle(
+    call: &mut ToolCallContext<'_>,
+    name: ToolName,
+    args: Value,
+) -> Result<Value, PortError> {
+    match name {
+        ToolName::Whoami | ToolName::GetMyProjects => {
+            let args: ReadArgs = decode(args)?;
+            if let Some(id) = args.session {
+                call.registry
+                    .control
+                    .get_episode(call.account(), id)
+                    .await?;
+            }
+            match name {
+                ToolName::Whoami => whoami(call).await,
+                _ => projects(call).await,
+            }
+        }
+        ToolName::StartSession => Box::pin(start(call, decode(args)?)).await,
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
+    }
+}
+
+pub(super) async fn ensure_space_wide_episode_admitted(
+    call: &ToolCallContext<'_>,
+) -> Result<(), PortError> {
+    if !call
+        .auth
+        .spaces()
+        .keys()
+        .any(|id| !call.auth.is_instance_space(id))
+        || call.auth.is_explicitly_project_pinned()
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if call.auth.is_space_narrowed() {
+        let personal = call
+            .registry
+            .control
+            .whoami(call.account())
+            .await?
+            .personal_space;
+        let admitted_personal = personal.as_ref().is_some_and(|ps| {
+            call.auth
+                .spaces()
+                .get(ps)
+                .is_some_and(|grant| grant.project_root.is_none())
+        });
+        if !admitted_personal {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn selected_project_for_hint(
+    call: &ToolCallContext<'_>,
+    project: Option<&str>,
+    hint: Option<&FolderRef>,
+) -> Result<Option<FolderRef>, PortError> {
+    let target = match project {
+        Some(handle) => Some(resolve_project(call, handle).await?.folder),
+        None => match hint {
+            Some(folder) => Some(project_for_folder(call, folder).await?.folder),
+            None => None,
+        },
+    };
+    let target = match &call.target {
+        EgressTarget::InAppProvider {
+            primary_project, ..
+        } => target.or_else(|| primary_project.clone()),
+        EgressTarget::ExternalMcp => target,
+    };
+    Ok(target)
+}
+
+pub(super) async fn selected_project_for_episode(
+    call: &ToolCallContext<'_>,
+    project: Option<&str>,
+    episode: Option<&AgentEpisode>,
+) -> Result<Option<FolderRef>, PortError> {
+    if project.is_none()
+        && episode.is_some_and(|value| {
+            value
+                .diagnostics
+                .contains(&EpisodeDiagnostic::ProjectUnavailable)
+        })
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    selected_project_for_hint(
+        call,
+        project,
+        episode.and_then(|value| value.project_hint.as_ref()),
+    )
+    .await
+}
+
+pub(super) async fn selected_project_for_direct_write(
+    call: &ToolCallContext<'_>,
+    project: Option<&str>,
+    episode: Option<&EpisodeId>,
+) -> Result<Option<FolderRef>, PortError> {
+    let Some(pin) = call.auth.pinned_write_space() else {
+        return selected_project(call, project, episode).await;
+    };
+    let loaded = match episode {
+        Some(id) => Some(
+            call.registry
+                .control
+                .get_episode(call.account(), id.clone())
+                .await?,
+        ),
+        None => None,
+    };
+    if project.is_none()
+        && loaded.as_ref().is_some_and(|value| {
+            value
+                .diagnostics
+                .contains(&EpisodeDiagnostic::ProjectUnavailable)
+        })
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let target = match project {
+        Some(handle) => Some(resolve_project_for_direct_write(call, handle).await?.folder),
+        None => match loaded
+            .as_ref()
+            .and_then(|value| value.project_hint.as_ref())
+        {
+            Some(folder) => {
+                if &folder.space_id != pin {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                Some(project_for_folder(call, folder).await?.folder)
+            }
+            None => None,
+        },
+    };
+    let target = match &call.target {
+        EgressTarget::InAppProvider {
+            primary_project, ..
+        } => target.or_else(|| primary_project.clone()),
+        EgressTarget::ExternalMcp => target,
+    };
+    if target
+        .as_ref()
+        .is_some_and(|folder| &folder.space_id != pin)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok(target)
+}
+
+pub(super) async fn selected_project(
+    call: &ToolCallContext<'_>,
+    project: Option<&str>,
+    episode: Option<&EpisodeId>,
+) -> Result<Option<FolderRef>, PortError> {
+    let loaded = match episode {
+        Some(id) => Some(
+            call.registry
+                .control
+                .get_episode(call.account(), id.clone())
+                .await?,
+        ),
+        None => None,
+    };
+    selected_project_for_episode(call, project, loaded.as_ref()).await
+}
+
+async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
+    let principal = call.registry.control.whoami(call.account()).await?;
+    let kind = match principal.kind {
+        PrincipalKind::DirectHuman => "direct_human",
+        PrincipalKind::Pat => "pat",
+        PrincipalKind::OAuth { .. } => "oauth",
+        PrincipalKind::AgentRun(_) => "agent_run",
+        PrincipalKind::Keeper(_) => "keeper",
+        PrincipalKind::SearchIndexing => return Err(DomainError::AccessDenied.into()),
+    };
+    let external = matches!(call.target, EgressTarget::ExternalMcp);
+    let mut spaces = Vec::new();
+    let mut pending_taints = Vec::new();
+    let collected: Result<(), PortError> = async {
+        for card in readable_spaces(call).await?.into_values() {
+            let space = card.space;
+            let slug = if external {
+                card.slug
+            } else {
+                let ctx = call.space(card.history)?;
+                let project_root = call
+                    .auth
+                    .spaces()
+                    .get(&space.id)
+                    .and_then(|grant| grant.project_root.clone());
+                let source = match project_root.as_ref() {
+                    Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
+                        space_id: space.id.clone(),
+                        folder_id: folder_id.clone(),
+                    }),
+                    None => CatalogDisclosure::Space(ctx.scope().clone()),
+                };
+                let Some((proof, taint)) = project_metadata(call, ctx, source, true).await? else {
+                    continue;
+                };
+                if let Some(taint) = taint {
+                    pending_taints.push(taint);
+                }
+                let slug_field = if project_root.is_some() {
+                    "spaceSlug"
+                } else {
+                    "slug"
+                };
+                required_text(&proof, slug_field)?.to_owned()
+            };
+            let space_kind = match space.kind {
+                SpaceKind::Personal => "personal",
+                SpaceKind::Shared => "shared",
+                SpaceKind::Instance => "instance",
+            };
+            let role = match card.role {
+                SpaceRole::Owner => "owner",
+                SpaceRole::Editor => "editor",
+                SpaceRole::Viewer => "viewer",
+            };
+            spaces.push(json!({
+                "spaceId": space.id,
+                "slug": slug,
+                "kind": space_kind,
+                "role": role,
+            }));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = collected {
+        commit_pending_taints_on_error(call, pending_taints);
+        return Err(error);
+    }
+    for taint in pending_taints {
+        taint.commit()?;
+    }
+    let personal_space = principal.personal_space.filter(|id| {
+        spaces
+            .iter()
+            .any(|space| space["spaceId"].as_str() == Some(id.as_str()))
+    });
+    Ok(json!({
+        "principal": principal.principal,
+        "kind": kind,
+        "personalSpace": personal_space,
+        "spaces": spaces,
+        "hasModel": if external { principal.has_completion_provider } else { true },
+        "capabilities": { "vector": call.registry.vector_search, "trash": true, "revisions": true },
+    }))
+}
+
+async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
+    const MAX_PROJECTS: usize = 4096;
+    let spaces = readable_spaces(call).await?;
+    let mut items = Vec::new();
+    let mut pending_taints = Vec::new();
+    let collected: Result<(), PortError> = async {
+        match call.target.clone() {
+            EgressTarget::ExternalMcp => {
+                for card in visible_projects(call, &spaces).await? {
+                    let Some(space) = spaces.get(&card.folder.space_id) else {
+                        continue;
+                    };
+                    let handle = format!("{}/{}", space.slug, card.project_slug);
+                    let item = json!({
+                        "projectId": card.folder.folder_id,
+                        "spaceId": card.folder.space_id,
+                        "handle": handle,
+                        "slug": card.project_slug,
+                        "name": card.name,
+                    });
+                    items.push((handle, item));
+                }
+            }
+            EgressTarget::InAppProvider { .. } => {
+                let mut total_consented = 0usize;
+                for space in spaces.values() {
+                    if space.space.kind == SpaceKind::Instance {
+                        continue;
+                    }
+                    let scope = call.space(space.history.clone())?;
+                    let project_root = call
+                        .auth
+                        .spaces()
+                        .get(&space.space.id)
+                        .and_then(|grant| grant.project_root.clone());
+                    if let Some(folder_id) = project_root {
+                        let folder = FolderRef {
+                            space_id: space.space.id.clone(),
+                            folder_id,
+                        };
+                        total_consented = total_consented.saturating_add(1);
+                        if total_consented > MAX_PROJECTS {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        let existing = call
+                            .registry
+                            .catalog
+                            .existing_projects(
+                                call.account().with_preflight_taint(),
+                                vec![folder.clone()],
+                            )
+                            .await?;
+                        if existing.is_empty() {
+                            continue;
+                        }
+                        if let Some((value, taint)) = project_metadata(
+                            call,
+                            scope,
+                            CatalogDisclosure::Folder(folder.clone()),
+                            true,
+                        )
+                        .await?
+                        {
+                            if let Some(taint) = taint {
+                                pending_taints.push(taint);
+                            }
+                            let space_slug = required_text(&value, "spaceSlug")?.to_owned();
+                            let slug = required_text(&value, "projectSlug")?.to_owned();
+                            let name = required_text(&value, "name")?.to_owned();
+                            let handle = format!("{space_slug}/{slug}");
+                            let item = json!({
+                                "projectId": folder.folder_id,
+                                "spaceId": folder.space_id,
+                                "handle": handle,
+                                "slug": slug,
+                                "name": name,
+                            });
+                            items.push((handle, item));
+                        }
+                        continue;
+                    }
+                    let space_wide_proof = match call.provider_selection(&scope).await {
+                        Ok(Some(sel)) if sel.project_only.is_none() => {
+                            project_metadata(
+                                call,
+                                scope,
+                                CatalogDisclosure::SpaceProjects(space.history.clone()),
+                                true,
+                            )
+                            .await?
+                        }
+                        Ok(_) => None,
+                        Err(PortError::Domain(DomainError::Provider {
+                            error: ProviderErrorCode::Unavailable,
+                        })) => None,
+                        Err(error) if corpus::hidden(&error) => None,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some((proof, taint)) = space_wide_proof {
+                        if let Some(taint) = taint {
+                            pending_taints.push(taint);
+                        }
+                        let space_slug = required_text(&proof, "slug")?.to_owned();
+                        let entries = proof["projects"]
+                            .as_array()
+                            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                        total_consented = total_consented.saturating_add(entries.len());
+                        if total_consented > MAX_PROJECTS {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        for entry in entries {
+                            let folder_id = required_text(entry, "folderId")?;
+                            let slug = required_text(entry, "projectSlug")?;
+                            let name = required_text(entry, "name")?;
+                            let handle = format!("{space_slug}/{slug}");
+                            let item = json!({
+                                "projectId": folder_id,
+                                "spaceId": space.space.id,
+                                "handle": handle,
+                                "slug": slug,
+                                "name": name,
+                            });
+                            items.push((handle, item));
+                        }
+                    }
+                }
+            }
+        }
+        items.sort_by(|left, right| left.0.cmp(&right.0));
+        if items.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = collected {
+        commit_pending_taints_on_error(call, pending_taints);
+        return Err(error);
+    }
+    for taint in pending_taints {
+        taint.commit()?;
+    }
+    Ok(json!({ "projects": items.into_iter().map(|(_, value)| value).collect::<Vec<_>>() }))
+}
+
+struct PendingMetadataTaint {
+    scope: SpaceContext,
+    proof: notarium_core::classes::CanonicalMetadataContent,
+    policy: Option<notarium_core::classes::ProviderPolicy>,
+}
+
+impl PendingMetadataTaint {
+    fn commit(self) -> Result<(), PortError> {
+        if let Some(policy) = self.policy {
+            ClassEgressFence::provider_metadata(self.proof, self.scope.auth(), &policy)?;
+        } else {
+            let _ = ClassEgressFence::mcp_metadata(&self.proof, self.scope.auth())?;
+        }
+        Ok(())
+    }
+}
+
+fn commit_pending_taints_on_error(call: &ToolCallContext<'_>, pending: Vec<PendingMetadataTaint>) {
+    let pinned = call.auth.pinned_write_space();
+    for taint in pending {
+        let foreign = !call.auth.is_instance_space(&taint.scope.scope().space_id)
+            && pinned.is_some_and(|space| space != &taint.scope.scope().space_id);
+        let _ = taint.commit();
+        if foreign {
+            call.commit_external_read();
+        }
+    }
+}
+
+async fn project_metadata(
+    call: &mut ToolCallContext<'_>,
+    scope: SpaceContext,
+    source: CatalogDisclosure,
+    record_origin: bool,
+) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
+    let auth = call.account();
+    let foreign_space = !auth.auth().is_instance_space(&scope.scope().space_id)
+        && auth
+            .auth()
+            .pinned_write_space()
+            .is_some_and(|space| space != &scope.scope().space_id);
+    let selection = match call.provider_selection(&scope).await {
+        Ok(value) => value,
+        Err(PortError::Domain(DomainError::Provider {
+            error: ProviderErrorCode::Unavailable,
+        })) => {
+            return Ok(None);
+        }
+        Err(error) if corpus::hidden(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let proof = match call
+        .registry
+        .catalog
+        .disclosure(call.account().with_preflight_taint(), source)
+        .await
+    {
+        Ok(proof) => proof,
+        Err(error) if corpus::hidden(&error) => return Ok(None),
+        Err(error) => {
+            if foreign_space {
+                call.commit_external_read();
+            }
+            return Err(error);
+        }
+    };
+    admit_project_metadata_proof(call, scope, proof, selection, record_origin, foreign_space)
+}
+
+fn admit_project_metadata_proof(
+    call: &ToolCallContext<'_>,
+    scope: SpaceContext,
+    proof: notarium_core::classes::CanonicalMetadataContent,
+    selection: Option<notarium_core::ports::ProviderSelection>,
+    record_origin: bool,
+    foreign_space: bool,
+) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
+    let preflight_auth = scope.auth().with_preflight_taint();
+    let mut deferred_policy = None;
+    if let Some(selection) = selection {
+        if let Some(project) = &selection.project_only
+            && !matches!(proof.current(), ProviderCurrentContent::Folder { reference, ancestor_folders, .. }
+                if reference.space_id == project.space_id
+                    && (reference.folder_id == project.folder_id || ancestor_folders.contains(&project.folder_id)))
+        {
+            return Ok(None);
+        }
+        if let Err(error) =
+            ClassEgressFence::provider_metadata(proof.clone(), &preflight_auth, &selection.policy)
+        {
+            let error = PortError::from(error);
+            return if corpus::hidden(&error) {
+                Ok(None)
+            } else {
+                if foreign_space {
+                    call.commit_external_read();
+                }
+                Err(error)
+            };
+        }
+        if record_origin && let Err(error) = call.record_current(proof.current()) {
+            if foreign_space {
+                call.commit_external_read();
+            }
+            return Err(error);
+        }
+        deferred_policy = Some(selection.policy);
+    }
+    let text = match ClassEgressFence::mcp_metadata(&proof, &preflight_auth) {
+        Ok(text) => text,
+        Err(error) => {
+            if foreign_space {
+                call.commit_external_read();
+            }
+            return Err(error.into());
+        }
+    };
+    let value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => {
+            if foreign_space {
+                call.commit_external_read();
+            }
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    };
+    Ok(Some((
+        value,
+        Some(PendingMetadataTaint {
+            scope,
+            proof,
+            policy: deferred_policy,
+        }),
+    )))
+}
+
+fn required_text<'a>(value: &'a Value, key: &str) -> Result<&'a str, PortError> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))
+}
+
+async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value, PortError> {
+    if !matches!(call.target, EgressTarget::ExternalMcp) {
+        return Err(DomainError::AccessDenied.into());
+    }
+    let requested = derive_episode_id(call);
+    let sel = selector(args.session.as_ref(), requested.clone())?;
+    if let Some(handle) = args.project.as_deref() {
+        address::project_handle(handle)?;
+    }
+    if call.auth.taint().is_tainted() {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    const SESSION_LABEL: &str = "notarium.mcp.start-session.v1";
+    let (plan, plan_replayed) = call
+        .journal_plan("start-episode", || async {
+            let project = match args.project.as_deref() {
+                Some(handle) => Some(resolve_project(call, handle).await?.folder),
+                None => None,
+            };
+            let preflight_episode = match &sel {
+                EpisodeSelector::Id(id) => {
+                    let episode = call
+                        .registry
+                        .control
+                        .get_episode(call.account(), id.clone())
+                        .await?;
+                    check_requested_project(project.as_ref(), &episode)?;
+                    Some(episode)
+                }
+                EpisodeSelector::Name(name) => {
+                    let existing = call
+                        .registry
+                        .control
+                        .get_episode_by_name(call.account(), name.clone())
+                        .await?;
+                    if let Some(episode) = &existing {
+                        check_requested_project(project.as_ref(), episode)?;
+                    }
+                    existing
+                }
+                EpisodeSelector::New { .. } => None,
+            };
+            if preflight_episode.is_none() && project.is_none() {
+                ensure_space_wide_episode_admitted(call).await?;
+            }
+            if let Some(project) = &project {
+                project_for_folder(call, project).await?;
+            }
+            let validated_role = if let Some(role_selector) = args.role.as_deref() {
+                let preview_project = if project.is_some() {
+                    project.clone()
+                } else {
+                    selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
+                };
+                Some(
+                    ability_tools::validate_session_role(
+                        call,
+                        role_selector,
+                        preview_project.as_ref(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            Ok(StartPlan {
+                expected: ControlRevision::ZERO,
+                requested,
+                project,
+                role: validated_role,
+            })
+        })
+        .await?;
+    let sel = match sel {
+        EpisodeSelector::New { name, .. } => EpisodeSelector::New {
+            name,
+            requested: plan.requested,
+        },
+        other => other,
+    };
+    let persisted_role = if call.auth.bearer_scope() == Some(BearerScope::Read) {
+        None
+    } else {
+        plan.role.clone()
+    };
+    let opened = call
+        .registry
+        .control
+        .start_or_resume_episode(
+            call.account(),
+            AccountMutation {
+                identity: call.account_identity(plan.expected, "start-episode", 0),
+                input: StartEpisode {
+                    selector: sel,
+                    project_hint: plan.project.clone(),
+                    active_role: persisted_role,
+                },
+            },
+        )
+        .await?;
+    call.mark_committed();
+    let (episode, state) = match opened.value {
+        EpisodeStartResult::New(episode) => (episode, "new"),
+        EpisodeStartResult::Resumed(episode) => (episode, "resumed"),
+    };
+    async {
+        if !plan_replayed {
+            check_committed_project(plan.project.as_ref(), &episode)?;
+        }
+        if let Some(project) = &episode.project_hint {
+            project_for_folder(call, project).await?;
+        }
+        let role = ability_tools::render_session_role(
+            call,
+            &episode,
+            plan.role.as_ref().or(episode.active_role.as_ref()),
+        )
+        .await?;
+        let context = call
+            .registry
+            .control
+            .bootstrap_context(
+                call.account(),
+                episode.id.clone(),
+                None,
+                ControlPageRequest::new(20, None)?,
+            )
+            .await?;
+        if context.episode.project_hint != episode.project_hint {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        let abilities = ability_tools::session_ability_summaries(call, &context.episode).await?;
+
+        let mut selection = Vec::new();
+        let mut favorites = Vec::new();
+        let mut remaining = match args.response_format {
+            Format::Concise => 12 * 1024,
+            Format::Detailed => 32 * 1024,
+        };
+        for reference in &context.selection.pinned {
+            if let Some(note) = bootstrap_note(call, reference).await? {
+                let body = ClassEgressFence::mcp_note(&note.document, call.account().auth())?;
+                let summary = bounded_text(body, remaining.min(4096));
+                remaining -= summary.len();
+                selection.push(json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "revision": note.document.revision(),
+                    "title": note.provenance.as_ref().map(|facts| &facts.title),
+                    "content": summary,
+                    "truncated": summary.len() < body.len(),
+                }));
+            }
+        }
+        for reference in &context.selection.favorites {
+            if let Some(note) = bootstrap_note_metadata(call, reference).await? {
+                favorites.push(json!({
+                    "noteId": reference.note_id,
+                    "spaceId": reference.space_id,
+                    "revision": note.metadata.revision(),
+                    "title": note.provenance.as_ref().map(|facts| &facts.title),
+                }));
+            }
+        }
+        let diagnostics: Vec<&str> = context
+            .episode
+            .diagnostics
+            .iter()
+            .map(|diag| match diag {
+                EpisodeDiagnostic::ProjectUnavailable => "project_unavailable",
+                EpisodeDiagnostic::RoleUnavailable => "role_unavailable",
+            })
+            .collect();
+        let mut session = json!({
+            "id": episode.id,
+            "name": episode.name,
+            "state": state,
+        });
+        if !diagnostics.is_empty() {
+            session["diagnostics"] = json!(diagnostics);
+        }
+        let mut output = json!({
+            "session": session,
+            "profile": { "alwaysLoad": selection, "favorites": favorites, "truncated": context.continuation.is_some() },
+            "abilities": abilities["items"],
+        });
+        if let Some(role) = role {
+            output["activeRole"] = role;
+        }
+        if let Some(project) = &episode.project_hint {
+            output["project"] = project_bundle(call, project).await?;
+        }
+        Ok(output)
+    }
+    .await
+    .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
+}
+
+fn selector(
+    locator: Option<&SessionLocator>,
+    requested: EpisodeId,
+) -> Result<EpisodeSelector, PortError> {
+    match locator {
+        None => Ok(EpisodeSelector::New {
+            requested,
+            name: None,
+        }),
+        Some(SessionLocator {
+            id: Some(id),
+            name: None,
+        }) => Ok(EpisodeSelector::Id(id.clone())),
+        Some(SessionLocator {
+            id: None,
+            name: Some(name),
+        }) => session_name(name)
+            .map(EpisodeSelector::Name)
+            .ok_or_else(|| invalid(ValidationReason::InvalidQuery)),
+        Some(_) => Err(invalid(ValidationReason::InvalidQuery)),
+    }
+}
+
+fn session_name(input: &str) -> Option<String> {
+    let safe: String = input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let safe: String = safe.trim().chars().take(128).collect();
+    (!safe.is_empty()).then_some(safe)
+}
+
+fn derive_episode_id(call: &ToolCallContext<'_>) -> EpisodeId {
+    let key = call.command_key("new-episode", 0);
+    let hash = blake3::hash(key.as_str().as_bytes());
+    let mut id = [0_u8; 16];
+    id.copy_from_slice(&hash.as_bytes()[..16]);
+    EpisodeId::from_bytes(id)
+}
+
+fn check_requested_project(
+    project: Option<&FolderRef>,
+    episode: &AgentEpisode,
+) -> Result<(), PortError> {
+    if project.is_some_and(|project| Some(project) != episode.project_hint.as_ref()) {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    Ok(())
+}
+
+fn check_committed_project(
+    project: Option<&FolderRef>,
+    episode: &AgentEpisode,
+) -> Result<(), PortError> {
+    if project.is_some()
+        && episode.project_hint.is_none()
+        && episode
+            .diagnostics
+            .contains(&EpisodeDiagnostic::ProjectUnavailable)
+    {
+        return Ok(());
+    }
+    check_requested_project(project, episode)
+}
+
+async fn project_bundle(
+    call: &ToolCallContext<'_>,
+    reference: &FolderRef,
+) -> Result<Value, PortError> {
+    let project = project_for_folder(call, reference).await?;
+    let scope = space(call, &reference.space_id).await?;
+    let folder = call
+        .registry
+        .engine
+        .resolve_folder_path(
+            scope.clone(),
+            Some(reference.folder_id.clone()),
+            String::new(),
+        )
+        .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+    if folder.reference != *reference || folder.history != *scope.scope() {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let children = call
+        .registry
+        .engine
+        .list_child_folders(
+            scope.clone(),
+            Some(reference.folder_id.clone()),
+            None,
+            None,
+            PageLimit::new(50)?,
+        )
+        .await?;
+    if children.items.len() > 50 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let folders: Vec<_> = children
+        .items
+        .into_iter()
+        .map(|child| {
+            json!({
+                "folderId": child.reference.folder_id, "path": child.path, "name": child.name,
+            })
+        })
+        .collect();
+    let mut output = json!({
+        "id": reference.folder_id,
+        "spaceId": reference.space_id,
+        "slug": project.project_slug,
+        "name": project.name,
+        "index": { "folders": folders, "truncated": children.next.is_some() },
+    });
+    match call
+        .registry
+        .engine
+        .project_note_counts(scope.clone(), reference.clone(), causal())
+        .await
+    {
+        Ok(counts) => {
+            if counts.project != *reference
+                || counts.cut.scope != *scope.scope()
+                || counts.known_tags.len() > MAX_PROJECT_BOOTSTRAP_VALUES
+                || counts.known_categories.len() > MAX_PROJECT_BOOTSTRAP_VALUES
+            {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            let note_count = counts
+                .counts
+                .into_iter()
+                .filter(|(class, _)| *class != DocClass::EncryptedNote)
+                .try_fold(0_u64, |total, (_, count)| total.checked_add(count))
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            output["index"]["noteCount"] = json!(note_count);
+            if call.auth.can_access_space_wide(&reference.space_id) {
+                output["index"]["cut"] = json!(counts.cut.projected_seq);
+            }
+            output["knownValues"] = json!({
+                "tags": counts.known_tags,
+                "categories": counts.known_categories,
+            });
+        }
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::NotReady
+                    | ValidationReason::CursorStale
+                    | ValidationReason::GenerationMismatch
+            ) =>
+        {
+            output["index"]["countsAvailable"] = json!(false);
+        }
+        Err(PortError::Unavailable(_)) => {
+            output["index"]["countsAvailable"] = json!(false);
+        }
+        Err(PortError::DeadlineExceeded(_)) if !call.budget().remaining.is_zero() => {
+            output["index"]["countsAvailable"] = json!(false);
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(note_id) = folder.cover_note {
+        let cover = NoteRef {
+            space_id: reference.space_id.clone(),
+            note_id,
+        };
+        if let Some(note) = bootstrap_note_metadata(call, &cover).await? {
+            output["folderPage"] = json!({
+                "status": "present",
+                "folderId": reference.folder_id,
+                "folderPath": folder.path,
+                "noteId": cover.note_id,
+                "title": note.provenance.as_ref().map(|facts| &facts.title),
+            });
+        }
+    }
+    Ok(output)
+}
+
+async fn bootstrap_note_metadata(
+    call: &ToolCallContext<'_>,
+    reference: &NoteRef,
+) -> Result<Option<NoteMetadataSnapshot>, PortError> {
+    let scope = space(call, &reference.space_id).await?;
+    let snapshot = match call
+        .registry
+        .engine
+        .get_note_metadata(
+            scope.clone(),
+            GetNote {
+                note: reference.note_id.clone(),
+                revision: None,
+                causal: causal(),
+            },
+        )
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) if corpus::hidden(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if snapshot.metadata.reference() != reference {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    match ClassEgressFence::mcp_note_metadata(&snapshot.metadata, scope.auth())
+        .map_err(PortError::from)
+    {
+        Ok(_) => Ok(Some(snapshot)),
+        Err(error) if corpus::hidden(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn bootstrap_note(
+    call: &ToolCallContext<'_>,
+    reference: &NoteRef,
+) -> Result<Option<NoteSnapshot>, PortError> {
+    let scope = space(call, &reference.space_id).await?;
+    let snapshot = match call
+        .registry
+        .engine
+        .get_note(
+            scope.clone(),
+            GetNote {
+                note: reference.note_id.clone(),
+                revision: None,
+                causal: causal(),
+            },
+        )
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) if corpus::hidden(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if snapshot.document.reference() != reference {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    match ClassEgressFence::mcp_note_metadata(&snapshot.document.metadata(), scope.auth())
+        .map_err(PortError::from)
+    {
+        Ok(_) => Ok(Some(snapshot)),
+        Err(error) if corpus::hidden(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn causal() -> CausalBasis {
+    CausalBasis::Await(Default::default())
+}
+
+fn bounded_text(value: &str, limit: usize) -> &str {
+    let mut end = value.len().min(limit);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}

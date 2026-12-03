@@ -37,11 +37,15 @@ pub use backup::{
     decode_postgres_spool_v1,
 };
 
+#[cfg(feature = "test-support")]
+pub use catalog::MEMORY_UNDONE_SLOT_SQL;
 pub use changes::{
     BroadcastSignal as SpaceSignal, ChangedNoteSummaryV1, CommittedTargets, EFFECT_CODEC_V1,
     EffectBodyV1, EffectEnvelopeV1, ProjectionCatalogSubscription, StoredAwaitReasonV1,
     build_effect_payload_draft,
 };
+#[cfg(feature = "test-support")]
+pub use chats::OTHER_HUMAN_ON_BRANCH_SQL;
 pub use config::{
     BlobBackendConfig, CanonicalConfig, PgConnectConfig, PgTransport, S3AddressingStyle,
     S3BucketMode, S3BucketModePolicy, S3Config, S3Credentials, SqlBackendConfig, WriterConfig,
@@ -51,6 +55,17 @@ pub use config::{
 pub use dialect::postgres::build_pg_connect_options;
 pub use dialect::{DataRootOwnerLock, sqlite::observe_sqlite_canonical_witness};
 pub use domain::{RoomCommandSettlement, RoomFenceTable, SpaceSchemaRevision, UpdateSpaceSchema};
+#[cfg(feature = "test-support")]
+pub use domain::{
+    common::{NOTE_REVISIONS_BATCH_SQLITE_SQL, NOTE_REVISIONS_BATCH_WITH_INC_SQLITE_SQL},
+    purge::{
+        PURGE_DEL_OVERLAYS_TARGET_PG_SQL, PURGE_DEL_OVERLAYS_TARGET_SQLITE_SQL,
+        PURGE_DEL_OVERLAYS_VIEW_PG_SQL, PURGE_DEL_OVERLAYS_VIEW_SQLITE_SQL,
+        PURGE_DEL_RANK_REVS_TARGET_PG_SQL, PURGE_DEL_RANK_REVS_TARGET_SQLITE_SQL,
+        PURGE_DEL_RANK_REVS_VIEW_PG_SQL, PURGE_DEL_RANK_REVS_VIEW_SQLITE_SQL,
+    },
+    rollback::{ROLLBACK_ACTIVE_COLLISION_CHECK_SQLITE_SQL, sqlite_rank_removal_delete_sql},
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use peers::AppendCollabUpdate;
 pub use peers::{
@@ -64,10 +79,11 @@ pub use peers::{
 pub use projection_fence::FenceCensusFixture;
 pub use projection_fence::{
     FenceMemoryUsage, LiveDenseLookup, LiveLifecycleFence, LiveNoteStatus, LiveReadPermit,
-    LiveSpaceHandle, ProjectionCleanupRegistration, ProjectionErasures, ProjectionOwnerIdentity,
-    ProjectionOwnerWitness, ProjectionRedactedEntry, ProjectionVisibilityCleanup,
-    StoppedProjectionDeployment, StoppedProjectionOwner,
+    LiveSpaceHandle, ProjectionErasures, ProjectionOwnerIdentity, ProjectionOwnerWitness,
+    ProjectionRedactedEntry, StoppedProjectionOwner,
 };
+#[cfg(feature = "test-support")]
+pub use projection_read::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};
 pub use runtime::{
     CanonicalRuntime, CanonicalStore, CreateFolderSpec, CreateSpaceSpec, SpaceRecord,
     StoredRevisionRecord,

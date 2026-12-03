@@ -24,6 +24,24 @@ pub(super) fn denied() -> PortError {
 pub(super) fn access_denied() -> PortError {
     DomainError::AccessDenied.into()
 }
+pub(super) fn require_unpinned_project(auth: &EngineAuthContext) -> Result<(), PortError> {
+    if auth.is_explicitly_project_pinned()
+        || auth.pinned_write_space().is_some()
+        || auth
+            .spaces()
+            .values()
+            .any(|grant| grant.project_root.is_some())
+    {
+        return Err(access_denied());
+    }
+    Ok(())
+}
+pub(super) fn require_unpinned_human(auth: &EngineAuthContext) -> Result<(), PortError> {
+    if auth.is_space_narrowed() {
+        return Err(access_denied());
+    }
+    require_unpinned_project(auth)
+}
 pub(super) fn account_info(row: &UsersRow) -> Result<AccountInfo, PortError> {
     Ok(AccountInfo {
         id: PrincipalId::parse(&row.user_id)?,
@@ -114,17 +132,65 @@ pub(super) async fn mint_session(
         expires_at_ms: expires_at,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManagerScope {
+    Full,
+    AllowSpaceNarrowed,
+    TargetScoped,
+}
+pub(super) struct ActiveSpaceGrants {
+    pub spaces: BTreeMap<SpaceId, SpaceGrant>,
+    pub space_versions: BTreeMap<SpaceId, (AuthorityVersion, AuthorityVersion)>,
+    pub instance_space: Option<SpaceId>,
+}
 impl ControlService {
-    /// All credential/account management mutations require an interactive human
-    /// with checked perimeter/CSRF attestation (`human_management`) and lock
-    /// involved user rows in lexical order.
-    pub(super) async fn manager(
+    /// Account-wide management mutations require an untainted, unpinned
+    /// interactive human with checked perimeter/CSRF attestation
+    /// (`human_management`) and lock involved user rows in lexical order.
+    pub(super) fn manager<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_impl(tx, auth, target, ManagerScope::Full)
+    }
+    /// Credential-issuance management mutations (`create_pat`, OAuth approval)
+    /// that explicitly enforce `selected_spaces` against `is_space_narrowed()`.
+    pub(super) fn manager_allow_space_narrowed<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_impl(tx, auth, target, ManagerScope::AllowSpaceNarrowed)
+    }
+    /// Target-scoped management mutations where the caller explicitly enforces
+    /// `grant.project_root` against the target project/space.
+    pub(super) fn scoped_manager<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_impl(tx, auth, target, ManagerScope::TargetScoped)
+    }
+    pub(super) async fn manager_impl(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
         target: &PrincipalId,
+        scope: ManagerScope,
     ) -> Result<(UsersRow, UsersRow), PortError> {
         auth.authorize_human_management()?;
+        match scope {
+            ManagerScope::Full => require_unpinned_human(auth)?,
+            ManagerScope::AllowSpaceNarrowed => require_unpinned_project(auth)?,
+            ManagerScope::TargetScoped => {}
+        }
         let actor_id = auth.principal().as_str();
         let target_id = target.as_str();
         let users = rows!(tx,UsersRow,fetch_all,
@@ -144,16 +210,54 @@ impl ControlService {
             .ok_or(DomainError::ResourceNotFound)?;
         Ok((actor.clone(), target.clone()))
     }
-    /// Read-only inspection for an interactive human (`DirectHuman`) without
-    /// requiring mutation CSRF attestation or acquiring row write locks.
-    pub(super) async fn manager_read(
+    /// Read-only inspection for an unpinned interactive human (`DirectHuman`)
+    /// without requiring mutation CSRF attestation or acquiring row write locks.
+    pub(super) fn manager_read<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_read_impl(tx, auth, target, ManagerScope::Full)
+    }
+    /// Read-only credential-issuance inspection (`oauth::prepare`/`approve`)
+    /// where the caller explicitly enforces `selected_spaces` against
+    /// `is_space_narrowed()`.
+    pub(super) fn manager_read_allow_space_narrowed<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_read_impl(tx, auth, target, ManagerScope::AllowSpaceNarrowed)
+    }
+    /// Target-scoped read-only inspection for an interactive human where the
+    /// caller explicitly enforces `grant.project_root` against the target.
+    pub(super) fn scoped_manager_read<'a>(
+        &'a self,
+        tx: &'a mut Transaction,
+        auth: &'a EngineAuthContext,
+        target: &'a PrincipalId,
+    ) -> impl std::future::Future<Output = Result<(UsersRow, UsersRow), PortError>> + Send + 'a
+    {
+        self.manager_read_impl(tx, auth, target, ManagerScope::TargetScoped)
+    }
+    pub(super) async fn manager_read_impl(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
         target: &PrincipalId,
+        scope: ManagerScope,
     ) -> Result<(UsersRow, UsersRow), PortError> {
-        if auth.kind() != &PrincipalKind::DirectHuman {
+        if !auth.is_interactive_direct_human() || auth.taint().is_tainted() {
             return Err(access_denied());
+        }
+        match scope {
+            ManagerScope::Full => require_unpinned_human(auth)?,
+            ManagerScope::AllowSpaceNarrowed => require_unpinned_project(auth)?,
+            ManagerScope::TargetScoped => {}
         }
         let actor_id = auth.principal().as_str();
         let target_id = target.as_str();
@@ -204,6 +308,51 @@ impl ControlService {
         ability_write: bool,
         lock: bool,
     ) -> Result<EngineAuthContext, PortError> {
+        let grants = self.active_space_grants(tx, user, lock).await?;
+        Ok(EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                PrincipalId::parse(&user.user_id)?,
+                source,
+                grants.spaces,
+                ability_write,
+            )
+            .with_human_management(human_management)
+            .with_credential(credential)
+            .with_instance_space(grants.instance_space)
+            .with_principal_version(user.auth_version as u64)
+            .with_space_versions(grants.space_versions),
+        ))
+    }
+    pub(super) async fn active_instance_space(
+        tx: &mut Transaction,
+        lock: bool,
+    ) -> Result<Option<(SpaceId, AuthorityVersion, AuthorityVersion)>, PortError> {
+        let row = if lock {
+            rows!(
+                tx,
+                (String, i64, i64),
+                fetch_optional,
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active' FOR SHARE OF i,s";
+            )?
+        } else {
+            rows!(
+                tx,
+                (String, i64, i64),
+                fetch_optional,
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM instance_space i JOIN space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'",
+                "SELECT i.space_id, s.admission_epoch, s.revision FROM v1_control.instance_space i JOIN v1_control.space_admission s ON s.space_id=i.space_id WHERE i.singleton=1 AND s.state='active'";
+            )?
+        };
+        row.map(|(id, epoch, rev)| Ok((SpaceId::parse(&id)?, epoch as u64, rev as u64)))
+            .transpose()
+    }
+    pub(super) async fn active_space_grants(
+        &self,
+        tx: &mut Transaction,
+        user: &UsersRow,
+        lock: bool,
+    ) -> Result<ActiveSpaceGrants, PortError> {
         if user.disabled_at.is_some() {
             return Err(denied());
         }
@@ -211,27 +360,29 @@ impl ControlService {
         // bound fails the whole admission instead of silently dropping Spaces.
         let limit = i64::from(self.config.max_auth_spaces) + 1;
         let memberships = if lock {
-            rows!(tx,SpaceMembersRow,fetch_all,
-                "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
+            rows!(tx,(String, String, i64, i64),fetch_all,
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2 FOR SHARE OF m,s";&user.user_id,limit)?
         } else {
-            rows!(tx,SpaceMembersRow,fetch_all,
-                "SELECT m.* FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
-                "SELECT m.* FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
+            rows!(tx,(String, String, i64, i64),fetch_all,
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2",
+                "SELECT m.space_id, m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT $2";&user.user_id,limit)?
         };
         if memberships.len() > usize::from(self.config.max_auth_spaces) {
             return Err(invalid(ValidationReason::BudgetExceeded));
         }
         let mut spaces = BTreeMap::new();
-        for member in memberships {
-            let role = match member.role.as_str() {
+        let mut space_versions = BTreeMap::new();
+        for (space_id, role_str, admission_epoch, revision) in memberships {
+            let role = match role_str.as_str() {
                 "owner" => SpaceRole::Owner,
                 "editor" => SpaceRole::Editor,
                 "viewer" => SpaceRole::Viewer,
                 _ => return Err(denied()),
             };
+            let space_id = SpaceId::parse(&space_id)?;
             spaces.insert(
-                SpaceId::parse(&member.space_id)?,
+                space_id.clone(),
                 SpaceGrant {
                     role,
                     read_classes: DocClass::all(),
@@ -243,17 +394,37 @@ impl ControlService {
                     project_root: None,
                 },
             );
+            space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
         }
-        Ok(EngineAuthContext::for_human(
-            VerifiedHuman::attest(
-                PrincipalId::parse(&user.user_id)?,
-                source,
-                spaces,
-                ability_write,
-            )
-            .with_human_management(human_management)
-            .with_credential(credential),
-        ))
+        let instance_row = Self::active_instance_space(tx, lock).await?;
+        let instance_space = if let Some((inst, epoch, rev)) = instance_row {
+            let skill_only = std::collections::BTreeSet::from([DocClass::Skill]);
+            let grant = if user.is_admin == 1 {
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: skill_only.clone(),
+                    write_classes: skill_only,
+                    project_root: None,
+                }
+            } else {
+                SpaceGrant {
+                    role: SpaceRole::Viewer,
+                    read_classes: skill_only,
+                    write_classes: Default::default(),
+                    project_root: None,
+                }
+            };
+            spaces.insert(inst.clone(), grant);
+            space_versions.insert(inst.clone(), (epoch, rev));
+            Some(inst)
+        } else {
+            None
+        };
+        Ok(ActiveSpaceGrants {
+            spaces,
+            space_versions,
+            instance_space,
+        })
     }
     pub(super) async fn revoke_principal(
         &self,

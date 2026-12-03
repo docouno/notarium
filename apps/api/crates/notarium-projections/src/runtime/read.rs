@@ -138,6 +138,26 @@ impl RetainedReads {
             .retain(|_, read| &read.read.cut.scope != scope);
     }
 
+    pub(super) fn invalidate_history_before(&self, scope: &HistoryScope, through: SpaceSeq) {
+        self.by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, read| {
+                &read.read.cut.scope != scope
+                    || (read.read.cut.projected_seq >= through
+                        && read.cut.cut.projected_seq >= through
+                        && read.cut.base.identity().seq >= through)
+            });
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, id: &EffectiveReadId) -> bool {
+        self.by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
     pub(super) async fn expire_on_deadline(&self) {
         loop {
             let deadline = {
@@ -226,6 +246,7 @@ struct PreparedView {
     board: bool,
     plan: query::ViewPlan,
     folder: Option<FolderId>,
+    view_revision: RevisionId,
 }
 
 pub(super) struct ExactRow {
@@ -252,10 +273,12 @@ fn authority_fingerprint(ctx: &SpaceContext) -> Result<ContentDigest, PortError>
         &grant.read_classes,
         &grant.project_root,
         auth.readonly_abilities(),
+        auth.readonly_abilities_in_project_only(),
+        auth.keeper_log(),
         audience,
     ))?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium-projection-read-authority-v2");
+    hasher.update(b"notarium-projection-read-authority-v3");
     hasher.update(&payload);
     Ok(ContentDigest::from_bytes(*hasher.finalize().as_bytes()))
 }
@@ -264,7 +287,7 @@ fn stale() -> PortError {
     DomainError::validation(ValidationReason::CursorStale).into()
 }
 
-fn not_ready() -> PortError {
+pub(super) fn not_ready() -> PortError {
     DomainError::validation(ValidationReason::NotReady).into()
 }
 
@@ -301,6 +324,16 @@ impl ProjectionEngine {
         causal: &CausalBasis,
         query: Option<&RetainedQuery>,
     ) -> Result<ChosenRead, PortError> {
+        self.choose_read_with_taint(ctx, causal, query, true).await
+    }
+
+    async fn choose_read_with_taint(
+        &self,
+        ctx: &SpaceContext,
+        causal: &CausalBasis,
+        query: Option<&RetainedQuery>,
+        mark_taint: bool,
+    ) -> Result<ChosenRead, PortError> {
         let scope = ctx.scope();
         // Fail closed on unauthorized callers before waiting on projector lag
         // so `wait_for_cut` cannot act as a timing/existence oracle.
@@ -315,17 +348,24 @@ impl ProjectionEngine {
                     authorize_notes(&permit, ctx, permit.root_folder_id(), notes)?;
                 }
                 Some(RetainedQuery::View(view)) => ensure_active(&permit, ctx, &view.view.note)?,
+                None if mark_taint => {
+                    authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+                }
                 None => {
-                    authorize_query(&permit, ctx, permit.root_folder_id(), None, true)?;
+                    can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 }
             }
         }
         let mut apply_overlay = query.is_some();
         loop {
+            let erasure_floor = self
+                .canonical
+                .live_visibility_fence()
+                .required_erasure_seq(scope);
             let base = match self.published_cut(scope) {
                 Ok(cut) => cut,
                 Err(error) if registration_gap(&error) => {
-                    self.wait_for_cut(scope, SpaceSeq::ZERO, &ctx.budget, ctx.budget.remaining)
+                    self.wait_for_cut(scope, erasure_floor, &ctx.budget, ctx.budget.remaining)
                         .await?
                 }
                 Err(error) => return Err(error),
@@ -334,7 +374,7 @@ impl ProjectionEngine {
             let mut pending = None;
             let cut = match causal {
                 CausalBasis::Await(watermarks) => {
-                    let target = watermarks.required(scope)?;
+                    let target = watermarks.required(scope)?.max(erasure_floor);
                     if target <= base.cut.projected_seq {
                         base
                     } else if query.is_none() {
@@ -349,7 +389,7 @@ impl ProjectionEngine {
                                 let cut = self
                                     .wait_for_cut(
                                         scope,
-                                        SpaceSeq::ZERO,
+                                        erasure_floor,
                                         &ctx.budget,
                                         ctx.budget.remaining,
                                     )
@@ -367,7 +407,8 @@ impl ProjectionEngine {
                         .into_iter()
                         .map(|receipt| receipt.seq())
                         .max()
-                        .unwrap_or(SpaceSeq::ZERO);
+                        .unwrap_or(SpaceSeq::ZERO)
+                        .max(erasure_floor);
                     if required <= base.cut.projected_seq {
                         base
                     } else if apply_overlay {
@@ -378,7 +419,7 @@ impl ProjectionEngine {
                                 let cut = self
                                     .wait_for_cut(
                                         scope,
-                                        SpaceSeq::ZERO,
+                                        erasure_floor,
                                         &ctx.budget,
                                         ctx.budget.remaining,
                                     )
@@ -564,6 +605,7 @@ impl ProjectionEngine {
                         },
                         plan,
                         folder,
+                        view_revision: row.rev_id,
                     }),
                 )
             }
@@ -666,7 +708,8 @@ impl ProjectionEngine {
             .try_location(cut, &row.parent_folder_id)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        if location.trashed || !recorded_visible(&cut.live.try_read()?, ctx, row, &location) {
+        let permit = cut.live.try_read()?;
+        if location.trashed || !recorded_visible(&permit, ctx, row, &location) {
             return Err(DomainError::ResourceNotFound.into());
         }
         Ok(())
@@ -727,6 +770,7 @@ impl ProjectionEngine {
             board,
             plan,
             folder,
+            view_revision,
         } = state.prepared_view.as_ref().ok_or_else(stale)?;
         let index = self
             .open_index_async(cut)
@@ -847,7 +891,212 @@ impl ProjectionEngine {
             rows: cursor_page(state, head, rows, next),
             groups: selection.groups,
             effective_read: state.read.id.clone(),
+            view_revision: view_revision.clone(),
         })
+    }
+
+    async fn project_counts(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        causal: CausalBasis,
+    ) -> Result<ProjectNoteCounts, PortError> {
+        const PROJECT_COUNTS_WAIT_CAP: Duration = Duration::from_millis(250);
+        const MAX_FALLBACK_TAG_SCAN_NOTES: usize = 1_000;
+        if project.space_id != ctx.scope().space_id {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        within_budget(&ctx, async {
+            if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let required = match &causal {
+                CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
+                CausalBasis::Exact(receipts) => receipts
+                    .for_scope(ctx.scope())?
+                    .into_iter()
+                    .map(|receipt| receipt.seq())
+                    .max()
+                    .unwrap_or(SpaceSeq::ZERO),
+            };
+            let grace_wait = (ctx.budget.remaining / 4).min(PROJECT_COUNTS_WAIT_CAP);
+            for attempt in 0..3 {
+                let attempt_result: Result<ProjectNoteCounts, PortError> = async {
+                    let initial = match self.published_cut(ctx.scope()) {
+                        Ok(cut) => cut,
+                        Err(error) if registration_gap(&error) => match self
+                            .wait_for_cut(ctx.scope(), SpaceSeq::ZERO, &ctx.budget, grace_wait)
+                            .await
+                        {
+                            Ok(cut) => cut,
+                            Err(PortError::DeadlineExceeded(_)) => return Err(not_ready()),
+                            Err(error) => return Err(error),
+                        },
+                        Err(error) => return Err(error),
+                    };
+                    let head = {
+                        let permit = initial.live.read(&ctx.budget).await?;
+                        authorize_entry(&permit, &ctx, &project.folder_id)?;
+                        permit.head()
+                    };
+                    let target = head.max(required);
+                    // Moving a subtree can change thousands of memberships at once. Wait
+                    // within a bounded grace window for the current cut, then degrade
+                    // promptly to `NotReady` when the projector is lagging.
+                    let cut = if initial.cut.projected_seq >= target {
+                        initial
+                    } else {
+                        match self
+                            .wait_for_cut(ctx.scope(), target, &ctx.budget, grace_wait)
+                            .await
+                        {
+                            Ok(cut) => cut,
+                            Err(PortError::DeadlineExceeded(_)) => return Err(not_ready()),
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    let seq = cut.cut.projected_seq;
+                    let folder = cut
+                        .store
+                        .folder_by_id(ctx.scope(), seq, &project.folder_id)
+                        .await?
+                        .filter(|row| row.is_project)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let path = folder
+                        .norm_path_prefix
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let index = self.open_index_async(&cut).await?;
+                    let mut members = query::folder_notes(&index, &project.folder_id, true)?;
+                    for nested in cut
+                        .store
+                        .active_descendants_of_kind(
+                            ctx.scope(),
+                            seq,
+                            &project.folder_id,
+                            &path,
+                            true,
+                        )
+                        .await?
+                    {
+                        members.andnot_inplace(&query::folder_notes(&index, &nested, true)?);
+                    }
+                    {
+                        let permit = cut.live.read(&ctx.budget).await?;
+                        ensure_active_head(&permit, seq)?;
+                        authorize_entry(&permit, &ctx, &project.folder_id)?;
+                        members.and_inplace(&query::note_universe(
+                            &index,
+                            permit.space(),
+                            ctx.auth(),
+                            LifecycleMask::Active,
+                        )?);
+                    }
+                    let mut counts = BTreeMap::new();
+                    for class in DocClass::all() {
+                        let rows = index
+                            .posting(&PostingKey::DocClass(class))
+                            .map_err(super::checkpoint_error)?;
+                        let n = members.and_cardinality(&rows);
+                        if n > 0 {
+                            counts.insert(class, n);
+                        }
+                    }
+                    let memory = index
+                        .posting(&PostingKey::DocClass(DocClass::AgentMemory))
+                        .map_err(super::checkpoint_error)?;
+                    let encrypted = index
+                        .posting(&PostingKey::Encrypted)
+                        .map_err(super::checkpoint_error)?;
+                    members.andnot_inplace(&encrypted);
+                    let indexed_tags = if members.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        index
+                            .visible_tags(&members, MAX_PROJECT_BOOTSTRAP_VALUES)
+                            .map_err(super::checkpoint_error)?
+                    };
+                    let mut tags = BTreeSet::new();
+                    let mut categories = BTreeSet::new();
+                    let memory_members = &members & &memory;
+                    let mut scanned_memory = 0usize;
+                    for page in query::dense_pages(&memory_members) {
+                        if scanned_memory >= MAX_FALLBACK_TAG_SCAN_NOTES {
+                            break;
+                        }
+                        scanned_memory += page.len();
+                        for row in cut
+                            .store
+                            .hydrate_list_rows(ctx.scope(), seq, &page)
+                            .await?
+                            .into_iter()
+                            .flatten()
+                        {
+                            if indexed_tags.is_none() {
+                                for tag in row.tags {
+                                    remember_value(&mut tags, tag);
+                                }
+                            }
+                            if let Some(category) =
+                                row.slug.strip_prefix("memory-").filter(|c| !c.is_empty())
+                            {
+                                remember_value(&mut categories, category.to_owned());
+                            }
+                        }
+                    }
+                    if indexed_tags.is_none() {
+                        members.andnot_inplace(&memory_members);
+                        let mut scanned = 0usize;
+                        for page in query::dense_pages(&members) {
+                            if scanned >= MAX_FALLBACK_TAG_SCAN_NOTES {
+                                break;
+                            }
+                            scanned += page.len();
+                            for row in cut
+                                .store
+                                .hydrate_list_rows(ctx.scope(), seq, &page)
+                                .await?
+                                .into_iter()
+                                .flatten()
+                            {
+                                for tag in row.tags {
+                                    remember_value(&mut tags, tag);
+                                }
+                            }
+                        }
+                    }
+                    let permit = cut.live.read(&ctx.budget).await?;
+                    ensure_active_head(&permit, seq)?;
+                    authorize_entry(&permit, &ctx, &project.folder_id)?;
+                    let _generation = self.current_admission(cut.cut.generation)?;
+                    Ok(ProjectNoteCounts {
+                        project: project.clone(),
+                        cut: SnapshotCut {
+                            canonical_seq: seq,
+                            ..cut.cut.clone()
+                        },
+                        counts,
+                        known_tags: indexed_tags.unwrap_or_else(|| tags.into_iter().collect()),
+                        known_categories: categories.into_iter().collect(),
+                    })
+                }
+                .await;
+                match attempt_result {
+                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                        if attempt < 2
+                            && matches!(
+                                diagnostic.reason,
+                                ValidationReason::CursorStale
+                                    | ValidationReason::GenerationMismatch
+                            ) =>
+                    {
+                        continue;
+                    }
+                    result => return result,
+                }
+            }
+            Err(stale())
+        })
+        .await
     }
 
     async fn notes_page(
@@ -873,6 +1122,35 @@ impl ProjectionEngine {
                     .await?;
             (candidates, permit.head(), entry)
         };
+        let cover_note = if query.lifecycle.includes(Lifecycle::Active) {
+            let candidate = cut
+                .store
+                .folder_by_id(ctx.scope(), cut.cut.projected_seq, &entry)
+                .await?
+                .filter(|folder| {
+                    folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
+                })
+                .and_then(|folder| folder.cover_note_id);
+            match candidate {
+                Some(cover_id) => {
+                    let permit = cut.live.try_read()?;
+                    if current_facts(&permit, ctx, &cover_id, LifecycleMask::Active, false)?
+                        .is_some()
+                    {
+                        Some(cover_id)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(id) = cover_note.as_ref().and_then(|note| index.dense_id(note)) {
+            candidates.remove(id);
+        }
+        let tags: BTreeSet<_> = query.tag.iter().cloned().collect();
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
             let location = &row.location;
@@ -897,27 +1175,33 @@ impl ProjectionEngine {
                 && query.lifecycle.includes(effective)
                 && query.classes.contains(&row.note.doc_class)
                 && folder_match
+                && Some(&row.note.note_id) != cover_note.as_ref()
+                && (tags.is_empty() || tags.is_subset(&row_tags(&row.note)?.into_iter().collect()))
             {
                 candidates.add(*id);
             }
             exact.insert(*id, row.note.clone());
         }
-        let selection = query::select_window(WindowInput {
-            index: &index,
-            store: &cut.store,
-            scope: ctx.scope(),
-            cut: cut.cut.projected_seq,
-            candidates: &candidates,
-            filter: &query.filter.predicate,
-            sort: &query.sort,
-            group_by: None,
-            columns: &[],
-            board: false,
-            ranks: &BTreeMap::new(),
-            overlay: &exact,
-            after: after.map(|cursor| &cursor.last),
-            limit: query.limit,
-        })
+        let selection = query::select_view_window(
+            WindowInput {
+                index: &index,
+                store: &cut.store,
+                scope: ctx.scope(),
+                cut: cut.cut.projected_seq,
+                candidates: &candidates,
+                filter: &query.filter.predicate,
+                sort: &query.sort,
+                group_by: None,
+                columns: &[],
+                board: false,
+                ranks: &BTreeMap::new(),
+                overlay: &exact,
+                after: after.map(|cursor| &cursor.last),
+                limit: query.limit,
+            },
+            None,
+            index.tags_bucketed().then_some(&tags),
+        )
         .await?;
         let ids = selection
             .rows
@@ -925,11 +1209,6 @@ impl ProjectionEngine {
             .map(|row| row.dense_id)
             .collect::<Vec<_>>();
         let planned = self.hydration_list_plan(ctx, cut, &ids, &exact).await?;
-        let cover_note = cut
-            .store
-            .folder_by_id(ctx.scope(), cut.cut.projected_seq, &entry)
-            .await?
-            .and_then(|folder| folder.cover_note_id);
         let page = if let Some(cover_id) = cover_note {
             let cover_row = exact.values().find(|row| row.note_id == cover_id).cloned();
             let cover_row = match cover_row {
@@ -989,6 +1268,8 @@ impl ProjectionEngine {
                 rows.push(NoteListCard {
                     document,
                     title: row.title,
+                    tags: row.tags,
+                    view_type: row.view_type,
                     path,
                 });
             }
@@ -1000,6 +1281,7 @@ impl ProjectionEngine {
             },
             page,
             children: cursor_page(state, head, rows, next),
+            total: selection.total,
         })
     }
 
@@ -1058,12 +1340,13 @@ impl ProjectionEngine {
                     note_id: row.note_id.clone(),
                     rev_id: row.rev_id.clone(),
                     parent_folder_id: row.parent_folder_id.clone(),
-                    ability_id: row.ability_id.clone(),
                     doc_class: row.doc_class,
                     lifecycle: row.lifecycle,
                     content_digest: row.content_digest,
                     title: row.title.clone(),
                     slug: row.slug.clone(),
+                    tags: row_tags(row)?,
+                    view_type: crate::nota::first_view_type(&row.view_blocks_msgpack)?,
                 });
             }
         }
@@ -1239,9 +1522,10 @@ impl ListCardPlan {
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
+            project: self.location.project,
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
-            ability_package: self.row.ability_id.clone(),
+            note: Some(self.row.note_id.clone()),
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1310,9 +1594,10 @@ impl CardPlan {
         let recorded = ResourceFacts {
             space: permit.space().clone(),
             class: self.row.doc_class,
+            project: self.location.project,
             ancestor_folders: self.location.ids,
             folder_write_locked: self.location.write_locked,
-            ability_package: self.row.ability_id.clone(),
+            note: Some(self.row.note_id.clone()),
         };
         let lifecycle = if self.location.trashed {
             Lifecycle::Trashed
@@ -1363,6 +1648,19 @@ fn current_facts(
     Ok(result.filter(|(_, lifecycle)| mask.includes(*lifecycle)))
 }
 
+fn remember_value(values: &mut BTreeSet<String>, value: String) {
+    values.insert(value);
+    if values.len() > MAX_PROJECT_BOOTSTRAP_VALUES {
+        values.pop_last();
+    }
+}
+
+fn row_tags(row: &ProjectedNote) -> Result<Vec<String>, PortError> {
+    let inline: Vec<String> = records::decode(&row.tags_msgpack)?;
+    let raw = records::note_raw_fields(row)?;
+    Ok(records::effective_tags(&inline, raw.as_ref()))
+}
+
 fn recorded_visible(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
@@ -1373,9 +1671,10 @@ fn recorded_visible(
         .can_view_resource(&ResourceFacts {
             space: permit.space().clone(),
             class: note.doc_class,
+            project: location.project.clone(),
             ancestor_folders: location.ids.clone(),
             folder_write_locked: location.write_locked,
-            ability_package: note.ability_id.clone(),
+            note: Some(note.note_id.clone()),
         })
         .is_ok()
 }
@@ -1391,6 +1690,20 @@ pub(super) fn authorize_entry(
         .ok_or(DomainError::ResourceNotFound)?;
     ctx.auth()
         .authorize_folder_read(permit.space(), folder, &facts.ancestor_folders)?;
+    Ok(())
+}
+
+fn can_view_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    folder: &FolderId,
+) -> Result<(), PortError> {
+    ctx.check_current(permit.scope())?;
+    let facts = permit
+        .folder_facts(folder)
+        .ok_or(DomainError::ResourceNotFound)?;
+    ctx.auth()
+        .can_view_folder(permit.space(), folder, &facts.ancestor_folders)?;
     Ok(())
 }
 
@@ -1439,6 +1752,38 @@ fn can_view_query_entry(
     ctx.auth()
         .can_view_folder(permit.space(), &entry, &facts.ancestor_folders)?;
     Ok(entry)
+}
+
+fn check_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+    mark_taint: bool,
+) -> Result<(), PortError> {
+    if mark_taint {
+        authorize_query(permit, ctx, root, None, active_only).map(|_| ())
+    } else {
+        can_view_query_entry(permit, ctx, root, None, active_only).map(|_| ())
+    }
+}
+
+pub(super) fn authorize_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+) -> Result<(), PortError> {
+    check_space_entry(permit, ctx, root, active_only, true)
+}
+
+pub(super) fn can_view_space_entry(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root: &FolderId,
+    active_only: bool,
+) -> Result<(), PortError> {
+    check_space_entry(permit, ctx, root, active_only, false)
 }
 
 pub(super) fn ensure_active(
@@ -1491,6 +1836,9 @@ pub(super) async fn current_bitmap(
     plain_only: bool,
 ) -> Result<(Bitmap, LiveReadPermit), PortError> {
     let head = permit.head();
+    if cut.cut.projected_seq < permit.required_erasure_seq() {
+        return Err(stale());
+    }
     if head == cut.cut.projected_seq {
         return Ok((bitmap, permit));
     }
@@ -1550,7 +1898,7 @@ async fn next_visibility_batch(
     if permit.space().lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if permit.head() != head {
+    if permit.head() != head || cut.cut.projected_seq < permit.required_erasure_seq() {
         return Err(stale());
     }
     Ok(permit)
@@ -1707,15 +2055,72 @@ impl ProjectedNoteReadPort {
 }
 
 impl NoteReadPort for ProjectedNoteReadPort {
-    fn read_ability_resource(
+    fn resolve_folder_path(
         &self,
         ctx: SpaceContext,
-        request: ReadAbilityResource,
-    ) -> PortFuture<'_, notarium_core::classes::ClassifiedAbilityResource> {
-        Box::pin(self.0.canonical.read_ability_resource(ctx, request))
+        base: Option<FolderId>,
+        path: String,
+    ) -> PortFuture<'_, Option<FolderSnapshot>> {
+        Box::pin(self.0.canonical.resolve_folder_path(ctx, base, path))
     }
+
+    fn list_child_folders(
+        &self,
+        ctx: SpaceContext,
+        base: Option<FolderId>,
+        after: Option<FolderId>,
+        at_seq: Option<SpaceSeq>,
+        limit: PageLimit,
+    ) -> PortFuture<'_, ChildFolders> {
+        Box::pin(
+            self.0
+                .canonical
+                .list_child_folders(ctx, base, after, at_seq, limit),
+        )
+    }
+
+    fn resolve_note_target(
+        &self,
+        ctx: SpaceContext,
+        parent: Option<FolderId>,
+        target: String,
+    ) -> PortFuture<'_, Option<NoteRef>> {
+        Box::pin(self.0.canonical.resolve_note_target(ctx, parent, target))
+    }
+
+    fn space_schema_snapshot(
+        &self,
+        ctx: SpaceContext,
+        revision: Option<RevisionId>,
+    ) -> PortFuture<'_, SpaceSchemaSnapshot> {
+        Box::pin(self.0.canonical.space_schema_snapshot(ctx, revision))
+    }
+
+    fn project_note_counts(
+        &self,
+        ctx: SpaceContext,
+        project: FolderRef,
+        causal: CausalBasis,
+    ) -> PortFuture<'_, ProjectNoteCounts> {
+        Box::pin(self.0.project_counts(ctx, project, causal))
+    }
+
     fn get_note(&self, ctx: SpaceContext, request: GetNote) -> PortFuture<'_, NoteSnapshot> {
         Box::pin(self.0.canonical.get_note(ctx, request))
+    }
+    fn get_note_metadata(
+        &self,
+        ctx: SpaceContext,
+        request: GetNote,
+    ) -> PortFuture<'_, NoteMetadataSnapshot> {
+        Box::pin(self.0.canonical.get_note_metadata(ctx, request))
+    }
+    fn get_note_metadata_batch(
+        &self,
+        ctx: SpaceContext,
+        requests: Vec<GetNote>,
+    ) -> PortFuture<'_, Vec<Option<NoteMetadataSnapshot>>> {
+        Box::pin(self.0.canonical.get_note_metadata_batch(ctx, requests))
     }
     fn list_notes(
         &self,
@@ -1779,9 +2184,18 @@ struct Snapshot {
     ctx: SpaceContext,
     live: LiveSpaceHandle,
     expires: Instant,
+    mark_taint: bool,
 }
 
 impl Snapshot {
+    fn check_entry(&self, permit: &LiveReadPermit, folder: &FolderId) -> Result<(), PortError> {
+        if self.mark_taint {
+            authorize_entry(permit, &self.ctx, folder)
+        } else {
+            can_view_entry(permit, &self.ctx, folder)
+        }
+    }
+
     fn remaining(&self) -> Result<Duration, PortError> {
         let now = Instant::now();
         if self.expires <= now {
@@ -1824,7 +2238,11 @@ impl Snapshot {
     }
 
     async fn read_live(&self) -> Result<LiveReadPermit, PortError> {
-        self.live.read(&self.budget()?).await
+        let permit = self.live.read(&self.budget()?).await?;
+        if self.cut.projected_seq < permit.required_erasure_seq() {
+            return Err(stale());
+        }
+        Ok(permit)
     }
 
     fn maintenance(&self) -> Result<MaintenanceContext, PortError> {
@@ -1866,7 +2284,7 @@ impl Snapshot {
         folder: &FolderId,
         include_children: bool,
     ) -> Result<FolderScope, PortError> {
-        authorize_entry(&self.read_live().await?, &self.ctx, folder)?;
+        self.check_entry(&self.read_live().await?, folder)?;
         if self.index.dense_folder_id(folder).is_none() {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -1927,7 +2345,7 @@ impl Snapshot {
             }
         };
         let permit = self.read_live().await?;
-        authorize_entry(&permit, &self.ctx, folder)?;
+        self.check_entry(&permit, folder)?;
         self.ctx
             .auth()
             .can_view_folder(permit.space(), folder, &scope.ancestors)?;
@@ -1990,10 +2408,14 @@ impl Snapshot {
     }
 
     fn live_permit(&self) -> DomainResult<LiveReadPermit> {
-        self.live.try_read().map_err(|error| match error {
+        let permit = self.live.try_read().map_err(|error| match error {
             PortError::Domain(domain) => domain,
             _ => DomainError::validation(ValidationReason::NotReady),
-        })
+        })?;
+        if self.cut.projected_seq < permit.required_erasure_seq() {
+            return Err(DomainError::validation(ValidationReason::CursorStale));
+        }
+        Ok(permit)
     }
 
     fn live_node(&self, id: u32) -> DomainResult<bool> {
@@ -2016,7 +2438,16 @@ impl Snapshot {
         self.index
             .note_id(self.index.dense(id))
             .ok()
-            .is_some_and(|note| ensure_active(permit, &self.ctx, &note).is_ok())
+            .is_some_and(|note| {
+                if self.mark_taint {
+                    ensure_active(permit, &self.ctx, &note).is_ok()
+                } else {
+                    matches!(
+                        permit.classify(&self.ctx, &note, true),
+                        Ok(LiveNoteStatus::ActiveVisible(_))
+                    )
+                }
+            })
     }
 
     fn live_edges<'a>(
@@ -2061,9 +2492,51 @@ impl Snapshot {
         }
         self.live.try_read().is_ok_and(|permit| {
             permit.space().lifecycle == SpaceLifecycle::Active
+                && self.cut.projected_seq >= permit.required_erasure_seq()
                 && (permit.head() == verified_head
                     || (self.visible_under(&permit, focal)
                         && self.visible_under(&permit, adjacent)))
+        })
+    }
+
+    fn live_bitmap_iter<'a>(
+        &'a self,
+        verified: Bitmap,
+        verified_head: SpaceSeq,
+        entry_folder: Option<FolderId>,
+    ) -> DenseNodeIter<'a> {
+        DenseNodeIter::from_iter(
+            self.cut.generation,
+            bitmap_ids(verified).filter(move |&id| {
+                self.live_bitmap_item_after_commit(id, verified_head, entry_folder.as_ref())
+            }),
+        )
+    }
+
+    fn live_bitmap_item_after_commit(
+        &self,
+        id: u32,
+        verified_head: SpaceSeq,
+        entry_folder: Option<&FolderId>,
+    ) -> bool {
+        if self.expires <= Instant::now() {
+            return false;
+        }
+        self.live.try_read().is_ok_and(|permit| {
+            if self.cut.projected_seq < permit.required_erasure_seq()
+                || permit.space().lifecycle != SpaceLifecycle::Active
+            {
+                return false;
+            }
+            if permit.head() == verified_head {
+                return true;
+            }
+            if let Some(folder) = entry_folder
+                && self.check_entry(&permit, folder).is_err()
+            {
+                return false;
+            }
+            self.visible_under(&permit, id)
         })
     }
 
@@ -2071,23 +2544,70 @@ impl Snapshot {
     /// waiting for brief writer holds instead of dropping hits under `try_read()`.
     async fn filter_bitmap_live(
         &self,
-        rows: Bitmap,
+        mut rows: Bitmap,
         entry_folder: Option<&FolderId>,
-    ) -> Result<Bitmap, PortError> {
+    ) -> Result<(Bitmap, SpaceSeq), PortError> {
         const LIVE_BITMAP_BATCH: usize = 64;
+        rows.and_inplace(&self.visible);
         'verify: loop {
             self.remaining()?;
             let mut permit = self.read_live().await?;
             if let Some(folder) = entry_folder {
-                authorize_entry(&permit, &self.ctx, folder)?;
+                self.check_entry(&permit, folder)?;
             } else if permit.space().lifecycle != SpaceLifecycle::Active {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let head = permit.head();
             if head == self.cut.canonical_seq {
-                let mut verified = rows;
-                verified.and_inplace(&self.visible);
-                return Ok(verified);
+                return Ok((rows, head));
+            }
+            // Fast path: when the bounded live change journal covers
+            // `(self.cut.canonical_seq..=head]`, check only the changed notes in
+            // `VISIBILITY_BATCH` slices instead of rescanning the full bitmap.
+            if permit.note_changes_since(self.cut.canonical_seq).is_some() {
+                let mut delta_verified = rows.clone();
+                let mut offset = 0usize;
+                let mut delta_completed = false;
+                loop {
+                    let remaining = {
+                        let Some(changes) = permit.note_changes_since(self.cut.canonical_seq)
+                        else {
+                            break;
+                        };
+                        let remaining = changes.len().saturating_sub(offset);
+                        for note in changes.skip(offset).take(VISIBILITY_BATCH) {
+                            if let Some(dense) = self
+                                .index
+                                .dense_id(note)
+                                .filter(|id| delta_verified.contains(*id))
+                                && !self.visible_under(&permit, dense)
+                            {
+                                delta_verified.remove(dense);
+                            }
+                        }
+                        remaining
+                    };
+                    if remaining <= VISIBILITY_BATCH {
+                        delta_completed = true;
+                        break;
+                    }
+                    offset += VISIBILITY_BATCH;
+                    drop(permit);
+                    tokio::task::yield_now().await;
+                    self.remaining()?;
+                    permit = self.read_live().await?;
+                    if let Some(folder) = entry_folder {
+                        self.check_entry(&permit, folder)?;
+                    } else if permit.space().lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if permit.head() != head {
+                        continue 'verify;
+                    }
+                }
+                if delta_completed {
+                    return Ok((delta_verified, head));
+                }
             }
             let mut verified = Bitmap::new();
             let mut next = Some(0u32);
@@ -2096,9 +2616,10 @@ impl Snapshot {
                 if batch_index > 0 {
                     drop(permit);
                     tokio::task::yield_now().await;
+                    self.remaining()?;
                     permit = self.read_live().await?;
                     if let Some(folder) = entry_folder {
-                        authorize_entry(&permit, &self.ctx, folder)?;
+                        self.check_entry(&permit, folder)?;
                     } else if permit.space().lifecycle != SpaceLifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());
                     }
@@ -2121,8 +2642,48 @@ impl Snapshot {
                     }
                 }
             }
-            return Ok(verified);
+            return Ok((verified, head));
         }
+    }
+
+    async fn filter_notes_bitmap(
+        &self,
+        filter: &FieldFilterAstV1,
+    ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+        let permit = self.read_live().await?;
+        if permit.space().lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        drop(permit);
+        filter.validate_declared(&self.published.fields)?;
+        if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
+            return Ok(None);
+        }
+        let matches =
+            query::exact_filter_pages(&self.index, &self.visible, &filter.predicate, |page| {
+                self.verify_filter_page(page, &filter.predicate)
+            })
+            .await?;
+        Ok(Some(self.filter_bitmap_live(matches, None).await?))
+    }
+
+    async fn folder_subtree_bitmap(
+        &self,
+        folder: &FolderId,
+    ) -> Result<(Bitmap, SpaceSeq), PortError> {
+        let permit = self.read_live().await?;
+        self.check_entry(&permit, folder)?;
+        let id = self
+            .index
+            .dense_folder_id(folder)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let mut rows = self
+            .index
+            .posting(&PostingKey::FolderSubtree(id))
+            .map_err(|_| DomainError::ResourceNotFound)?;
+        rows.and_inplace(&self.visible);
+        drop(permit);
+        self.filter_bitmap_live(rows, Some(folder)).await
     }
 }
 
@@ -2189,10 +2750,16 @@ impl StructuralSnapshot for Snapshot {
     }
 
     fn lookup(&self, note: &NoteId) -> DomainResult<Option<DenseNodeId>> {
+        // Check the live fence and required_erasure_seq BEFORE inspecting the
+        // shared Space-wide dense index so stale snapshots never distinguish
+        // unauthorized or purged NoteIds from nonexistent ones.
+        let permit = self.live_permit()?;
         let Some(id) = self.index.dense_id(note) else {
             return Ok(None);
         };
-        Ok(self.live_node(id)?.then(|| self.index.dense(id)))
+        Ok(self
+            .visible_under(&permit, id)
+            .then(|| self.index.dense(id)))
     }
 
     fn note_id(&self, node: DenseNodeId) -> DomainResult<NoteId> {
@@ -2222,7 +2789,7 @@ impl StructuralSnapshot for Snapshot {
                 'verify: loop {
                     self.remaining()?;
                     let mut permit = self.read_live().await?;
-                    authorize_entry(&permit, &self.ctx, folder)?;
+                    self.check_entry(&permit, folder)?;
                     let head = permit.head();
                     let mut result = Vec::with_capacity(1 + descendants.len());
                     result.push(folder.clone());
@@ -2235,7 +2802,7 @@ impl StructuralSnapshot for Snapshot {
                             drop(permit);
                             tokio::task::yield_now().await;
                             permit = self.read_live().await?;
-                            authorize_entry(&permit, &self.ctx, folder)?;
+                            self.check_entry(&permit, folder)?;
                             if permit.head() != head {
                                 continue 'verify;
                             }
@@ -2264,7 +2831,7 @@ impl StructuralSnapshot for Snapshot {
             self.within_request(async {
                 let location = self.folder_scope(folder, false).await?;
                 if let Some(project) = &location.project {
-                    authorize_entry(&self.read_live().await?, &self.ctx, project)?;
+                    self.check_entry(&self.read_live().await?, project)?;
                 }
                 Ok(location.project)
             })
@@ -2278,22 +2845,31 @@ impl StructuralSnapshot for Snapshot {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         Box::pin(async move {
             self.within_request(async {
-                filter.validate_declared(&self.published.fields)?;
-                if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
+                let Some((verified, verified_head)) = self.filter_notes_bitmap(filter).await?
+                else {
                     return Ok(None);
-                }
-                let matches = query::exact_filter_pages(
-                    &self.index,
-                    &self.visible,
-                    &filter.predicate,
-                    |page| self.verify_filter_page(page, &filter.predicate),
-                )
-                .await?;
-                let verified = self.filter_bitmap_live(matches, None).await?;
-                Ok(Some(DenseNodeIter::from_iter(
-                    self.cut.generation,
-                    bitmap_ids(verified),
-                )))
+                };
+                Ok(Some(self.live_bitmap_iter(verified, verified_head, None)))
+            })
+            .await
+        })
+    }
+
+    fn filter_note_nodes<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<Vec<DenseNodeId>>> {
+        Box::pin(async move {
+            self.within_request(async {
+                let Some((verified, _)) = self.filter_notes_bitmap(filter).await? else {
+                    return Ok(None);
+                };
+                let generation = self.cut.generation;
+                Ok(Some(
+                    bitmap_ids(verified)
+                        .map(|id| DenseNodeId::new(generation, id))
+                        .collect(),
+                ))
             })
             .await
         })
@@ -2302,23 +2878,24 @@ impl StructuralSnapshot for Snapshot {
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {
         Box::pin(async move {
             self.within_request(async {
-                let permit = self.read_live().await?;
-                authorize_entry(&permit, &self.ctx, folder)?;
-                let id = self
-                    .index
-                    .dense_folder_id(folder)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                let mut rows = self
-                    .index
-                    .posting(&PostingKey::FolderSubtree(id))
-                    .map_err(|_| DomainError::ResourceNotFound)?;
-                rows.and_inplace(&self.visible);
-                drop(permit);
-                let verified = self.filter_bitmap_live(rows, Some(folder)).await?;
-                Ok(DenseNodeIter::from_iter(
-                    self.cut.generation,
-                    bitmap_ids(verified),
-                ))
+                let (verified, verified_head) = self.folder_subtree_bitmap(folder).await?;
+                Ok(self.live_bitmap_iter(verified, verified_head, Some(folder.clone())))
+            })
+            .await
+        })
+    }
+
+    fn folder_subtree_nodes<'a>(
+        &'a self,
+        folder: &'a FolderId,
+    ) -> PortFuture<'a, Vec<DenseNodeId>> {
+        Box::pin(async move {
+            self.within_request(async {
+                let (verified, _) = self.folder_subtree_bitmap(folder).await?;
+                let generation = self.cut.generation;
+                Ok(bitmap_ids(verified)
+                    .map(|id| DenseNodeId::new(generation, id))
+                    .collect())
             })
             .await
         })
@@ -2386,21 +2963,29 @@ impl StructuralSnapshot for Snapshot {
     }
 }
 
-impl StructuralReadPort for ProjectionEngine {
-    fn acquire_snapshot(
+impl ProjectionEngine {
+    fn acquire_snapshot_inner(
         &self,
         ctx: SpaceContext,
         causal: CausalBasis,
+        mark_taint: bool,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
         Box::pin(async move {
             within_budget(&ctx, async {
                 let request_deadline = Instant::now()
                     .checked_add(ctx.budget.remaining)
                     .ok_or_else(not_ready)?;
-                let cut = self.choose_read(&ctx, &causal, None).await?.cut;
+                let cut = self
+                    .choose_read_with_taint(&ctx, &causal, None, mark_taint)
+                    .await?
+                    .cut;
                 let index = self.open_index_async(&cut).await?;
                 let permit = cut.live.read(&ctx.budget).await?;
-                authorize_query(&permit, &ctx, &cut.root_folder_id, None, true)?;
+                if mark_taint {
+                    authorize_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
+                } else {
+                    can_view_space_entry(&permit, &ctx, &cut.root_folder_id, true)?;
+                }
                 let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
                 let (visible, permit) = current_bitmap(
                     &index,
@@ -2429,11 +3014,73 @@ impl StructuralReadPort for ProjectionEngine {
                     expires: Instant::now()
                         .checked_add(self.reads.lifetime)
                         .ok_or_else(not_ready)?,
+                    mark_taint,
                 });
                 Ok(snapshot)
             })
             .await
         })
+    }
+
+    fn filter_live_visible_inner<'a>(
+        &'a self,
+        ctx: &'a SpaceContext,
+        notes: &'a [NoteId],
+        mark_taint: bool,
+    ) -> PortFuture<'a, Vec<bool>> {
+        Box::pin(async move {
+            within_budget(ctx, async {
+                drop(self.current_admission(self.active_generation())?);
+                let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
+                let mut results = Vec::with_capacity(notes.len());
+                let mut checked_head = None;
+                loop {
+                    {
+                        let permit = handle.read(&ctx.budget).await?;
+                        let _admission = self.current_admission(self.active_generation())?;
+                        can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+                        if checked_head != Some(permit.head()) {
+                            results.clear();
+                            checked_head = Some(permit.head());
+                        }
+                        for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
+                            match permit.classify(ctx, note, true)? {
+                                LiveNoteStatus::ActiveVisible(facts) => {
+                                    if mark_taint {
+                                        ctx.auth().authorize_read(&facts)?;
+                                    }
+                                    results.push(true);
+                                }
+                                _ => results.push(false),
+                            }
+                        }
+                        if results.len() == notes.len() {
+                            return Ok(results);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+    }
+}
+
+impl StructuralReadPort for ProjectionEngine {
+    fn acquire_snapshot(
+        &self,
+        ctx: SpaceContext,
+        causal: CausalBasis,
+    ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
+        self.acquire_snapshot_inner(ctx, causal, true)
+    }
+
+    fn acquire_snapshot_preflight(
+        &self,
+        ctx: SpaceContext,
+        causal: CausalBasis,
+    ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
+        self.acquire_snapshot_inner(ctx, causal, false)
     }
 
     fn is_live_visible<'a>(
@@ -2447,7 +3094,7 @@ impl StructuralReadPort for ProjectionEngine {
                 let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
                 let permit = handle.read(&ctx.budget).await?;
                 let _admission = self.current_admission(self.active_generation())?;
-                can_view_query_entry(&permit, ctx, permit.root_folder_id(), None, true)?;
+                can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
                 match permit.classify(ctx, note, true)? {
                     LiveNoteStatus::ActiveVisible(facts) => {
                         ctx.auth().authorize_read(&facts)?;
@@ -2465,39 +3112,15 @@ impl StructuralReadPort for ProjectionEngine {
         ctx: &'a SpaceContext,
         notes: &'a [NoteId],
     ) -> PortFuture<'a, Vec<bool>> {
-        Box::pin(async move {
-            within_budget(ctx, async {
-                drop(self.current_admission(self.active_generation())?);
-                let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
-                let mut results = Vec::with_capacity(notes.len());
-                let mut checked_head = None;
-                loop {
-                    {
-                        let permit = handle.read(&ctx.budget).await?;
-                        let _admission = self.current_admission(self.active_generation())?;
-                        can_view_query_entry(&permit, ctx, permit.root_folder_id(), None, true)?;
-                        if checked_head != Some(permit.head()) {
-                            results.clear();
-                            checked_head = Some(permit.head());
-                        }
-                        for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
-                            match permit.classify(ctx, note, true)? {
-                                LiveNoteStatus::ActiveVisible(facts) => {
-                                    ctx.auth().authorize_read(&facts)?;
-                                    results.push(true);
-                                }
-                                _ => results.push(false),
-                            }
-                        }
-                        if results.len() == notes.len() {
-                            return Ok(results);
-                        }
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-        })
+        self.filter_live_visible_inner(ctx, notes, true)
+    }
+
+    fn filter_live_visible_preflight<'a>(
+        &'a self,
+        ctx: &'a SpaceContext,
+        notes: &'a [NoteId],
+    ) -> PortFuture<'a, Vec<bool>> {
+        self.filter_live_visible_inner(ctx, notes, false)
     }
 
     fn hydrate(
@@ -2519,7 +3142,10 @@ impl StructuralReadPort for ProjectionEngine {
                     .await?;
                 let head = {
                     let permit = live.read(&ctx.budget).await?;
-                    authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
+                    if snapshot.projected_seq < permit.required_erasure_seq() {
+                        return Err(stale());
+                    }
                     permit.head()
                 };
                 if let Ok(current) = self.published_cut(ctx.scope())
@@ -2555,13 +3181,16 @@ impl StructuralReadPort for ProjectionEngine {
                             .into_iter()
                             .map(|slot| slot.and_then(|_| cards.next().flatten()))
                             .collect();
-                        let _admission = self.current_admission(current.cut.generation)?;
                         let permit = live.read(&ctx.budget).await?;
+                        let _admission = self.current_admission(current.cut.generation)?;
                         if permit.space().lifecycle != SpaceLifecycle::Active {
                             return Err(DomainError::ResourceNotFound.into());
                         }
+                        if current.cut.projected_seq < permit.required_erasure_seq() {
+                            return Err(stale());
+                        }
                         if permit.head() != head {
-                            authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                            authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                             for (card, id) in result.iter_mut().zip(&notes) {
                                 if card.is_some() && ensure_active(&permit, &ctx, id).is_err() {
                                     *card = None;
@@ -2574,12 +3203,20 @@ impl StructuralReadPort for ProjectionEngine {
                     match hydrated {
                         Ok(cards) => return Ok(cards),
                         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-                            if diagnostic.reason == ValidationReason::CursorStale => {}
+                            if diagnostic.reason == ValidationReason::CursorStale =>
+                        {
+                            // Never fall back to canonical hydration if the snapshot cut
+                            // predates a hard-purge erasure fence.
+                            let permit = live.read(&ctx.budget).await?;
+                            if snapshot.projected_seq < permit.required_erasure_seq() {
+                                return Err(stale());
+                            }
+                        }
                         Err(error) => return Err(error),
                     }
                 }
                 // The fallback reads the projected command cut. The current
-                // admission is rechecked after the canonical call returns.
+                // admission and erasure fence are rechecked after the canonical call returns.
                 let mut historical = snapshot;
                 historical.canonical_seq = historical.projected_seq;
                 let mut cards = Vec::with_capacity(notes.len());
@@ -2590,13 +3227,16 @@ impl StructuralReadPort for ProjectionEngine {
                             .await?,
                     );
                 }
-                let _admission = self.current_admission(self.active_generation())?;
                 let permit = live.read(&ctx.budget).await?;
+                let _admission = self.current_admission(self.active_generation())?;
                 if permit.space().lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                if historical.projected_seq < permit.required_erasure_seq() {
+                    return Err(stale());
+                }
                 if permit.head() != head {
-                    authorize_query(&permit, &ctx, permit.root_folder_id(), None, true)?;
+                    authorize_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
                 }
                 for (card, id) in cards.iter_mut().zip(notes) {
                     if card.is_some() && ensure_active(&permit, &ctx, &id).is_err() {

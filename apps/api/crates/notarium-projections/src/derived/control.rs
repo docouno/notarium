@@ -52,7 +52,6 @@ enum ControlBackend {
 struct PostgresControl {
     database: Arc<Database>,
     schema_prefix: String,
-    cleanup_identity: String,
     coordinator: Option<tokio::sync::Mutex<PgConnection>>,
 }
 
@@ -104,7 +103,6 @@ impl GenerationControl {
         Ok(Self(Arc::new(ControlBackend::Postgres(PostgresControl {
             database: Arc::clone(&pg.database),
             schema_prefix: pg.schema_prefix.clone(),
-            cleanup_identity: pg.cleanup_identity.clone(),
             coordinator: Some(tokio::sync::Mutex::new(session)),
         }))))
     }
@@ -133,97 +131,34 @@ impl GenerationControl {
         let schema_prefix = validate_schema_prefix(schema_prefix)?.to_owned();
         let schema = format!("{schema_prefix}_ctrl");
         let database = Arc::new(Database::open_postgres(pool, &schema).await?);
-        let cleanup_identity = database
+        database
             .write(false, |mut tx| {
                 Box::pin(async move {
-                    let has_column = !tx
-                        .select(
-                            "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_attribute a
-                             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                             WHERE n.nspname = current_schema()
-                               AND c.relname = 'projection_generation_control'
-                               AND a.attname = 'cleanup_identity'
-                               AND NOT a.attisdropped",
-                            Vec::new(),
-                            &[Kind::Integer],
-                        )
-                        .await?
-                        .is_empty();
-                    if !has_column {
-                        tx.batch(
-                            "SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 272014));
-                             CREATE TABLE IF NOT EXISTS projection_generation_control (
-                                 row_id BIGINT PRIMARY KEY CHECK (row_id = 1),
-                                 descriptor BYTEA NOT NULL,
-                                 cleanup_identity UUID NOT NULL DEFAULT gen_random_uuid()
-                             );",
-                        )
-                        .await?;
-                        let still_missing = tx
-                            .select(
-                                "SELECT CAST(1 AS BIGINT) FROM pg_catalog.pg_attribute a
-                                 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                                 WHERE n.nspname = current_schema()
-                                   AND c.relname = 'projection_generation_control'
-                                   AND a.attname = 'cleanup_identity'
-                                   AND NOT a.attisdropped",
-                                Vec::new(),
-                                &[Kind::Integer],
-                            )
-                            .await?
-                            .is_empty();
-                        if still_missing {
-                            tx.batch(
-                                "ALTER TABLE projection_generation_control ADD COLUMN IF NOT EXISTS
-                                     cleanup_identity UUID NOT NULL DEFAULT gen_random_uuid();",
-                            )
-                            .await?;
-                        }
-                    }
-                    if let Some(identity) = try_read_cleanup_identity(&mut tx).await? {
-                        return Ok(identity);
-                    }
+                    tx.batch(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema(), 272014));
+                         CREATE TABLE IF NOT EXISTS projection_generation_control (
+                             row_id BIGINT PRIMARY KEY CHECK (row_id = 1),
+                             descriptor BYTEA NOT NULL
+                         );",
+                    )
+                    .await?;
                     tx.execute(
                         "INSERT INTO projection_generation_control (row_id, descriptor) VALUES (1, ?)
                          ON CONFLICT (row_id) DO NOTHING",
                         vec![value(&encode(&DescriptorState::default())?)],
                     )
                     .await?;
-                    read_cleanup_identity(&mut tx).await
+                    Ok(())
                 })
             })
             .await?;
         let control = Self(Arc::new(ControlBackend::Postgres(PostgresControl {
             database,
             schema_prefix,
-            cleanup_identity,
             coordinator: None,
         })));
         control.active().await?;
         Ok(control)
-    }
-
-    /// PostgreSQL peers share a derived installation while each owns a local mmap cache.
-    pub(crate) fn cleanup_identity<'a>(&'a self, cache_identity: &'a str) -> &'a str {
-        match &*self.0 {
-            ControlBackend::Postgres(pg) => &pg.cleanup_identity,
-            ControlBackend::Local(_) => cache_identity,
-        }
-    }
-
-    pub(crate) async fn verify_cleanup_identity(&self) -> Result<(), PortError> {
-        if let ControlBackend::Postgres(pg) = &*self.0 {
-            let current = pg
-                .database
-                .read(|mut tx| Box::pin(async move { read_cleanup_identity(&mut tx).await }))
-                .await?;
-            if current != pg.cleanup_identity {
-                return Err(super::not_ready());
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn is_postgres(&self) -> bool {
@@ -294,6 +229,52 @@ impl GenerationControl {
             })
         })
         .await
+    }
+
+    /// A PostgreSQL CAS whose `COMMIT` returned `CommitEffect::Unknown` may still
+    /// be finishing WAL/synchronous-standby flush while holding the row lock on
+    /// `row_id = 1`. Acquiring `FOR UPDATE` in `READ COMMITTED` blocks on that
+    /// updater's XID until the transaction definitively commits (returning `next`
+    /// via EvalPlanQual) or aborts (linearizing `old`), eliminating MVCC split-brain.
+    pub(crate) async fn postgres_rotation_witness(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<GenerationDescriptor>, PortError> {
+        let ControlBackend::Postgres(pg) = self.0.as_ref() else {
+            return Err(invalid_row());
+        };
+        let (pool, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
+        let timeout_ms = timeout.as_millis().clamp(10, 5_000) as u64;
+        let mut session = tokio::time::timeout(timeout, pool.acquire())
+            .await
+            .map_err(|_| internal("projection_control_witness_timeout"))?
+            .map_err(|_| internal("projection_control_witness_connection"))?
+            .detach();
+        let probe = async {
+            let mut tx = session
+                .begin()
+                .await
+                .map_err(|_| internal("projection_control_witness_begin"))?;
+            let mut sql_tx = SqlTransaction::Postgres(&mut tx);
+            sql_tx
+                .batch(&format!(
+                    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+                     SET LOCAL lock_timeout = '{timeout_ms}ms';
+                     SET LOCAL statement_timeout = '{timeout_ms}ms';
+                     SET LOCAL search_path TO \"{schema}\", pg_catalog;"
+                ))
+                .await?;
+            let state = read_postgres(&mut sql_tx, true).await?;
+            tx.rollback()
+                .await
+                .map_err(|_| internal("projection_control_witness_rollback"))?;
+            Ok::<_, PortError>(state.active)
+        };
+        let result = tokio::time::timeout(timeout, probe)
+            .await
+            .map_err(|_| internal("projection_control_witness_timeout"))?;
+        let _ = session.close().await;
+        result
     }
 
     /// A CAS whose rename may have succeeded is inspected after taking the
@@ -456,19 +437,6 @@ pub(crate) struct LocalRotationWitness {
     pub active: Option<GenerationDescriptor>,
     pub candidate: Option<GenerationDescriptor>,
     pub durable: bool,
-}
-
-impl LocalRotationWitness {
-    pub(crate) fn selected(&self, generation: ProjectionGeneration) -> bool {
-        self.active
-            .iter()
-            .chain(&self.candidate)
-            .any(|descriptor| descriptor.generation == generation)
-    }
-
-    pub(crate) fn excludes_writers(&self, generation: ProjectionGeneration) -> bool {
-        self.durable && self.active.is_some() && !self.selected(generation)
-    }
 }
 
 fn validate_transition(
@@ -662,28 +630,6 @@ fn sync_descriptor_directory(path: &Path) -> Result<(), PortError> {
         })?;
     let _ = path;
     Ok(())
-}
-
-async fn try_read_cleanup_identity(
-    tx: &mut SqlTransaction<'_>,
-) -> Result<Option<String>, PortError> {
-    let Some(identity) = tx
-        .select(
-            "SELECT replace(cleanup_identity::text, '-', '') FROM projection_generation_control WHERE row_id=1",
-            Vec::new(),
-            &[Kind::Text],
-        )
-        .await?
-        .pop()
-        .and_then(|mut row| row.pop())
-    else {
-        return Ok(None);
-    };
-    Ok(Some(String::read(identity)?))
-}
-
-async fn read_cleanup_identity(tx: &mut SqlTransaction<'_>) -> Result<String, PortError> {
-    try_read_cleanup_identity(tx).await?.ok_or_else(invalid_row)
 }
 
 async fn read_postgres(

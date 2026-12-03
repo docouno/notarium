@@ -482,6 +482,7 @@ impl CollabPeerSession {
 pub(crate) fn is_authorized(context: &SpaceContext, role: PeerRole, facts: &ResourceFacts) -> bool {
     facts.space.id == context.scope().space_id
         && facts.class == DocClass::UserDoc
+        && context.auth().is_external_principal()
         && context.auth().authorize_read(facts).is_ok()
         && (role == PeerRole::Viewer || context.auth().authorize_direct_write(facts, facts).is_ok())
 }
@@ -715,12 +716,10 @@ impl PeerGuard {
 
     fn close_locked(&self, mut state: MutexGuard<'_, PeerState>, close: SessionClose) {
         let retired = std::mem::replace(&mut *state, PeerState::Closed(close));
-        // Record pending revocation settlement and remove the peer from the
-        // hub BEFORE dropping `retired` (which releases `RevocationLease` and
-        // unblocks Phase-1 `fence_provider`) and while `state` is still held
-        // (so no reader observes `Ending::Closed` before the lease is released).
-        // Lock order: `PeerGuard::state` -> `hub_peer` -> `HubInner::{peers,
-        // active, pending_revoke_settlement}`.
+        // Mark any policy eviction pending on the active room and remove the
+        // peer from the hub before dropping `retired` (releasing the
+        // `RevocationLease`) while `state` is still held.
+        // Lock order: `PeerGuard::state` -> `hub_peer` -> `HubInner::{peers, active}`.
         self.unregister_hub_peer();
         drop(retired);
         self.peer_capacity

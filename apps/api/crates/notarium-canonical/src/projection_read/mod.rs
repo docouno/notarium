@@ -63,9 +63,11 @@ mod ranks;
 pub use aliases::{
     ProjectionAlias, ProjectionAliasCursor, ProjectionFolderAlias, ProjectionNoteAlias,
 };
-pub use delta::{ProjectionAbility, ProjectionDelta};
+pub use delta::ProjectionDelta;
 pub(crate) use exact::structural_overlay_supported;
 pub use exact::{ProjectionOverlayNote, ProjectionOverlaySelection};
+#[cfg(feature = "test-support")]
+pub use ranks::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};
 pub use ranks::{ProjectionRank, ProjectionRankKey};
 
 const PROJECTION_READ_LIMIT: Duration = Duration::from_millis(240);
@@ -250,6 +252,7 @@ impl CanonicalStore {
                         let kind = match kind.as_str() {
                             "personal" => SpaceKind::Personal,
                             "shared" => SpaceKind::Shared,
+                            "instance" => SpaceKind::Instance,
                             _ => return Err(corrupt("invalid Space kind")),
                         };
                         let lifecycle = match lifecycle.as_str() {
@@ -684,23 +687,12 @@ macro_rules! note_snapshot_sql {
     ($created_seq:literal) => {
         concat!("SELECT h.note_id, h.created_at_sec, CAST(h.created_at_nsec AS BIGINT),
             r.rev_id, r.visibility_seq, r.created_at_sec, CAST(r.created_at_nsec AS BIGINT),
-            r.content_blake3, r.metadata_msgpack, b.rev_id, b.metadata_msgpack, r.actor_id
+            r.content_blake3, r.metadata_msgpack, r.actor_id
          FROM note_heads h
          LEFT JOIN revisions r ON r.space_id = h.space_id AND r.rev_id = (
             SELECT x.rev_id FROM revisions x
             WHERE x.space_id = h.space_id AND x.entity_type = 'note'
               AND x.entity_key = h.note_id AND x.visibility_seq <= $3 AND x.history_incarnation = $2
-            ORDER BY x.visibility_seq DESC, x.space_seq DESC LIMIT 1
-         )
-         LEFT JOIN revisions b ON b.space_id = h.space_id AND b.rev_id = (
-            SELECT x.rev_id FROM ability_packages ap
-            CROSS JOIN revisions x
-            WHERE ap.space_id = h.space_id
-              AND ap.entrypoint_note_id = h.note_id
-              AND ap.lifecycle_state <> 'purged'
-              AND x.space_id = ap.space_id AND x.entity_type = 'ability'
-              AND x.entity_key = ap.ability_id
-              AND x.visibility_seq <= $3 AND x.history_incarnation = $2
             ORDER BY x.visibility_seq DESC, x.space_seq DESC LIMIT 1
          )
          WHERE h.space_id = $1 AND ", $created_seq, " <= $3 AND NOT EXISTS (
@@ -735,8 +727,6 @@ type NoteRow = (
     Option<i64>,
     Option<i64>,
     Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<String>,
     Option<Vec<u8>>,
     Option<String>,
 );
@@ -776,8 +766,6 @@ fn note_from_row(
         updated_nsec,
         digest,
         meta,
-        ability_rev,
-        ability_meta,
         actor,
     ): NoteRow,
 ) -> Result<ProjectionNote, PortError> {
@@ -795,25 +783,7 @@ fn note_from_row(
     if metadata.note_id.as_str() != id || metadata.lifecycle == Lifecycle::Purged {
         return Err(corrupt("note revision identity does not match its head"));
     }
-    metadata.ability_id = if let Some(bytes) = ability_meta {
-        let RevisionMetadataPayload::Ability(ability) =
-            RevisionMetadataEnvelope::decode(&bytes)?.payload
-        else {
-            return Err(corrupt("expected an ability revision"));
-        };
-        if ability.entrypoint_note_id != metadata.note_id {
-            return Err(corrupt("ability revision does not match its entrypoint"));
-        }
-        (ability.lifecycle == Lifecycle::Active).then_some(ability.ability_id)
-    } else {
-        None
-    };
-    let rank_version = note_rank_version_digest(
-        &revision_id,
-        ability_rev
-            .as_deref()
-            .filter(|_| metadata.ability_id.is_some()),
-    );
+    let rank_version = note_rank_version_digest(&revision_id, None);
     let (carrier_digest, header_diagnostic) = if metadata.doc_class == DocClass::EncryptedNote {
         metadata.raw_fields = None;
         metadata.evaluated_fields.clear();
@@ -842,13 +812,16 @@ fn note_from_row(
         note_id: metadata.note_id.clone(),
         digest: carrier_digest,
     };
+    let updated_at = metadata
+        .logical_updated_at
+        .unwrap_or(timestamp(updated_sec, updated_nsec)?);
     Ok(ProjectionNote {
         revision_actor: PrincipalId::parse(&actor.ok_or_else(stale)?)?,
         metadata,
         revision_id,
         visibility_seq: i64_to_space_seq(visible)?,
         created_at: timestamp(created_sec, created_nsec)?,
-        updated_at: timestamp(updated_sec, updated_nsec)?,
+        updated_at,
         rank_version,
         header_diagnostic,
         carrier,
@@ -860,7 +833,7 @@ fn timestamp(seconds: i64, nanos: i64) -> Result<Timestamp, PortError> {
     Ok(decode_timestamp_parts(seconds, nanos)?)
 }
 
-pub(super) async fn notes_at_batch(
+pub(crate) async fn notes_at_batch(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     cutoff: SpaceSeq,

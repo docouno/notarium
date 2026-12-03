@@ -79,6 +79,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
                     hops: 2,
                 },
                 filter: filter(),
+                causal: None,
             },
         )
         .await
@@ -144,6 +145,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             note: beta.note.clone(),
             slug: "beta-renamed".into(),
             title: Some("Beta after rename".into()),
+            plan: None,
         },
     );
     rename.preconditions.revision = Some(beta.revision.clone());
@@ -540,6 +542,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
                     hops: 2,
                 },
                 filter: filter(),
+                causal: None,
             },
         )
         .await
@@ -572,6 +575,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
                     version: 1,
                     predicate: Predicate::IsAbsent { key: "tags".into() },
                 },
+                causal: None,
             },
         )
         .await
@@ -589,6 +593,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
                     tags: vec!["RUST".into()],
                 },
                 filter: filter(),
+                causal: None,
             },
         )
         .await
@@ -640,6 +645,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
             GraphQuery {
                 tier: GraphTier::Superclusters,
                 filter: filter(),
+                causal: None,
             },
         )
         .await;
@@ -659,6 +665,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
                     GraphQuery {
                         tier: GraphTier::Superclusters,
                         filter: filter(),
+                        causal: None,
                     },
                 )
                 .await
@@ -698,6 +705,7 @@ async fn scoped_graph(store: &CanonicalStore, runtime: &ProjectorRuntime) {
                     hops: 2,
                 },
                 filter: filter(),
+                causal: None,
             },
         )
         .await
@@ -919,6 +927,7 @@ async fn project_note(
             mutation(
                 owner,
                 CreateNote {
+                    folder_page: false,
                     note: NoteId::from_bytes(random_bytes()),
                     parent: Some(project.clone()),
                     slug: slug.into(),

@@ -176,6 +176,7 @@ async fn create_with_id(
                 identity: command_identity(ctx),
                 preconditions: Preconditions::default(),
                 input: CreateNote {
+                    folder_page: false,
                     note,
                     parent: None,
                     slug: slug.to_owned(),
@@ -337,6 +338,7 @@ async fn cluster_lens_survives_forced_compaction_and_generation_rotation() {
                             version: 1,
                             predicate: Predicate::All(Vec::new()),
                         },
+                        causal: None,
                     },
                 )
                 .await
@@ -607,7 +609,7 @@ async fn exercise(
             path_p.with_file_name(format!(".fast-index-{}.tmp", hex::encode(entropy())));
         std::fs::write(&path_p, &bytes[..bytes.len() - 1]).unwrap();
         std::fs::write(&abandoned, &bytes).unwrap();
-        canonical
+        let purged = canonical
             .delete_note(
                 ctx.clone(),
                 Mutation {
@@ -624,15 +626,23 @@ async fn exercise(
             )
             .await
             .unwrap();
+        let recovered = start(canonical, derived, root).await;
+        let cut = recovered
+            .engine()
+            .wait_for_projected(scope, SpaceSeq::ZERO, &budget())
+            .await
+            .unwrap();
+        assert!(cut.projected_seq >= purged.receipt.seq());
         assert!(
             !path_p.exists(),
-            "offline purge must reclaim a truncated named checkpoint"
+            "projector restart after offline purge must reclaim a truncated named checkpoint"
         );
         assert!(
             !abandoned.exists(),
-            "offline purge must finish its filesystem sweep"
+            "projector restart after offline purge must finish its filesystem sweep"
         );
         assert!(held.lookup(&survivor.value.note).unwrap().is_some());
+        recovered.shutdown().await.unwrap();
     }
 }
 
@@ -771,6 +781,15 @@ async fn exercise_purge_publication(
         .await
         .unwrap();
     assert!(purged.receipt.seq() > q);
+    // Restarting the projector reconciles offline purges asynchronously and sweeps
+    // pre-purge checkpoints, orphans, and matching staging temps.
+    let recovered = start(canonical, derived, root).await;
+    let recovered_engine = recovered.engine();
+    let recovered_cut = recovered_engine
+        .wait_for_projected(scope, SpaceSeq::ZERO, &budget())
+        .await
+        .unwrap();
+    assert!(recovered_cut.projected_seq >= purged.receipt.seq());
     assert!(
         !path.exists(),
         "purge must unlink even a held pending vnode"
@@ -789,9 +808,9 @@ async fn exercise_purge_publication(
     assert!(pending.finish_publication().is_err());
 
     // The same pre-purge checkpoint cannot materialize at the physical name
-    // after the erasure callback and its durable floor have completed.
+    // after async erasure and its durable floor have completed.
     let late = FastIndexBuilder::default().prepare(identity).unwrap();
-    let error = apply::publish_checkpoint_file(&engine, store, late)
+    let error = apply::publish_checkpoint_file(&recovered_engine, store, late)
         .await
         .unwrap_err();
     assert!(
@@ -800,6 +819,8 @@ async fn exercise_purge_publication(
     );
     assert!(!path.exists());
     assert!(find_checkpoint_file(root, generation, &scope.space_id, q).is_none());
+    drop(recovered_engine);
+    recovered.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -848,7 +869,7 @@ fn storage_fixture<T: serde::de::DeserializeOwned>() -> T {
     .unwrap()
 }
 
-async fn postgres_fixture(root: &DataRoot) -> (CanonicalConfig, sqlx::PgPool, String, String) {
+async fn postgres_fixture(_root: &DataRoot) -> (CanonicalConfig, sqlx::PgPool, String, String) {
     let fixture: PgFixture = storage_fixture();
     let socket = format!(".s.PGSQL.{}", fixture.pg_port);
     let directory = [
@@ -886,9 +907,7 @@ async fn postgres_fixture(root: &DataRoot) -> (CanonicalConfig, sqlx::PgPool, St
             },
             &canonical_schema,
         ),
-        blobs: BlobBackendConfig::Local {
-            data_root: root.clone(),
-        },
+        blobs: postgres_erasure::s3_blob_backend_for_prefix(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
