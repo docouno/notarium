@@ -575,7 +575,7 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_class(space, witness.class, &admitted.policy)?;
+                ClassEgressFence::validate_note_witness(&auth, space, witness, &admitted.policy)?;
             }
             for bucket in union_note_buckets {
                 let space = lookup_space(&bucket.space_id)?;
@@ -593,7 +593,12 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_class(space, bucket.class, &admitted.policy)?;
+                ClassEgressFence::validate_note_bucket_witness(
+                    &auth,
+                    space,
+                    bucket,
+                    &admitted.policy,
+                )?;
             }
             for witness in union_folders {
                 let space = lookup_space(&witness.reference.space_id)?;
@@ -606,7 +611,7 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_metadata(space, &admitted.policy)?;
+                ClassEgressFence::validate_folder_witness(&auth, space, witness, &admitted.policy)?;
             }
             for bucket in union_folder_buckets {
                 let space = lookup_space(&bucket.space_id)?;
@@ -619,7 +624,12 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_metadata(space, &admitted.policy)?;
+                ClassEgressFence::validate_folder_bucket_witness(
+                    &auth,
+                    space,
+                    bucket,
+                    &admitted.policy,
+                )?;
             }
             for space_id in union_space_wide {
                 let space = lookup_space(space_id)?;
@@ -629,7 +639,7 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_metadata(space, &admitted.policy)?;
+                ClassEgressFence::validate_space_wide_witness(&auth, space, &admitted.policy)?;
             }
             for space_id in union_skill_spaces {
                 let space = lookup_space(space_id)?;
@@ -639,7 +649,7 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                ClassEgressFence::validate_scope_class(space, DocClass::Skill, &admitted.policy)?;
+                ClassEgressFence::validate_skill_space_witness(&auth, space, &admitted.policy)?;
             }
         }
         if used.len() != metadata.len() {

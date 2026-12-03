@@ -703,6 +703,9 @@ pub(crate) async fn rename_project_impl(
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
     }
     let target_write_class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
+    if !ctx.auth().can_access_space_wide(&ctx.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -749,6 +752,11 @@ pub(crate) async fn rename_project_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
+                auth.can_view_folder(
+                    &live_space.space,
+                    &live_space.root_folder_id,
+                    std::slice::from_ref(&live_space.root_folder_id),
+                )?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &input.folder).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());

@@ -402,6 +402,55 @@ async fn snapshot_by_id(
     Ok(resolved)
 }
 
+async fn authorize_folder_direct_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    snapshot: &FolderSnapshot,
+) -> Result<(), PortError> {
+    let folder = call
+        .registry
+        .catalog
+        .folder(call.account(), snapshot.reference.clone())
+        .await?;
+    if folder.reference != snapshot.reference
+        || folder.space.id != scope.scope().space_id
+        || folder.lifecycle != notarium_core::model::Lifecycle::Active
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let facts = notarium_core::auth::ResourceFacts {
+        space: folder.space,
+        class: DocClass::UserDoc,
+        project: snapshot.project.clone(),
+        ancestor_folders: folder.ancestor_folders,
+        folder_write_locked: folder.write_locked,
+        note: None,
+    };
+    scope.auth().authorize_direct_write(&facts, &facts)?;
+    Ok(())
+}
+
+async fn authorize_space_wide_rename_project(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<(), PortError> {
+    if !call.auth.can_access_space_wide(&scope.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if matches!(
+        call.target,
+        super::super::EgressTarget::InAppProvider { .. }
+    ) {
+        let Some(selection) = call.provider_selection(scope).await? else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if selection.project_only.is_some() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    Ok(())
+}
+
 async fn plan(
     call: &ToolCallContext<'_>,
     parsed: &ParsedFolderArgs,
@@ -412,8 +461,10 @@ async fn plan(
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
+            authorize_folder_direct_write(call, &address.scope, &source).await?;
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
+            authorize_folder_direct_write(call, &address.scope, &dest).await?;
             let parent = dest.reference.folder_id.clone();
             let (operation, ancestor_revisions) = if source.parent.as_ref() == Some(&parent) {
                 let revs = capture_ancestor_revisions(
@@ -443,6 +494,7 @@ async fn plan(
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
+            authorize_folder_direct_write(call, &address.scope, &source).await?;
             if source.project.as_ref() == Some(&source.reference.folder_id) {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -471,8 +523,10 @@ async fn plan(
                 return Err(DomainError::SpaceReadOnly.into());
             }
             let scope = session::space(call, &project.folder.space_id).await?;
+            authorize_space_wide_rename_project(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             admit_folder_snapshot(call, &scope, &source).await?;
+            authorize_folder_direct_write(call, &scope, &source).await?;
             let display_name = args.display_name.as_deref().unwrap_or(&source.name);
             if display_name.trim().is_empty() || display_name.chars().any(char::is_control) {
                 return Err(invalid(ValidationReason::InvalidPathComponent));
@@ -603,6 +657,9 @@ pub(super) async fn handle(
         .await?;
     call.record_external_space(route.scope.space_id.clone());
     let scope = call.space(route.scope.clone())?;
+    if name == ToolName::RenameProject {
+        authorize_space_wide_rename_project(call, &scope).await?;
+    }
     let in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }

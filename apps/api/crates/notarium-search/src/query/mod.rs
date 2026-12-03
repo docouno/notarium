@@ -1020,18 +1020,20 @@ impl Eligible {
             None => ordinals.clone(),
         };
         let mut nodes = snapshot
-            .filter_notes(&query.filter)
+            .filter_note_nodes(&query.filter)
             .await?
             .map(|nodes| {
                 nodes
+                    .into_iter()
                     .map(|node| node.index(cut.generation))
                     .collect::<Result<Bitmap, _>>()
             })
             .transpose()?;
         for folder in scope_folders.into_iter().flatten() {
             let mask = snapshot
-                .folder_subtree(folder)
+                .folder_subtree_nodes(folder)
                 .await?
+                .into_iter()
                 .map(|node| node.index(cut.generation))
                 .collect::<Result<Bitmap, _>>()?;
             if let Some(nodes) = &mut nodes {

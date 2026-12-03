@@ -785,8 +785,9 @@ pub(crate) async fn mint_and_purge_impl(
                     load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
                 })
                 .await
-                .map_err(|err| {
-                    unknown_commit_outcome("lookup_pending_mint_purge", err.to_string())
+                .map_err(|err| match err {
+                    err @ PortError::Domain(_) => err,
+                    err => unknown_commit_outcome("lookup_pending_mint_purge", err.to_string()),
                 })?
             {
                 store.inner.live_visibility.record_erasure(
@@ -800,8 +801,9 @@ pub(crate) async fn mint_and_purge_impl(
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
                 })
                 .await
-                .map_err(|err| {
-                    unknown_commit_outcome("lookup_completed_mint_purge", err.to_string())
+                .map_err(|err| match err {
+                    err @ PortError::Domain(_) => err,
+                    err => unknown_commit_outcome("lookup_completed_mint_purge", err.to_string()),
                 })?
             {
                 receipt = completed;
@@ -2003,12 +2005,15 @@ async fn load_pending_purge_for_idempotency(
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
 ) -> Result<Option<(PendingPurgeExecution, Vec<u8>)>, PortError> {
+    if let Some(guard) = idemp.canonical_effect() {
+        guard.check()?;
+    }
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
     let space_rec = store.read_space(&scope.space_id).await?;
     space_rec.scope.check(scope)?;
 
-    store
+    let loaded = store
         .with_read_tx(|tx| {
             Box::pin(async move {
                 let raw: Option<RawLookupPendingPurgeRow> = match tx {
@@ -2099,7 +2104,11 @@ async fn load_pending_purge_for_idempotency(
                 }, resp_msgpack)))
             })
         })
-        .await
+        .await?;
+    if let Some(guard) = idemp.canonical_effect() {
+        guard.check()?;
+    }
+    Ok(loaded)
 }
 
 async fn load_completed_receipt_for_idempotency(
@@ -2121,6 +2130,9 @@ async fn load_completed_receipt_for_idempotency(
                 else {
                     return Ok(None);
                 };
+                if receipt.command_hash != idemp_cl.command_hash {
+                    return Err(DomainError::IdempotencyKeyReused.into());
+                }
                 if receipt.status == "completed" {
                     Ok(Some(receipt))
                 } else {

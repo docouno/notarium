@@ -3944,6 +3944,129 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
         assert!(ids.contains(&child_id), "child note missing ({mask:?})");
     }
 
+    // `folder_subtree_nodes` and `filter_note_nodes` must verify visibility through the
+    // live bitmap delta path when canonical commits advance past `snapshot.cut.canonical_seq`,
+    // retaining surviving notes while filtering newly trashed ones.
+    let schema_note_id = NoteId::from_bytes(rand16());
+    let schema_committed = store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id,
+                    parent: None,
+                    slug: "snapshot-delta-schema".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::from([(
+                        "status".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::String),
+                            nullable: false,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let keep_note_id = NoteId::from_bytes(rand16());
+    let drop_note_id = NoteId::from_bytes(rand16());
+    let keep_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: keep_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-keep".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Keep\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let drop_committed = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: drop_note_id.clone(),
+                    parent: Some(project_id.clone()),
+                    slug: "delta-drop".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\nstatus: open\n---\n# Drop\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::from_receipts([
+                schema_committed.receipt,
+                keep_committed.receipt,
+                drop_committed.receipt,
+            ])),
+        )
+        .await
+        .unwrap();
+    let keep_dense = snapshot
+        .lookup(&keep_note_id)
+        .unwrap()
+        .expect("keep_note in snapshot");
+    let drop_dense = snapshot
+        .lookup(&drop_note_id)
+        .unwrap()
+        .expect("drop_note in snapshot");
+    let mut del_drop = mutation(
+        &owner,
+        DeleteNote {
+            note: drop_note_id.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    del_drop.preconditions.revision = Some(drop_committed.value.revision);
+    store.delete_note(owner.clone(), del_drop).await.unwrap();
+
+    let subtree_nodes = snapshot.folder_subtree_nodes(&project_id).await.unwrap();
+    assert!(
+        subtree_nodes.contains(&keep_dense),
+        "surviving note must remain in folder_subtree_nodes after concurrent write"
+    );
+    assert!(
+        !subtree_nodes.contains(&drop_dense),
+        "trashed note must be filtered out of folder_subtree_nodes via live delta check"
+    );
+    let open_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "status".into(),
+            value: ScalarValue::String("open".into()),
+        },
+    };
+    let filtered_nodes = snapshot
+        .filter_note_nodes(&open_filter)
+        .await
+        .unwrap()
+        .expect("indexed status predicate must return bitmap result");
+    assert!(
+        filtered_nodes.contains(&keep_dense),
+        "surviving matching note must remain in filter_note_nodes after concurrent write"
+    );
+    assert!(
+        !filtered_nodes.contains(&drop_dense),
+        "trashed matching note must be filtered out of filter_note_nodes via live delta check"
+    );
+
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }

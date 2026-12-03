@@ -3360,4 +3360,164 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         ClassEgressFence::validate_system_ability(&keeper_base, &skill_policy),
         Ok(())
     );
+
+    // Typed `BranchEgressScope` witness validators must enforce caller authority
+    // (read_classes, project_root confinement, Space-wide access, Keeper exclusion)
+    // in addition to provider policy.
+    let space_obj = Space {
+        id: primary_id.clone(),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let proj_a = FolderId::from_bytes([0x71; 16]);
+    let proj_b = FolderId::from_bytes([0x72; 16]);
+    let pinned_auth = human_for_keeper
+        .restrict_to_project(&FolderRef {
+            space_id: primary_id.clone(),
+            folder_id: proj_a.clone(),
+        })
+        .unwrap();
+    let note_in_b = notarium_core::ports::NoteEgressWitness {
+        reference: NoteRef {
+            space_id: primary_id.clone(),
+            note_id: NoteId::from_bytes([0x73; 16]),
+        },
+        class: DocClass::UserDoc,
+        project: Some(proj_b.clone()),
+    };
+    let skill_note_witness = notarium_core::ports::NoteEgressWitness {
+        reference: NoteRef {
+            space_id: primary_id.clone(),
+            note_id: NoteId::from_bytes([0x74; 16]),
+        },
+        class: DocClass::Skill,
+        project: Some(proj_a.clone()),
+    };
+    assert_eq!(
+        ClassEgressFence::validate_note_witness(
+            &pinned_auth,
+            &space_obj,
+            &note_in_b,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_note_witness(
+            &no_skill_auth,
+            &space_obj,
+            &skill_note_witness,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_note_witness(
+            &pinned_auth,
+            &space_obj,
+            &skill_note_witness,
+            &skill_policy
+        ),
+        Ok(())
+    );
+    let inc = HistoryIncarnation::from_bytes([1; 16]);
+    let bucket_b = notarium_core::ports::NoteBucketEgressWitness {
+        space_id: primary_id.clone(),
+        class: DocClass::UserDoc,
+        project: Some(proj_b.clone()),
+        verified_incarnation: inc,
+        verified_at_seq: SpaceSeq::ZERO,
+    };
+    let bucket_skill = notarium_core::ports::NoteBucketEgressWitness {
+        space_id: primary_id.clone(),
+        class: DocClass::Skill,
+        project: Some(proj_a),
+        verified_incarnation: inc,
+        verified_at_seq: SpaceSeq::ZERO,
+    };
+    assert_eq!(
+        ClassEgressFence::validate_note_bucket_witness(
+            &pinned_auth,
+            &space_obj,
+            &bucket_b,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_note_bucket_witness(
+            &no_skill_auth,
+            &space_obj,
+            &bucket_skill,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_note_bucket_witness(
+            &pinned_auth,
+            &space_obj,
+            &bucket_skill,
+            &skill_policy
+        ),
+        Ok(())
+    );
+    let folder_in_b = notarium_core::ports::FolderEgressWitness {
+        reference: FolderRef {
+            space_id: primary_id.clone(),
+            folder_id: proj_b.clone(),
+        },
+        project: Some(proj_b.clone()),
+    };
+    assert_eq!(
+        ClassEgressFence::validate_folder_witness(
+            &pinned_auth,
+            &space_obj,
+            &folder_in_b,
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_folder_bucket_witness(
+            &pinned_auth,
+            &space_obj,
+            &notarium_core::ports::FolderBucketEgressWitness {
+                space_id: primary_id.clone(),
+                project: Some(proj_b),
+                verified_incarnation: inc,
+                verified_at_seq: SpaceSeq::ZERO,
+            },
+            &skill_policy
+        ),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_space_wide_witness(&pinned_auth, &space_obj, &skill_policy),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_space_wide_witness(&human_for_keeper, &space_obj, &skill_policy),
+        Ok(())
+    );
+    assert_eq!(
+        ClassEgressFence::validate_skill_space_witness(&no_skill_auth, &space_obj, &skill_policy),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_skill_space_witness(&pinned_auth, &space_obj, &skill_policy),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_skill_space_witness(&keeper_base, &space_obj, &skill_policy),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        ClassEgressFence::validate_skill_space_witness(
+            &human_for_keeper,
+            &space_obj,
+            &skill_policy
+        ),
+        Ok(())
+    );
 }

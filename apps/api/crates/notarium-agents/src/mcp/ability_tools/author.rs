@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
-    auth::{Cap, EngineAuthContext, SpaceRole},
+    auth::{Cap, EngineAuthContext, ResourceFacts, SpaceRole},
     classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
@@ -196,6 +196,26 @@ async fn resolve_target_scope(
             }
             require_skill_write(&call.auth, &info.folder.space_id)?;
             let ctx = session::space(call, &info.folder.space_id).await?;
+            let folder = call
+                .registry
+                .catalog
+                .folder(call.account(), info.folder.clone())
+                .await?;
+            if folder.reference != info.folder
+                || folder.space.id != info.folder.space_id
+                || folder.lifecycle != Lifecycle::Active
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let facts = ResourceFacts {
+                space: folder.space,
+                class: DocClass::Skill,
+                project: Some(info.folder.folder_id.clone()),
+                ancestor_folders: folder.ancestor_folders,
+                folder_write_locked: folder.write_locked,
+                note: None,
+            };
+            ctx.auth().authorize_direct_write(&facts, &facts)?;
             let folder_id = info.folder.folder_id.clone();
             Ok((ctx, AbilityScope::Project(info.folder), Some(folder_id)))
         }
@@ -220,6 +240,9 @@ async fn resolve_role_skill_refs(
         } else {
             let wanted = normalize_ability_name(trimmed)?;
             let mut candidates = crate::abilities::list_system_abilities(&call.account());
+            if !candidates.is_empty() {
+                call.record_external_any_system_ability();
+            }
             if let Some(instance_id) = call.auth.instance_space().cloned() {
                 match session::space(call, &instance_id).await {
                     Ok(ctx) => match call.registry.catalog.list_space_abilities(ctx, None).await {
@@ -275,6 +298,8 @@ async fn resolve_role_skill_refs(
                 call.record_external_note_metadata(meta.clone());
             } else if let AbilityIdentity::Note { note } = &chosen.reference.identity {
                 call.record_external_space(note.space_id.clone());
+            } else if let AbilityIdentity::System { name } = &chosen.reference.identity {
+                call.record_external_system_ability(name);
             }
             chosen
         };
@@ -630,12 +655,7 @@ async fn load_mute_only_metadata(
 ) -> Result<(String, Option<String>, Vec<String>), PortError> {
     match &saved.identity {
         AbilityIdentity::System { .. } => {
-            match call
-                .registry
-                .catalog
-                .ability_summary(call.account(), saved.identity.clone())
-                .await
-            {
+            match call.ability_summary(saved.identity.clone()).await {
                 Ok(summary) => Ok((
                     summary.name,
                     summary.description,
@@ -894,6 +914,10 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             let identity = parse_explicit_identity(call, &args.reference)
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
+            let AbilityIdentity::Note { note } = &identity else {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            };
+            require_skill_write(&call.auth, &note.space_id)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(expected) = &args.version_token
                 && expected != &summary.reference.revision
@@ -904,10 +928,6 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 }
                 .into());
             }
-            let AbilityIdentity::Note { note } = &identity else {
-                return Err(DomainError::AbilityWriteForbidden.into());
-            };
-            require_skill_write(&call.auth, &note.space_id)?;
             let space_ctx = session::space(call, &note.space_id).await?;
             let snapshot = call
                 .registry
@@ -921,7 +941,9 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                     },
                 )
                 .await?;
-            call.record_external_note_metadata(snapshot.document.metadata());
+            let metadata = snapshot.document.metadata();
+            call.record_external_note_metadata(metadata.clone());
+            metadata.authorize_current_write(space_ctx.auth())?;
             let in_abilities_dir = snapshot
                 .provenance
                 .as_ref()
@@ -1154,8 +1176,11 @@ pub(super) async fn delete(
             let AbilityIdentity::Note { note } = &identity else {
                 return Err(DomainError::AbilityWriteForbidden.into());
             };
-            let summary = call.ability_summary(identity.clone()).await?;
             require_skill_write(&call.auth, &note.space_id)?;
+            let summary = call.ability_summary(identity.clone()).await?;
+            if let Some(meta) = &summary.metadata {
+                meta.authorize_current_write(&call.auth)?;
+            }
             Ok(DeleteAbilityPlan {
                 space_id: note.space_id.clone(),
                 note_id: note.note_id.clone(),

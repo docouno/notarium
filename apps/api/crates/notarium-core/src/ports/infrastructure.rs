@@ -30,6 +30,23 @@ pub trait StructuralSnapshot: Send + Sync {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>>;
     fn outgoing(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     fn incoming(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
+    /// Collect all visible notes matching `filter` without per-item synchronous
+    /// lock re-acquisition during iteration. Return `None` when the predicate
+    /// does not restrict the note set.
+    fn filter_note_nodes<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<Vec<DenseNodeId>>> {
+        Box::pin(async move { Ok(self.filter_notes(filter).await?.map(Iterator::collect)) })
+    }
+    /// Collect all visible notes in `folder`'s subtree without per-item
+    /// synchronous lock re-acquisition during iteration.
+    fn folder_subtree_nodes<'a>(
+        &'a self,
+        folder: &'a FolderId,
+    ) -> PortFuture<'a, Vec<DenseNodeId>> {
+        Box::pin(async move { Ok(self.folder_subtree(folder).await?.collect()) })
+    }
     /// Collect the first visible neighbors in each direction, outgoing first.
     /// A live projection waits out writer holds before returning the bounded page.
     fn neighbor_page(

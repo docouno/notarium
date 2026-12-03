@@ -3254,6 +3254,70 @@ async fn run_purge_and_mint_suite(
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
 
+    // Reusing an existing non-purge command's idempotency key (`create_note`) for
+    // `delete_note(Purge)` must return `IdempotencyKeyReused` and leave the target note intact.
+    let intact_note = sample_note_id(82);
+    let intact_create_mut = next_mutation(
+        &scope,
+        &owner,
+        CreateNote {
+            folder_page: false,
+            note: intact_note.clone(),
+            parent: None,
+            slug: "purge-key-collision-guard".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Must Stay Intact\nBody preserved.\n".into(),
+        },
+    );
+    let intact_created = store
+        .create_note(ctx.clone(), intact_create_mut.clone())
+        .await
+        .expect("create intact_note");
+    let colliding_purge_mut = Mutation {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: intact_create_mut.identity.key.clone(),
+            hash: ContentDigest::from_bytes([0xD9; 32]),
+        },
+        preconditions: Preconditions {
+            revision: Some(intact_created.value.revision),
+            ..Preconditions::default()
+        },
+        input: DeleteNote {
+            note: intact_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    };
+    let collision_err = store.delete_note(ctx.clone(), colliding_purge_mut).await;
+    assert!(
+        matches!(
+            collision_err,
+            Err(PortError::Domain(DomainError::IdempotencyKeyReused))
+        ),
+        "delete_note(Purge) reusing a create_note idempotency key must fail with IdempotencyKeyReused, got {collision_err:?}"
+    );
+    let still_alive = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: intact_note,
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([intact_created.receipt]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("target note must remain intact after colliding purge rejection");
+    assert!(
+        still_alive
+            .document
+            .explicit_read(ctx.auth())
+            .unwrap()
+            .contains("Body preserved.")
+    );
+
     // Dual-DB parity on `provenance.modified_at` after `rollback_agent_run`:
     // SQLite fast path, PG16 path, pinned-revision reads, and metadata/batch reads all agree on T1.
     let rb_note = sample_note_id(79);

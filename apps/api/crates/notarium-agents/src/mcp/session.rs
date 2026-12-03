@@ -949,7 +949,9 @@ async fn project_bundle(
                 .try_fold(0_u64, |total, (_, count)| total.checked_add(count))
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             output["index"]["noteCount"] = json!(note_count);
-            output["index"]["cut"] = json!(counts.cut.projected_seq);
+            if call.auth.can_access_space_wide(&reference.space_id) {
+                output["index"]["cut"] = json!(counts.cut.projected_seq);
+            }
             output["knownValues"] = json!({
                 "tags": counts.known_tags,
                 "categories": counts.known_categories,

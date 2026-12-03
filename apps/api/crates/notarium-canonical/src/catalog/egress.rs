@@ -875,9 +875,10 @@ async fn verify_chat_branch_egress_scopes_tx(
     for space_id in skill_spaces {
         let record = records.get(space_id).ok_or_else(mismatch)?;
         auth.authorize_folder_read(&record.space, &record.root_folder_id, &[])?;
-        if !auth
-            .readable_classes_for_project(space_id, None)
-            .contains(&DocClass::Skill)
+        if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
+            || !auth
+                .readable_classes_for_project(space_id, None)
+                .contains(&DocClass::Skill)
         {
             return Err(DomainError::ResourceNotFound.into());
         }

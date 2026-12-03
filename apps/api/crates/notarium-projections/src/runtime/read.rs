@@ -2523,17 +2523,20 @@ impl Snapshot {
             return false;
         }
         self.live.try_read().is_ok_and(|permit| {
-            if self.cut.projected_seq < permit.required_erasure_seq() {
+            if self.cut.projected_seq < permit.required_erasure_seq()
+                || permit.space().lifecycle != SpaceLifecycle::Active
+            {
                 return false;
             }
-            if let Some(folder) = entry_folder {
-                if self.check_entry(&permit, folder).is_err() {
-                    return false;
-                }
-            } else if permit.space().lifecycle != SpaceLifecycle::Active {
+            if permit.head() == verified_head {
+                return true;
+            }
+            if let Some(folder) = entry_folder
+                && self.check_entry(&permit, folder).is_err()
+            {
                 return false;
             }
-            permit.head() == verified_head || self.visible_under(&permit, id)
+            self.visible_under(&permit, id)
         })
     }
 
@@ -2541,10 +2544,11 @@ impl Snapshot {
     /// waiting for brief writer holds instead of dropping hits under `try_read()`.
     async fn filter_bitmap_live(
         &self,
-        rows: Bitmap,
+        mut rows: Bitmap,
         entry_folder: Option<&FolderId>,
     ) -> Result<(Bitmap, SpaceSeq), PortError> {
         const LIVE_BITMAP_BATCH: usize = 64;
+        rows.and_inplace(&self.visible);
         'verify: loop {
             self.remaining()?;
             let mut permit = self.read_live().await?;
@@ -2555,9 +2559,55 @@ impl Snapshot {
             }
             let head = permit.head();
             if head == self.cut.canonical_seq {
-                let mut verified = rows;
-                verified.and_inplace(&self.visible);
-                return Ok((verified, head));
+                return Ok((rows, head));
+            }
+            // Fast path: when the bounded live change journal covers
+            // `(self.cut.canonical_seq..=head]`, check only the changed notes in
+            // `VISIBILITY_BATCH` slices instead of rescanning the full bitmap.
+            if permit.note_changes_since(self.cut.canonical_seq).is_some() {
+                let mut delta_verified = rows.clone();
+                let mut offset = 0usize;
+                let mut delta_completed = false;
+                loop {
+                    let remaining = {
+                        let Some(changes) = permit.note_changes_since(self.cut.canonical_seq)
+                        else {
+                            break;
+                        };
+                        let remaining = changes.len().saturating_sub(offset);
+                        for note in changes.skip(offset).take(VISIBILITY_BATCH) {
+                            if let Some(dense) = self
+                                .index
+                                .dense_id(note)
+                                .filter(|id| delta_verified.contains(*id))
+                                && !self.visible_under(&permit, dense)
+                            {
+                                delta_verified.remove(dense);
+                            }
+                        }
+                        remaining
+                    };
+                    if remaining <= VISIBILITY_BATCH {
+                        delta_completed = true;
+                        break;
+                    }
+                    offset += VISIBILITY_BATCH;
+                    drop(permit);
+                    tokio::task::yield_now().await;
+                    self.remaining()?;
+                    permit = self.read_live().await?;
+                    if let Some(folder) = entry_folder {
+                        self.check_entry(&permit, folder)?;
+                    } else if permit.space().lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if permit.head() != head {
+                        continue 'verify;
+                    }
+                }
+                if delta_completed {
+                    return Ok((delta_verified, head));
+                }
             }
             let mut verified = Bitmap::new();
             let mut next = Some(0u32);
@@ -2566,6 +2616,7 @@ impl Snapshot {
                 if batch_index > 0 {
                     drop(permit);
                     tokio::task::yield_now().await;
+                    self.remaining()?;
                     permit = self.read_live().await?;
                     if let Some(folder) = entry_folder {
                         self.check_entry(&permit, folder)?;
@@ -2593,6 +2644,46 @@ impl Snapshot {
             }
             return Ok((verified, head));
         }
+    }
+
+    async fn filter_notes_bitmap(
+        &self,
+        filter: &FieldFilterAstV1,
+    ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+        let permit = self.read_live().await?;
+        if permit.space().lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        drop(permit);
+        filter.validate_declared(&self.published.fields)?;
+        if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
+            return Ok(None);
+        }
+        let matches =
+            query::exact_filter_pages(&self.index, &self.visible, &filter.predicate, |page| {
+                self.verify_filter_page(page, &filter.predicate)
+            })
+            .await?;
+        Ok(Some(self.filter_bitmap_live(matches, None).await?))
+    }
+
+    async fn folder_subtree_bitmap(
+        &self,
+        folder: &FolderId,
+    ) -> Result<(Bitmap, SpaceSeq), PortError> {
+        let permit = self.read_live().await?;
+        self.check_entry(&permit, folder)?;
+        let id = self
+            .index
+            .dense_folder_id(folder)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let mut rows = self
+            .index
+            .posting(&PostingKey::FolderSubtree(id))
+            .map_err(|_| DomainError::ResourceNotFound)?;
+        rows.and_inplace(&self.visible);
+        drop(permit);
+        self.filter_bitmap_live(rows, Some(folder)).await
     }
 }
 
@@ -2754,24 +2845,31 @@ impl StructuralSnapshot for Snapshot {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         Box::pin(async move {
             self.within_request(async {
-                let permit = self.read_live().await?;
-                if permit.space().lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                drop(permit);
-                filter.validate_declared(&self.published.fields)?;
-                if matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty()) {
+                let Some((verified, verified_head)) = self.filter_notes_bitmap(filter).await?
+                else {
                     return Ok(None);
-                }
-                let matches = query::exact_filter_pages(
-                    &self.index,
-                    &self.visible,
-                    &filter.predicate,
-                    |page| self.verify_filter_page(page, &filter.predicate),
-                )
-                .await?;
-                let (verified, verified_head) = self.filter_bitmap_live(matches, None).await?;
+                };
                 Ok(Some(self.live_bitmap_iter(verified, verified_head, None)))
+            })
+            .await
+        })
+    }
+
+    fn filter_note_nodes<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<Vec<DenseNodeId>>> {
+        Box::pin(async move {
+            self.within_request(async {
+                let Some((verified, _)) = self.filter_notes_bitmap(filter).await? else {
+                    return Ok(None);
+                };
+                let generation = self.cut.generation;
+                Ok(Some(
+                    bitmap_ids(verified)
+                        .map(|id| DenseNodeId::new(generation, id))
+                        .collect(),
+                ))
             })
             .await
         })
@@ -2780,20 +2878,24 @@ impl StructuralSnapshot for Snapshot {
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {
         Box::pin(async move {
             self.within_request(async {
-                let permit = self.read_live().await?;
-                self.check_entry(&permit, folder)?;
-                let id = self
-                    .index
-                    .dense_folder_id(folder)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                let mut rows = self
-                    .index
-                    .posting(&PostingKey::FolderSubtree(id))
-                    .map_err(|_| DomainError::ResourceNotFound)?;
-                rows.and_inplace(&self.visible);
-                drop(permit);
-                let (verified, verified_head) = self.filter_bitmap_live(rows, Some(folder)).await?;
+                let (verified, verified_head) = self.folder_subtree_bitmap(folder).await?;
                 Ok(self.live_bitmap_iter(verified, verified_head, Some(folder.clone())))
+            })
+            .await
+        })
+    }
+
+    fn folder_subtree_nodes<'a>(
+        &'a self,
+        folder: &'a FolderId,
+    ) -> PortFuture<'a, Vec<DenseNodeId>> {
+        Box::pin(async move {
+            self.within_request(async {
+                let (verified, _) = self.folder_subtree_bitmap(folder).await?;
+                let generation = self.cut.generation;
+                Ok(bitmap_ids(verified)
+                    .map(|id| DenseNodeId::new(generation, id))
+                    .collect())
             })
             .await
         })

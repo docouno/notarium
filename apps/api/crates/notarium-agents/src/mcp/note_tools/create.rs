@@ -111,7 +111,38 @@ pub(super) async fn observe_project(
 async fn placement(call: &ToolCallContext<'_>, handle: &str) -> Result<CreatePlacement, PortError> {
     let (project, replayed): (CreateProject, bool) = call
         .journal_plan("create_project", || async {
-            observe_project(call, handle).await
+            let project = observe_project(call, handle).await?;
+            let read_scope = call.space(project.scope.clone())?;
+            let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
+            let folder = call
+                .registry
+                .catalog
+                .folder(call.account(), project.reference.clone())
+                .await?;
+            if folder.reference != project.reference
+                || folder.space.id != project.scope.space_id
+                || folder.lifecycle != Lifecycle::Active
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            corpus::admit_folder_write(
+                call,
+                &read_scope,
+                &project.reference,
+                &folder.ancestor_folders,
+                DocClass::UserDoc,
+            )
+            .await?;
+            let facts = ResourceFacts {
+                space: folder.space,
+                class: DocClass::UserDoc,
+                project: Some(project.reference.folder_id.clone()),
+                ancestor_folders: folder.ancestor_folders,
+                folder_write_locked: folder.write_locked,
+                note: None,
+            };
+            write_scope.auth().authorize_direct_write(&facts, &facts)?;
+            Ok(project)
         })
         .await?;
     project_placement(call, project, replayed).await

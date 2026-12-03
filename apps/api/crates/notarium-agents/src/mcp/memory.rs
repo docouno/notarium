@@ -207,6 +207,23 @@ pub(super) async fn handle(
                 .control
                 .inspect_memory_target(call.account(), target.clone(), args.category.clone())
                 .await?;
+            if matches!(call.target, EgressTarget::InAppProvider { .. })
+                && matches!(target, MemoryTarget::User { .. })
+            {
+                let scope = call.space(snapshot.scope.clone())?;
+                let folder_ref = notarium_core::model::FolderRef {
+                    space_id: snapshot.scope.space_id.clone(),
+                    folder_id: snapshot.parent.clone(),
+                };
+                corpus::admit_folder_boundary(
+                    call,
+                    &scope,
+                    &folder_ref,
+                    &[],
+                    has_version_token.then_some(DocClass::AgentMemory),
+                )
+                .await?;
+            }
             Ok(MemoryRoute {
                 scope: snapshot.scope,
                 target,

@@ -13315,7 +13315,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     //    bind a cross-Space role by clearing the old `project_hint` (while
     //    preserving `already_active` fast path when unchanged).
     // -------------------------------------------------------------------------
-    local
+    let shared_role_created = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -13335,6 +13335,10 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .unwrap();
+    let shared_role_ref = shared_role_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let shared_proj2_id = FolderId::from_bytes([0xEC, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     fixture
         .canonical
@@ -13773,7 +13777,23 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
 
     // Pre-journal mute-scope authorization in `edit_ability(muted: true)`: a space-narrowed
     // PAT with `ability_write: true` must fail with `AbilityWriteForbidden` (not
-    // `RevisionConflict` on stale `versionToken`) and must NOT poison `mcp_dedup`.
+    // `RevisionConflict` on stale `versionToken`) and must NOT journal `EditAbilityPlan`
+    // into `mcp_dedup` (only the pre-handler `"invocation"` digest row `safe_result = 'true'`
+    // may be recorded).
+    let edit_inv_before = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'",
+        )
+        .await;
+    let edit_plan_before = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'",
+        )
+        .await;
     let mute_reject_key =
         CommandKey::from_bytes([0xEC, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let mute_reject_err = local
@@ -13800,26 +13820,55 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: space-narrowed PAT muting system ability must fail with AbilityWriteForbidden before versionToken/dedup, got {:?}",
         mute_reject_err.err()
     );
-    let mute_reuse = local
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result='true'")
+            .await,
+        edit_inv_before + 1,
+        "pg={pg}: write tool invocation reservation row must be visible to the mcp_dedup query"
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .await,
+        edit_plan_before,
+        "pg={pg}: rejected edit_ability mute must NOT journal EditAbilityPlan into mcp_dedup"
+    );
+    // Confirm the same SQL predicate positively detects a committed `EditAbilityPlan` row.
+    let valid_edit = local
         .registry
         .call_tool(
             McpInvocationContext {
                 account: shared_only_acc.clone(),
                 target: EgressTarget::ExternalMcp,
-                request_key: mute_reject_key,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 23, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
             },
-            "use_role",
+            "edit_ability",
             json!({
-                "role": "shared-space-role",
-                "project": shared_proj_handle,
-                "session": shared_proj_ep_id.as_str(),
+                "ref": shared_role_ref,
+                "description": "Updated after rejected mute",
             }),
         )
         .await
-        .expect("rejected edit_ability mute must NOT poison mcp_dedup");
+        .expect("authorized edit_ability under shared_only_acc must succeed");
     assert_eq!(
-        mute_reuse.structured_content["name"],
-        json!("shared-space-role")
+        valid_edit.structured_content["description"],
+        json!("Updated after rejected mute")
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='edit_ability' AND safe_result<>'true'")
+            .await,
+        edit_plan_before + 1,
+        "pg={pg}: authorized edit_ability must journal exactly 1 EditAbilityPlan row"
     );
 
     // Project-pinned `ExternalMcp` callers:
@@ -13835,8 +13884,24 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .restrict_to_project(&shared_proj_ref)
         .unwrap();
     let pinned_ext_acc = AccountContext::new(pinned_ext_auth, budget());
+    let create_inv_before = fixture
+        .storage
+        .observer
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+        .await;
+    let create_plan_before = fixture
+        .storage
+        .observer
+        .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+        .await;
     let pinned_create_key =
         CommandKey::from_bytes([0xEC, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let pinned_create_args = json!({
+        "kind": "role",
+        "name": "pinned-space-blocked-role",
+        "scope": { "kind": "space", "space": shared_s.slug },
+        "instructions": "Must fail before journaling.",
+    });
     let pinned_create_err = local
         .registry
         .call_tool(
@@ -13846,12 +13911,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 request_key: pinned_create_key.clone(),
             },
             "create_ability",
-            json!({
-                "kind": "role",
-                "name": "pinned-space-blocked-role",
-                "scope": { "kind": "space", "space": shared_s.slug },
-                "instructions": "Must fail before journaling.",
-            }),
+            pinned_create_args.clone(),
         )
         .await;
     assert!(
@@ -13862,7 +13922,27 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: project-pinned create_ability(scope: space) must fail with ResourceNotFound, got {:?}",
         pinned_create_err.err()
     );
-    let pinned_create_reuse = local
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result='true'")
+            .await,
+        create_inv_before + 1,
+        "pg={pg}: write tool invocation reservation row must be visible for create_ability"
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .await,
+        create_plan_before,
+        "pg={pg}: rejected project-pinned create_ability(scope: space) must NOT journal CreateAbilityPlan into mcp_dedup"
+    );
+    // Retrying the EXACT SAME `pinned_create_key` and arguments under unpinned `shared_only_acc`
+    // (same PAT `GrantId`) must succeed fresh and journal `CreateAbilityPlan` once.
+    let pinned_create_retry = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -13870,18 +13950,25 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 target: EgressTarget::ExternalMcp,
                 request_key: pinned_create_key,
             },
-            "use_role",
-            json!({
-                "role": "shared-space-role",
-                "project": shared_proj_handle,
-                "session": shared_proj_ep_id.as_str(),
-            }),
+            "create_ability",
+            pinned_create_args,
         )
         .await
-        .expect("rejected project-pinned create_ability(scope: space) must NOT poison mcp_dedup");
+        .expect(
+            "unpinned retry with same key and args must succeed cleanly without poisoned CreateAbilityPlan",
+        );
     assert_eq!(
-        pinned_create_reuse.structured_content["name"],
-        json!("shared-space-role")
+        pinned_create_retry.structured_content["name"],
+        json!("pinned-space-blocked-role")
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_ability' AND safe_result<>'true'")
+            .await,
+        create_plan_before + 1,
+        "pg={pg}: unpinned create_ability must journal exactly 1 CreateAbilityPlan row"
     );
     let unpinned_recent = local
         .registry
@@ -13934,7 +14021,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .registry
         .call_tool(
             McpInvocationContext {
-                account: pinned_ext_acc,
+                account: pinned_ext_acc.clone(),
                 target: EgressTarget::ExternalMcp,
                 request_key: CommandKey::from_bytes([
                     0xEC, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -13954,10 +14041,612 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         pinned_cursor_err.err()
     );
 
-    // `runtime_abilities::interactive` must fail closed with `ResourceNotFound` when
-    // (a) the pinned note-backed role's live tip revision drifts from `episode.active_role`, or
-    // (b) `note_heads.doc_class` is reclassified out of `DocClass::Skill` even while the
-    //     pinned historical revision remains `DocClass::Skill` / `Active`.
+    // Project-pinned `start_session` must omit Space-wide `project.index.cut`,
+    // whereas unpinned `start_session` includes it.
+    let unpinned_start = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({
+                "session": { "name": "unpinned-cut-visibility" },
+                "project": shared_proj_handle,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        unpinned_start.structured_content["project"]["index"]["cut"].is_number(),
+        "pg={pg}: unpinned start_session must include project.index.cut, got {}",
+        unpinned_start.structured_content
+    );
+    let pinned_start = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: pinned_ext_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({
+                "session": { "name": "pinned-cut-omitted" },
+                "project": shared_proj_handle,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        pinned_start.structured_content["project"]["index"]
+            .get("cut")
+            .is_none(),
+        "pg={pg}: project-pinned start_session must omit Space-wide project.index.cut, got {}",
+        pinned_start.structured_content
+    );
+
+    // Project-pinned callers must not execute `rename_project` (neither via MCP nor
+    // via direct canonical `rename_project`), closing the sibling-slug `PathConflict` oracle.
+    for (idx, target_slug) in ["shared-proj-2", "unused-pinned-slug"]
+        .into_iter()
+        .enumerate()
+    {
+        let pinned_rename_err = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: pinned_ext_acc.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC,
+                        27,
+                        3 + (idx as u8),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                    ]),
+                },
+                "rename_project",
+                json!({
+                    "project": shared_proj_handle,
+                    "slug": target_slug,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                pinned_rename_err,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: project-pinned MCP rename_project({target_slug}) must return ResourceNotFound without leaking sibling slugs, got {:?}",
+            pinned_rename_err.err()
+        );
+    }
+    let pinned_shared_ctx = SpaceContext::new(
+        pinned_ext_acc.auth().clone(),
+        shared_s.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let direct_pinned_rename = fixture
+        .canonical
+        .rename_project(
+            pinned_shared_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_s.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEC, 27, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::RenameProject {
+                    folder: shared_proj_id.clone(),
+                    name: "shared-proj-2".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            direct_pinned_rename,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: direct canonical rename_project must reject project-pinned caller with ResourceNotFound, got {:?}",
+        direct_pinned_rename.err()
+    );
+
+    // Content edit or deletion targeting a built-in system ability must fail with
+    // `AbilityWriteForbidden` BEFORE `versionToken` checking (never `RevisionConflict`).
+    let sys_edit_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "edit_ability",
+            json!({
+                "ref": "system:research",
+                "instructions": "blocked edit",
+                "versionToken": "rev_00000000000000000000000000000000",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            sys_edit_err,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ),
+        "pg={pg}: edit_ability on system ability with stale versionToken must return AbilityWriteForbidden, got {:?}",
+        sys_edit_err.err()
+    );
+    let sys_delete_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "delete_ability",
+            json!({
+                "ref": "system:research",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            sys_delete_err,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ),
+        "pg={pg}: delete_ability on system ability must return AbilityWriteForbidden, got {:?}",
+        sys_delete_err.err()
+    );
+
+    // `runtime_abilities::interactive` must fail closed with `ResourceNotFound` inside
+    // `runtime_abilities.rs` itself (not only via live `ControlService::get_episode`
+    // diagnostics) when:
+    // (a) the pinned note-backed role's live tip revision drifts from `episode.active_role`
+    //     even if `get_episode` returned a pre-edit episode snapshot without `RoleUnavailable`;
+    // (b) `note_heads.doc_class` is reclassified out of `DocClass::Skill` to `user-doc`
+    //     (which remains readable by `rt_run_ctx` and permitted by `rt_sel.policy`) even if
+    //     both `get_episode` and `ability_summary` returned stale pre-reclassification state.
+    struct StaleEpisodeControl {
+        inner: Arc<dyn ControlPort>,
+        pinned_episode: Option<AgentEpisode>,
+    }
+    impl ControlPort for StaleEpisodeControl {
+        fn resolve_auth(&self, _: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn revalidate_auth(&self, _: AccountContext) -> PortFuture<'_, EngineAuthContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn revalidate_chat_viewer(
+            &self,
+            _: AccountContext,
+        ) -> PortFuture<'_, (EngineAuthContext, Option<std::time::Instant>)> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn fence_canonical_effect(
+            &self,
+            _: EngineAuthContext,
+            _: SpaceContext,
+            _: CanonicalEffect,
+        ) -> PortFuture<'_, SpaceContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn revalidate_proposal_human(
+            &self,
+            _: AccountContext,
+            _: ProposalHumanAccess,
+        ) -> PortFuture<'_, EngineAuthContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn whoami(&self, _: AccountContext) -> PortFuture<'_, PrincipalInfo> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_spaces(
+            &self,
+            _: AccountContext,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<AccessibleSpace>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_projects(
+            &self,
+            _: AccountContext,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn create_space(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<CreateSpace>,
+        ) -> PortFuture<'_, ControlCommit<AccessibleSpace>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn change_membership(
+            &self,
+            _: SpaceContext,
+            _: MembershipChange,
+        ) -> PortFuture<'_, ControlCommit<MembershipResult>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn resume_membership_change(
+            &self,
+            _: AccountContext,
+            _: notarium_core::model::HistoryScope,
+            _: MembershipChange,
+        ) -> PortFuture<'_, ControlCommit<MembershipResult>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn change_space_lifecycle(
+            &self,
+            _: SpaceContext,
+            _: SpaceLifecycleChange,
+        ) -> PortFuture<'_, ControlCommit<AccessibleSpace>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn start_or_resume_episode(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<StartEpisode>,
+        ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn get_episode(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, AgentEpisode> {
+            if let Some(pinned) = self.pinned_episode.clone() {
+                Box::pin(async move { Ok(pinned) })
+            } else {
+                self.inner.get_episode(ctx, episode)
+            }
+        }
+        fn get_episode_by_name(
+            &self,
+            _: AccountContext,
+            _: String,
+        ) -> PortFuture<'_, Option<AgentEpisode>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn update_episode(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<EpisodeMutation>,
+        ) -> PortFuture<'_, ControlCommit<AgentEpisode>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn bootstrap_context(
+            &self,
+            _: AccountContext,
+            _: EpisodeId,
+            _: Option<SpaceId>,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, BootstrapContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_ability_mutes(
+            &self,
+            ctx: AccountContext,
+        ) -> PortFuture<'_, BTreeSet<AbilityIdentity>> {
+            self.inner.list_ability_mutes(ctx)
+        }
+        fn set_ability_mute(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<SetAbilityMute>,
+        ) -> PortFuture<'_, ControlCommit<SetAbilityMute>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn narrow_auth_for_provider(
+            &self,
+            _: AccountContext,
+            _: NarrowProviderAuth,
+        ) -> PortFuture<'_, EngineAuthContext> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn lookup_mcp_dedup(
+            &self,
+            _: AccountContext,
+            _: McpDedupKey,
+        ) -> PortFuture<'_, Option<McpDedupHit>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn record_mcp_dedup(
+            &self,
+            _: AccountContext,
+            _: McpDedupRecord,
+        ) -> PortFuture<'_, McpDedupHit> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn inspect_memory_target(
+            &self,
+            _: AccountContext,
+            _: MemoryTarget,
+            _: String,
+        ) -> PortFuture<'_, MemoryTargetSnapshot> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn create_schedule(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<CreateSchedule>,
+        ) -> PortFuture<'_, ControlCommit<AgentSchedule>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn schedule_ability_candidate(
+            &self,
+            _: AccountContext,
+            _: ScheduleAbilitySelection,
+        ) -> PortFuture<'_, ScheduleAbilityCandidate> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn get_schedule(&self, _: SpaceContext, _: ScheduleId) -> PortFuture<'_, AgentSchedule> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_schedules(
+            &self,
+            _: SpaceContext,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<AgentSchedule>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn update_schedule(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<UpdateSchedule>,
+        ) -> PortFuture<'_, ControlCommit<AgentSchedule>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn delete_schedule(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<DeleteSchedule>,
+        ) -> PortFuture<'_, ControlCommit<()>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_due_schedules(
+            &self,
+            _: MaintenanceContext,
+            _: Timestamp,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<AgentSchedule>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_expired_schedule_runs(
+            &self,
+            _: MaintenanceContext,
+            _: Timestamp,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn get_schedule_run(
+            &self,
+            _: ScheduleRunContext,
+            _: ScheduleId,
+            _: AgentRunId,
+        ) -> PortFuture<'_, ScheduleRunReceipt> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_schedule_runs(
+            &self,
+            _: ScheduleRunContext,
+            _: ScheduleId,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn claim_schedule(
+            &self,
+            _: MaintenanceContext,
+            _: ClaimSchedule,
+        ) -> PortFuture<'_, ScheduleClaim> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn record_schedule_result(
+            &self,
+            _: MaintenanceContext,
+            _: ScheduleResult,
+        ) -> PortFuture<'_, ScheduleRunReceipt> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn ensure_run_inactive(
+            &self,
+            _: AccountContext,
+            _: SpaceId,
+            _: AgentRunId,
+        ) -> PortFuture<'_, ()> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn select_provider(
+            &self,
+            ctx: SpaceContext,
+            request: SelectProvider,
+        ) -> PortFuture<'_, ProviderSelection> {
+            self.inner.select_provider(ctx, request)
+        }
+        fn update_provider_preference(
+            &self,
+            _: AccountContext,
+            _: AccountMutation<SetProviderPreference>,
+        ) -> PortFuture<'_, ControlCommit<SetProviderPreference>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn complete(
+            &self,
+            _: SpaceContext,
+            _: CompletionRequest,
+        ) -> PortFuture<'_, Box<dyn PortStream<CompletionEvent>>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+    }
+
+    struct StaleSummaryCatalog {
+        inner: Arc<dyn ControlCatalogPort>,
+        pinned_summary: Option<notarium_core::ports::catalog::AbilitySummary>,
+        summary_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl ControlCatalogPort for StaleSummaryCatalog {
+        fn disclosure(
+            &self,
+            _: AccountContext,
+            _: CatalogDisclosure,
+        ) -> PortFuture<'_, notarium_core::classes::CanonicalMetadataContent> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn space(&self, budget: CallBudget, space: SpaceId) -> PortFuture<'_, CatalogSpace> {
+            self.inner.space(budget, space)
+        }
+        fn agent_run_has_head(
+            &self,
+            _: CallBudget,
+            _: SpaceId,
+            _: AgentRunId,
+        ) -> PortFuture<'_, bool> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn projects(
+            &self,
+            _: SpaceContext,
+            _: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn project(&self, _: SpaceContext, _: FolderRef) -> PortFuture<'_, ProjectInfo> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn project_by_slug(&self, _: SpaceContext, _: String) -> PortFuture<'_, ProjectInfo> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn list_space_abilities(
+            &self,
+            ctx: SpaceContext,
+            project: Option<FolderId>,
+        ) -> PortFuture<'_, Vec<notarium_core::ports::catalog::AbilitySummary>> {
+            self.inner.list_space_abilities(ctx, project)
+        }
+        fn ability_summary(
+            &self,
+            ctx: AccountContext,
+            identity: AbilityIdentity,
+        ) -> PortFuture<'_, notarium_core::ports::catalog::AbilitySummary> {
+            self.summary_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(pinned) = self.pinned_summary.clone() {
+                Box::pin(async move { Ok(pinned) })
+            } else {
+                self.inner.ability_summary(ctx, identity)
+            }
+        }
+        fn pin_schedule_abilities(
+            &self,
+            _: AccountContext,
+            _: Vec<AbilityRef>,
+            _: BTreeSet<AbilityIdentity>,
+        ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn note(&self, _: AccountContext, _: NoteRef) -> PortFuture<'_, CatalogNote> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn visible_notes_batch(
+            &self,
+            _: AccountContext,
+            _: Vec<NoteRef>,
+        ) -> PortFuture<'_, BTreeSet<NoteRef>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn locate_note(&self, _: AccountContext, _: NoteId) -> PortFuture<'_, CatalogNote> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn folder(&self, _: AccountContext, _: FolderRef) -> PortFuture<'_, CatalogFolder> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn visible_folders_batch(
+            &self,
+            _: AccountContext,
+            _: Vec<FolderRef>,
+        ) -> PortFuture<'_, BTreeSet<FolderRef>> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn authorize_folder_subtree_write(
+            &self,
+            _: SpaceContext,
+            _: FolderId,
+            _: RevisionId,
+        ) -> PortFuture<'_, ()> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn ensure_space(
+            &self,
+            _: CallBudget,
+            _: EnsureCatalogSpace,
+        ) -> PortFuture<'_, CatalogSpace> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn change_lifecycle(
+            &self,
+            _: CallBudget,
+            _: notarium_core::receipt::AccountCommandIdentity,
+            _: notarium_core::model::HistoryScope,
+            _: notarium_core::auth::SpaceLifecycle,
+        ) -> PortFuture<'_, CatalogSpace> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn resolve_or_ensure_memory_target(
+            &self,
+            _: AccountContext,
+            _: MemoryTarget,
+            _: String,
+        ) -> PortFuture<'_, ResolvedMemoryTarget> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+        fn inspect_memory_target(
+            &self,
+            _: AccountContext,
+            _: MemoryTarget,
+            _: String,
+        ) -> PortFuture<'_, MemoryTargetSnapshot> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
+    }
+
+    let real_control: Arc<dyn ControlPort> = Arc::new(ControlPlane::new(local.provider.clone()));
+    let real_catalog: Arc<dyn ControlCatalogPort> = Arc::new(SystemAbilityCatalog::new(Arc::new(
+        fixture.canonical.clone(),
+    )));
     let rt_role_created = local
         .registry
         .call_tool(
@@ -14054,6 +14743,15 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .unwrap();
+    let ep_at_r1 = fixture
+        .control
+        .get_episode(human.clone(), rt_ep_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        ep_at_r1.diagnostics.is_empty() && ep_at_r1.active_role.is_some(),
+        "pg={pg}: pre-edit episode snapshot must be healthy with active_role"
+    );
     let rt_baseline = notarium_agents::mcp::runtime_abilities::interactive(
         &local.registry,
         &rt_run_ctx,
@@ -14081,13 +14779,35 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .unwrap();
+    let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stale_ep_registry = ToolRegistry::new(
+        Arc::new(StaleEpisodeControl {
+            inner: real_control.clone(),
+            pinned_episode: Some(ep_at_r1),
+        }),
+        Arc::new(StaleSummaryCatalog {
+            inner: real_catalog.clone(),
+            pinned_summary: None,
+            summary_calls: calls_a.clone(),
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
     let drifted = notarium_agents::mcp::runtime_abilities::interactive(
-        &local.registry,
+        &stale_ep_registry,
         &rt_run_ctx,
         &rt_sel,
         &rt_ep_id,
     )
     .await;
+    assert_eq!(
+        calls_a.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "pg={pg}: stale-episode drift test must bypass get_episode diagnostics and reach ability_summary + role.reference != reference"
+    );
     assert!(
         matches!(
             drifted,
@@ -14115,23 +14835,60 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .unwrap();
+    let ep_at_r2 = fixture
+        .control
+        .get_episode(human.clone(), rt_ep_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        ep_at_r2.diagnostics.is_empty() && ep_at_r2.active_role.is_some(),
+        "pg={pg}: re-bound episode snapshot must be healthy with active_role"
+    );
+    let r2_identity = ep_at_r2
+        .active_role
+        .as_ref()
+        .expect("re-bound active_role")
+        .identity
+        .clone();
+    let summary_at_r2 = real_catalog
+        .ability_summary(human.clone(), r2_identity)
+        .await
+        .unwrap();
+    let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stale_both_registry = ToolRegistry::new(
+        Arc::new(StaleEpisodeControl {
+            inner: real_control,
+            pinned_episode: Some(ep_at_r2),
+        }),
+        Arc::new(StaleSummaryCatalog {
+            inner: real_catalog,
+            pinned_summary: Some(summary_at_r2),
+            summary_calls: calls_b.clone(),
+        }),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
     assert_eq!(
         notarium_agents::mcp::runtime_abilities::interactive(
-            &local.registry,
+            &stale_both_registry,
             &rt_run_ctx,
             &rt_sel,
             &rt_ep_id,
         )
         .await
-        .expect("re-bound role must load cleanly")
+        .expect("re-bound role must load cleanly through pinned episode + summary before reclassification")
         .parts
         .len(),
         1
     );
+    assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
     let flipped_role = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
-            "UPDATE note_heads SET doc_class='encrypted-note' WHERE space_id='{}' AND note_id='{}'",
+            "UPDATE note_heads SET doc_class='user-doc' WHERE space_id='{}' AND note_id='{}'",
             personal_scope.scope().space_id.as_str(),
             rt_role_note_id,
         ))
@@ -14139,18 +14896,23 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .unwrap();
     assert_eq!(flipped_role, 1);
     let reclassed = notarium_agents::mcp::runtime_abilities::interactive(
-        &local.registry,
+        &stale_both_registry,
         &rt_run_ctx,
         &rt_sel,
         &rt_ep_id,
     )
     .await;
+    assert_eq!(
+        calls_b.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "pg={pg}: stale-summary reclassification test must pass ability_summary and reach metadata.current_class() != DocClass::Skill"
+    );
     assert!(
         matches!(
             reclassed,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: runtime_abilities::interactive must reject role whose live note_heads.doc_class left Skill, got {:?}",
+        "pg={pg}: runtime_abilities::interactive must reject role whose live note_heads.doc_class left Skill for UserDoc, got {:?}",
         reclassed.err()
     );
 

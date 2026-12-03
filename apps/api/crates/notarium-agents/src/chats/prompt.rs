@@ -221,15 +221,24 @@ impl History {
         let fixed = summary.messages.len();
         let fixed_tokens = completion_input_estimate(summary)?;
         let fixed_bytes = completion_wire_bytes_estimate(summary)?;
+        let mut scratch = summary.clone();
+        scratch.messages.clear();
+        let empty_wire_bytes = completion_wire_bytes_estimate(&scratch)?;
         let mut priced = Vec::with_capacity(groups.len());
         let mut from = 0;
         for group in groups {
-            summary.messages.truncate(fixed);
-            summary
+            scratch.messages.clear();
+            scratch
                 .messages
                 .extend_from_slice(&messages[from..group.end]);
-            let tokens = completion_input_estimate(summary)?.saturating_sub(fixed_tokens);
-            let wire_bytes = completion_wire_bytes_estimate(summary)?.saturating_sub(fixed_bytes);
+            let (tokens, wire_bytes) = if scratch.messages.is_empty() {
+                (0, 0)
+            } else {
+                (
+                    completion_input_estimate(&scratch)?,
+                    completion_wire_bytes_estimate(&scratch)?.saturating_sub(empty_wire_bytes),
+                )
+            };
             priced.push(PricedGroup {
                 end: group.end,
                 through: group.through,
