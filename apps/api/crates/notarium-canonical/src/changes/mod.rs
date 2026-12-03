@@ -1497,7 +1497,7 @@ impl CanonicalStore {
                                 &meta.slug,
                                 meta.title,
                                 record.actor_id,
-                                record.created_at,
+                                meta.logical_updated_at.unwrap_or(record.created_at),
                             ));
                         }
                     }

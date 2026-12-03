@@ -85,7 +85,7 @@ pub async fn interactive(
         return Err(DomainError::ResourceNotFound.into());
     }
     let skills = reader.resolve_role_skills(&role, &mutes).await?;
-    reader.load(role, skills, hint, true).await
+    reader.load(role, skills, true).await
 }
 
 /// Validates that a role can be loaded and admitted for `selection` before
@@ -96,12 +96,11 @@ pub(super) async fn preflight_role(
     primary: &SpaceContext,
     selection: &ProviderSelection,
     role: &AbilitySummary,
-    hint: Option<&FolderRef>,
 ) -> Result<(), PortError> {
     validate_summary(role, AbilityKind::Role)?;
     let preflight_primary = primary.with_preflight_taint();
     let reader = Reader::new(registry, &preflight_primary, selection)?;
-    let _ = reader.load(role.clone(), Vec::new(), hint, false).await?;
+    let _ = reader.load(role.clone(), Vec::new(), false).await?;
     if matches!(selection.policy.audience, ProviderAudience::Shared { .. })
         && preflight_primary.auth().taint().is_tainted()
     {
@@ -156,14 +155,7 @@ pub async fn keeper(
     ) {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    reader
-        .load(
-            role_summary,
-            skill_summaries,
-            selection.project.as_ref(),
-            false,
-        )
-        .await
+    reader.load(role_summary, skill_summaries, false).await
 }
 
 pub(super) fn validate_summary(
@@ -343,16 +335,13 @@ impl<'a> Reader<'a> {
         &self,
         role: AbilitySummary,
         skills: Vec<AbilitySummary>,
-        hint: Option<&FolderRef>,
         omit_hidden_skills: bool,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
         let mut secondary = BTreeMap::<SpaceId, ProviderSelection>::new();
         for (index, summary) in std::iter::once(role).chain(skills).enumerate() {
             let omit_hidden = omit_hidden_skills && index > 0;
-            let loaded = self
-                .load_one(&summary, hint, &mut secondary, omit_hidden)
-                .await;
+            let loaded = self.load_one(&summary, &mut secondary, omit_hidden).await;
             match loaded {
                 Ok(Some(part)) => result.parts.push(part),
                 Ok(None) => (),
@@ -366,7 +355,6 @@ impl<'a> Reader<'a> {
     async fn load_one(
         &self,
         summary: &AbilitySummary,
-        hint: Option<&FolderRef>,
         secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
         omit_hidden: bool,
     ) -> Result<Option<ProviderMessage>, PortError> {
@@ -381,16 +369,12 @@ impl<'a> Reader<'a> {
         let is_instance = self.primary.auth().is_instance_space(&note_ref.space_id);
         let is_primary = note_ref.space_id == self.primary.scope().space_id;
         let mut source = self.source(&note_ref.space_id).await?;
-        let _project = match &summary.reference.scope {
-            AbilityScope::Project(project) if project.space_id == note_ref.space_id => {
-                Some(project)
-            }
-            AbilityScope::Space(space) if space == &note_ref.space_id => {
-                hint.filter(|p| &p.space_id == space)
-            }
-            AbilityScope::Instance if is_instance => None,
+        match &summary.reference.scope {
+            AbilityScope::Project(project) if project.space_id == note_ref.space_id => {}
+            AbilityScope::Space(space) if space == &note_ref.space_id => {}
+            AbilityScope::Instance if is_instance => {}
             _ => return Err(invalid(ValidationReason::SourceMismatch)),
-        };
+        }
         if !is_primary
             && !is_instance
             && matches!(
@@ -426,13 +410,13 @@ impl<'a> Reader<'a> {
                     },
                 )
                 .await?;
-            check_selection(&source, self.selection, &chosen, None)?;
             if chosen.project_only.is_some() {
                 if omit_hidden {
                     return Ok(None);
                 }
                 return Err(DomainError::ResourceNotFound.into());
             }
+            check_selection(&source, self.selection, &chosen, None)?;
             (Some(note_ref.space_id.clone()), chosen)
         };
         if let Some(limit_project) = &selection.project_only

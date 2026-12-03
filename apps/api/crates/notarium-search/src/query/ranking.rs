@@ -21,6 +21,8 @@ const GRAPH_SEEDS: usize = 16;
 const GRAPH_FANOUT: u16 = 64;
 // All hops share the same maximum work as two fully populated hops.
 const MAX_GRAPH_PAGES: usize = GRAPH_SEEDS * (1 + GRAPH_FANOUT as usize);
+const MAX_UNFILTERED_GRAPH_NOTES: usize = MAX_GRAPH_PAGES * 4;
+const UNFILTERED_LIVE_BATCH: usize = 256;
 const HOP_WEIGHTS: [f64; RecallQuery::MAX_GRAPH_DEPTH as usize] = [0.25, 0.10, 0.04];
 
 #[doc(hidden)]
@@ -122,7 +124,7 @@ impl GraphBudget {
             new_notes_left: if filtered {
                 MAX_GRAPH_PAGES
             } else {
-                usize::MAX
+                MAX_UNFILTERED_GRAPH_NOTES
             },
         }
     }
@@ -384,19 +386,21 @@ async fn resolve_graph_notes<'a>(
             cache.insert(id, true);
         }
     } else {
-        let mut ctx = admission.context.clone();
-        ctx.budget = admission.clock.remaining()?;
-        let flags = engine
-            .services
-            .deps
-            .structural
-            .filter_live_visible_preflight(&ctx, &missing)
-            .await?;
-        if flags.len() != missing.len() {
-            return Err(internal("projection_live_batch"));
-        }
-        for (note, visible) in missing.into_iter().zip(flags) {
-            cache.insert(note, visible);
+        for chunk in missing.chunks(UNFILTERED_LIVE_BATCH) {
+            let mut ctx = admission.context.clone();
+            ctx.budget = admission.clock.remaining()?;
+            let flags = engine
+                .services
+                .deps
+                .structural
+                .filter_live_visible_preflight(&ctx, chunk)
+                .await?;
+            if flags.len() != chunk.len() {
+                return Err(internal("projection_live_batch"));
+            }
+            for (note, visible) in chunk.iter().zip(flags) {
+                cache.insert(note.clone(), visible);
+            }
         }
     }
     Ok(truncated)

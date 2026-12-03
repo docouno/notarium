@@ -517,31 +517,42 @@ impl CollabHub {
             let needs_unhosted_recovery = if room.stopped().is_cancelled() {
                 !room.was_settled()
             } else {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match timeout(remaining, room.settle_after_revoke(close)).await {
-                    Ok(Ok(true)) => {
+                match await_bounded(
+                    &budget.cancellation,
+                    deadline,
+                    b"collab_revocation_settle",
+                    room.settle_after_revoke(close),
+                )
+                .await?
+                {
+                    Ok(true) => {
                         if close {
-                            let rem = deadline.saturating_duration_since(Instant::now());
-                            timeout(rem, room.stopped().cancelled())
-                                .await
-                                .map_err(|_| deadline_error(b"collab_revocation_stop"))?;
+                            await_bounded(
+                                &budget.cancellation,
+                                deadline,
+                                b"collab_revocation_stop",
+                                room.stopped().cancelled(),
+                            )
+                            .await?;
                             !room.was_settled()
                         } else {
                             false
                         }
                     }
-                    Ok(Ok(false)) => {
+                    Ok(false) => {
                         // The room began stopping naturally (e.g. idle unload)
                         // just before our revocation command arrived. Await
                         // completion and check whether it actually settled.
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        timeout(rem, room.stopped().cancelled())
-                            .await
-                            .map_err(|_| deadline_error(b"collab_revocation_stop"))?;
+                        await_bounded(
+                            &budget.cancellation,
+                            deadline,
+                            b"collab_revocation_stop",
+                            room.stopped().cancelled(),
+                        )
+                        .await?;
                         !room.was_settled()
                     }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(deadline_error(b"collab_revocation_settle")),
+                    Err(error) => return Err(error),
                 }
             };
             if needs_unhosted_recovery {
@@ -556,16 +567,19 @@ impl CollabHub {
                     .is_some_and(|live| hub.is_live_replacement(live, scope));
                 if !live_replaced {
                     rem.remaining = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout_at(deadline, hub.recover_unhosted(&rem, scope, note))
-                        .await
+                    match await_bounded(
+                        &rem.cancellation,
+                        deadline,
+                        b"collab_revocation_recovery",
+                        hub.recover_unhosted(&rem, scope, note),
+                    )
+                    .await?
                     {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(PortError::Domain(DomainError::ValidationFailed {
-                            diagnostic,
-                        }))) if diagnostic.reason
-                            == ValidationReason::HistoryIncarnationMismatch => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => return Err(deadline_error(b"collab_revocation_recovery")),
+                        Ok(_) => {}
+                        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                            if diagnostic.reason
+                                == ValidationReason::HistoryIncarnationMismatch => {}
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -589,7 +603,18 @@ impl CollabHub {
             ));
         }
         let mut first_error = None;
-        while let Some(joined) = draining.join_next().await {
+        loop {
+            let joined = tokio::select! {
+                biased;
+                () = ctx.budget.cancellation.cancelled() => {
+                    draining.abort_all();
+                    return Err(cancelled_error(b"collab_revocation_join"));
+                }
+                next = draining.join_next() => match next {
+                    Some(joined) => joined,
+                    None => break,
+                }
+            };
             match joined {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -637,17 +662,18 @@ impl CollabHub {
                 .is_some_and(|live| self.0.is_live_replacement(live, &scope));
             if !live_replaced {
                 rem.remaining = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout_at(
+                match await_bounded(
+                    &rem.cancellation,
                     deadline,
+                    b"collab_revocation_recovery",
                     self.0.recover_unhosted(&rem, &scope, &note),
                 )
-                .await
+                .await?
                 {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })))
+                    Ok(_) => {}
+                    Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                         if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch => {}
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(deadline_error(b"collab_revocation_recovery")),
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -705,40 +731,55 @@ impl CollabHub {
                     }
                     let room = live.clone();
                     drop(held);
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    match timeout(remaining, room.settle_after_revoke(true)).await {
-                        Ok(Ok(_)) => {
-                            let rem = deadline.saturating_duration_since(Instant::now());
-                            timeout(rem, room.stopped().cancelled())
-                                .await
-                                .map_err(|_| deadline_error(b"collab_revocation_stop"))?;
-                            if room.was_settled() {
-                                progressed = true;
-                                continue;
-                            }
-                            budget.remaining = deadline.saturating_duration_since(Instant::now());
-                            let reheld = lock_slot(&slot, &budget).await?;
-                            if let Some(live) = reheld
-                                .as_ref()
-                                .filter(|live| self.0.is_live_replacement(live, &scope))
-                            {
-                                if live.opening_space_epoch() >= authority_version {
-                                    return Ok(());
-                                }
-                                progressed = true;
-                                continue;
-                            }
-                            budget.remaining = deadline.saturating_duration_since(Instant::now());
-                            self.0.recover_unhosted(&budget, &scope, &note).await?;
-                            progressed = true;
-                            continue;
-                        }
-                        Ok(Err(error)) => return Err(error),
-                        Err(_) => return Err(deadline_error(b"collab_revocation_settle")),
+                    await_bounded(
+                        &budget.cancellation,
+                        deadline,
+                        b"collab_revocation_settle",
+                        room.settle_after_revoke(true),
+                    )
+                    .await??;
+                    await_bounded(
+                        &budget.cancellation,
+                        deadline,
+                        b"collab_revocation_stop",
+                        room.stopped().cancelled(),
+                    )
+                    .await?;
+                    if room.was_settled() {
+                        progressed = true;
+                        continue;
                     }
+                    budget.remaining = deadline.saturating_duration_since(Instant::now());
+                    let reheld = lock_slot(&slot, &budget).await?;
+                    if let Some(live) = reheld
+                        .as_ref()
+                        .filter(|live| self.0.is_live_replacement(live, &scope))
+                    {
+                        if live.opening_space_epoch() >= authority_version {
+                            return Ok(());
+                        }
+                        progressed = true;
+                        continue;
+                    }
+                    budget.remaining = deadline.saturating_duration_since(Instant::now());
+                    await_bounded(
+                        &budget.cancellation,
+                        deadline,
+                        b"collab_revocation_recovery",
+                        self.0.recover_unhosted(&budget, &scope, &note),
+                    )
+                    .await??;
+                    progressed = true;
+                    continue;
                 }
                 budget.remaining = deadline.saturating_duration_since(Instant::now());
-                self.0.recover_unhosted(&budget, &scope, &note).await?;
+                await_bounded(
+                    &budget.cancellation,
+                    deadline,
+                    b"collab_revocation_recovery",
+                    self.0.recover_unhosted(&budget, &scope, &note),
+                )
+                .await??;
                 progressed = true;
             }
             if !progressed {
@@ -1884,6 +1925,39 @@ fn deadline_error(operation: &[u8]) -> PortError {
         )
         .expect("valid non-retryable operational failure"),
     )
+}
+
+fn cancelled_error(operation: &[u8]) -> PortError {
+    let digest = ContentDigest::from_bytes(*blake3::hash(operation).as_bytes());
+    PortError::Cancelled(
+        OperationalFailure::new(
+            digest,
+            CommitEffect::NotCommitted,
+            RetryAdvice::Never,
+            false,
+        )
+        .expect("valid non-retryable operational failure"),
+    )
+}
+
+async fn await_bounded<F, T>(
+    cancellation: &notarium_core::ports::Cancellation,
+    deadline: Instant,
+    operation: &[u8],
+    fut: F,
+) -> Result<T, PortError>
+where
+    F: std::future::Future<Output = T>,
+{
+    if cancellation.is_cancelled() {
+        return Err(cancelled_error(operation));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(cancelled_error(operation)),
+        res = timeout(remaining, fut) => res.map_err(|_| deadline_error(operation)),
+    }
 }
 
 pub(crate) fn unknown(error: &PortError) -> bool {

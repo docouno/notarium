@@ -514,6 +514,9 @@ async fn collect_candidates_in_scope(
     }
     if system_only {
         let items = if in_app_allows_system_abilities(call) {
+            if call.auth.can_view_any_system_ability() {
+                call.record_external_any_system_ability();
+            }
             list_system_abilities(&call.account())
         } else {
             Vec::new()
@@ -562,7 +565,11 @@ async fn collect_candidates_in_scope(
 
     let mut out = Vec::new();
     if in_app_allows_system_abilities(call) {
-        out.extend(list_system_abilities(&call.account()));
+        let system_items = list_system_abilities(&call.account());
+        if !system_items.is_empty() {
+            call.record_external_any_system_ability();
+            out.extend(system_items);
+        }
     }
 
     if let Some(instance_id) = call.auth.instance_space().cloned() {
@@ -1201,7 +1208,7 @@ async fn read_ability_body(
     summary: &AbilitySummary,
 ) -> Result<(String, bool), PortError> {
     match &summary.reference.identity {
-        AbilityIdentity::System { .. } => {
+        AbilityIdentity::System { name } => {
             let builtin = read_system_ability(&call.account(), &summary.reference)?;
             let text = if matches!(call.target, EgressTarget::ExternalMcp) {
                 builtin.text().to_owned()
@@ -1221,7 +1228,7 @@ async fn read_ability_body(
                     notarium_core::classes::ClassEgressFence::system_ability(builtin, &sel.policy)?;
                 fenced.text().to_owned()
             };
-            call.record_system_ability()?;
+            call.record_system_ability(name)?;
             Ok((text, false))
         }
         AbilityIdentity::Note { note } => {
@@ -1278,7 +1285,7 @@ async fn record_omitted_skill_metadata(
     skill: &AbilitySummary,
 ) -> Result<bool, PortError> {
     match &skill.reference.identity {
-        AbilityIdentity::System { .. } => {
+        AbilityIdentity::System { name } => {
             if !in_app_allows_system_abilities(call) {
                 return Ok(false);
             }
@@ -1300,7 +1307,7 @@ async fn record_omitted_skill_metadata(
                     return Ok(false);
                 }
             }
-            call.record_system_ability()?;
+            call.record_system_ability(name)?;
             Ok(true)
         }
         AbilityIdentity::Note { note } => {
@@ -2295,8 +2302,7 @@ pub async fn bind_chat_role(
             if folder.space_id == primary.scope().space_id && project == Some(folder) => {}
         _ => return Err(DomainError::ResourceNotFound.into()),
     }
-    super::runtime_abilities::preflight_role(registry, &primary, selection, &ability, project)
-        .await?;
+    super::runtime_abilities::preflight_role(registry, &primary, selection, &ability).await?;
     let episode = registry
         .control
         .get_episode(owner_account.clone(), episode_id.clone())

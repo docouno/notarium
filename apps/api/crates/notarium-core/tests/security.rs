@@ -3292,4 +3292,72 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         DomainError::validation(ValidationReason::InvalidAuthority),
         "intersect_current must reject fabricating a non-DirectHuman ProposalRead context"
     );
+
+    // `ClassEgressFence::revalidate` and `validate_system_ability` must enforce caller
+    // `can_view_system_ability` / `can_view_any_system_ability` even when provider policy
+    // allows `DocClass::Skill`.
+    let skill_policy = ProviderPolicy {
+        provider: ProviderResourceId::from_bytes([0x66; 16]),
+        audience: ProviderAudience::Personal { consented: true },
+        allowed_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    };
+    let sys_rev = RevisionId::from_bytes([0x67; 16]);
+    let sys_digest = ContentDigest::from_bytes([0x68; 32]);
+    let builtin_part = ClassEgressFence::system_ability(
+        notarium_core::classes::SystemAbilityContent::new(
+            "research".into(),
+            sys_rev.clone(),
+            sys_digest,
+            "Research instructions",
+        )
+        .expect("system ability content"),
+        &skill_policy,
+    )
+    .expect("system ability fenced");
+    let current_sys = notarium_core::classes::ProviderCurrentContent::SystemAbility {
+        ability: "research".into(),
+        revision: sys_rev,
+        digest: sys_digest,
+    };
+    let msg_sys = notarium_core::classes::ProviderMessage::SystemAbility(builtin_part);
+    let no_skill_auth = human_for_keeper
+        .restrict_read_classes(&primary_id, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    assert_eq!(
+        ClassEgressFence::revalidate(&msg_sys, &no_skill_auth, &skill_policy, &current_sys),
+        Err(DomainError::ResourceNotFound),
+        "revalidate must reject SystemAbility when caller lacks DocClass::Skill"
+    );
+    assert_eq!(
+        ClassEgressFence::validate_system_ability(&no_skill_auth, &skill_policy),
+        Err(DomainError::ResourceNotFound),
+        "validate_system_ability must reject caller lacking DocClass::Skill"
+    );
+    let keeper_without_sys = human_for_keeper
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x69; 16]),
+            primary_id.clone(),
+            None,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        ClassEgressFence::revalidate(&msg_sys, &keeper_without_sys, &skill_policy, &current_sys),
+        Err(DomainError::ResourceNotFound),
+        "revalidate must reject SystemAbility not pinned on Keeper"
+    );
+    assert_eq!(
+        ClassEgressFence::validate_system_ability(&keeper_without_sys, &skill_policy),
+        Err(DomainError::ResourceNotFound),
+        "validate_system_ability must reject Keeper with empty readonly_system_abilities"
+    );
+    assert_eq!(
+        ClassEgressFence::revalidate(&msg_sys, &keeper_base, &skill_policy, &current_sys),
+        Ok(())
+    );
+    assert_eq!(
+        ClassEgressFence::validate_system_ability(&keeper_base, &skill_policy),
+        Ok(())
+    );
 }

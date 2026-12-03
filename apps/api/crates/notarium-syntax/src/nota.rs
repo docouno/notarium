@@ -172,7 +172,7 @@ fn map_view_edit(
         .find(|(logical, _)| (logical.start()..logical.end()).contains(&span.start()))
         .map(|(logical, physical)| physical.start() + span.start() - logical.start())
         .ok_or_else(invalid_view)?;
-    let (end_logical_end, end) = fence
+    let (end_logical_end, mut end) = fence
         .lines
         .iter()
         .find(|(logical, _)| (logical.start() + 1..=logical.end()).contains(&span.end()))
@@ -183,6 +183,14 @@ fn map_view_edit(
             )
         })
         .ok_or_else(invalid_view)?;
+    if !fence.continuation_prefix.is_empty()
+        && span.end() == end_logical_end
+        && !replacement.ends_with(['\r', '\n'])
+        && let Some(eol) = crate::lines::ending(&fence.text[..span.end()])
+        && end >= start + eol.len()
+    {
+        end -= eol.len();
+    }
     let mut mapped = String::new();
     for (index, line) in crate::lines::with_endings(replacement).enumerate() {
         if index > 0 {
@@ -807,5 +815,99 @@ mod tests {
             panic!("expected options mapping");
         };
         assert_eq!(opts.get("collapsed"), Some(&YamlValue::Bool(true)));
+    }
+
+    #[test]
+    fn patch_view_block_preserves_container_prefixes_on_block_scalar_set_and_unset() {
+        use crate::{carrier::Carrier, frontmatter::FieldEdit, markdown, patch};
+        use notarium_core::{classes::DocClass, ids::NoteId, value::YamlValue};
+        use std::collections::BTreeMap;
+
+        let key = ViewKey::from_bytes([11; 16]);
+        let note = NoteId::from_bytes([12; 16]);
+        let view_ref = super::ViewRef {
+            note: note.clone(),
+            key: key.clone(),
+        };
+        let cases = [
+            (
+                "blockquote-lf-mid",
+                format!(
+                    "# View\n\n> ```nota\n> id: {}\n> type: table\n> title: |-\n>   My Table\n> source:\n>   scope: space\n> ```\n",
+                    key.as_str()
+                ),
+            ),
+            (
+                "blockquote-lf-end",
+                format!(
+                    "# View\n\n> ```nota\n> id: {}\n> type: table\n> source:\n>   scope: space\n> title: |-\n>   My Table\n> ```\n",
+                    key.as_str()
+                ),
+            ),
+            (
+                "blockquote-crlf-mid",
+                format!(
+                    "# View\r\n\r\n> ```nota\r\n> id: {}\r\n> type: table\r\n> title: |-\r\n>   My Table\r\n> source:\r\n>   scope: space\r\n> ```\r\n",
+                    key.as_str()
+                ),
+            ),
+            (
+                "list-lf-mid",
+                format!(
+                    "# View\n\n- ```nota\n  id: {}\n  type: table\n  title: |-\n    My Table\n  source:\n    scope: space\n  ```\n",
+                    key.as_str()
+                ),
+            ),
+        ];
+        for (label, source) in cases {
+            for (op, edit, expected_title) in [
+                (
+                    "set",
+                    FieldEdit::Set {
+                        key: "title".into(),
+                        value: YamlValue::String("Short".into()),
+                    },
+                    Some(YamlValue::String("Short".into())),
+                ),
+                (
+                    "unset",
+                    FieldEdit::Unset {
+                        key: "title".into(),
+                    },
+                    None,
+                ),
+            ] {
+                let plan = super::patch_view_block(
+                    &source,
+                    DocClass::UserDoc,
+                    &view_ref,
+                    &super::ViewBlockPatch {
+                        source: Vec::new(),
+                        common: vec![edit],
+                        options: Vec::new(),
+                    },
+                    &BTreeMap::new(),
+                )
+                .unwrap_or_else(|err| panic!("{label}/{op} patch_view_block failed: {err:?}"));
+                let updated = patch::apply(&source, &plan).expect("apply patch");
+                assert!(
+                    !updated.contains("> > "),
+                    "{label}/{op} must not fuse blockquote prefixes: {updated:?}"
+                );
+                let body = Carrier::scan(&updated).unwrap().body;
+                let md = markdown::analyze(&updated, body).unwrap();
+                let parsed = super::analyze(&updated, body, &note, &md, false).unwrap();
+                assert_eq!(parsed.blocks.len(), 1, "{label}/{op}");
+                assert_eq!(
+                    parsed.blocks[0].state,
+                    super::ViewState::Ready,
+                    "{label}/{op}"
+                );
+                let Some(YamlValue::Mapping(cfg)) = parsed.blocks[0].config.as_ref() else {
+                    panic!("{label}/{op}: expected mapping config");
+                };
+                assert_eq!(cfg.get("title"), expected_title.as_ref(), "{label}/{op}");
+            }
+        }
     }
 }

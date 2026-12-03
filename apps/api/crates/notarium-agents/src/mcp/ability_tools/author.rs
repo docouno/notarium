@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
-    auth::SpaceRole,
+    auth::{Cap, EngineAuthContext, SpaceRole},
     classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
@@ -183,6 +183,9 @@ async fn resolve_target_scope(
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             require_skill_write(&call.auth, &ctx.scope().space_id)?;
+            if !call.auth.can_access_space_wide(&ctx.scope().space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             let scope = AbilityScope::Space(ctx.scope().space_id.clone());
             Ok((ctx, scope, None))
         }
@@ -366,7 +369,7 @@ pub(super) async fn create(
         return Err(invalid(ValidationReason::InvalidState));
     }
 
-    let (plan, plan_replayed) = call
+    let (plan, _plan_replayed) = call
         .journal_plan("create-ability-plan", || async {
             let (space_ctx, scope, base_folder) = resolve_target_scope(call, &args.scope).await?;
             let resolved_skills = if kind == AbilityKind::Role {
@@ -408,8 +411,7 @@ pub(super) async fn create(
         .await?;
 
     require_skill_write(&call.auth, &plan.space_id)?;
-    if plan_replayed
-        && let Some(grant) = call.auth.spaces().get(&plan.space_id)
+    if let Some(grant) = call.auth.spaces().get(&plan.space_id)
         && let Some(root) = &grant.project_root
         && plan.base_folder.as_ref() != Some(root)
     {
@@ -740,6 +742,50 @@ pub(super) async fn edit(
     }
 }
 
+fn authorize_ability_mute(
+    auth: &EngineAuthContext,
+    ability: &AbilityIdentity,
+) -> Result<(), PortError> {
+    if !(auth.human_management() || auth.has_cap(Cap::AbilityWrite)) {
+        return Err(DomainError::AbilityWriteForbidden.into());
+    }
+    match ability {
+        AbilityIdentity::System { .. } => {
+            if auth.is_space_narrowed()
+                || auth.is_explicitly_project_pinned()
+                || auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.project_root.is_some())
+                || !auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.read_classes.contains(&DocClass::Skill))
+            {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            }
+        }
+        AbilityIdentity::Note { note } => {
+            let Some(grant) = auth.spaces().get(&note.space_id) else {
+                return Err(DomainError::ResourceNotFound.into());
+            };
+            if !grant.read_classes.contains(&DocClass::Skill)
+                || grant.project_root.is_some()
+                || (auth.is_instance_space(&note.space_id)
+                    && (auth.is_space_narrowed()
+                        || auth.is_explicitly_project_pinned()
+                        || auth
+                            .spaces()
+                            .values()
+                            .any(|other| other.project_root.is_some())))
+            {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn edit_mute(
     call: &mut ToolCallContext<'_>,
     args: EditArgs,
@@ -751,6 +797,7 @@ async fn edit_mute(
             let identity = parse_explicit_identity(call, &args.reference)
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
+            authorize_ability_mute(&call.auth, &identity)?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(expected) = &args.version_token
                 && expected != &summary.reference.revision

@@ -557,7 +557,7 @@ impl ProviderService {
                 union_skill_spaces.extend(scope.skill_spaces.iter());
             }
             if any_system_ability {
-                ClassEgressFence::validate_system_ability(&primary_policy.policy)?;
+                ClassEgressFence::validate_system_ability(&auth, &primary_policy.policy)?;
             }
             for witness in union_notes {
                 let space = lookup_space(&witness.reference.space_id)?;

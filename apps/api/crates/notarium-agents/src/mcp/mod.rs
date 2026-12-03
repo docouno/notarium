@@ -876,6 +876,8 @@ struct ExternalMcpAudit {
     >,
     space_meta:
         std::collections::BTreeMap<(SpaceId, bool), notarium_core::classes::ProviderCurrentContent>,
+    system_abilities: std::collections::BTreeSet<String>,
+    any_system_ability: bool,
 }
 
 const MAX_SELECTION_CACHE: usize = 4096;
@@ -990,7 +992,11 @@ impl<'a> ToolCallContext<'a> {
                 notarium_core::classes::ProviderCurrentContent::Chat { space, .. } => {
                     guard.spaces.insert(space.id.clone());
                 }
-                notarium_core::classes::ProviderCurrentContent::SystemAbility { .. } => {}
+                notarium_core::classes::ProviderCurrentContent::SystemAbility {
+                    ability, ..
+                } => {
+                    guard.system_abilities.insert(ability.clone());
+                }
             }
         }
     }
@@ -1019,6 +1025,25 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
+    pub(super) fn record_external_system_ability(&self, ability: &str) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            self.external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .system_abilities
+                .insert(ability.to_owned());
+        }
+    }
+
+    pub(super) fn record_external_any_system_ability(&self) {
+        if matches!(self.target, EgressTarget::ExternalMcp) {
+            self.external_audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .any_system_ability = true;
+        }
+    }
+
     pub(super) async fn ability_summary(
         &self,
         identity: AbilityIdentity,
@@ -1032,6 +1057,8 @@ impl<'a> ToolCallContext<'a> {
             self.record_external_note_metadata(meta.clone());
         } else if let Some(note) = summary.reference.note_ref() {
             self.record_external_space(note.space_id.clone());
+        } else if let AbilityIdentity::System { name } = &summary.reference.identity {
+            self.record_external_system_ability(name);
         }
         Ok(summary)
     }
@@ -1089,6 +1116,14 @@ impl<'a> ToolCallContext<'a> {
         }
         for current in audit.space_meta.into_values() {
             notarium_core::classes::ClassEgressFence::authorize_mcp_metadata(&current, fresh)?;
+        }
+        if audit.any_system_ability && !fresh.can_view_any_system_ability() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for name in audit.system_abilities {
+            if !fresh.can_view_system_ability(&name) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
         Ok(())
     }
@@ -1602,7 +1637,8 @@ impl<'a> ToolCallContext<'a> {
         })
     }
 
-    fn record_system_ability(&self) -> Result<(), PortError> {
+    fn record_system_ability(&self, ability: &str) -> Result<(), PortError> {
+        self.record_external_system_ability(ability);
         self.record_egress_with(None, |scope| {
             scope.system_ability = true;
         })

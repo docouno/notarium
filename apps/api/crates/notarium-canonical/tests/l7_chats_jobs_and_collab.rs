@@ -578,7 +578,8 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
 
     // Non-run principals (DirectHuman, PAT, OAuth) must NOT append Model/Tool/Compaction entries,
     // bearer principals (PAT, OAuth) and AgentRuns must NOT append Human entries, and during an
-    // active run rival runs and out-of-head human branches must fail with RevisionConflict.
+    // active run rival runs must fail with InvalidAuthority while out-of-head human branches fail
+    // with RevisionConflict.
     let base_owner_ctx = owner_ctx(&scope, owner.clone());
     let pat_write_ctx = SpaceContext::new(
         base_owner_ctx

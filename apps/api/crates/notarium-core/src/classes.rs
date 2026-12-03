@@ -1320,7 +1320,12 @@ impl ClassEgressFence {
                 }
                 Self::check_chat(space, project.as_ref(), *tainted, auth, policy)
             }
-            ProviderCurrentContent::SystemAbility { .. } => Self::check_system_policy(policy),
+            ProviderCurrentContent::SystemAbility { ability, .. } => {
+                if !auth.can_view_system_ability(ability) {
+                    return Err(DomainError::ResourceNotFound);
+                }
+                Self::check_system_policy(policy)
+            }
             ProviderCurrentContent::Folder { space, .. }
             | ProviderCurrentContent::Space { space, .. }
             | ProviderCurrentContent::SpaceProjects { space, .. } => {
@@ -1594,7 +1599,13 @@ impl ClassEgressFence {
             provider: policy.provider.clone(),
         })
     }
-    pub fn validate_system_ability(policy: &ProviderPolicy) -> DomainResult<()> {
+    pub fn validate_system_ability(
+        auth: &EngineAuthContext,
+        policy: &ProviderPolicy,
+    ) -> DomainResult<()> {
+        if !auth.can_view_any_system_ability() {
+            return Err(DomainError::ResourceNotFound);
+        }
         Self::check_system_policy(policy)
     }
 

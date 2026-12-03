@@ -199,15 +199,12 @@ pub(super) async fn recent(
     let drain_mode = matches!(since, Since::Cursor { .. } | Since::Timestamp(_));
     let has_since = !matches!(since, Since::None);
     let external = matches!(call.target, EgressTarget::ExternalMcp);
-    if !external
-        && cursor_mode
-        && (args.project.is_some()
-            || call
-                .auth
-                .spaces()
-                .values()
-                .any(|grant| grant.project_root.is_some()))
-    {
+    let auth_project_pinned = call
+        .auth
+        .spaces()
+        .values()
+        .any(|grant| grant.project_root.is_some());
+    if cursor_mode && (auth_project_pinned || (!external && args.project.is_some())) {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
     let resolved = targets(call, args.project.as_deref(), args.session.as_ref(), true).await?;
@@ -555,21 +552,17 @@ pub(super) async fn recent(
         } else {
             candidates.sort_by(rank);
         }
-        let any_project_confined = !external
-            && (targets.iter().any(|target| target.project.is_some())
-                || prepared_targets
-                    .iter()
-                    .flatten()
-                    .any(|prepared| prepared.project_only.is_some())
-                || call
-                    .auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.project_root.is_some())
-                || space_progress
-                    .keys()
-                    .any(|space_id| !call.auth.can_access_space_wide(space_id)));
-        let need_truncation_witness = !external && has_since;
+        let any_project_confined = auth_project_pinned
+            || space_progress
+                .keys()
+                .any(|space_id| !call.auth.can_access_space_wide(space_id))
+            || (!external
+                && (targets.iter().any(|target| target.project.is_some())
+                    || prepared_targets
+                        .iter()
+                        .flatten()
+                        .any(|prepared| prepared.project_only.is_some())));
+        let need_truncation_witness = (!external && has_since) || any_project_confined;
         let mut items = Vec::new();
         let mut seen_changes = BTreeSet::<(SpaceId, NoteId, RevisionId)>::new();
         let mut handles = BTreeMap::<_, Option<String>>::new();
@@ -866,7 +859,7 @@ pub(super) async fn recent(
             if !external && space_progress.values().any(|prog| prog.foreign) {
                 call.commit_external_read();
             }
-            if external || !any_project_confined {
+            if !any_project_confined {
                 let cursor_checkpoint = call.egress_checkpoint();
                 let mut cursor_entries: Vec<(SpaceId, HistoryIncarnation, SpaceSeq)> =
                     Vec::with_capacity(space_progress.len());

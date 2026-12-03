@@ -839,6 +839,7 @@ async fn verify_chat_branch_egress_scopes_tx(
     let mut folder_buckets = BTreeSet::<&FolderBucketEgressWitness>::new();
     let mut space_wide = BTreeSet::<&SpaceId>::new();
     let mut skill_spaces = BTreeSet::<&SpaceId>::new();
+    let mut any_system_ability = false;
     for item in current {
         let Some(scope_arc) = item.egress_scope_arc() else {
             continue;
@@ -853,6 +854,7 @@ async fn verify_chat_branch_egress_scopes_tx(
                 return Err(mismatch());
             }
         }
+        any_system_ability |= scope.system_ability;
         notes.extend(scope.notes.iter());
         note_buckets.extend(scope.note_buckets.iter());
         folders.extend(scope.folders.iter());
@@ -860,6 +862,10 @@ async fn verify_chat_branch_egress_scopes_tx(
         space_wide.extend(scope.space_metadata.iter());
         space_wide.extend(scope.space_projects.iter());
         skill_spaces.extend(scope.skill_spaces.iter());
+    }
+
+    if any_system_ability && !auth.can_view_any_system_ability() {
+        return Err(DomainError::ResourceNotFound.into());
     }
 
     for space_id in space_wide {

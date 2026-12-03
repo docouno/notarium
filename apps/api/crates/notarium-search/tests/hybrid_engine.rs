@@ -3709,3 +3709,292 @@ async fn unconfined_caller_does_not_borrow_project_remote_embedder() {
     engine.shutdown().await;
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn project_pinned_caller_uses_space_wide_remote_embedder() {
+    use notarium_core::{
+        classes::{ProviderAudience, ProviderPolicy},
+        ids::{ContentDigest, ModelProfileId, PrincipalId, ProviderResourceId},
+        model::FolderRef,
+        ports::{
+            CallBudget, EmbeddingInput, EmbeddingProviderPort, EmbeddingRequest, EmbeddingResult,
+            PortFuture, ProviderRuntimeEpochs, ProviderUsage, SearchRecipient, SpaceContext,
+        },
+    };
+    use notarium_search::ports::{
+        EmbeddingBackendTarget, RemoteIndexingGrant, ResolvedEmbeddingTarget,
+        SearchModelResolverPort,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct SpaceWideResolver {
+        model: ModelProfileId,
+        provider: ProviderResourceId,
+    }
+    impl SearchModelResolverPort for SpaceWideResolver {
+        fn resolve_model<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: Option<&'a ModelProfileId>,
+            _: &'a CallBudget,
+        ) -> PortFuture<'a, Option<ResolvedEmbeddingTarget>> {
+            Box::pin(async move {
+                Ok(Some(ResolvedEmbeddingTarget {
+                    model: self.model.clone(),
+                    dimension: 64,
+                    max_input_tokens: 1024,
+                    backend: EmbeddingBackendTarget::Remote {
+                        provider: self.provider.clone(),
+                        runtime_epochs: ProviderRuntimeEpochs {
+                            resource: std::num::NonZeroU64::MIN,
+                            credential: None,
+                        },
+                        project: None,
+                    },
+                }))
+            })
+        }
+        fn remote_indexing_revision<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            _: &'a HistoryScope,
+            _: CallBudget,
+        ) -> PortFuture<'a, ContentDigest> {
+            Box::pin(async { Ok(ContentDigest::from_bytes([0x22; 32])) })
+        }
+        fn acquire_remote_indexing_grant<'a>(
+            &'a self,
+            _: &'a ServiceAuthority,
+            scope: &'a HistoryScope,
+            actor: &'a PrincipalId,
+            provider: &'a ProviderResourceId,
+            _: Option<&'a FolderRef>,
+            budget: CallBudget,
+        ) -> PortFuture<'a, Option<RemoteIndexingGrant>> {
+            let mut ctx = context(scope, actor);
+            ctx.budget = budget;
+            let provider = provider.clone();
+            let space = scope.space_id.clone();
+            Box::pin(async move {
+                Ok(Some(RemoteIndexingGrant {
+                    ctx,
+                    policy: ProviderPolicy {
+                        provider,
+                        audience: ProviderAudience::Shared {
+                            space,
+                            attached: true,
+                            space_consented: true,
+                            sender_consented: true,
+                        },
+                        allowed_classes: BTreeSet::from([DocClass::UserDoc]),
+                    },
+                }))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct DisclosureCheckingProvider {
+        query_calls: AtomicUsize,
+        part_calls: AtomicUsize,
+    }
+    impl EmbeddingProviderPort for DisclosureCheckingProvider {
+        fn query_disclosure(
+            &self,
+            ctx: SpaceContext,
+            _: ProviderResourceId,
+            _: ModelProfileId,
+            project: Option<FolderRef>,
+            _: Option<FolderId>,
+        ) -> PortFuture<'_, BTreeSet<DocClass>> {
+            Box::pin(async move {
+                // Mirror Control `ProviderService::query_disclosure` enforcing
+                // `readable_classes_for_project` against `grant.project_root`.
+                Ok(ctx.auth().readable_classes_for_project(
+                    &ctx.scope().space_id,
+                    project.as_ref().map(|p| &p.folder_id),
+                ))
+            })
+        }
+        fn embed(
+            &self,
+            _: SpaceContext,
+            request: EmbeddingRequest,
+        ) -> PortFuture<'_, EmbeddingResult> {
+            Box::pin(async move {
+                if matches!(&request.inputs[..], [EmbeddingInput::Query(_)]) {
+                    self.query_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.part_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut vec64 = vec![0.0_f32; 64];
+                vec64[0] = 1.0;
+                Ok(EmbeddingResult {
+                    model: request.model,
+                    dimension: 64,
+                    vectors: request.inputs.iter().map(|_| Ok(vec64.clone())).collect(),
+                    usage: ProviderUsage::Unknown,
+                })
+            })
+        }
+    }
+
+    struct SpaceWideRecipient;
+    impl SearchRecipient for SpaceWideRecipient {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn query_source_project(&self) -> Option<Option<FolderRef>> {
+            Some(None)
+        }
+    }
+
+    let _guard = INTEGRATION_LOCK.lock().await;
+    let data = TempDataRoot::new("pinned-spacewide-embed");
+    let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        sample_installation_id(97),
+        data.data_root(),
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(store);
+    let owner = sample_principal_id(97);
+    let root = sample_folder_id(97);
+    let proj = sample_folder_id(98);
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(97),
+            incarnation: sample_incarnation(97),
+            root_folder_id: root.clone(),
+            slug: "pinned-spacewide-embed".into(),
+            kind: SpaceKind::Shared,
+            owner: owner.clone(),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: proj.clone(),
+            parent: None,
+            slug: "p1".into(),
+            display_name: "P1".into(),
+            is_project: true,
+            project_slug: Some("p1".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let nid = sample_note_id(97);
+    let (written, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            epoch,
+            &owner,
+            vec![note(
+                &nid,
+                &proj,
+                "Pinned Project Hit",
+                "spacewideembedmarker",
+            )],
+        )
+        .await
+        .unwrap();
+    let mut view = View::new(scope.clone(), root.clone());
+    view.project(proj.clone(), root);
+    view.index(nid.clone(), proj.clone());
+    view.advance(written.last_seq);
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view),
+        live: RwLock::new(BTreeSet::from([nid])),
+    });
+    let proj_ref = FolderRef {
+        space_id: scope.space_id.clone(),
+        folder_id: proj.clone(),
+    };
+    let provider = Arc::new(DisclosureCheckingProvider::default());
+    let mut deps = SearchDependencies::new(store.clone(), projection);
+    deps.model_resolver = Some(Arc::new(SpaceWideResolver {
+        model: ModelProfileId::from_bytes([0x97; 16]),
+        provider: ProviderResourceId::from_bytes([0x98; 16]),
+    }));
+    deps.providers = Some(provider.clone());
+    let engine = SearchEngine::start(
+        SearchConfig::new(data.data_root(), VectorMode::RemoteOnly),
+        deps,
+    );
+    engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &data.data_root(), &scope, written.last_seq).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while provider.part_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Project-pinned caller (`grant.project_root == Some(proj)`) with a Space-wide completion
+    // provider (`source_project = Some(None)`) searching against a Space-wide remote embedder
+    // must NOT degrade to `ProviderUnavailable`.
+    let pinned_ctx = context(&scope, &owner)
+        .restrict_to_project(&proj_ref)
+        .unwrap();
+    let mut req_no_folder = query("spacewideembedmarker");
+    req_no_folder.causal = CausalBasis::Await(AwaitWatermarks::at(scope.clone(), written.last_seq));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let probe = engine
+                .search_for(
+                    pinned_ctx.clone(),
+                    req_no_folder.clone(),
+                    Some(&SpaceWideRecipient),
+                )
+                .await
+                .unwrap();
+            if probe.degraded.is_none() {
+                assert_eq!(probe.hits.len(), 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_after_no_folder = provider.query_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after_no_folder >= 1,
+        "project-pinned caller without folder filter must invoke Space-wide remote query embedder"
+    );
+
+    let mut req_with_folder = req_no_folder;
+    req_with_folder.folder = Some(proj);
+    let res_folder = engine
+        .search_for(pinned_ctx, req_with_folder, Some(&SpaceWideRecipient))
+        .await
+        .unwrap();
+    assert!(
+        res_folder.degraded.is_none(),
+        "project-pinned caller with folder filter must not degrade, got {:?}",
+        res_folder.degraded
+    );
+    assert_eq!(res_folder.hits.len(), 1);
+    assert!(
+        provider.query_calls.load(Ordering::SeqCst) > calls_after_no_folder,
+        "project-pinned caller with folder filter must invoke Space-wide remote query embedder"
+    );
+
+    engine.shutdown().await;
+    runtime.shutdown().await.unwrap();
+}

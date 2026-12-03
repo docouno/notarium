@@ -3397,6 +3397,65 @@ async fn run_purge_and_mint_suite(
             .modified_at,
         t1_modified
     );
+    let ChangeReadResult::Log(rb_log) = store
+        .recent_activity(
+            ctx.clone(),
+            ChangeRead::Log {
+                after: ChangeCursor {
+                    scope: scope.clone(),
+                    after: rb_edited.receipt.seq(),
+                },
+                through: rb_done.receipt.seq(),
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .expect("recent_activity Log after rollback")
+    else {
+        panic!("expected ChangeReadResult::Log");
+    };
+    let rb_log_change = rb_log
+        .changes
+        .iter()
+        .find(|ch| ch.entity == notarium_core::ports::EntityId::Note(rb_note.clone()))
+        .expect("rollback restore change present in ChangeRead::Log");
+    assert_eq!(
+        rb_log_change
+            .provenance
+            .as_ref()
+            .expect("rollback change provenance")
+            .modified_at,
+        t1_modified,
+        "ChangeRead::Log provenance.modified_at must match logical_updated_at after rollback"
+    );
+    let ChangeReadResult::Seed(rb_seed) = store
+        .read_changes(
+            ctx.clone(),
+            ChangeRead::Seed {
+                scope: scope.clone(),
+                cutoff: Some(rb_done.receipt.seq()),
+                limit: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .expect("read_changes Seed after rollback")
+    else {
+        panic!("expected ChangeReadResult::Seed");
+    };
+    let rb_seed_entry = rb_seed
+        .notes
+        .iter()
+        .find(|n| n.document.reference().note_id == rb_note)
+        .expect("rollback note present in ChangeRead::Seed");
+    assert_eq!(
+        rb_seed_entry
+            .provenance
+            .as_ref()
+            .expect("seed provenance")
+            .modified_at,
+        t1_modified,
+        "ChangeRead::Seed provenance.modified_at must match logical_updated_at after rollback"
+    );
 
     // `update_space_schema` relocating/renaming an existing schema note onto an active sibling
     // must return `DomainError::PathConflict` (never an unhandled unique-constraint Internal error).

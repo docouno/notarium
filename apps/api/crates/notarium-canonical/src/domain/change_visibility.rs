@@ -213,7 +213,7 @@ impl<'a> ChangeVisibility<'a> {
                     &meta.slug,
                     meta.title.clone(),
                     revision.actor_id.clone(),
-                    revision.created_at,
+                    meta.logical_updated_at.unwrap_or(revision.created_at),
                 )
             });
             Ok((revision.revision_id.clone(), provenance))
@@ -483,7 +483,7 @@ impl<'a> ChangeVisibility<'a> {
                         &meta.slug,
                         meta.title.clone(),
                         revision.actor_id.clone(),
-                        revision.created_at,
+                        meta.logical_updated_at.unwrap_or(revision.created_at),
                     ));
                 }
             }

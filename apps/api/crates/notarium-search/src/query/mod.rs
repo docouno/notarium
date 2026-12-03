@@ -4,7 +4,7 @@ pub(crate) mod ranking;
 
 use crate::{
     config::VectorMode,
-    embed::{EmbeddingError, RemoteConservativeTokenizerBudget},
+    embed::EmbeddingError,
     engine::{Clock, Published, SearchEngine, internal, invalid},
     lexical::{
         LexicalError, LexicalFilter, LexicalIndex, MAX_FALLBACK_FLOOR, OverlayHits, RankedLexical,
@@ -408,17 +408,12 @@ impl SearchEngine {
             }
         };
 
-        let fallback = RemoteConservativeTokenizerBudget::lexical_fallback();
-        let tokenizer = embedder
-            .as_deref()
-            .map(Embedder::tokenizer)
-            .unwrap_or(&fallback);
         let (hits, notes_truncated) = self
             .hydrate_notes(hydrate::Hydration {
                 admission,
                 text: &request.text,
                 selected,
-                tokenizer,
+                embedder,
                 top_k: hydrate_limit,
                 recall_max_notes: usize::from(request.top_k.get()),
                 delivery,
@@ -685,6 +680,20 @@ impl SearchEngine {
             context.budget = clock
                 .remaining()
                 .map_err(|_| EmbeddingError::BudgetExceeded)?;
+            // For a Space-wide remote embedder (`Remote { project: None }`),
+            // pass a project-pinned caller's `grant_root` so Control's
+            // `readable_classes_for_project` / `select_provider` match
+            // `grant.project_root` without ever admitting a `project_only`
+            // remote embedder (already gated above and by `allows_embedder`).
+            let embed_project_scope = match (&target.backend, &filter.grant_root) {
+                (EmbeddingBackendTarget::Remote { project: None, .. }, Some(root)) => {
+                    Some(FolderRef {
+                        space_id: ctx.scope().space_id.clone(),
+                        folder_id: root.clone(),
+                    })
+                }
+                _ => query_project,
+            };
             let embedding = embedder
                 .query(
                     &self.services,
@@ -692,7 +701,7 @@ impl SearchEngine {
                     query,
                     filter.classes.clone(),
                     source_classes,
-                    query_project,
+                    embed_project_scope,
                     &requested,
                 )
                 .await?;

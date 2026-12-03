@@ -1,12 +1,14 @@
 use super::{
-    Eligible, QueryDelivery, Recall, align::Overlay, lexical_work_with_retry, ranking::Candidate,
+    Eligible, QueryDelivery, Recall, align::Overlay, blocking_search, lexical_work_with_retry,
+    ranking::Candidate,
 };
 use crate::{
     embed::RemoteConservativeTokenizerBudget,
     engine::{Clock, Published, SearchEngine, internal},
     lexical::{ChatCursor, ChunkRelevance, HitKey, LexicalFilter, RankedLexical},
-    model::chunks_for,
+    model::{Embedder, chunks_for},
     ports::SearchDocumentTarget,
+    vector::SearchBudget,
 };
 use notarium_core::{
     classes::{ClassEgressFence, ClassifiedDocument, ContentPart, SearchContent, SearchPart},
@@ -182,7 +184,7 @@ pub(super) struct Hydration<'a> {
     pub admission: NoteAdmission<'a>,
     pub text: &'a str,
     pub selected: Vec<Candidate>,
-    pub tokenizer: &'a (dyn TokenizerBudget + Send + Sync),
+    pub embedder: Option<Arc<Embedder>>,
     pub top_k: usize,
     pub recall_max_notes: usize,
     pub delivery: QueryDelivery<'a>,
@@ -197,7 +199,7 @@ impl SearchEngine {
             admission,
             text,
             mut selected,
-            tokenizer,
+            embedder,
             top_k,
             recall_max_notes,
             delivery,
@@ -281,8 +283,13 @@ impl SearchEngine {
         const MAX_HYDRATED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
         let mut hits = Vec::new();
-        let mut relevance = ChunkRelevance::new(text);
+        let mut relevance = Some(ChunkRelevance::new(text));
         let mut hydrated_bytes = 0usize;
+        let maximum = if delivery.recall.is_some() {
+            usize::MAX
+        } else {
+            3
+        };
         let mut recall_budget = delivery.recall.map(|recall| {
             let cap = recall.max_per_source.map_or(recall.tokens, u32::from);
             (recall.tokens, cap, 0usize)
@@ -340,67 +347,38 @@ impl SearchEngine {
                 }
             }
             let batch_items: Vec<_> = ordered.drain(..batch_len).collect();
-            for (candidate, card) in batch_items {
+            let batch_relevance = relevance
+                .take()
+                .ok_or_else(|| internal("search_hydrate_worker"))?;
+            let batch_embedder = embedder.clone();
+            let batch_auth = hydrate_auth.clone();
+            let batch_space = cut.scope.space_id.clone();
+            let prior_hits_empty = hits.is_empty();
+            let start_bytes = hydrated_bytes;
+            let extracted = blocking_search(clock, "search_hydrate_worker", move |budget| {
+                extract_hydrated_batch(
+                    batch_items,
+                    docs,
+                    batch_embedder.as_deref(),
+                    batch_relevance,
+                    &batch_auth,
+                    &batch_space,
+                    maximum,
+                    start_bytes,
+                    MAX_HYDRATED_EXCERPT_BYTES,
+                    prior_hits_empty,
+                    budget,
+                )
+            })
+            .await?;
+            let Some(extracted) = extracted else {
                 clock.remaining()?;
-                let Some(document) = docs.remove(&candidate.note) else {
-                    continue;
-                };
-                if document.reference().note_id != candidate.note
-                    || document.reference().space_id != cut.scope.space_id
-                    || document.revision() != card.document.provenance().revision()
-                    || document.digest() != card.document.provenance().digest()
-                {
-                    return Err(internal("canonical_search_identity"));
-                }
-                let shared_metadata = Arc::new(document.metadata());
-                let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
-                let Ok(content) = ClassEgressFence::search(owned_doc, &hydrate_auth) else {
-                    continue;
-                };
-                let descriptors =
-                    hit_chunks(&candidate, &content, tokenizer, &mut relevance, clock)?;
-                let maximum = if delivery.recall.is_some() {
-                    usize::MAX
-                } else {
-                    3
-                };
-                let mut chunks = Vec::new();
-                let mut hit_bytes = card.title.len().saturating_add(card.path.len());
-                let mut budget_hit = false;
-                for descriptor in descriptors.into_iter().take(maximum) {
-                    let Some(part) = ContentPart::from_chunk_shared(
-                        content.provenance(),
-                        Arc::clone(&shared_metadata),
-                        descriptor,
-                    )
-                    .ok() else {
-                        continue;
-                    };
-                    let Ok(search_part) = ClassEgressFence::search_part(part, &hydrate_auth) else {
-                        continue;
-                    };
-                    let next_bytes = hydrated_bytes
-                        .saturating_add(hit_bytes)
-                        .saturating_add(search_part.text().len());
-                    if next_bytes > MAX_HYDRATED_EXCERPT_BYTES
-                        && (!hits.is_empty() || !chunks.is_empty())
-                    {
-                        truncated = true;
-                        budget_hit = true;
-                        break;
-                    }
-                    hit_bytes = hit_bytes.saturating_add(search_part.text().len());
-                    chunks.push(search_part);
-                }
-                drop(content);
-                if (budget_hit && chunks.is_empty())
-                    || (hydrated_bytes.saturating_add(hit_bytes) > MAX_HYDRATED_EXCERPT_BYTES
-                        && !hits.is_empty())
-                {
-                    truncated = true;
-                    break 'batches;
-                }
-                hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
+                return Err(internal("search_hydrate_worker"));
+            };
+            let (batch_hits, returned_relevance, next_hydrated_bytes, batch_truncated) = extracted?;
+            relevance = Some(returned_relevance);
+            hydrated_bytes = next_hydrated_bytes;
+            for (card, score, chunks) in batch_hits {
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
                     && *admitted < recall_max_notes
                 {
@@ -432,12 +410,13 @@ impl SearchEngine {
                 }
                 hits.push(SearchHit {
                     card,
-                    score: candidate.score,
+                    score,
                     chunks,
                 });
-                if budget_hit {
-                    break 'batches;
-                }
+            }
+            if batch_truncated {
+                truncated = true;
+                break 'batches;
             }
             if !ordered.is_empty()
                 && let Some((remaining, _, admitted)) = recall_budget
@@ -658,13 +637,110 @@ impl SearchEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn extract_hydrated_batch(
+    batch_items: Vec<(Candidate, NoteCard)>,
+    mut docs: HashMap<NoteId, Arc<ClassifiedDocument>>,
+    embedder: Option<&Embedder>,
+    mut relevance: ChunkRelevance,
+    hydrate_auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &notarium_core::ids::SpaceId,
+    maximum: usize,
+    mut hydrated_bytes: usize,
+    max_hydrated_excerpt_bytes: usize,
+    prior_hits_empty: bool,
+    budget: SearchBudget<'_>,
+) -> Option<
+    Result<
+        (
+            Vec<(NoteCard, f64, Vec<SearchPart>)>,
+            ChunkRelevance,
+            usize,
+            bool,
+        ),
+        PortError,
+    >,
+> {
+    let fallback = RemoteConservativeTokenizerBudget::lexical_fallback();
+    let tokenizer: &dyn TokenizerBudget = embedder.map(Embedder::tokenizer).unwrap_or(&fallback);
+    let mut batch_hits = Vec::with_capacity(batch_items.len());
+    let mut truncated = false;
+    for (candidate, card) in batch_items {
+        if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
+            return None;
+        }
+        let Some(document) = docs.remove(&candidate.note) else {
+            continue;
+        };
+        if document.reference().note_id != candidate.note
+            || document.reference().space_id != *space_id
+            || document.revision() != card.document.provenance().revision()
+            || document.digest() != card.document.provenance().digest()
+        {
+            return Some(Err(internal("canonical_search_identity")));
+        }
+        let shared_metadata = Arc::new(document.metadata());
+        let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
+        let Ok(content) = ClassEgressFence::search(owned_doc, hydrate_auth) else {
+            continue;
+        };
+        let descriptors = match hit_chunks(&candidate, &content, tokenizer, &mut relevance, budget)
+        {
+            Some(Ok(descriptors)) => descriptors,
+            Some(Err(err)) => return Some(Err(err)),
+            None => return None,
+        };
+        let mut chunks = Vec::new();
+        let mut hit_bytes = card.title.len().saturating_add(card.path.len());
+        let mut budget_hit = false;
+        let has_any_hit = !prior_hits_empty || !batch_hits.is_empty();
+        for descriptor in descriptors.into_iter().take(maximum) {
+            let Some(part) = ContentPart::from_chunk_shared(
+                content.provenance(),
+                Arc::clone(&shared_metadata),
+                descriptor,
+            )
+            .ok() else {
+                continue;
+            };
+            let Ok(search_part) = ClassEgressFence::search_part(part, hydrate_auth) else {
+                continue;
+            };
+            let next_bytes = hydrated_bytes
+                .saturating_add(hit_bytes)
+                .saturating_add(search_part.text().len());
+            if next_bytes > max_hydrated_excerpt_bytes && (has_any_hit || !chunks.is_empty()) {
+                truncated = true;
+                budget_hit = true;
+                break;
+            }
+            hit_bytes = hit_bytes.saturating_add(search_part.text().len());
+            chunks.push(search_part);
+        }
+        drop(content);
+        if (budget_hit && chunks.is_empty())
+            || (hydrated_bytes.saturating_add(hit_bytes) > max_hydrated_excerpt_bytes
+                && has_any_hit)
+        {
+            truncated = true;
+            break;
+        }
+        hydrated_bytes = hydrated_bytes.saturating_add(hit_bytes);
+        batch_hits.push((card, candidate.score, chunks));
+        if budget_hit {
+            break;
+        }
+    }
+    Some(Ok((batch_hits, relevance, hydrated_bytes, truncated)))
+}
+
 fn hit_chunks(
     candidate: &Candidate,
     content: &SearchContent,
     tokenizer: &dyn TokenizerBudget,
     relevance: &mut ChunkRelevance,
-    clock: &Clock,
-) -> Result<Vec<notarium_core::document::ChunkDescriptor>, PortError> {
+    budget: SearchBudget<'_>,
+) -> Option<Result<Vec<notarium_core::document::ChunkDescriptor>, PortError>> {
     let profile = tokenizer.profile();
     let mut seen = HashSet::new();
     let descriptors: Vec<_> = candidate
@@ -674,24 +750,29 @@ fn hit_chunks(
         .filter_map(|chunk| chunk.descriptor(content.text(), profile.clone()).ok())
         .collect();
     if !descriptors.is_empty() {
-        return Ok(descriptors);
+        return Some(Ok(descriptors));
     }
-    let chunks = chunks_for(content, tokenizer).or_else(|_| {
+    let chunks = match chunks_for(content, tokenizer).or_else(|_| {
         chunks_for(
             content,
             &RemoteConservativeTokenizerBudget::lexical_fallback(),
         )
-    })?;
+    }) {
+        Ok(chunks) => chunks,
+        Err(err) => return Some(Err(err.into())),
+    };
     if chunks.len() <= 1 || relevance.is_empty() {
-        return Ok(chunks);
+        return Some(Ok(chunks));
     }
     let mut ranked = Vec::with_capacity(chunks.len());
     for chunk in chunks {
-        clock.remaining()?;
+        if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
+            return None;
+        }
         ranked.push((Reverse(relevance.score(&chunk.text)), chunk));
     }
     ranked.sort_by_key(|(score, _)| *score);
-    Ok(ranked.into_iter().map(|(_, chunk)| chunk).collect())
+    Some(Ok(ranked.into_iter().map(|(_, chunk)| chunk).collect()))
 }
 
 fn pack(

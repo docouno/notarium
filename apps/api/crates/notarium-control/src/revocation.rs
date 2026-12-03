@@ -591,22 +591,23 @@ impl SessionRevocationPort for CancellationRegistry {
             let mut first_error: Option<PortError> = None;
             for subscriber in subscribers {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let (child_remaining, child_cancel) = if ctx.budget.cancellation.is_cancelled() {
-                    if first_error.is_none() {
-                        first_error = Some(revocation_cancelled());
-                    }
-                    // Still give remaining in-process cleanup subscribers a
-                    // bounded non-zero slice to clear local state without
-                    // inheriting an already-cancelled token.
-                    (Duration::from_millis(1), Cancellation::default())
-                } else if remaining.is_zero() {
-                    if first_error.is_none() {
-                        first_error = Some(revocation_deadline());
-                    }
-                    (Duration::from_millis(1), Cancellation::default())
-                } else {
-                    (remaining, ctx.budget.cancellation.clone())
-                };
+                let (child_remaining, child_cancel, fallback_slice) =
+                    if ctx.budget.cancellation.is_cancelled() {
+                        if first_error.is_none() {
+                            first_error = Some(revocation_cancelled());
+                        }
+                        // Still give remaining in-process cleanup subscribers a
+                        // bounded non-zero slice to clear local state without
+                        // inheriting an already-cancelled token.
+                        (Duration::from_millis(1), Cancellation::default(), true)
+                    } else if remaining.is_zero() {
+                        if first_error.is_none() {
+                            first_error = Some(revocation_deadline());
+                        }
+                        (Duration::from_millis(1), Cancellation::default(), true)
+                    } else {
+                        (remaining, ctx.budget.cancellation.clone(), false)
+                    };
                 let child = MaintenanceContext {
                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                     budget: CallBudget {
@@ -615,7 +616,20 @@ impl SessionRevocationPort for CancellationRegistry {
                         cancellation: child_cancel,
                     },
                 };
-                if let Err(err) = subscriber.on_revocation(child, notice.clone()).await
+                let outcome = if fallback_slice {
+                    match tokio::time::timeout(
+                        Duration::from_millis(25),
+                        subscriber.on_revocation(child, notice.clone()),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(revocation_deadline()),
+                    }
+                } else {
+                    subscriber.on_revocation(child, notice.clone()).await
+                };
+                if let Err(err) = outcome
                     && first_error.is_none()
                 {
                     first_error = Some(err);
@@ -767,8 +781,10 @@ pub fn spawn_pg_revocation_listener(
                                         }
                                         let request = RequestId::parse(&payload.event_id)
                                             .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
-                                        match registry
-                                            .revoke(
+                                        let revoke_outcome = tokio::select! {
+                                            biased;
+                                            () = shutdown.cancelled() => return,
+                                            res = registry.revoke(
                                                 MaintenanceContext {
                                                     authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                                                     budget: CallBudget {
@@ -780,9 +796,9 @@ pub fn spawn_pg_revocation_listener(
                                                 payload.selector,
                                                 payload.authority_version,
                                                 payload.reason,
-                                            )
-                                            .await
-                                        {
+                                            ) => res,
+                                        };
+                                        match revoke_outcome {
                                             Ok(()) => {
                                                 let now_seen = std::time::SystemTime::now()
                                                     .duration_since(std::time::UNIX_EPOCH)
@@ -897,8 +913,10 @@ async fn poll_pg_events(
             };
             let request =
                 RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
-            if registry
-                .revoke(
+            let revoke_outcome = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Err(()),
+                res = registry.revoke(
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                         budget: CallBudget {
@@ -910,10 +928,9 @@ async fn poll_pg_events(
                     envelope.selector,
                     authority_version,
                     reason,
-                )
-                .await
-                .is_err()
-            {
+                ) => res,
+            };
+            if revoke_outcome.is_err() {
                 registry.record_listener_failure();
                 return Err(());
             }

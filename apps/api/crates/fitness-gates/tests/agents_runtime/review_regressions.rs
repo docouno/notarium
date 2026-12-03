@@ -13675,7 +13675,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             CreatePat {
                 name: "shared-only-role-check".into(),
                 scope: BearerScope::Write,
-                ability_write: false,
+                ability_write: true,
                 selected_spaces: Some(vec![
                     shared_s.history.space_id.clone(),
                     proj_only_s.history.space_id.clone(),
@@ -13695,7 +13695,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         ))
         .await
         .unwrap();
-    let shared_only_acc = AccountContext::new(shared_only_auth, budget());
+    let shared_only_acc = AccountContext::new(shared_only_auth.clone(), budget());
     let shared_proj_ep_id = EpisodeId::parse(
         local
             .registry
@@ -13726,7 +13726,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .registry
         .call_tool(
             McpInvocationContext {
-                account: shared_only_acc,
+                account: shared_only_acc.clone(),
                 target: EgressTarget::ExternalMcp,
                 request_key: clear_reject_key.clone(),
             },
@@ -13746,21 +13746,22 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: space-narrowed PAT without Personal Space must not clear project_hint on use_role, got {:?}",
         clear_reject_err.err()
     );
-    // Reusing `clear_reject_key` with different arguments under `human` must succeed
-    // (NOT fail with `IdempotencyKeyReused`), proving the rejected attempt did not poison `mcp_dedup`.
+    // Reusing `clear_reject_key` with different arguments under the SAME `shared_only_acc`
+    // (same `GrantId` / `mcp_dedup` actor) must succeed rather than failing with
+    // `IdempotencyKeyReused`, proving the rejected attempt never poisoned `mcp_dedup`.
     let clean_reuse = local
         .registry
         .call_tool(
             McpInvocationContext {
-                account: human.clone(),
+                account: shared_only_acc.clone(),
                 target: EgressTarget::ExternalMcp,
                 request_key: clear_reject_key,
             },
             "use_role",
             json!({
                 "role": "shared-space-role",
-                "space": shared_s.slug,
-                "session": ep_unavail_id.as_str(),
+                "project": shared_proj_handle,
+                "session": shared_proj_ep_id.as_str(),
             }),
         )
         .await
@@ -13768,6 +13769,556 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     assert_eq!(
         clean_reuse.structured_content["name"],
         json!("shared-space-role")
+    );
+
+    // Pre-journal mute-scope authorization in `edit_ability(muted: true)`: a space-narrowed
+    // PAT with `ability_write: true` must fail with `AbilityWriteForbidden` (not
+    // `RevisionConflict` on stale `versionToken`) and must NOT poison `mcp_dedup`.
+    let mute_reject_key =
+        CommandKey::from_bytes([0xEC, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let mute_reject_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: shared_only_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: mute_reject_key.clone(),
+            },
+            "edit_ability",
+            json!({
+                "ref": "system:research",
+                "muted": true,
+                "versionToken": "rev_00000000000000000000000000000000",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            mute_reject_err,
+            Err(PortError::Domain(DomainError::AbilityWriteForbidden))
+        ),
+        "pg={pg}: space-narrowed PAT muting system ability must fail with AbilityWriteForbidden before versionToken/dedup, got {:?}",
+        mute_reject_err.err()
+    );
+    let mute_reuse = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: shared_only_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: mute_reject_key,
+            },
+            "use_role",
+            json!({
+                "role": "shared-space-role",
+                "project": shared_proj_handle,
+                "session": shared_proj_ep_id.as_str(),
+            }),
+        )
+        .await
+        .expect("rejected edit_ability mute must NOT poison mcp_dedup");
+    assert_eq!(
+        mute_reuse.structured_content["name"],
+        json!("shared-space-role")
+    );
+
+    // Project-pinned `ExternalMcp` callers:
+    // (a) `create_ability(scope: { kind: "space" })` fails with `ResourceNotFound` BEFORE
+    //     journaling `CreateAbilityPlan` into `mcp_dedup`.
+    // (b) `recent_activity` never discloses Space-wide `cursor`, `resyncRequired`, or
+    //     hidden sibling-project `truncated`, and rejects `ra1:` cursors with `InvalidQuery`.
+    let shared_proj_ref = FolderRef {
+        space_id: shared_s.history.space_id.clone(),
+        folder_id: shared_proj_id.clone(),
+    };
+    let pinned_ext_auth = shared_only_auth
+        .restrict_to_project(&shared_proj_ref)
+        .unwrap();
+    let pinned_ext_acc = AccountContext::new(pinned_ext_auth, budget());
+    let pinned_create_key =
+        CommandKey::from_bytes([0xEC, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let pinned_create_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: pinned_ext_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: pinned_create_key.clone(),
+            },
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "pinned-space-blocked-role",
+                "scope": { "kind": "space", "space": shared_s.slug },
+                "instructions": "Must fail before journaling.",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            pinned_create_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project-pinned create_ability(scope: space) must fail with ResourceNotFound, got {:?}",
+        pinned_create_err.err()
+    );
+    let pinned_create_reuse = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: shared_only_acc,
+                target: EgressTarget::ExternalMcp,
+                request_key: pinned_create_key,
+            },
+            "use_role",
+            json!({
+                "role": "shared-space-role",
+                "project": shared_proj_handle,
+                "session": shared_proj_ep_id.as_str(),
+            }),
+        )
+        .await
+        .expect("rejected project-pinned create_ability(scope: space) must NOT poison mcp_dedup");
+    assert_eq!(
+        pinned_create_reuse.structured_content["name"],
+        json!("shared-space-role")
+    );
+    let unpinned_recent = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    let valid_ra1_cursor = unpinned_recent.structured_content["cursor"]
+        .as_str()
+        .expect("unpinned ExternalMcp recent_activity returns ra1 cursor")
+        .to_owned();
+    let pinned_recent = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: pinned_ext_acc.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        pinned_recent.structured_content.get("cursor").is_none(),
+        "pg={pg}: project-pinned ExternalMcp recent_activity must omit Space-wide cursor, got {}",
+        pinned_recent.structured_content
+    );
+    assert!(
+        pinned_recent
+            .structured_content
+            .get("resyncRequired")
+            .is_none(),
+        "pg={pg}: project-pinned ExternalMcp recent_activity must omit Space-wide resyncRequired, got {}",
+        pinned_recent.structured_content
+    );
+    let pinned_cursor_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: pinned_ext_acc,
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({ "since": valid_ra1_cursor }),
+        )
+        .await;
+    assert!(
+        matches!(
+            pinned_cursor_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: project-pinned ExternalMcp recent_activity must reject ra1 cursor with InvalidQuery, got {:?}",
+        pinned_cursor_err.err()
+    );
+
+    // `runtime_abilities::interactive` must fail closed with `ResourceNotFound` when
+    // (a) the pinned note-backed role's live tip revision drifts from `episode.active_role`, or
+    // (b) `note_heads.doc_class` is reclassified out of `DocClass::Skill` even while the
+    //     pinned historical revision remains `DocClass::Skill` / `Active`.
+    let rt_role_created = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "rt-guard-role",
+                "scope": { "kind": "space", "space": personal_rec.slug },
+                "instructions": "Initial runtime guard role instructions.",
+            }),
+        )
+        .await
+        .unwrap();
+    let rt_role_ref = rt_role_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rt_role_note_id = rt_role_created.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rt_ep_id = EpisodeId::parse(
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "start_session",
+                json!({ "session": { "name": "rt-guard-ep" } }),
+            )
+            .await
+            .unwrap()
+            .structured_content["session"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "use_role",
+            json!({
+                "role": "rt-guard-role",
+                "space": personal_rec.slug,
+                "session": rt_ep_id.as_str(),
+            }),
+        )
+        .await
+        .unwrap();
+    let rt_run_ctx = SpaceContext::new(
+        human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xEC, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap()
+            .with_chat_episode(rt_ep_id.clone()),
+        personal_scope.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    let rt_sel = local
+        .provider
+        .select_provider(
+            rt_run_ctx.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    let rt_baseline = notarium_agents::mcp::runtime_abilities::interactive(
+        &local.registry,
+        &rt_run_ctx,
+        &rt_sel,
+        &rt_ep_id,
+    )
+    .await
+    .expect("pg baseline runtime_abilities::interactive must load pinned role");
+    assert_eq!(rt_baseline.parts.len(), 1);
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "edit_ability",
+            json!({
+                "ref": rt_role_ref,
+                "instructions": "Edited runtime guard role instructions.",
+            }),
+        )
+        .await
+        .unwrap();
+    let drifted = notarium_agents::mcp::runtime_abilities::interactive(
+        &local.registry,
+        &rt_run_ctx,
+        &rt_sel,
+        &rt_ep_id,
+    )
+    .await;
+    assert!(
+        matches!(
+            drifted,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: runtime_abilities::interactive must reject edited role whose tip drifted from episode.active_role, got {:?}",
+        drifted.err()
+    );
+    local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEC, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "use_role",
+            json!({
+                "role": "rt-guard-role",
+                "space": personal_rec.slug,
+                "session": rt_ep_id.as_str(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        notarium_agents::mcp::runtime_abilities::interactive(
+            &local.registry,
+            &rt_run_ctx,
+            &rt_sel,
+            &rt_ep_id,
+        )
+        .await
+        .expect("re-bound role must load cleanly")
+        .parts
+        .len(),
+        1
+    );
+    let flipped_role = fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE note_heads SET doc_class='encrypted-note' WHERE space_id='{}' AND note_id='{}'",
+            personal_scope.scope().space_id.as_str(),
+            rt_role_note_id,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(flipped_role, 1);
+    let reclassed = notarium_agents::mcp::runtime_abilities::interactive(
+        &local.registry,
+        &rt_run_ctx,
+        &rt_sel,
+        &rt_ep_id,
+    )
+    .await;
+    assert!(
+        matches!(
+            reclassed,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: runtime_abilities::interactive must reject role whose live note_heads.doc_class left Skill, got {:?}",
+        reclassed.err()
+    );
+
+    // `BranchEgressScope { system_ability: true }` must fail closed in `acquire_egress`
+    // for callers with `can_view_any_system_ability() == false` (e.g., `Skill`-less
+    // `AgentRun` or `Keeper` without pinned system abilities) while succeeding for
+    // authorized callers.
+    let sys_scope_thread =
+        ChatThreadId::from_bytes([0xEC, 34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEC, 34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: sys_scope_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "System Ability Egress Thread".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let sys_run_id = AgentRunId::from_bytes([0xEC, 35, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let sys_run_auth = human
+        .auth()
+        .for_agent_run(
+            sys_run_id.clone(),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let sys_run_ctx = SpaceContext::new(
+        sys_run_auth.clone(),
+        personal_scope.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            sys_run_ctx.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: sys_scope_thread.clone(),
+                run: sys_run_id,
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let sys_branch_scope = notarium_core::ports::BranchEgressScope {
+        system_ability: true,
+        ..Default::default()
+    };
+    let sys_entry = fixture
+        .canonical
+        .append_chat(
+            sys_run_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEC, 35, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: sys_scope_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("derived from system ability".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(sys_branch_scope),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let sys_chat_origin = fixture
+        .canonical
+        .read_chat_contents(
+            personal_scope.clone(),
+            ChatContentRead {
+                thread: sys_scope_thread,
+                leaf: sys_entry.seq,
+                entries: vec![sys_entry.seq],
+            },
+        )
+        .await
+        .unwrap()[0]
+        .content
+        .origin();
+    let mut sys_lease_ok = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(sys_run_auth, budget()),
+            ProviderEgressRequest {
+                origins: vec![sys_chat_origin.clone()],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await
+        .expect("pg: Skill-authorized AgentRun must pass acquire_egress for system_ability scope");
+    sys_lease_ok.close().await.unwrap();
+    let no_skill_run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xEC, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            BTreeMap::from([(
+                personal_scope.scope().space_id.clone(),
+                notarium_core::auth::SpaceGrant {
+                    role: notarium_core::auth::SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let no_skill_egress_err = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(no_skill_run_auth, budget()),
+            ProviderEgressRequest {
+                origins: vec![sys_chat_origin],
+                primary: personal_scope.scope().clone(),
+                project: None,
+                extra_spaces: BTreeSet::new(),
+                project_folders: BTreeSet::new(),
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            no_skill_egress_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: Skill-less AgentRun must be rejected on BranchEgressScope.system_ability, got {:?}",
+        no_skill_egress_err.err()
     );
 
     // -------------------------------------------------------------------------
