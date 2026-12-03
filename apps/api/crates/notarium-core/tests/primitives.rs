@@ -242,13 +242,28 @@ fn data_root_never_branches_on_delivery_profile_and_rejects_traversal_inputs() {
     );
     let digest = ContentDigest::from_bytes([0xab; 32]);
     let pub_id = "pub_0190a1b2c3d470008000abcdef012345";
-    let shard = notarium_core::epoch::local_blob_shard(pub_id);
-    assert_eq!(shard.len(), 2);
-    assert!(shard.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Independently verified FNV-1a xor-fold shard for this fixture publication_id is "34".
+    assert_eq!(notarium_core::epoch::local_blob_shard(pub_id), "34");
     assert_eq!(
         root.blob(&space, pub_id),
-        std::path::PathBuf::from(format!("/data/blobs/LegacySpace1/{shard}/{pub_id}.zst"))
+        std::path::PathBuf::from(format!("/data/blobs/LegacySpace1/34/{pub_id}.zst"))
     );
+    let tmp_dir =
+        std::env::temp_dir().join(format!("notarium-core-cas-shard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let expected_blob_path = tmp_dir
+        .join("blobs")
+        .join("LegacySpace1")
+        .join("34")
+        .join(format!("{pub_id}.zst"));
+    std::fs::create_dir_all(expected_blob_path.parent().unwrap()).unwrap();
+    std::fs::write(&expected_blob_path, b"fixture-cas-bytes").unwrap();
+    let tmp_root = DataRoot::new(&tmp_dir);
+    assert_eq!(
+        std::fs::read(tmp_root.blob(&space, pub_id)).unwrap(),
+        b"fixture-cas-bytes"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     assert_eq!(ContentDigest::parse_hex(&digest.to_hex()).unwrap(), digest);
     assert!(ContentDigest::parse_hex("../file").is_err());
     assert!(SpaceId::parse("../file").is_err());

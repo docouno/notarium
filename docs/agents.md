@@ -20,11 +20,11 @@ write-token opt-in, and is unavailable to chat runs and Keepers. See the
 
 Use the same command key when retrying a logical request within the seven-day
 tool journal window. The registry binds it to the credential and normalized
-arguments. Invocation keys stay committed to enforce `IdempotencyKeyReused` on
+arguments. Invocation keys stay `committed` to enforce `IdempotencyKeyReused` on
 mismatched payloads, while compound actions journal tentative content-free plans
-(`tentative -> shared -> committed`) that are aborted by their owning call on
-deterministic pre-commit domain rejections and promoted to `shared` once
-observed by another retry, using canonical receipts for individual effects. Each
+(`tentative -> shared`) that are aborted by their owning call on deterministic
+pre-commit domain rejections and promoted to `shared` once observed by a retry;
+canonical command receipts witness individual committed effects. Each
 external corpus mutation registers its
 credential and target Space with Control, including intermediate folder creation
 inside atomic `create_note_at` and `move_note_to` commands.
@@ -71,14 +71,19 @@ expiry, callers receive `cursor_stale` and restart from the page start.
 an RFC-3339 timestamp or, when the caller has unpinned Space-wide visibility
 (no `project_root` on any grant and not a project-scoped in-app provider call),
 an opaque multi-Space `ra1:` watermark cursor returned by an earlier
-`recent_activity` call. Project-pinned callers omit `cursor` and
-`resyncRequired` (reporting only visible-limit `truncated`) and receive
-`InvalidQuery` if they pass an `ra1:` cursor. When Space-wide `since` carries an
-`ra1:` cursor, `recent_activity` reads a bounded change-log window per Space,
-orders the returned page in ascending `(space_id, seq)` order without missing
-entries across small page limits, emits the next `cursor` and `truncated` flag,
-and sets `resyncRequired: true` if any Space's history incarnation shifted,
-rewound, or required resync. Read-scoped
+`recent_activity` call. Wide unpinned calls cap the scanned Space set at 256
+active Spaces (`BudgetExceeded` above 256; pass an explicit `project` to scope
+to one Space). When `since` is omitted, `recent_activity` returns the newest
+visible entries across target Spaces in descending modification-time order. When
+`since` is supplied (either an RFC-3339 timestamp or an `ra1:` cursor),
+`recent_activity` scans forward in bounded change-log pages per Space, returns
+entries in ascending `(space_id, seq)` order without silently dropping older
+matching entries, emits the next `cursor` and `truncated` flag for Space-wide
+callers, and sets `resyncRequired: true` if an `ra1:` cursor observes a Space
+history incarnation shift, sequence rewind, or resync condition. Project-confined
+callers omit `cursor` and `resyncRequired`, report visible/scan-bound `truncated`
+(both with and without `since`), and receive `InvalidQuery` if they pass an
+`ra1:` cursor. Read-scoped
 bearer tokens (`BearerScope::Read`) passing `role` to `start_session` render
 the role inline without persisting a session role binding, and `use_role` with
 `session` returns `AccessDenied`.
@@ -281,8 +286,12 @@ A skipped local time has no slot. A finite calendar issues its final run and
 records exhaustion.
 
 The schedule pins an approved role and its nested skill revisions. A mismatch
-pauses the schedule with `RoleChanged` before a provider request. The owner
-reviews the new references before re-approval. The run has no browser session
+detected when claiming a due slot pauses the schedule with `RoleChanged` before
+starting a run; if the approved role or a pinned skill drifts after a run has
+already been claimed and before provider dispatch, the run is rejected and
+recorded as `Failed` (the schedule pauses with `RoleChanged` on the next due
+slot claim if the calendar remains active). The owner reviews the new
+references before re-approval. The run has no browser session
 or episode. It uses the owner's provider budget, can write AgentMemory in its
 admitted scope and appends only to the Keeper log bound to its schedule and
 exact Space/project. Changing that scope chooses a separate log.

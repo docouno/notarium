@@ -334,13 +334,19 @@ impl std::fmt::Debug for LocalBlobStore {
 
 impl LocalBlobStore {
     pub fn open(data_root: &DataRoot) -> Result<Self, PortError> {
+        let store = Self::open_deferred_staging(data_root)?;
+        store.clean_staging_orphans()?;
+        Ok(store)
+    }
+
+    pub(crate) fn open_deferred_staging(data_root: &DataRoot) -> Result<Self, PortError> {
         std::fs::create_dir_all(data_root.root())
             .map_err(|err| internal_not_committed("local_cas_open_root_mkdir", err.to_string()))?;
         let root_dir = Dir::open_ambient_dir(data_root.root(), ambient_authority())
             .map_err(|err| internal_not_committed("local_cas_open_ambient_dir", err.to_string()))?;
         let staging_nonce = crate::codec::new_prefixed_hex_id("s_")?;
 
-        let store = Self {
+        Ok(Self {
             root_dir: Arc::new(
                 PinnedDir::new(root_dir)
                     .map_err(|e| internal_not_committed("local_cas_root", e.to_string()))?,
@@ -349,11 +355,14 @@ impl LocalBlobStore {
             dir_cache: StdRwLock::new(HashMap::new()),
             next_staging_seq: AtomicU64::new(0),
             staging_nonce,
-        };
+        })
+    }
 
-        let staging = store.resolve_dir("blobs/.staging", true)?;
+    /// Sweeps any orphan temp files left in `blobs/.staging` by an unrecovered crash.
+    /// Invoked by `CanonicalRuntime` only AFTER SQLite/CAS pairing succeeds.
+    pub(crate) fn clean_staging_orphans(&self) -> Result<(), PortError> {
+        let staging = self.resolve_dir("blobs/.staging", true)?;
         let sdir = &staging.dir;
-        // Sweep any orphan temp files left in `blobs/.staging` by an unrecovered crash so dentry slots stay compact.
         for entry in sdir
             .entries()
             .map_err(|err| internal_not_committed("local_cas_read_staging", err.to_string()))?
@@ -372,8 +381,7 @@ impl LocalBlobStore {
         staging
             .sync()
             .map_err(|e| internal_not_committed("local_cas_sync_staging", e.to_string()))?;
-
-        Ok(store)
+        Ok(())
     }
 
     fn alloc_staging_slot(&self) -> u32 {

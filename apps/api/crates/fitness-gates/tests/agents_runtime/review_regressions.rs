@@ -634,6 +634,41 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
         .await
         .unwrap()
         .value;
+    // Append an ordinary Tool entry in `shared_thread` before tainting the branch so we
+    // have a genuine Tool entry to probe with `read_chat_proposal` under `ProposalHumanAccess::ReadOnly`.
+    let shared_tool = fixture
+        .canonical
+        .append_chat(
+            shared_agent_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xD6; 16]),
+                    hash: ContentDigest::from_bytes([0xD6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: shared_thread.clone(),
+                    parent: shared_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: shared_req_key.clone(),
+                    },
+                    body: ChatInputBody::Text("plain-tool-result".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
     shared_agent_auth.taint().mark_external_read();
 
     let rejected_append = fixture
@@ -671,13 +706,173 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
         rejected_append.is_err(),
         "pg={pg}: canonical append_chat with proposed_diff in Shared Space must fail: {rejected_append:?}"
     );
+    let shared_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shared_provider = loopback_provider(&fixture, &human, &shared_listener, 180, true).await;
+    let proposal_plane =
+        notarium_control::service::ControlPlane::new(shared_provider.provider.clone());
+    let proposal_ro_auth = ControlPort::revalidate_proposal_human(
+        &proposal_plane,
+        human.clone(),
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .await
+    .unwrap();
+
+    // Positive control: identical Tool proposal structure in Personal Space succeeds under ProposalHumanAccess::ReadOnly.
+    let personal_scope = fixture.personal_scope().await;
+    let pos_thread = ChatThreadId::from_bytes([0xC1; 16]);
+    let pos_run = AgentRunId::from_bytes([0xC1; 16]);
+    let pos_call_key = CommandKey::from_bytes([0xC2; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xC1; 16]),
+                    hash: ContentDigest::from_bytes([0xC1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: pos_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Personal Proposal Positive Control".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pos_agent_auth = human
+        .auth()
+        .for_agent_run(
+            pos_run.clone(),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let pos_agent_ctx = SpaceContext::new(
+        pos_agent_auth.clone(),
+        personal_scope.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            pos_agent_ctx.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: pos_thread.clone(),
+                run: pos_run,
+                expected_leaf: ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    let pos_model = fixture
+        .canonical
+        .append_chat(
+            pos_agent_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xC3; 16]),
+                    hash: ContentDigest::from_bytes([0xC3; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: pos_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Personal proposal model".into()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(pos_call_key.as_str().into()).unwrap(),
+                        name: "create_note".into(),
+                        arguments: json!({"title": "Ok", "body": "Body"})
+                            .as_object()
+                            .unwrap()
+                            .clone()
+                            .into_iter()
+                            .collect(),
+                    }],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    pos_agent_auth.taint().mark_external_read();
+    let pos_tool = fixture
+        .canonical
+        .append_chat(
+            pos_agent_ctx,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xC4; 16]),
+                    hash: ContentDigest::from_bytes([0xC4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: pos_thread.clone(),
+                    parent: pos_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: pos_call_key.clone(),
+                    },
+                    body: ChatInputBody::Text("proposal".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: Some("{\"v\":1}".into()),
+                    proposed_effect: Some(ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let pos_read = fixture
+        .canonical
+        .read_chat_proposal(
+            SpaceContext::new(
+                proposal_ro_auth.clone(),
+                personal_scope.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            ChatProposalRead {
+                thread: pos_thread,
+                entry: pos_tool.seq,
+            },
+        )
+        .await
+        .expect("pg positive control: ProposalHumanAccess::ReadOnly must read Tool proposal in Personal Space");
+    assert_eq!(pos_read.call_id, pos_call_key);
+
     let rejected_read = fixture
         .canonical
         .read_chat_proposal(
-            shared_ctx.clone(),
+            SpaceContext::new(proposal_ro_auth, shared.history.clone(), budget()).unwrap(),
             ChatProposalRead {
                 thread: shared_thread.clone(),
-                entry: shared_model.seq,
+                entry: shared_tool.seq,
             },
         )
         .await;
@@ -686,10 +881,8 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
             rejected_read,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: read_chat_proposal on Shared Space must return ResourceNotFound, got {rejected_read:?}"
+        "pg={pg}: read_chat_proposal on Shared Space with ProposalHumanAccess::ReadOnly must return ResourceNotFound, got {rejected_read:?}"
     );
-    let shared_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let shared_provider = loopback_provider(&fixture, &human, &shared_listener, 180, true).await;
     approve_disclosure(
         &fixture,
         &human,
@@ -912,6 +1105,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
                 input: SetAbilityMute {
                     ability: role_identity,
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -2397,6 +2591,15 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, Box<dyn notarium_core::ports::ScheduleAbilityLease>>
     {
         self.inner.pin_schedule_abilities(ctx, refs, muted)
+    }
+    fn pin_ability_revision(
+        &self,
+        ctx: AccountContext,
+        note: NoteRef,
+        expected: notarium_core::ids::RevisionId,
+    ) -> notarium_core::ports::PortFuture<'_, Box<dyn notarium_core::ports::ScheduleAbilityLease>>
+    {
+        self.inner.pin_ability_revision(ctx, note, expected)
     }
     fn note(
         &self,
@@ -7724,6 +7927,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
                         name: "research".into(),
                     },
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -8989,6 +9193,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -9044,6 +9249,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
@@ -9963,6 +10169,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                         name: "research".into(),
                     },
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -10578,6 +10785,7 @@ async fn exercise_provider_scope_overflow_and_ability_atomicity_regressions(pg: 
                         name: "research".into(),
                     },
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -16854,9 +17062,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         // 2a. Pre-journal `PathConflict` on `move_folder`, `rename_folder`, `rename_project`
         //     must reject BEFORE any `record_mcp_dedup(tentative=true)` call (verified via a
         //     counting `ControlPort` wrapper, not only post-abort DB row count).
+        struct TentativeLockTrigger {
+            nth: usize,
+            canonical: notarium_canonical::CanonicalStore,
+            ctx: SpaceContext,
+            folder: FolderId,
+        }
         struct CountingDedupControl {
             inner: Arc<dyn ControlPort>,
             tentative_records: Arc<std::sync::atomic::AtomicUsize>,
+            aborted_tentatives: Arc<std::sync::atomic::AtomicUsize>,
+            lock_after_nth_tentative: Arc<std::sync::Mutex<Option<TentativeLockTrigger>>>,
         }
         impl ControlPort for CountingDedupControl {
             fn resolve_auth(&self, ctx: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
@@ -17001,11 +17217,33 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: AccountContext,
                 record: McpDedupRecord,
             ) -> PortFuture<'_, McpDedupHit> {
-                if record.tentative {
-                    self.tentative_records
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                self.inner.record_mcp_dedup(ctx, record)
+                let inner = self.inner.clone();
+                let tentative_records = self.tentative_records.clone();
+                let lock_hook = self.lock_after_nth_tentative.clone();
+                Box::pin(async move {
+                    let is_tentative = record.tentative;
+                    let hit = inner.record_mcp_dedup(ctx, record).await?;
+                    if is_tentative {
+                        let nth = tentative_records
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        let trigger = {
+                            let mut guard = lock_hook.lock().unwrap();
+                            if guard.as_ref().is_some_and(|t| t.nth == nth) {
+                                guard.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(t) = trigger {
+                            t.canonical
+                                .set_folder_write_lock(t.ctx, t.folder, true)
+                                .await
+                                .expect("lock folder immediately after tentative plan write");
+                        }
+                    }
+                    Ok(hit)
+                })
             }
             fn abort_tentative_mcp_dedup(
                 &self,
@@ -17015,6 +17253,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 keys: Vec<CommandKey>,
                 owner_call: RequestId,
             ) -> PortFuture<'_, ()> {
+                self.aborted_tentatives
+                    .fetch_add(keys.len(), std::sync::atomic::Ordering::SeqCst);
                 self.inner
                     .abort_tentative_mcp_dedup(ctx, owner, actor, keys, owner_call)
             }
@@ -17145,10 +17385,14 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             }
         }
         let tentative_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let aborted_tentatives = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock_after_nth_tentative = Arc::new(std::sync::Mutex::new(None));
         let counting_dedup_reg = ToolRegistry::new(
             Arc::new(CountingDedupControl {
                 inner: real_control.clone(),
                 tentative_records: tentative_writes.clone(),
+                aborted_tentatives: aborted_tentatives.clone(),
+                lock_after_nth_tentative: lock_after_nth_tentative.clone(),
             }),
             real_catalog.clone(),
             Arc::new(TestEngine(
@@ -17459,8 +17703,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             .observer
             .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_note' AND safe_result<>'true'")
             .await;
-        let dup_cover_err = local
-            .registry
+        tentative_writes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let dup_cover_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -17487,8 +17731,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             "pg={pg}: duplicate folderPage create_note must fail PathConflict, got {:?}",
             dup_cover_err.err()
         );
-        let bad_link_err = local
-            .registry
+        let bad_link_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -17516,6 +17759,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             ),
             "pg={pg}: create_note with missing links.to must fail ResourceNotFound, got {:?}",
             bad_link_err.err()
+        );
+        assert_eq!(
+            tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pg={pg}: rejected folderPage conflict and missing links.to must never invoke record_mcp_dedup(tentative=true)"
         );
         assert_eq!(
             fixture
@@ -18165,7 +18413,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             .expect("retrying aborted item-level idempotencyKey with fixed title must succeed");
         assert_eq!(cn_retry_ok.structured_content["results"][0]["ok"], json!(true));
 
-        // (f) Batch `link_many` absorbing per-item domain rejections must abort failed `link-route-*` plans.
+        // (f) Batch `link_many` absorbing per-item domain rejections MUST abort failed
+        //     `link-route-*` plans AFTER they were actually persisted in `mcp_dedup`, while
+        //     preserving the neighboring committed item's plan.
         let lm_plans_before = fixture
             .storage
             .observer
@@ -18189,6 +18439,29 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             })
             .await
             .unwrap();
+        let lm_ok_src = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "title": "Link Many Committed Sibling",
+                    "body": "Sibling body.\n",
+                }),
+            )
+            .await
+            .unwrap();
+        let lm_ok_src_id = lm_ok_src.structured_content["noteId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let lm_src = local
             .registry
             .call_tool(
@@ -18212,13 +18485,18 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let lm_src_id = lm_src.structured_content["noteId"].as_str().unwrap().to_owned();
         let shared_owner_ctx =
             SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
-        fixture
-            .canonical
-            .set_folder_write_lock(shared_owner_ctx.clone(), locked_lm_dir.clone(), true)
-            .await
-            .unwrap();
-        let lm_res = local
-            .registry
+        // Keep `locked_lm_dir` UNLOCKED during planning so `link-route-1` is genuinely written
+        // to `mcp_dedup`, then lock `locked_lm_dir` immediately after the 2nd tentative plan write
+        // so canonical commit for item 1 fails with `SpaceReadOnly` while item 0 succeeds.
+        tentative_writes.store(0, std::sync::atomic::Ordering::SeqCst);
+        aborted_tentatives.store(0, std::sync::atomic::Ordering::SeqCst);
+        *lock_after_nth_tentative.lock().unwrap() = Some(TentativeLockTrigger {
+            nth: 2,
+            canonical: fixture.canonical.clone(),
+            ctx: shared_owner_ctx.clone(),
+            folder: locked_lm_dir.clone(),
+        });
+        let lm_res = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -18229,24 +18507,56 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 },
                 "link_many",
                 json!({
-                    "links": [{
-                        "from": lm_src_id,
-                        "to": edit_target_id,
-                        "relation": "relates_to",
-                    }],
+                    "links": [
+                        {
+                            "from": lm_ok_src_id,
+                            "to": edit_target_id,
+                            "relation": "relates_to",
+                        },
+                        {
+                            "from": lm_src_id,
+                            "to": edit_target_id,
+                            "relation": "relates_to",
+                        },
+                    ],
                 }),
             )
             .await
             .unwrap();
-        assert_eq!(lm_res.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            lm_res.structured_content["results"][0]["ok"],
+            json!(true),
+            "pg={pg}: sibling item 0 must commit cleanly"
+        );
+        assert_eq!(
+            lm_res.structured_content["results"][1]["ok"],
+            json!(false),
+            "pg={pg}: item 1 must report absorbed failure"
+        );
+        assert_eq!(
+            lm_res.structured_content["results"][1]["error"],
+            json!("space_read_only"),
+            "pg={pg}: item 1 must fail with exact space_read_only after post-plan lock, got {:?}",
+            lm_res.structured_content
+        );
+        assert_eq!(
+            tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "pg={pg}: both link-route-0 and link-route-1 must have been genuinely inserted into mcp_dedup before commit"
+        );
+        assert_eq!(
+            aborted_tentatives.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "pg={pg}: per-item cleanup must call abort_tentative_mcp_dedup for the failed link-route-1 key"
+        );
         assert_eq!(
             fixture
                 .storage
                 .observer
                 .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
                 .await,
-            lm_plans_before,
-            "pg={pg}: link_many absorbed domain rejection must leave zero tentative link-route plans"
+            lm_plans_before + 1,
+            "pg={pg}: link_many must retain committed item 0 plan while deleting aborted item 1 plan"
         );
         fixture
             .canonical
@@ -18481,6 +18791,771 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: failed search after observing foreign Space must record Space origin in ToolCallFailure.egress"
     );
 
+    proj_harness.shutdown().await;
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_mcp_schema_fence_mute_cas_and_recent_activity_pagination() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(true).await;
+}
+
+async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: bool) {
+    use notarium_canonical::UpdateSpaceSchema;
+    use notarium_core::{
+        model::FolderRef,
+        patch::CarrierEditOrigin,
+        query::{FieldSchema, FieldType, ScalarType},
+        span::ByteSpan,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let fixture = RuntimeFixture::open_named(pg, "mcp_schema_mute_recent_pag").await;
+    let owner_id = fixture.human.auth().principal().clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_scope = fixture.personal_scope().await;
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap();
+    let proj_id = FolderId::from_bytes([0xF1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: proj_id.clone(),
+            parent: None,
+            slug: "main-proj".into(),
+            display_name: "Main Proj".into(),
+            is_project: true,
+            project_slug: Some("main-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_handle = format!("{}/main-proj", personal_rec.slug);
+
+    let proj_harness = ProjectorHarness::open(&fixture, "proj_schema_mute_recent").await;
+    let projection = proj_harness.projector.engine();
+    let search = Arc::new(SearchEngine::start(
+        SearchConfig::new(proj_harness.root.clone(), VectorMode::Disabled),
+        SearchDependencies::new(Arc::new(fixture.canonical.clone()), projection.clone()),
+    ));
+    search.start_space(personal_scope.scope().clone()).unwrap();
+    assert!(
+        fixture
+            .projections
+            .real
+            .set(DerivedReads {
+                projection_calls: Default::default(),
+                notes: projection.note_reads(),
+                projection: projection.clone(),
+                search: search.clone(),
+            })
+            .is_ok()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 0x31, true, 1024,
+    )
+    .await;
+    let all_non_enc = BTreeSet::from([
+        DocClass::UserDoc,
+        DocClass::AgentMemory,
+        DocClass::Skill,
+        DocClass::Profile,
+    ]);
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x40,
+        ProviderAttachmentTarget::Project(notarium_core::model::FolderRef {
+            space_id: personal_scope.scope().space_id.clone(),
+            folder_id: proj_id.clone(),
+        }),
+        all_non_enc.clone(),
+    )
+    .await;
+    approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        0x45,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_scope.scope().space_id.clone(),
+        },
+        all_non_enc,
+    )
+    .await;
+
+    let ext_call = |seed: u8| McpInvocationContext {
+        account: human.clone(),
+        target: EgressTarget::ExternalMcp,
+        request_key: CommandKey::from_bytes([0xF2, seed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
+
+    // 1. MCP schema rejects invalid `link` (missing target / both targets), `use_role {}`,
+    //    and `use_skill {}` BEFORE reserving the invocation key, so retrying with fixed args
+    //    under the EXACT SAME `request_key` succeeds without `IdempotencyKeyReused`.
+    let n_src = local
+        .registry
+        .call_tool(
+            ext_call(1),
+            "create_note",
+            json!({
+                "project": proj_handle,
+                "title": "Schema Link Source",
+                "body": "Line 1\rLine 2\r",
+            }),
+        )
+        .await
+        .unwrap();
+    let n_src_id = n_src.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let n_dst = local
+        .registry
+        .call_tool(
+            ext_call(2),
+            "create_note",
+            json!({
+                "project": proj_handle,
+                "title": "Schema Link Target",
+                "body": "Target body.\n",
+            }),
+        )
+        .await
+        .unwrap();
+    let n_dst_id = n_dst.structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(
+        local
+            .registry
+            .call_tool(
+                ext_call(3),
+                "link",
+                json!({ "from": n_src_id, "relation": "relates_to" }),
+            )
+            .await
+            .is_err(),
+        "pg={pg}: link without to/toTitle must fail schema validation"
+    );
+    assert!(
+        local
+            .registry
+            .call_tool(
+                ext_call(3),
+                "link",
+                json!({
+                    "from": n_src_id,
+                    "relation": "relates_to",
+                    "to": n_dst_id,
+                    "toTitle": "Schema Link Target",
+                }),
+            )
+            .await
+            .is_err(),
+        "pg={pg}: link with both to and toTitle must fail schema validation"
+    );
+    // Exact same request_key `ext_call(3)` must now succeed because schema rejection did NOT reserve it!
+    local
+        .registry
+        .call_tool(
+            ext_call(3),
+            "link",
+            json!({
+                "from": n_src_id,
+                "relation": "relates_to",
+                "to": n_dst_id,
+            }),
+        )
+        .await
+        .expect("retrying fixed link with same request_key after schema rejection must succeed");
+
+    // 2. `edit_note` handles bare CR (`\r`) line endings cleanly and Canonical enforces
+    //    `Preconditions::schema_revision` atomically against concurrent schema updates.
+    let edited_cr = local
+        .registry
+        .call_tool(
+            ext_call(4),
+            "edit_note",
+            json!({
+                "ref": n_src_id,
+                "operation": "append",
+                "content": "Line 3\n",
+            }),
+        )
+        .await
+        .expect("edit_note append on bare-CR body must succeed");
+    assert!(edited_cr.structured_content["versionToken"].is_string());
+
+    let schema_note_id = NoteId::from_bytes([0xF3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let schema_v1 = fixture
+        .canonical
+        .update_space_schema(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xF3; 16]),
+                    hash: ContentDigest::from_bytes([0xF3; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: UpdateSpaceSchema {
+                    schema_note: schema_note_id.clone(),
+                    parent: None,
+                    slug: "space-schema".into(),
+                    carrier: "---\ntitle: Space Schema\n---\n".into(),
+                    schema: BTreeMap::from([(
+                        "priority".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::String),
+                            nullable: true,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let stale_schema_rev = RevisionId::from_bytes([0xF4; 16]);
+    let dst_snap = fixture
+        .canonical
+        .get_note(
+            personal_scope.clone(),
+            GetNote {
+                note: NoteId::parse(&n_dst_id).unwrap(),
+                revision: None,
+                causal: CausalBasis::Exact(notarium_core::receipt::ReceiptSet::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let dst_source = dst_snap
+        .document
+        .explicit_read(personal_scope.auth())
+        .unwrap();
+    let dst_parsed = notarium_syntax::carrier::Carrier::scan(dst_source).unwrap();
+    let stale_plan = notarium_syntax::patch::plan(
+        dst_source,
+        dst_parsed.body,
+        vec![(
+            CarrierEditOrigin::Body,
+            ByteSpan::new(dst_parsed.body.start(), dst_parsed.body.end()).unwrap(),
+            "Mutated.\n".into(),
+        )],
+    )
+    .unwrap();
+    let stale_schema_edit = fixture
+        .canonical
+        .edit_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xF4; 16]),
+                    hash: ContentDigest::from_bytes([0xF4; 32]),
+                },
+                preconditions: Preconditions {
+                    schema_revision: Some(Some(stale_schema_rev)),
+                    ..Preconditions::default()
+                },
+                input: EditNote {
+                    note: NoteId::parse(&n_dst_id).unwrap(),
+                    plan: stale_plan,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            stale_schema_edit,
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+        ),
+        "pg={pg}: edit_note with stale Preconditions::schema_revision must fail RevisionConflict, got {stale_schema_edit:?}"
+    );
+
+    // 3. `edit_ability(muted: true, versionToken: R1)` MUST reject stale R1 with
+    //    `RevisionConflict` without muting R2, and `edit_ability` handles EOF `---` without newline.
+    let ab_created = local
+        .registry
+        .call_tool(
+            ext_call(5),
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "cas-mute-skill",
+                "scope": { "kind": "project", "project": proj_handle },
+                "instructions": "Initial body",
+            }),
+        )
+        .await
+        .unwrap();
+    let ab_ref = ab_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ab_r1 = ab_created.structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ab_edited = local
+        .registry
+        .call_tool(
+            ext_call(6),
+            "edit_ability",
+            json!({
+                "ref": ab_ref,
+                "versionToken": ab_r1,
+                "instructions": "Updated body v2",
+            }),
+        )
+        .await
+        .unwrap();
+    let ab_r2 = ab_edited.structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ab_r1, ab_r2);
+    let stale_mute_err = local
+        .registry
+        .call_tool(
+            ext_call(7),
+            "edit_ability",
+            json!({
+                "ref": ab_ref,
+                "versionToken": ab_r1,
+                "muted": true,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            stale_mute_err,
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+        ),
+        "pg={pg}: edit_ability(muted=true, versionToken=R1) after R2 must fail RevisionConflict, got {:?}",
+        stale_mute_err.err()
+    );
+    // `use_skill {}` rejected before key reservation -> same key with valid selector succeeds (and skill is NOT muted!).
+    assert!(
+        local
+            .registry
+            .call_tool(ext_call(8), "use_skill", json!({}))
+            .await
+            .is_err(),
+        "pg={pg}: use_skill {{}} must fail schema validation"
+    );
+    let skill_loaded = local
+        .registry
+        .call_tool(
+            ext_call(8),
+            "use_skill",
+            json!({ "ref": ab_ref, "project": proj_handle }),
+        )
+        .await
+        .expect("retrying use_skill with same key after schema rejection must succeed and skill must remain unmuted");
+    assert_eq!(
+        skill_loaded.structured_content["instructions"],
+        json!("Updated body v2")
+    );
+
+    // 4. `use_role` degrades an oversized (>32 KiB) optional attached skill into `omittedSkills`
+    //    instead of aborting the call with `BudgetExceeded`.
+    local
+        .registry
+        .call_tool(
+            ext_call(19),
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "huge-optional-skill",
+                "description": "Oversized optional skill",
+                "scope": { "kind": "project", "project": proj_handle },
+                "instructions": "x".repeat(34_000),
+            }),
+        )
+        .await
+        .unwrap();
+    let role_created = local
+        .registry
+        .call_tool(
+            ext_call(9),
+            "create_ability",
+            json!({
+                "kind": "role",
+                "name": "role-with-huge-skill",
+                "scope": { "kind": "project", "project": proj_handle },
+                "instructions": "Concise role instructions.",
+                "skills": ["huge-optional-skill"],
+            }),
+        )
+        .await
+        .unwrap();
+    let role_ref = role_created.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let iap_run = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xF6; 16]),
+            personal_scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    let proj_ref = FolderRef {
+        space_id: personal_scope.scope().space_id.clone(),
+        folder_id: proj_id.clone(),
+    };
+    let role_res = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(iap_run.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(proj_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([0xF6; 16]),
+            },
+            "use_role",
+            json!({ "ref": role_ref, "project": proj_handle }),
+        )
+        .await
+        .expect("use_role must degrade >32 KiB optional attached skill to omittedSkills");
+    assert!(
+        role_res.structured_content["omittedSkills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("huge-optional-skill")),
+        "pg={pg}: >32 KiB attached skill must appear in omittedSkills: {:?}",
+        role_res.structured_content
+    );
+
+    // 5. `list_notes` cursor continuation succeeds after the Space schema removes the filtered field.
+    for i in 0..3u8 {
+        fixture
+            .canonical
+            .create_note(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xF8, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xF8; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: NoteId::from_bytes([
+                            0xF8, i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        parent: Some(proj_id.clone()),
+                        slug: format!("priority-note-{i}"),
+                        class: DocClass::UserDoc,
+                        carrier: format!(
+                            "---\ntitle: Priority Note {i}\npriority: high\n---\nBody {i}\n"
+                        ),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let head_seq_1 = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    projection
+        .wait_for_projected(personal_scope.scope(), head_seq_1, &budget())
+        .await
+        .unwrap();
+    let page1 = local
+        .registry
+        .call_tool(
+            ext_call(30),
+            "list_notes",
+            json!({
+                "project": proj_handle,
+                "field": ["note.priority:high"],
+                "limit": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    let list_cursor = page1.structured_content["nextCursor"]
+        .as_str()
+        .expect("list_notes page 1 must return nextCursor")
+        .to_owned();
+    // Remove `priority` from Space schema, then continue using `list_cursor`.
+    fixture
+        .canonical
+        .update_space_schema(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([0xF7; 16]),
+                    hash: ContentDigest::from_bytes([0xF7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: UpdateSpaceSchema {
+                    schema_note: schema_note_id,
+                    parent: None,
+                    slug: "space-schema".into(),
+                    carrier: "---\ntitle: Space Schema Empty\n---\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: Some(schema_v1.value.schema_revision),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let head_seq_2 = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    projection
+        .wait_for_projected(personal_scope.scope(), head_seq_2, &budget())
+        .await
+        .unwrap();
+    // Fresh `list_notes` without a cursor must reject the removed field with `InvalidQuery`.
+    let fresh_after_schema = local
+        .registry
+        .call_tool(
+            ext_call(31),
+            "list_notes",
+            json!({
+                "project": proj_handle,
+                "field": ["note.priority:high"],
+                "limit": 1,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            fresh_after_schema,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: fresh list_notes after removing priority from schema must fail InvalidQuery, got {:?}",
+        fresh_after_schema.err()
+    );
+    // Changing `field` on cursor continuation must fail `CursorScopeMismatch` (not `InvalidQuery`),
+    // proving canonical field filters are bound into the cursor fingerprint before any schema lookup.
+    let mismatch_cursor = local
+        .registry
+        .call_tool(
+            ext_call(32),
+            "list_notes",
+            json!({
+                "project": proj_handle,
+                "field": ["note.other:low"],
+                "limit": 1,
+                "cursor": list_cursor.clone(),
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            mismatch_cursor,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorScopeMismatch
+        ),
+        "pg={pg}: cursor continuation with altered field must fail CursorScopeMismatch, got {:?}",
+        mismatch_cursor.err()
+    );
+    // Continuing with the matching `field` MUST bypass schema recompilation (never `InvalidQuery`),
+    // reaching the projection engine's `ReadRequest::Continue` (yielding either the next page or
+    // `CursorStale` if the schema rebuild retired the retained read).
+    let page2 = local
+        .registry
+        .call_tool(
+            ext_call(33),
+            "list_notes",
+            json!({
+                "project": proj_handle,
+                "field": ["note.priority:high"],
+                "limit": 1,
+                "cursor": list_cursor,
+            }),
+        )
+        .await;
+    match page2 {
+        Ok(res) => {
+            assert_eq!(res.structured_content["items"].as_array().unwrap().len(), 1);
+        }
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale => {}
+        Err(other) => panic!(
+            "pg={pg}: list_notes cursor continuation after schema removal must NOT fail InvalidQuery; expected page or CursorStale, got {other:?}"
+        ),
+    }
+
+    // 6. `recent_activity(since: T)` returns ALL 201 newly created notes across pages without
+    //    dropping the first note, AND project-scoped in-app `recent_activity` without `since`
+    //    emits `truncated: true` when more notes exist.
+    let since_before = "2000-01-01T00:00:00Z";
+    let mut created_ids = BTreeSet::new();
+    for i in 0..201u16 {
+        let mut id_bytes = [0u8; 16];
+        id_bytes[0] = 0xFA;
+        id_bytes[1..3].copy_from_slice(&i.to_be_bytes());
+        let nid = NoteId::from_bytes(id_bytes);
+        let mut key_bytes = [0u8; 16];
+        key_bytes[0] = 0xFB;
+        key_bytes[1..3].copy_from_slice(&i.to_be_bytes());
+        fixture
+            .canonical
+            .create_note(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes(key_bytes),
+                        hash: ContentDigest::from_bytes([0xFB; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: nid.clone(),
+                        parent: Some(proj_id.clone()),
+                        slug: format!("ra-note-{i:03}"),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# Recent {i:03}\n"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        created_ids.insert(nid.as_str().to_owned());
+    }
+    let head_seq_3 = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    projection
+        .wait_for_projected(personal_scope.scope(), head_seq_3, &budget())
+        .await
+        .unwrap();
+
+    let mut seen_ids = BTreeSet::new();
+    let mut since_token = since_before.to_owned();
+    for step in 0..15u8 {
+        let page = local
+            .registry
+            .call_tool(
+                ext_call(60 + step),
+                "recent_activity",
+                json!({
+                    "project": proj_handle,
+                    "since": since_token,
+                    "limit": 50,
+                }),
+            )
+            .await
+            .unwrap();
+        for item in page.structured_content["items"].as_array().unwrap() {
+            if let Some(id) = item["noteId"].as_str() {
+                seen_ids.insert(id.to_owned());
+            }
+        }
+        if page.structured_content["truncated"] == json!(false) {
+            break;
+        }
+        since_token = page.structured_content["cursor"]
+            .as_str()
+            .expect("truncated recent_activity page must include cursor")
+            .to_owned();
+    }
+    for expected in &created_ids {
+        assert!(
+            seen_ids.contains(expected),
+            "pg={pg}: recent_activity(since: T) pagination dropped note {expected} (saw {}/{})",
+            seen_ids.len(),
+            created_ids.len()
+        );
+    }
+
+    let proj_in_app_page = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(iap_run, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(proj_ref),
+                },
+                request_key: CommandKey::from_bytes([0xFC; 16]),
+            },
+            "recent_activity",
+            json!({ "project": proj_handle, "limit": 1 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        proj_in_app_page.structured_content["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        proj_in_app_page.structured_content["truncated"],
+        json!(true),
+        "pg={pg}: project-scoped in-app recent_activity without since must emit truncated=true when more notes exist: {:?}",
+        proj_in_app_page.structured_content
+    );
+
+    search.shutdown().await;
     proj_harness.shutdown().await;
     fixture.close().await;
 }

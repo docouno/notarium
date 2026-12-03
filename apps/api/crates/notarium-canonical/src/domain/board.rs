@@ -1119,8 +1119,8 @@ impl CanonicalStore {
                         .await?;
                     let settlement = match room_write {
                         BoardRoomWrite::Direct(Some(res)) => {
-                            let g = room_fences
-                                .consume_reservation(&scope_cl, &input.note, res, &req_id)
+                            room_fences
+                                .stage_reservation(item_ctx, &scope_cl, &input.note, res, &req_id)
                                 .await?;
                             crate::domain::common::durable_note_room_state_tx(
                                 tx,
@@ -1129,7 +1129,6 @@ impl CanonicalStore {
                             )
                             .await?
                             .require_writable()?;
-                            item_ctx.retain_until_batch_commit(g);
                             None
                         }
                         BoardRoomWrite::Direct(None) => {

@@ -556,15 +556,25 @@ pub(super) async fn exercise_restored_target(
             },
         ),
     ]);
-    let viewer_with_arch = EngineAuthContext::for_human(
+    // Use an `AgentRun` pinned to `unrelated` (so `archived_source` is a foreign Space
+    // that WOULD trigger cross-space taint when active) rather than a `DirectHuman` without `write_space`.
+    let human_with_arch = EngineAuthContext::for_human(
         VerifiedHuman::attest(
             source_owner.auth().principal().clone(),
             GrantId::from_bytes(random_bytes()),
-            viewer_with_arch_grants,
+            viewer_with_arch_grants.clone(),
             false,
         )
         .with_human_management(true),
     );
+    let viewer_with_arch = human_with_arch
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes(random_bytes()),
+            unrelated.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            viewer_with_arch_grants,
+        )
+        .unwrap();
     let ahead_causal = CausalBasis::Await(AwaitWatermarks::at(
         archived_source.clone(),
         SpaceSeq::new(999_999).unwrap(),
@@ -582,10 +592,11 @@ pub(super) async fn exercise_restored_target(
     assert!(archived_page.links.is_empty());
     assert!(
         !viewer_with_arch.taint().is_tainted(),
-        "skipping an archived foreign Space in chat_backlinks_page must not taint caller"
+        "skipping an archived foreign Space in chat_backlinks_page must not taint AgentRun"
     );
 
-    // Unarchiving the foreign Space re-enables causal head verification on the same watermark.
+    // Unarchiving the foreign Space re-enables causal head verification on the same watermark,
+    // AND reading against the now-active foreign Space MUST taint the same AgentRun!
     notarium_core::ports::ControlCatalogPort::change_lifecycle(
         store,
         budget(),
@@ -598,14 +609,14 @@ pub(super) async fn exercise_restored_target(
             ),
             expected: notarium_core::ids::ControlRevision::ZERO,
         },
-        archived_source,
+        archived_source.clone(),
         SpaceLifecycle::Active,
     )
     .await
     .unwrap();
     let active_ahead = engine
         .chat_backlinks_page(
-            SpaceContext::new(viewer_with_arch, unrelated.clone(), budget()).unwrap(),
+            SpaceContext::new(viewer_with_arch.clone(), unrelated.clone(), budget()).unwrap(),
             &unrelated_note,
             ahead_causal,
             None,
@@ -619,6 +630,26 @@ pub(super) async fn exercise_restored_target(
                 if diagnostic.reason == notarium_core::error::ValidationReason::InvalidCutoff
         ),
         "once active, ahead watermark on foreign Space must be checked and rejected with InvalidCutoff, got {active_ahead:?}"
+    );
+    let active_seq = store
+        .read_space(&archived_source.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let active_page = engine
+        .chat_backlinks_page(
+            SpaceContext::new(viewer_with_arch.clone(), unrelated.clone(), budget()).unwrap(),
+            &unrelated_note,
+            CausalBasis::Await(AwaitWatermarks::at(archived_source, active_seq)),
+            None,
+            limit,
+        )
+        .await
+        .expect("active foreign Space watermark at current head must succeed");
+    assert!(active_page.links.is_empty());
+    assert!(
+        viewer_with_arch.taint().is_tainted(),
+        "positive control: reading an active foreign Space in chat_backlinks_page MUST taint the AgentRun"
     );
 
     assert!(

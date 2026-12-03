@@ -201,6 +201,7 @@ impl NoteReadPort for ReadFixture {
             Ok(NoteMetadataSnapshot {
                 metadata: snapshot.document.metadata(),
                 parent: snapshot.parent,
+                byte_size: snapshot.byte_size,
                 provenance: snapshot.provenance,
             })
         })

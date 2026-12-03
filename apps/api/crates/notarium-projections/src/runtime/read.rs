@@ -38,8 +38,14 @@ use crate::{
 
 use super::{ProjectionEngine, PublishedCut, records};
 
+#[derive(Default)]
+struct RetainedReadsState {
+    closed: bool,
+    by_id: BTreeMap<EffectiveReadId, Arc<ReadState>>,
+}
+
 pub(super) struct RetainedReads {
-    by_id: Mutex<BTreeMap<EffectiveReadId, Arc<ReadState>>>,
+    state: Mutex<RetainedReadsState>,
     inserted: tokio::sync::Notify,
     limit: usize,
     lifetime: Duration,
@@ -48,20 +54,24 @@ pub(super) struct RetainedReads {
 impl RetainedReads {
     pub(super) fn new(limit: NonZeroUsize, lifetime: Duration) -> Self {
         Self {
-            by_id: Mutex::default(),
+            state: Mutex::default(),
             inserted: tokio::sync::Notify::new(),
             limit: limit.get(),
             lifetime,
         }
     }
 
-    fn insert(&self, state: Arc<ReadState>) {
+    fn insert(&self, state: Arc<ReadState>) -> Result<(), PortError> {
         const TOTAL_BYTE_BUDGET: usize = 64 * 1024 * 1024;
         const PER_SPACE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
         let per_space_limit = (self.limit / 4).max(16).min(self.limit);
         let inserted_id = state.read.id.clone();
         let inserted_space = state.read.cut.scope.space_id.clone();
-        let mut entries = self.by_id.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.closed {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
+        let entries = &mut guard.by_id;
         entries.retain(|_, entry| entry.expires > Instant::now());
         entries.insert(inserted_id.clone(), state);
         // Enforce a per-Space quota first so one hot tenant cannot evict all
@@ -110,12 +120,18 @@ impl RetainedReads {
             };
             entries.remove(&victim);
         }
+        drop(guard);
         self.inserted.notify_one();
+        Ok(())
     }
 
     fn get(&self, cursor: &KeysetCursor, ctx: &SpaceContext) -> Result<Arc<ReadState>, PortError> {
         ctx.scope().check(&cursor.scope)?;
-        let mut entries = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(DomainError::validation(ValidationReason::NotReady).into());
+        }
+        let entries = &mut guard.by_id;
         entries.retain(|_, entry| entry.expires > Instant::now());
         let state = entries
             .get(&cursor.effective_read)
@@ -132,16 +148,18 @@ impl RetainedReads {
     }
 
     pub(super) fn invalidate_history(&self, scope: &HistoryScope) {
-        self.by_id
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_id
             .retain(|_, read| &read.read.cut.scope != scope);
     }
 
     pub(super) fn invalidate_history_before(&self, scope: &HistoryScope, through: SpaceSeq) {
-        self.by_id
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_id
             .retain(|_, read| {
                 &read.read.cut.scope != scope
                     || (read.read.cut.projected_seq >= through
@@ -152,16 +170,18 @@ impl RetainedReads {
 
     #[cfg(test)]
     pub(super) fn contains(&self, id: &EffectiveReadId) -> bool {
-        self.by_id
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .by_id
             .contains_key(id)
     }
 
     pub(super) async fn expire_on_deadline(&self) {
         loop {
             let deadline = {
-                let mut reads = self.by_id.lock().unwrap_or_else(|error| error.into_inner());
+                let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                let reads = &mut guard.by_id;
                 let now = Instant::now();
                 let previous = reads.len();
                 reads.retain(|_, read| read.expires > now);
@@ -181,11 +201,10 @@ impl RetainedReads {
         }
     }
 
-    pub(super) fn clear(&self) {
-        self.by_id
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+    pub(super) fn close_and_clear(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        guard.closed = true;
+        guard.by_id.clear();
     }
 }
 
@@ -1954,7 +1973,7 @@ impl ViewGraphPort for ProjectionEngine {
                                 let _live = state.cut.live.try_read()?;
                                 ensure_active_head(&_live, result.rows.canonical_seq)?;
                                 if result.rows.next.is_some() {
-                                    self.reads.insert(state);
+                                    self.reads.insert(state)?;
                                 }
                                 Ok(result)
                             }
@@ -1972,6 +1991,9 @@ impl ViewGraphPort for ProjectionEngine {
                             return Err(stale());
                         };
                         let result = self.view_page(&ctx, &state, query, Some(&cursor)).await?;
+                        if self.admissions_permanently_closed() {
+                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        }
                         let _live = state.cut.live.try_read()?;
                         ensure_active_head(&_live, result.rows.canonical_seq)?;
                         Ok(result)
@@ -2016,7 +2038,7 @@ impl ProjectionEngine {
                                 let _live = state.cut.live.try_read()?;
                                 ensure_active_head(&_live, result.children.canonical_seq)?;
                                 if result.children.next.is_some() {
-                                    self.reads.insert(state);
+                                    self.reads.insert(state)?;
                                 }
                                 Ok(result)
                             }
@@ -2034,6 +2056,9 @@ impl ProjectionEngine {
                             return Err(stale());
                         };
                         let result = self.notes_page(&ctx, &state, query, Some(&cursor)).await?;
+                        if self.admissions_permanently_closed() {
+                            return Err(DomainError::validation(ValidationReason::NotReady).into());
+                        }
                         let _live = state.cut.live.try_read()?;
                         ensure_active_head(&_live, result.children.canonical_seq)?;
                         Ok(result)

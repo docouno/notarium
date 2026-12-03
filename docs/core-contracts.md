@@ -137,8 +137,9 @@ fences as other documents, while embedded system abilities pass through
 its consented project (plus `Instance` and `System` abilities when `Skill` is
 consented) and never reads Space-root `.abilities/` outside Space-wide consent;
 a project-scoped Keeper running under a Space-wide provider retains read-only
-access to its approved Space role while staying confined to its project for all
-other notes. Every accessible Space in `EngineAuthContext` is represented by a
+access to its exact approved Space role and all approved Space-level skills
+bound to exact revisions while staying confined to its project for all other
+notes. Every accessible Space in `EngineAuthContext` is represented by a
 single flat `SpaceGrant` (Space-wide or pinned to one project root on the
 primary Space; secondary Shared Spaces are admitted only under Space-wide
 provider consent).
@@ -444,7 +445,7 @@ ports.
 | `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) |
 | `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
-| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page with optional `since` (RFC-3339 timestamp, or `ra1:` watermark cursor for unpinned Space-wide callers; per-page `(space_id, seq)` order) |
+| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page (newest-first when `since` is omitted; ascending `(space_id, seq)` forward scan with `since` RFC-3339 timestamp or Space-wide `ra1:` watermark cursor) |
 | `search`, `recall` | Search/recall and structural snapshots |
 | `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
 | `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |

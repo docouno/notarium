@@ -359,7 +359,7 @@ fn body_edits(
     let mut edits = Vec::new();
     if span.start() == carrier.body.start()
         && carrier.header.is_some()
-        && !source[..span.start()].ends_with('\n')
+        && !source[..span.start()].ends_with(['\n', '\r'])
         && !replacement.is_empty()
     {
         edits.push((
@@ -401,7 +401,7 @@ pub(super) async fn plan_view_edit_with_schema_journal(
     original: &str,
     class: DocClass,
     route: &NoteRoute,
-) -> Result<CarrierPatchPlan, PortError> {
+) -> Result<(CarrierPatchPlan, Option<RevisionId>), PortError> {
     with_journaled_view_schema(call, scope, journal_label, None, |fields| {
         input.plan(original, class, route, fields)
     })
@@ -418,7 +418,7 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
     changed: &str,
     note: &NoteId,
     view_key: &ViewKey,
-) -> Result<(), PortError> {
+) -> Result<Option<RevisionId>, PortError> {
     let changed_body = Carrier::scan(changed)?.body;
     let changed_md = markdown::analyze(changed, changed_body)?;
     let reparsed = notarium_syntax::nota::analyze(changed, changed_body, note, &changed_md, false)?;
@@ -434,7 +434,7 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
         .config
         .as_ref()
         .ok_or_else(|| invalid(ValidationReason::InvalidView))?;
-    with_journaled_view_schema(
+    let ((), schema_revision) = with_journaled_view_schema(
         call,
         scope,
         journal_label,
@@ -444,7 +444,8 @@ pub(super) async fn validate_confirmed_view_with_schema_journal(
             Ok(())
         },
     )
-    .await
+    .await?;
+    Ok(schema_revision)
 }
 
 async fn with_journaled_view_schema<T>(
@@ -453,10 +454,10 @@ async fn with_journaled_view_schema<T>(
     journal_label: &str,
     replay_operational_label: Option<&'static str>,
     apply: impl Fn(&BTreeMap<String, FieldSchema>) -> Result<T, PortError>,
-) -> Result<T, PortError> {
+) -> Result<(T, Option<RevisionId>), PortError> {
     let apply = &apply;
     let apply_saved = |saved: JournaledViewSchema| async move {
-        let fields = match saved.revision {
+        let fields = match saved.revision.clone() {
             Some(rev) => {
                 let loaded = call
                     .registry
@@ -474,7 +475,7 @@ async fn with_journaled_view_schema<T>(
             }
             None => BTreeMap::new(),
         };
-        apply(&fields)
+        Ok((apply(&fields)?, saved.revision))
     };
     if let Some(saved) = call
         .lookup_journal_with_key::<JournaledViewSchema>(
@@ -487,13 +488,18 @@ async fn with_journaled_view_schema<T>(
         call.mark_replayed();
         return apply_saved(saved).await;
     }
-    let snapshot = call
-        .registry
-        .engine
-        .space_schema_snapshot(scope.clone(), None)
-        .await?;
-    let outcome = match apply(&snapshot.fields) {
-        Ok(outcome) => outcome,
+    let fresh_attempt = async {
+        let snapshot = call
+            .registry
+            .engine
+            .space_schema_snapshot(scope.clone(), None)
+            .await?;
+        let outcome = apply(&snapshot.fields)?;
+        Ok::<_, PortError>((snapshot, outcome))
+    }
+    .await;
+    let (snapshot, outcome) = match fresh_attempt {
+        Ok(pair) => pair,
         Err(error)
             if matches!(
                 error,
@@ -536,7 +542,7 @@ async fn with_journaled_view_schema<T>(
     if recorded.revision != snapshot.revision {
         return apply_saved(recorded).await;
     }
-    Ok(outcome)
+    Ok((outcome, snapshot.revision))
 }
 
 pub(super) async fn edit_note(
@@ -554,8 +560,8 @@ pub(super) async fn edit_note(
     } else {
         corpus::note_document(call, &scope, &observed.document).await?
     };
-    let plan = if input.edits_view() {
-        plan_view_edit_with_schema_journal(
+    let (plan, expected_schema_revision) = if input.edits_view() {
+        let (plan, schema_rev) = plan_view_edit_with_schema_journal(
             call,
             &scope,
             "edit-note-view-schema",
@@ -564,10 +570,16 @@ pub(super) async fn edit_note(
             observed.document.class(),
             &route,
         )
-        .await?
+        .await?;
+        (plan, Some(schema_rev))
     } else {
-        input.plan(&source, observed.document.class(), &route, &BTreeMap::new())?
+        (
+            input.plan(&source, observed.document.class(), &route, &BTreeMap::new())?,
+            None,
+        )
     };
+    let mut pre = preconditions(&route);
+    pre.schema_revision = expected_schema_revision;
     let committed = call
         .registry
         .engine
@@ -575,7 +587,7 @@ pub(super) async fn edit_note(
             call.corpus_writer(scope.clone()).await?,
             Mutation {
                 identity: call.command_identity(&route.scope, "edit_note", 0),
-                preconditions: preconditions(&route),
+                preconditions: pre,
                 input: EditNote {
                     note: route.note.clone(),
                     plan,

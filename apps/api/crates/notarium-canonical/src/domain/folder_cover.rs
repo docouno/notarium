@@ -58,6 +58,7 @@ pub(super) async fn authorize_cover_folder_mutation_tx(
 }
 
 pub(super) fn validate_new_slug(slug: &str, folder_page: bool) -> Result<String, PortError> {
+    notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
     let folded = normalize_slug_key(slug)?;
     if folder_page && slug != SLUG || !folder_page && folded == SLUG {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
@@ -71,6 +72,7 @@ pub(super) fn validate_slug_change(
     raw_after: &str,
     is_cover: bool,
 ) -> Result<(), PortError> {
+    notarium_syntax::unicode::PortableFilename::note_slug(raw_after)?;
     if (is_cover && raw_after != SLUG) || (after == SLUG && before != SLUG) {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
     }

@@ -69,14 +69,25 @@ fn mutation<T>(ctx: &SpaceContext, k: u8, input: T) -> Mutation<T> {
 }
 
 async fn shared_test_s3_config(prefix: &str) -> S3Config {
-    let container_manifest =
-        std::path::Path::new("/workspace/.artifacts/storage-tests/current.json");
-    let manifest_path = if container_manifest.exists() {
-        container_manifest.to_path_buf()
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../.artifacts/storage-tests/current.json")
-    };
+    let manifest_path =
+        if let Some(explicit) = std::env::var_os("NOTARIUM_STORAGE_FIXTURES_MANIFEST") {
+            let path = PathBuf::from(explicit);
+            assert!(
+                path.exists(),
+                "explicit NOTARIUM_STORAGE_FIXTURES_MANIFEST '{}' does not exist (fail-closed)",
+                path.display()
+            );
+            path
+        } else {
+            let container_manifest =
+                std::path::Path::new("/workspace/.artifacts/storage-tests/current.json");
+            if container_manifest.exists() {
+                container_manifest.to_path_buf()
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../../.artifacts/storage-tests/current.json")
+            }
+        };
     let raw: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&manifest_path).expect("read storage-tests manifest"),
     )

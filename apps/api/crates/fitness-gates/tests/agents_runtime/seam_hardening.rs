@@ -15465,6 +15465,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 input: SetAbilityMute {
                     ability: sys_skill_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -15498,6 +15499,7 @@ async fn mcp_taint_folder_replay_and_ability_edit_hardening(
                 input: SetAbilityMute {
                     ability: sys_skill_id,
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
@@ -16925,6 +16927,7 @@ async fn authority_and_cursor_edge_seams(
                             name: "research".into(),
                         },
                         muted: true,
+                        expected_revision: None
                     },
                 },
             )
@@ -23560,6 +23563,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                 input: SetAbilityMute {
                     ability: proj_role_id,
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )

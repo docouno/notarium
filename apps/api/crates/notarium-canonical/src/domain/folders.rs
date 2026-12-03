@@ -1363,11 +1363,14 @@ pub(crate) async fn resolve_note_alias_impl(
                         BackendConn::Sqlite(conn) => {
                             let rows = sqlx::query(
                                 "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = ? AND old_title_norm = ?
+                                 WHERE space_id = ?
+                                   AND substr(old_title_norm, 1, 256) = substr(?, 1, 256)
+                                   AND old_title_norm = ?
                                  ORDER BY created_seq DESC
                                  LIMIT 32",
                             )
                             .bind(scope.space_id.as_str())
+                            .bind(&title_norm)
                             .bind(&title_norm)
                             .fetch_all(&mut **conn)
                             .await
@@ -1382,7 +1385,9 @@ pub(crate) async fn resolve_note_alias_impl(
                         BackendConn::Postgres(conn) => {
                             let rows = sqlx::query(
                                 "SELECT target_note_id FROM note_aliases
-                                 WHERE space_id = $1 AND old_title_norm = $2
+                                 WHERE space_id = $1
+                                   AND (substr(old_title_norm, 1, 256) COLLATE \"C\") = (substr($2, 1, 256) COLLATE \"C\")
+                                   AND old_title_norm = $2
                                  ORDER BY created_seq DESC
                                  LIMIT 32",
                             )

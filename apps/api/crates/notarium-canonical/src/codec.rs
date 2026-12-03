@@ -18,7 +18,7 @@ use notarium_core::{
     query::{FieldObservation, FieldSchema, FieldValue},
     value::{Timestamp, YamlValue},
 };
-use notarium_syntax::unicode::{lookup_key, validate_component};
+use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
@@ -229,7 +229,7 @@ pub fn decode_timestamp_parts(sec: i64, nsec: i32) -> DomainResult<Timestamp> {
 }
 
 pub fn normalize_slug_key(slug: &str) -> DomainResult<String> {
-    validate_component(slug)?;
+    notarium_syntax::unicode::PortableFilename::parse(slug)?;
     Ok(lookup_key(slug))
 }
 

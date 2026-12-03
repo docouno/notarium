@@ -185,7 +185,7 @@ CREATE INDEX IF NOT EXISTS idx_note_aliases_slug_lookup
     ON note_aliases (space_id, old_parent_folder_id, old_slug_fold, created_seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_note_aliases_title_lookup
-    ON note_aliases (space_id, old_title_norm, created_seq DESC);
+    ON note_aliases (space_id, (substr(old_title_norm, 1, 256) COLLATE "C"), created_seq DESC);
 
 CREATE INDEX IF NOT EXISTS idx_note_aliases_target
     ON note_aliases (space_id, target_note_id);
@@ -791,6 +791,7 @@ CREATE INDEX IF NOT EXISTS idx_content_jobs_claim
 CREATE TABLE IF NOT EXISTS materialized_observations (
     space_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
+    rel_path_blake3 BYTEA NOT NULL CHECK (octet_length(rel_path_blake3) = 32),
     rel_path TEXT NOT NULL,
     inode BIGINT,
     mtime_ns BIGINT,
@@ -799,7 +800,7 @@ CREATE TABLE IF NOT EXISTS materialized_observations (
     disk_identity BYTEA NOT NULL CHECK (octet_length(disk_identity) = 32),
     observed_revision TEXT NOT NULL,
     applied_seq BIGINT NOT NULL CHECK (applied_seq >= 1),
-    PRIMARY KEY (space_id, note_id, rel_path),
+    PRIMARY KEY (space_id, note_id, rel_path_blake3),
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
 

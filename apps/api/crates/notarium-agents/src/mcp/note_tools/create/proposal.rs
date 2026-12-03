@@ -322,8 +322,7 @@ async fn apply_one(
             },
         )
         .await?;
-    owner.mark_committed();
-    if !checked_before {
+    if committed.replayed && !checked_before {
         super::super::verify_proposal_note_replay_write(
             owner,
             &check_scope,
@@ -333,10 +332,12 @@ async fn apply_one(
         )
         .await?;
     }
+    owner.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
+        replayed: committed.replayed,
     };
     let mut result = receipt_result(owner, scope, &draft.note, committed, "created")
         .await

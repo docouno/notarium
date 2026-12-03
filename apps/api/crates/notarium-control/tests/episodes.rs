@@ -809,6 +809,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                 input: SetAbilityMute {
                     ability: live_role.identity.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -852,6 +853,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                 input: SetAbilityMute {
                     ability: live_role.identity.clone(),
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )

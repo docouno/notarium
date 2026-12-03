@@ -100,7 +100,15 @@ pub(super) async fn preflight_role(
     validate_summary(role, AbilityKind::Role)?;
     let preflight_primary = primary.with_preflight_taint();
     let reader = Reader::new(registry, &preflight_primary, selection)?;
-    let _ = reader.load(role.clone(), Vec::new(), false).await?;
+    let mutes = registry
+        .control
+        .list_ability_mutes(reader.account())
+        .await?;
+    if mutes.contains(&role.reference.identity) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let skills = reader.resolve_role_skills(role, &mutes).await?;
+    let _ = reader.load(role.clone(), skills, true).await?;
     if matches!(selection.policy.audience, ProviderAudience::Shared { .. })
         && preflight_primary.auth().taint().is_tainted()
     {

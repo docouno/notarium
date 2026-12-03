@@ -648,8 +648,12 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
             .execute("LOCK TABLE agent_schedules IN EXCLUSIVE MODE")
             .await;
     }
+    let post_lock_clock = parse("2026-12-02T12:20:02Z");
     let release_lock = async {
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        // Wait for claim_schedule to enter the Control DB write transaction and block on our lock,
+        // then advance Control's clock PAST the 1_000ms TTL before releasing the lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        set_clock(post_lock_clock);
         fixture.storage.observer.execute("COMMIT").await;
     };
     let lock_provider = async {
@@ -678,6 +682,34 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         ),
         (1, 1, 0, 0),
         "claim lock wait longer than timeout_ms must not fail the newly claimed run: {lock_summary:?}"
+    );
+    let persisted_started_at = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT started_at FROM agent_schedule_runs \
+             WHERE schedule_id = (SELECT schedule_id FROM agent_schedules WHERE title = 'Lock wait budget keeper') \
+             ORDER BY started_at DESC LIMIT 1",
+        )
+        .await;
+    let persisted_expires_at = fixture
+        .storage
+        .observer
+        .count(
+            "SELECT expires_at FROM agent_schedule_runs \
+             WHERE schedule_id = (SELECT schedule_id FROM agent_schedules WHERE title = 'Lock wait budget keeper') \
+             ORDER BY started_at DESC LIMIT 1",
+        )
+        .await;
+    let expected_started_ms = post_lock_clock.unix_seconds() * 1000;
+    assert_eq!(
+        persisted_started_at, expected_started_ms,
+        "Control must stamp started_at AFTER acquiring the write lock, not before"
+    );
+    assert_eq!(
+        persisted_expires_at,
+        expected_started_ms + 1_000,
+        "Control must compute expires_at from post-lock started_at + timeout_ms"
     );
     let lock_current = fixture
         .control

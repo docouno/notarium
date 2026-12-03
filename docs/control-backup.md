@@ -114,9 +114,11 @@ references in its transaction; stream parsing alone does not publish a ready epo
 `restore_cursors` validates `ServicePurpose::Restore` authority and rejects
 duplicate Space IDs. Because control storage does not persist per-owner or
 per-session delta cursors, no cursor rows are mutated during restore; repeating
-the same restore input is idempotent. External clients using stateless
-`recent_activity(since)` detect history incarnation shifts or sequence rewinds
-automatically via `resyncRequired: true`.
+the same restore input is idempotent. External Space-wide clients using stateless `recent_activity(since)` with a
+saved `ra1:` watermark cursor detect history incarnation shifts or sequence
+rewinds automatically via `resyncRequired: true`; clients that track only an
+RFC-3339 timestamp or run with project-pinned credentials do not carry an `ra1:`
+history witness and must perform a full resync after restore.
 
 ## Verification
 

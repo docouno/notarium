@@ -559,6 +559,9 @@ impl ToolRegistry {
             EgressTarget::InAppProvider { .. } => AgentTransport::Internal,
         };
         let caller_taint = auth.taint().clone();
+        let check_writes = (!tool.read_only_hint()
+            && (tool != ToolName::UseRole || episode.is_some()))
+            || matches!(tool, ToolName::Whoami);
         let mut call = ToolCallContext {
             registry: self,
             auth: auth.with_staged_taint(),
@@ -576,6 +579,8 @@ impl ToolRegistry {
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
+            check_writes: std::sync::atomic::AtomicBool::new(check_writes),
+            check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: false,
         };
         self.telemetry
@@ -893,6 +898,8 @@ struct ToolCallContext<'a> {
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     committed: std::sync::atomic::AtomicBool,
     replayed: std::sync::atomic::AtomicBool,
+    check_writes: std::sync::atomic::AtomicBool,
+    check_ability_writes: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
 }
 
@@ -946,6 +953,13 @@ impl<'a> ToolCallContext<'a> {
             .await
     }
 
+    pub(super) fn mark_disclosed_editable_ability(&self) {
+        self.check_writes
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.check_ability_writes
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Verify that the live `EngineAuthContext` has not been narrowed relative
     /// to this call's admitted baseline (`fresh ≽ self.auth`).
     pub(super) fn revalidate_external_reads_with(
@@ -959,9 +973,12 @@ impl<'a> ToolCallContext<'a> {
         if !allowed(fresh, self.tool) {
             return Err(DomainError::AccessDenied.into());
         }
-        let check_writes = !self.tool.read_only_hint() || matches!(self.tool, ToolName::Whoami);
+        let check_writes = self.check_writes.load(std::sync::atomic::Ordering::Acquire);
+        let check_ability_writes = self
+            .check_ability_writes
+            .load(std::sync::atomic::Ordering::Acquire);
         self.auth
-            .check_external_not_narrowed(fresh, check_writes, self.tool.ability_write())?;
+            .check_external_not_narrowed(fresh, check_writes, check_ability_writes)?;
         Ok(())
     }
 
@@ -1006,6 +1023,13 @@ impl<'a> ToolCallContext<'a> {
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
+            check_writes: std::sync::atomic::AtomicBool::new(
+                self.check_writes.load(std::sync::atomic::Ordering::Acquire),
+            ),
+            check_ability_writes: std::sync::atomic::AtomicBool::new(
+                self.check_ability_writes
+                    .load(std::sync::atomic::Ordering::Acquire),
+            ),
             confirmed_proposal: false,
         }
     }
@@ -1035,6 +1059,10 @@ impl<'a> ToolCallContext<'a> {
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
             replayed: std::sync::atomic::AtomicBool::new(false),
+            check_writes: std::sync::atomic::AtomicBool::new(
+                !tool.read_only_hint() || matches!(tool, ToolName::Whoami),
+            ),
+            check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: true,
         })
     }
@@ -1204,61 +1232,82 @@ impl<'a> ToolCallContext<'a> {
     }
 
     pub(super) async fn abort_tentative_plans(&self) {
-        let keys = std::mem::take(
-            &mut *self
-                .tentative_plans
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        self.abort_tentative_keys(keys).await;
-    }
-
-    pub(super) async fn abort_tentative_key(&self, key: CommandKey) {
-        let removed = {
+        let keys = self
+            .tentative_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if self.abort_tentative_keys(keys.clone()).await {
             let mut plans = self
                 .tentative_plans
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = plans.iter().position(|item| item == &key) {
-                plans.swap_remove(pos);
-                true
-            } else {
-                false
-            }
-        };
-        if removed {
-            self.abort_tentative_keys(vec![key]).await;
+            plans.retain(|item| !keys.contains(item));
         }
     }
 
-    async fn abort_tentative_keys(&self, keys: Vec<CommandKey>) {
+    pub(super) async fn abort_tentative_key(&self, key: CommandKey) {
+        let present = self
+            .tentative_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key);
+        if present && self.abort_tentative_keys(vec![key.clone()]).await {
+            let mut plans = self
+                .tentative_plans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            plans.retain(|item| item != &key);
+        }
+    }
+
+    async fn abort_tentative_keys(&self, keys: Vec<CommandKey>) -> bool {
         if keys.is_empty() {
-            return;
+            return true;
         }
-        let res = self
-            .registry
-            .control
-            .abort_tentative_mcp_dedup(
-                MaintenanceContext {
-                    authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
-                    budget: CallBudget {
-                        request: self.request.clone(),
-                        cancellation: Cancellation::default(),
-                        remaining: Duration::from_secs(2),
+        for attempt in 0..2 {
+            let res = self
+                .registry
+                .control
+                .abort_tentative_mcp_dedup(
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                        budget: CallBudget {
+                            request: self.request.clone(),
+                            cancellation: Cancellation::default(),
+                            remaining: Duration::from_secs(2),
+                        },
                     },
-                },
-                self.auth.principal().clone(),
-                self.journal_actor().to_owned(),
-                keys,
-                self.call_id.clone(),
-            )
-            .await;
-        if let Err(error) = res {
-            tracing::warn!(
-                code = error.code(),
-                "tentative mcp_dedup abort cleanup failed"
-            );
+                    self.auth.principal().clone(),
+                    self.journal_actor().to_owned(),
+                    keys.clone(),
+                    self.call_id.clone(),
+                )
+                .await;
+            match res {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        attempt,
+                        "tentative mcp_dedup abort cleanup failed"
+                    );
+                    if attempt == 0
+                        && !matches!(
+                            error,
+                            PortError::Domain(
+                                DomainError::AuthenticationFailed | DomainError::AccessDenied
+                            )
+                        )
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    return false;
+                }
+            }
         }
+        false
     }
 
     async fn journal_plan<
@@ -1596,7 +1645,10 @@ impl<'a> ToolCallContext<'a> {
 /// plans so an idempotent retry with the same `request_key` retains any
 /// already-resolved target identity across concurrent renames.
 pub(super) fn should_abort_tentative_plans(error: &PortError) -> bool {
-    matches!(error, PortError::Domain(_))
+    matches!(
+        error,
+        PortError::Domain(domain) if !matches!(domain, DomainError::RateLimited { .. })
+    )
 }
 
 fn subcommand_key(request: &CommandKey, label: &str, ordinal: u16) -> CommandKey {

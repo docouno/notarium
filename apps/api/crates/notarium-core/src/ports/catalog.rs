@@ -392,6 +392,50 @@ pub trait ControlCatalogPort: Send + Sync {
         refs: Vec<AbilityRef>,
         muted: std::collections::BTreeSet<AbilityIdentity>,
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>>;
+    /// Pin one live note-backed ability at `expected` revision across a Control
+    /// write transaction, failing with `RevisionConflict { current }` if the
+    /// live tip moved.
+    fn pin_ability_revision(
+        &self,
+        ctx: AccountContext,
+        note: NoteRef,
+        expected: RevisionId,
+    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        Box::pin(async move {
+            let space = self
+                .space(ctx.budget.clone(), note.space_id.clone())
+                .await?;
+            let summary = self
+                .ability_summary(ctx, AbilityIdentity::Note { note })
+                .await?;
+            if summary.reference.revision != expected {
+                return Err(DomainError::RevisionConflict {
+                    current: summary.reference.revision,
+                    lineage: None,
+                }
+                .into());
+            }
+            struct StaticAbilityPin {
+                history: HistoryScope,
+                abilities: Vec<AbilitySummary>,
+            }
+            impl ScheduleAbilityLease for StaticAbilityPin {
+                fn history(&self) -> &HistoryScope {
+                    &self.history
+                }
+                fn abilities(&self) -> &[AbilitySummary] {
+                    &self.abilities
+                }
+                fn close(&mut self) -> PortFuture<'_, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+            }
+            Ok(Box::new(StaticAbilityPin {
+                history: space.history,
+                abilities: vec![summary],
+            }) as Box<dyn ScheduleAbilityLease>)
+        })
+    }
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote>;
     /// Batch-check live visibility for a set of notes across one or more Spaces.
     /// Hidden/purged/unauthorized notes are omitted from the returned set.

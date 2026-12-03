@@ -43,11 +43,18 @@ pub struct Preconditions {
     pub revision: Option<RevisionId>,
     pub lease: Option<LeaseEpoch>,
     pub lineage: Option<LineageEpoch>,
+    /// Optional expected Space field-schema revision verified atomically inside
+    /// fresh `edit_note` commits (`Some(None)` expects no active Space schema;
+    /// `Some(Some(rev))` expects exact revision `rev`).
+    pub schema_revision: Option<Option<RevisionId>>,
 }
 #[derive(Clone, Debug)]
 pub struct Committed<T> {
     pub value: T,
     pub receipt: MutationReceiptToken,
+    /// `true` when this receipt was replayed from an already-committed command
+    /// receipt rather than newly committed by this call.
+    pub replayed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct NoteSnapshot {
@@ -63,6 +70,7 @@ pub struct NoteSnapshot {
 pub struct NoteMetadataSnapshot {
     pub metadata: ClassifiedMetadata,
     pub parent: Option<FolderId>,
+    pub byte_size: u64,
     pub provenance: Option<NoteProvenance>,
 }
 /// Metadata associated with the exact note revision returned by the store.

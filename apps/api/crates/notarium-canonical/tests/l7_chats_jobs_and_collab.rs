@@ -13,6 +13,7 @@ mod retirement;
 #[path = "l7_chats_jobs_and_collab/room_wal.rs"]
 mod room_wal;
 mod support;
+use crate::support::RawDbInspector;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -182,6 +183,8 @@ struct TestCollabInterceptor {
     fences: Arc<RoomFenceTable>,
     open_race_after_reserve: AtomicBool,
     concurrent_rev_bump_after_reserve: AtomicBool,
+    override_next_reservation:
+        std::sync::Mutex<Option<notarium_core::ports::ClosedRoomReservation>>,
     race_actor: PrincipalId,
     store_slot: std::sync::OnceLock<CanonicalStore>,
 }
@@ -192,6 +195,7 @@ impl TestCollabInterceptor {
             fences,
             open_race_after_reserve: AtomicBool::new(false),
             concurrent_rev_bump_after_reserve: AtomicBool::new(false),
+            override_next_reservation: std::sync::Mutex::new(None),
             race_actor,
             store_slot: std::sync::OnceLock::new(),
         }
@@ -201,6 +205,14 @@ impl TestCollabInterceptor {
 impl LiveCollabInterceptor for TestCollabInterceptor {
     fn intercept(&self, request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
         Box::pin(async move {
+            if let Some(res) = self
+                .override_next_reservation
+                .lock()
+                .expect("override reservation mutex")
+                .take()
+            {
+                return Ok(InterceptionResult::ClosedRoomReservation(res));
+            }
             let note = match &request.payload {
                 notarium_core::ports::InterceptedPayload::EditNote { note, .. } => note.clone(),
                 notarium_core::ports::InterceptedPayload::MoveBoardCard { card, .. } => {
@@ -3684,21 +3696,41 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         .await
         .unwrap();
 
-    // Failed closed-room commit (wrong `preconditions.revision`) consumes the reservation and bumps
-    // `RoomFenceState.epoch`, so a captured stale reservation can never be reused!
-    let stale_id = CommandIdentity {
-        scope: scope.clone(),
-        actor: owner.clone(),
-        key: CommandKey::from_bytes(random_bytes_16()),
-        hash: ContentDigest::from_bytes([0x42; 32]),
-    };
-    let RollbackReservation::Closed(stale_res) = store
+    // Failed closed-room commit (RevisionConflict after reserve) MUST NOT mutate
+    // `RoomFenceState.epoch` in memory before SQL commit: a concurrent valid
+    // reservation captured before that failed edit remains usable, whereas once
+    // a direct write actually commits, any earlier reservation fails with SourceMismatch.
+    let direct_edit = next_mutation(
+        &scope,
+        &owner,
+        EditNote {
+            note: collab_note.clone(),
+            plan: make_edit_plan(&settled_carrier_2, "Direct post-close edit.\n"),
+        },
+    );
+    let RollbackReservation::Closed(res_before_fail) = store
         .room_fences()
-        .reserve_rollback(&scope, &collab_note, stale_id.clone())
+        .reserve_rollback(&scope, &collab_note, direct_edit.identity.clone())
         .await
         .unwrap()
     else {
-        panic!("expected closed reservation");
+        panic!("expected closed reservation before failing edit");
+    };
+    let stale_edit = next_mutation(
+        &scope,
+        &owner,
+        EditNote {
+            note: collab_note.clone(),
+            plan: make_edit_plan(&settled_carrier_2, "Stale post-commit edit.\n"),
+        },
+    );
+    let RollbackReservation::Closed(stale_res) = store
+        .room_fences()
+        .reserve_rollback(&scope, &collab_note, stale_edit.identity.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected closed reservation for stale check");
     };
 
     let failing_edit = next_mutation(
@@ -3720,30 +3752,30 @@ async fn run_jobs_and_collab_lifecycle_suite(store: &CanonicalStore, sqlite: boo
         Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
 
-    // Trying to consume `stale_res` minted BEFORE that failed commit MUST fail with `SourceMismatch`!
-    let reuse_stale = store
-        .room_fences()
-        .consume_reservation(&scope, &collab_note, stale_res, &stale_id)
-        .await;
-    assert_validation_err(&reuse_stale, ValidationReason::SourceMismatch);
-
-    // Valid closed-room direct `edit_note` succeeds and bumps persisted `collab_sessions.lineage_epoch`!
+    // Reusing `res_before_fail` succeeds because the rolled-back `failing_edit`
+    // left `RoomFenceState.epoch` untouched, and this committed direct write now
+    // bumps both `RoomFenceState.epoch` and persisted `collab_sessions.lineage_epoch`.
+    *interceptor
+        .override_next_reservation
+        .lock()
+        .expect("override reservation mutex") = Some(res_before_fail);
     let direct_edit_rev = store
-        .edit_note(
-            owner_ctx(&scope, owner.clone()),
-            next_mutation(
-                &scope,
-                &owner,
-                EditNote {
-                    note: collab_note.clone(),
-                    plan: make_edit_plan(&settled_carrier_2, "Direct post-close edit.\n"),
-                },
-            ),
-        )
+        .edit_note(owner_ctx(&scope, owner.clone()), direct_edit)
         .await
-        .expect("closed-room direct edit_note")
+        .expect("closed-room direct edit_note after rolled-back sibling must succeed")
         .value
         .revision;
+
+    // Trying to execute `stale_edit` with `stale_res` minted BEFORE the committed
+    // `direct_edit` MUST fail with `SourceMismatch`!
+    *interceptor
+        .override_next_reservation
+        .lock()
+        .expect("override reservation mutex") = Some(stale_res);
+    let reuse_stale = store
+        .edit_note(owner_ctx(&scope, owner.clone()), stale_edit)
+        .await;
+    assert_validation_err(&reuse_stale, ValidationReason::SourceMismatch);
 
     let snap_after_direct = store
         .read_collab_session(None, &scope, &collab_note)
@@ -7009,7 +7041,7 @@ async fn postgres_compaction_cas_human_and_egress_bucket_collapse_fail_closed() 
     runtime.shutdown().await.unwrap();
 }
 
-async fn run_title_alias_recording_suite(store: &CanonicalStore) {
+async fn run_title_alias_recording_suite(store: &CanonicalStore, raw_db: &RawDbInspector<'_>) {
     let scope = HistoryScope {
         space_id: sample_space_id(0x88),
         incarnation: sample_incarnation(0x88),
@@ -7123,6 +7155,14 @@ async fn run_title_alias_recording_suite(store: &CanonicalStore) {
         )
         .await
         .unwrap();
+    raw_db
+        .assert_title_fold_and_alias(
+            &scope.space_id,
+            &note_id,
+            "flushed collab title",
+            "original collab title",
+        )
+        .await;
     assert_eq!(
         store
             .resolve_note_alias(ctx.clone(), None, "Original Collab Title")
@@ -7158,6 +7198,14 @@ async fn run_title_alias_recording_suite(store: &CanonicalStore) {
         obs_res,
         notarium_core::ports::ExternalObservationResult::Committed(_)
     ));
+    raw_db
+        .assert_title_fold_and_alias(
+            &scope.space_id,
+            &note_id,
+            "observed external title",
+            "flushed collab title",
+        )
+        .await;
     assert_eq!(
         store
             .resolve_note_alias(ctx.clone(), None, "Flushed Collab Title")
@@ -7315,7 +7363,7 @@ async fn sqlite_title_aliases_recorded_on_collab_observation_and_schema() {
     ))
     .await
     .unwrap();
-    run_title_alias_recording_suite(&store).await;
+    run_title_alias_recording_suite(&store, &RawDbInspector::Sqlite(&root)).await;
     runtime.shutdown().await.unwrap();
 }
 
@@ -7327,6 +7375,14 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
         .open_pg_s3_config(sample_installation_id(0x89), &schema)
         .await;
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
-    run_title_alias_recording_suite(&store).await;
+    run_title_alias_recording_suite(
+        &store,
+        &RawDbInspector::Postgres {
+            fixtures: &fixtures,
+            schema: &schema,
+        },
+    )
+    .await;
     runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }

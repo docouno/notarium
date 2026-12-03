@@ -417,7 +417,49 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             "fence_canonical_effect({effect:?}) must reject ProposalRead"
         );
     }
-    let claim_space = SpaceContext::new(claim_run_auth, effect_scope, budget()).unwrap();
+    let claim_space =
+        SpaceContext::new(claim_run_auth.clone(), effect_scope.clone(), budget()).unwrap();
+    // Positive control: interactive human initiating ChatClaim for an unbound AgentRun succeeds.
+    plane
+        .fence_canonical_effect(
+            ctx.auth().clone(),
+            claim_space.clone(),
+            CanonicalEffect::ChatClaim,
+        )
+        .await
+        .expect("interactive human must be allowed to fence ChatClaim for unbound AgentRun");
+    // Binding the SAME AgentRun to an InAppProvider must be rejected for ChatClaim even with a
+    // valid interactive human initiator.
+    let provider_bound_claim_auth = claim_run_auth
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xC5; 16]),
+                model: ModelProfileId::from_bytes([0xC6; 16]),
+                primary_space: personal_space.id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                personal_space.id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let provider_bound_claim_space =
+        SpaceContext::new(provider_bound_claim_auth, effect_scope, budget()).unwrap();
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                ctx.auth().clone(),
+                provider_bound_claim_space,
+                CanonicalEffect::ChatClaim,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
     assert!(matches!(
         plane
             .fence_canonical_effect(iap_auth, claim_space.clone(), CanonicalEffect::ChatClaim)
@@ -445,7 +487,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         "metadata visibility checks must never taint an AgentRun branch"
     );
     let personal_facts = ResourceFacts {
-        space: personal_space,
+        space: personal_space.clone(),
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![],
@@ -765,6 +807,103 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             .revalidate_auth(AccountContext::new(proposal_reader, budget()))
             .await
             .is_err()
+    );
+
+    // Tainted caller on `lookup_mcp_dedup` MUST fail with `CrossSpaceTainted` BEFORE
+    // promoting a sibling call's `tentative` row to `shared`, so the original owner call
+    // can still abort its tentative plan cleanly.
+    let taint_dedup_key = CommandKey::from_bytes([0xC8; 16]);
+    let owner_call_id = RequestId::from_bytes([0xC9; 16]);
+    let taint_run_id = AgentRunId::from_bytes([0xCA; 16]);
+    let dedup_actor = taint_run_id.to_string();
+    let clean_run_auth = ctx
+        .auth()
+        .for_agent_run(
+            taint_run_id.clone(),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    plane
+        .record_mcp_dedup(
+            AccountContext::new(clean_run_auth.clone(), budget()),
+            McpDedupRecord {
+                key: McpDedupKey {
+                    actor: dedup_actor.clone(),
+                    request_key: taint_dedup_key.clone(),
+                    request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                    operation: "edit_note".into(),
+                    caller: Some(owner_call_id.clone()),
+                },
+                safe_result: r#"{"plan":"v1"}"#.into(),
+                effect: AgentEffect::Write,
+                ttl_ms: 60_000,
+                tentative: true,
+            },
+        )
+        .await
+        .unwrap();
+    let tainted_lookup_auth = ctx
+        .auth()
+        .for_agent_run(
+            taint_run_id,
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    tainted_lookup_auth.taint().mark_external_read();
+    let tainted_lookup = plane
+        .lookup_mcp_dedup(
+            AccountContext::new(tainted_lookup_auth, budget()),
+            McpDedupKey {
+                actor: dedup_actor.clone(),
+                request_key: taint_dedup_key.clone(),
+                request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                operation: "edit_note".into(),
+                caller: Some(RequestId::from_bytes([0xCB; 16])),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            tainted_lookup,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "tainted lookup_mcp_dedup must fail CrossSpaceTainted without promoting tentative row, got {tainted_lookup:?}"
+    );
+    // Because the tainted lookup did NOT promote `tentative -> shared`, aborting by
+    // `owner_call_id` MUST delete the tentative row completely.
+    plane
+        .abort_tentative_mcp_dedup(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                budget: budget(),
+            },
+            owner.clone(),
+            dedup_actor.clone(),
+            vec![taint_dedup_key.clone()],
+            owner_call_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        plane
+            .lookup_mcp_dedup(
+                AccountContext::new(clean_run_auth, budget()),
+                McpDedupKey {
+                    actor: dedup_actor,
+                    request_key: taint_dedup_key,
+                    request_hash: ContentDigest::from_bytes([0xC8; 32]),
+                    operation: "edit_note".into(),
+                    caller: None,
+                },
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "tentative row must remain abortable (not promoted to shared) after rejected tainted lookup"
     );
     control
         .logout(evidence(AuthEvidenceKind::Session, token.expose()))

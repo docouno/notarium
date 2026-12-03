@@ -193,6 +193,15 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         })
     }
 
+    fn pin_ability_revision(
+        &self,
+        ctx: AccountContext,
+        note: NoteRef,
+        expected: RevisionId,
+    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        self.owned.pin_ability_revision(ctx, note, expected)
+    }
+
     fn trashed_folder_ancestry(
         &self,
         ctx: AccountContext,

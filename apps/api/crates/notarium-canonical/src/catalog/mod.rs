@@ -1009,6 +1009,14 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
         Box::pin(abilities::pin_schedule(self, ctx, refs, muted))
     }
+    fn pin_ability_revision(
+        &self,
+        ctx: AccountContext,
+        note: NoteRef,
+        expected: RevisionId,
+    ) -> PortFuture<'_, Box<dyn ScheduleAbilityLease>> {
+        Box::pin(abilities::pin_ability_revision(self, ctx, note, expected))
+    }
     fn ensure_space(
         &self,
         budget: CallBudget,

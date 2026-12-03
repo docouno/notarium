@@ -163,6 +163,7 @@ pub(super) async fn retrieve(
     let mut truncated = false;
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation: BTreeMap<SpaceId, BTreeSet<&'static str>> = BTreeMap::new();
+    let mut any_vector_ran = false;
     let mut observed_foreign = false;
     let mut observed_foreign_scopes: BTreeMap<SpaceId, SpaceContext> = BTreeMap::new();
     let outcome: Result<Value, PortError> = async {
@@ -307,12 +308,12 @@ pub(super) async fn retrieve(
             let multi_target = targets.len() > 1;
             let result = if recall {
                 let (recall_budget, recall_max_per_source) = if multi_target {
-                    // Across multiple Spaces, avoid premature per-source chunk
-                    // eviction in the local engine so global Pass-1/Pass-2
-                    // packing below can still pick smaller individually
-                    // eligible chunks while enforcing `budget` and
-                    // `max_per_source` once globally.
-                    (131_072, None)
+                    // Across multiple Spaces, keep the per-source chunk cap so
+                    // chunks that cannot fit in `min(budget, max_per_source)`
+                    // are skipped before filling `top_k`, while leaving total
+                    // local `token_budget` open for global Pass-1/Pass-2 packing.
+                    let per_source = max_per_source.map_or(budget, u32::from).min(budget);
+                    (131_072, u16::try_from(per_source).ok())
                 } else {
                     (budget, max_per_source)
                 };
@@ -352,6 +353,8 @@ pub(super) async fn retrieve(
                 } else {
                     own_degradation.insert(degraded(reason));
                 }
+            } else if call.registry.vector_search && !args.query.trim().is_empty() {
+                any_vector_ran = true;
             }
             const MAX_IN_APP_CANDIDATES: usize = 4096;
             const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
@@ -726,7 +729,8 @@ pub(super) async fn retrieve(
             }
         }
 
-        let kind = if recall || (call.registry.vector_search && degradation.is_empty()) {
+        let graph_used = recall && args.depth.unwrap_or(1) > 0;
+        let kind = if graph_used || any_vector_ran {
             RetrievalKind::Hybrid
         } else {
             RetrievalKind::FullText

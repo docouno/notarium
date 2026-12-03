@@ -174,18 +174,20 @@ fn is_foreign_non_instance(call: &ToolCallContext<'_>, space_id: &SpaceId) -> bo
 }
 
 fn is_editable(call: &ToolCallContext<'_>, summary: &AbilitySummary) -> bool {
-    if !call.auth.has_cap(notarium_core::auth::Cap::AbilityWrite) {
+    if call.auth.authorize_ability_mutation().is_err() {
         return false;
     }
-    match &summary.reference.identity {
+    let editable = match &summary.reference.identity {
         AbilityIdentity::System { .. } => false,
-        AbilityIdentity::Note { note } => {
-            call.auth.spaces().get(&note.space_id).is_some_and(|grant| {
-                grant.role != notarium_core::auth::SpaceRole::Viewer
-                    && grant.write_classes.contains(&DocClass::Skill)
-            })
-        }
+        AbilityIdentity::Note { .. } => summary
+            .metadata
+            .as_ref()
+            .is_some_and(|meta| meta.authorize_current_write(&call.auth).is_ok()),
+    };
+    if editable {
+        call.mark_disclosed_editable_ability();
     }
+    editable
 }
 
 pub(super) fn unique_best_precedence(
@@ -1535,10 +1537,21 @@ async fn pack_attached_skills(
     let mut loaded_skills = Vec::new();
     let mut omitted_skills = Vec::new();
     for skill in attached {
+        let name_tokens = estimate_conservative_tokens(&skill.name);
+        let desc_tokens = skill
+            .description
+            .as_deref()
+            .map_or(0, estimate_conservative_tokens);
+        let meta_tokens = name_tokens.saturating_add(desc_tokens);
+        let skill_foreign_hint = matches!(
+            &skill.reference.identity,
+            AbilityIdentity::Note { note } if is_foreign_non_instance(call, &note.space_id)
+        );
         let checkpoint = call.egress_checkpoint();
-        match read_ability_body(call, &skill).await {
+        let should_omit = match read_ability_body(call, &skill).await {
             Ok((skill_body, skill_foreign)) => {
-                let skill_tokens = estimate_conservative_tokens(&skill_body);
+                let skill_tokens =
+                    meta_tokens.saturating_add(estimate_conservative_tokens(&skill_body));
                 if used_tokens.saturating_add(skill_tokens) <= budget_tokens {
                     *used_tokens = used_tokens.saturating_add(skill_tokens);
                     *foreign_observed |= skill_foreign;
@@ -1550,26 +1563,77 @@ async fn pack_attached_skills(
                         "scope": scope_json(&skill.reference.scope),
                         "instructions": skill_body,
                     }));
+                    None
                 } else {
-                    call.rollback_egress(checkpoint);
-                    if record_omitted_skill_metadata(call, &skill).await? {
-                        *foreign_observed |= skill_foreign;
-                        omitted_skills.push(json!({
-                            "ref": skill.reference.identity.mute_key(),
-                            "name": skill.name,
-                            "description": skill.description,
-                            "scope": scope_json(&skill.reference.scope),
-                        }));
-                    }
+                    Some(skill_foreign)
                 }
             }
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::BudgetExceeded =>
+            {
+                // An optional attached skill whose body exceeds the in-app body cap
+                // degrades to `omittedSkills` instead of aborting `use_role`.
+                Some(skill_foreign_hint)
+            }
             Err(err) if corpus::hidden(&err) => {
-                call.rollback_egress(checkpoint);
+                call.rollback_egress(checkpoint.clone());
+                None
             }
             Err(err) => return Err(err),
+        };
+        if let Some(skill_foreign) = should_omit {
+            call.rollback_egress(checkpoint);
+            let meta_checkpoint = call.egress_checkpoint();
+            if record_omitted_skill_metadata(call, &skill).await? {
+                if used_tokens.saturating_add(meta_tokens) <= budget_tokens {
+                    *used_tokens = used_tokens.saturating_add(meta_tokens);
+                    *foreign_observed |= skill_foreign;
+                    omitted_skills.push(json!({
+                        "ref": skill.reference.identity.mute_key(),
+                        "name": skill.name,
+                        "description": skill.description,
+                        "scope": scope_json(&skill.reference.scope),
+                    }));
+                } else if used_tokens.saturating_add(name_tokens) <= budget_tokens {
+                    *used_tokens = used_tokens.saturating_add(name_tokens);
+                    *foreign_observed |= skill_foreign;
+                    omitted_skills.push(json!({
+                        "ref": skill.reference.identity.mute_key(),
+                        "name": skill.name,
+                        "description": Value::Null,
+                        "scope": scope_json(&skill.reference.scope),
+                    }));
+                } else {
+                    call.rollback_egress(meta_checkpoint);
+                }
+            }
         }
     }
     Ok((loaded_skills, omitted_skills))
+}
+
+async fn replay_bound_role_payload(
+    call: &mut ToolCallContext<'_>,
+    episode_id: &EpisodeId,
+    saved: &RoleBindPlan,
+    budget_tokens: usize,
+) -> Result<Value, PortError> {
+    if !saved.already_active {
+        call.mark_replayed();
+    }
+    replay_bind_episode_role(call, episode_id, saved).await?;
+    replay_pinned_role_payload(call, saved, Some(budget_tokens), false)
+        .await
+        .map_err(|err| {
+            if !saved.already_active
+                && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
+            {
+                super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
+            } else {
+                err
+            }
+        })?
+        .ok_or_else(|| DomainError::ResourceNotFound.into())
 }
 
 async fn use_ability(
@@ -1608,38 +1672,91 @@ async fn use_ability(
             .lookup_journal::<RoleBindPlan>("bind-episode-role")
             .await?
     {
-        if !saved.already_active {
-            call.mark_replayed();
-        }
-        replay_bind_episode_role(call, episode_id, &saved).await?;
-        let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
-            .await
-            .map_err(|err| {
-                if !saved.already_active
-                    && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
-                {
-                    super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
-                } else {
-                    err
-                }
-            })?
-            .ok_or(DomainError::ResourceNotFound)?;
-        return Ok(payload);
+        return replay_bound_role_payload(call, episode_id, &saved, budget_tokens).await;
     }
 
-    let resolved = match resolve_ability(
-        call,
-        &selector,
-        Some(kind),
-        args.space.as_deref(),
-        args.project.as_deref(),
-        None,
-        args.session.as_ref(),
-        false,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
+    struct PreparedAbilityUse {
+        summary: AbilitySummary,
+        project: Option<FolderRef>,
+        instructions: String,
+        used_tokens: usize,
+        loaded_skills: Vec<Value>,
+        omitted_skills: Vec<Value>,
+    }
+
+    let prep_checkpoint = call.egress_checkpoint();
+    let mut foreign_observed = false;
+    let prepared: Result<PreparedAbilityUse, PortError> = async {
+        let resolved = resolve_ability(
+            call,
+            &selector,
+            Some(kind),
+            args.space.as_deref(),
+            args.project.as_deref(),
+            None,
+            args.session.as_ref(),
+            false,
+        )
+        .await?;
+        let summary = resolved.summary;
+        let project = resolved.project;
+        let (instructions, body_foreign) = read_ability_body(call, &summary).await?;
+        foreign_observed |= body_foreign;
+        let mut used_tokens = estimate_conservative_tokens(&summary.name)
+            .saturating_add(
+                summary
+                    .description
+                    .as_deref()
+                    .map_or(0, estimate_conservative_tokens),
+            )
+            .saturating_add(estimate_conservative_tokens(&instructions));
+        if used_tokens > budget_tokens {
+            return Err(invalid(ValidationReason::BudgetExceeded));
+        }
+        if kind == AbilityKind::Skill {
+            return Ok(PreparedAbilityUse {
+                summary,
+                project,
+                instructions,
+                used_tokens,
+                loaded_skills: Vec::new(),
+                omitted_skills: Vec::new(),
+            });
+        }
+        let mutes = call
+            .registry
+            .control
+            .list_ability_mutes(call.account())
+            .await?;
+        let attached = resolve_attached_skills(call, &summary, &mutes).await?;
+        let (loaded_skills, omitted_skills) = pack_attached_skills(
+            call,
+            attached,
+            budget_tokens,
+            &mut used_tokens,
+            &mut foreign_observed,
+        )
+        .await?;
+        Ok(PreparedAbilityUse {
+            summary,
+            project,
+            instructions,
+            used_tokens,
+            loaded_skills,
+            omitted_skills,
+        })
+    }
+    .await;
+
+    let PreparedAbilityUse {
+        summary,
+        project,
+        instructions,
+        used_tokens,
+        loaded_skills,
+        omitted_skills,
+    } = match prepared {
+        Ok(data) => data,
         Err(error)
             if can_replay_bind
                 && matches!(
@@ -1657,47 +1774,23 @@ async fn use_ability(
                     .lookup_journal::<RoleBindPlan>("bind-episode-role")
                     .await?
             {
-                if !saved.already_active {
-                    call.mark_replayed();
-                }
-                replay_bind_episode_role(call, episode_id, &saved).await?;
-                let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
-                    .await
-                    .map_err(|err| {
-                        if !saved.already_active
-                            && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
-                        {
-                            super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
-                        } else {
-                            err
-                        }
-                    })?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                return Ok(payload);
+                call.rollback_egress(prep_checkpoint);
+                return replay_bound_role_payload(call, episode_id, &saved, budget_tokens).await;
+            }
+            if foreign_observed {
+                call.commit_external_read();
             }
             return Err(error);
         }
-        Err(error) => return Err(error),
-    };
-    let summary = resolved.summary;
-    let project = resolved.project;
-
-    let mut foreign_observed = false;
-    let outcome: Result<Value, PortError> = async {
-        let (instructions, body_foreign) = read_ability_body(call, &summary).await?;
-        foreign_observed |= body_foreign;
-        let mut used_tokens = estimate_conservative_tokens(&summary.name)
-            .saturating_add(
-                summary
-                    .description
-                    .as_deref()
-                    .map_or(0, estimate_conservative_tokens),
-            )
-            .saturating_add(estimate_conservative_tokens(&instructions));
-        if used_tokens > budget_tokens {
-            return Err(invalid(ValidationReason::BudgetExceeded));
+        Err(error) => {
+            if foreign_observed {
+                call.commit_external_read();
+            }
+            return Err(error);
         }
+    };
 
+    let outcome: Result<Value, PortError> = async {
         if kind == AbilityKind::Skill {
             return Ok(json!({
                 "ref": summary.reference.identity.mute_key(),
@@ -1711,21 +1804,6 @@ async fn use_ability(
                 "usedTokens": used_tokens,
             }));
         }
-
-        let mutes = call
-            .registry
-            .control
-            .list_ability_mutes(call.account())
-            .await?;
-        let attached = resolve_attached_skills(call, &summary, &mutes).await?;
-        let (loaded_skills, omitted_skills) = pack_attached_skills(
-            call,
-            attached,
-            budget_tokens,
-            &mut used_tokens,
-            &mut foreign_observed,
-        )
-        .await?;
 
         if let Some(episode_id) = &args.session
             && call.auth.is_external_principal()
@@ -2097,6 +2175,13 @@ async fn replay_pinned_role_payload(
                 .max(used_tokens)
                 .min(MAX_ACTIVATION_TOKENS),
         };
+        if used_tokens > effective_budget {
+            return if allow_degrade_none {
+                Ok(None)
+            } else {
+                Err(invalid(ValidationReason::BudgetExceeded))
+            };
+        }
         let attached = match resolve_attached_skills(call, &pinned_summary, &mutes).await {
             Ok(skills) => skills,
             Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))

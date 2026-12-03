@@ -1015,6 +1015,7 @@ async fn l1_long_incompressible_title_fold_succeeds_in_sqlite_and_postgres_v9_in
 
     let run_case = |store: CanonicalStore| {
         let body = body.clone();
+        let long_title = long_title.clone();
         async move {
             let owner = sample_principal_id(41);
             let space_id = sample_space_id(41);
@@ -1068,13 +1069,13 @@ async fn l1_long_incompressible_title_fold_succeeds_in_sqlite_and_postgres_v9_in
                 },
             )
             .unwrap();
-            store
+            let created = store
                 .create_note(
-                    ctx,
+                    ctx.clone(),
                     Mutation {
                         identity: CommandIdentity {
-                            scope,
-                            actor: owner,
+                            scope: scope.clone(),
+                            actor: owner.clone(),
                             key: CommandKey::from_bytes([41; 16]),
                             hash: ContentDigest::from_bytes(
                                 *blake3::hash(body.as_bytes()).as_bytes(),
@@ -1093,6 +1094,63 @@ async fn l1_long_incompressible_title_fold_succeeds_in_sqlite_and_postgres_v9_in
                 )
                 .await
                 .expect("active note with 8 KiB incompressible H1 must fit v9 title_fold index");
+
+            // Retitling the 8 KiB H1 note via external observation must write the full
+            // old title into `note_aliases` without triggering PG16 B-tree overflow, and
+            // `resolve_note_alias` must match the exact 8 KiB title while rejecting a
+            // different title sharing the same 256-char prefix.
+            let new_carrier = "# Short Replacement Title\n\nupdated\n";
+            let obs_res = store
+                .accept_external_observation(
+                    ctx.clone(),
+                    Mutation {
+                        identity: CommandIdentity {
+                            scope: scope.clone(),
+                            actor: owner,
+                            key: CommandKey::from_bytes([42; 16]),
+                            hash: ContentDigest::from_bytes(
+                                *blake3::hash(new_carrier.as_bytes()).as_bytes(),
+                            ),
+                        },
+                        preconditions: Preconditions::default(),
+                        input: notarium_core::ports::ExternalObservation {
+                            note: sample_note_id(41),
+                            observed_digest: notarium_syntax::content_digest(new_carrier),
+                            base_revision: created.value.revision.clone(),
+                            disk_identity: ContentDigest::from_bytes([0x42; 32]),
+                            content: notarium_core::ports::ObservedContent::Carrier(
+                                new_carrier.to_owned(),
+                            ),
+                        },
+                    },
+                )
+                .await
+                .expect("retitling 8 KiB H1 note must record note_aliases on both SQLite and PG16");
+            assert!(matches!(
+                obs_res,
+                notarium_core::ports::ExternalObservationResult::Committed(_)
+            ));
+            assert_eq!(
+                store
+                    .resolve_note_alias(ctx.clone(), None, &long_title)
+                    .await
+                    .expect("resolve_note_alias for full 8 KiB old title"),
+                Some(notarium_core::model::NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: sample_note_id(41),
+                })
+            );
+            let mut same_prefix_different_tail = long_title;
+            same_prefix_different_tail.pop();
+            same_prefix_different_tail.push('!');
+            assert_eq!(
+                store
+                    .resolve_note_alias(ctx, None, &same_prefix_different_tail)
+                    .await
+                    .expect("resolve_note_alias prefix collision check"),
+                None,
+                "prefix-indexed alias lookup must still verify full title equality"
+            );
         }
     };
 
@@ -1241,18 +1299,31 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
             "{msg}: expected CHECK constraint failure, got {err}"
         );
     };
+    // First prove a valid `kind='tool'` row with `tool_call_id` and `body_format=0` succeeds,
+    // then verify changing ONLY `body_format` to `2` trips the `body_format` CHECK constraint.
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            tool_call_id, inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES (?,'thread',2,1,'r2','tool','owner','call-ok','ok','[]',0,1,1,2,0,0)",
+    )
+    .bind(sid_sq.as_str())
+    .execute(&mut sq)
+    .await
+    .expect("SQLite v1 must accept valid kind='tool' row with tool_call_id and body_format = 0");
     assert_sqlite_check_err(
         sqlx::query(
             "INSERT INTO chat_entries(
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+                tool_call_id, inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format
-             ) VALUES (?,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
+             ) VALUES (?,'thread',3,2,'r3','tool','owner','call-bad','ok','[]',0,1,2,3,0,2)",
         )
         .bind(sid_sq.as_str())
         .execute(&mut sq)
         .await,
-        "SQLite v1 must reject obsolete body_format = 2 on chat_entries",
+        "SQLite v1 must reject obsolete body_format = 2 on an otherwise valid tool entry",
     );
     assert_sqlite_check_err(
         sqlx::query(
@@ -1361,19 +1432,33 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         .is_err(),
         "PG v1 must reject obsolete staged_chat owner_kind"
     );
+    // Positive control: identical tool row with `tool_call_id` and `body_format = 0` succeeds.
+    sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            tool_call_id, inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES ($1,'thread',2,1,'r2','tool','owner','call-ok','ok','[]',0,1,1,2,0,0)",
+    )
+    .bind(sid_pg.as_str())
+    .execute(&mut raw)
+    .await
+    .expect("PG v1 must accept valid kind='tool' row with tool_call_id and body_format = 0");
+    let pg_bf_err = sqlx::query(
+        "INSERT INTO chat_entries(
+            space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
+            tool_call_id, inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
+            branch_depth, created_space_seq, human_origin, body_format
+         ) VALUES ($1,'thread',3,2,'r3','tool','owner','call-bad','ok','[]',0,1,2,3,0,2)",
+    )
+    .bind(sid_pg.as_str())
+    .execute(&mut raw)
+    .await
+    .expect_err("PG v1 must reject obsolete body_format = 2 on an otherwise valid tool entry");
+    let pg_bf_msg = pg_bf_err.to_string();
     assert!(
-        sqlx::query(
-            "INSERT INTO chat_entries(
-                space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
-                inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
-                branch_depth, created_space_seq, human_origin, body_format
-             ) VALUES ($1,'thread',2,1,'r2','tool','owner','ok','[]',0,1,1,2,0,2)",
-        )
-        .bind(sid_pg.as_str())
-        .execute(&mut raw)
-        .await
-        .is_err(),
-        "PG v1 must reject obsolete body_format = 2 on chat_entries"
+        pg_bf_msg.contains("body_format"),
+        "PG error must come from body_format CHECK constraint, got: {pg_bf_msg}"
     );
     assert!(
         sqlx::query(
@@ -1809,4 +1894,285 @@ async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling
         rt.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn l1_purge_erases_schema_note_rows_and_oversized_slug_rejected_both_dialects() {
+    use notarium_core::error::ValidationReason;
+    use notarium_core::ids::{CommandKey, ContentDigest, GrantId, RequestId};
+    use notarium_core::ports::{
+        CreateNote, DeleteDisposition, DeleteNote, Mutation, NoteWritePort, Preconditions,
+        SpaceContext,
+    };
+    use notarium_core::receipt::CommandIdentity;
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    for pg in [false, true] {
+        let temp = TempDataRoot::new(if pg {
+            "l1-schema-purge-pg"
+        } else {
+            "l1-schema-purge-sq"
+        });
+        let cfg = if pg {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(95), &schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(96), temp.data_root())
+        };
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open runtime");
+        let owner = sample_principal_id(95);
+        let space_id = sample_space_id(95);
+        let inc = sample_incarnation(95);
+        let root = sample_folder_id(95);
+        let scope = HistoryScope {
+            space_id: space_id.clone(),
+            incarnation: inc,
+        };
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: space_id.clone(),
+                incarnation: inc,
+                root_folder_id: root,
+                slug: "schema-purge".to_owned(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let auth = notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([95; 16]),
+                std::collections::BTreeMap::from([(
+                    space_id.clone(),
+                    notarium_core::auth::SpaceGrant {
+                        role: notarium_core::auth::SpaceRole::Owner,
+                        read_classes: notarium_core::classes::DocClass::all(),
+                        write_classes: notarium_core::classes::DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            ),
+        );
+        let ctx = SpaceContext::new(
+            auth,
+            scope.clone(),
+            notarium_core::ports::CallBudget {
+                request: RequestId::from_bytes([95; 16]),
+                cancellation: notarium_core::ports::Cancellation::default(),
+                remaining: std::time::Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+
+        // Oversized slug (>255 bytes) must fail validation cleanly on both SQLite and PG16.
+        let oversized_slug = "a".repeat(300);
+        let bad_slug_res = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([94; 16]),
+                        hash: ContentDigest::from_bytes([94; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: sample_note_id(94),
+                        parent: None,
+                        slug: oversized_slug,
+                        class: notarium_core::classes::DocClass::UserDoc,
+                        carrier: "# Too long slug\n".to_owned(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await;
+        assert_validation_err(&bad_slug_res, ValidationReason::FilenameTooLong);
+
+        // Creating a Space field schema note populates `space_field_schemas`; hard-purging
+        // that note MUST erase its `space_field_schemas` row on both SQLite and PG16.
+        let schema_note = sample_note_id(95);
+        store
+            .update_space_schema(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([95; 16]),
+                        hash: ContentDigest::from_bytes([95; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_canonical::UpdateSpaceSchema {
+                        schema_note: schema_note.clone(),
+                        parent: None,
+                        slug: "schema".to_owned(),
+                        carrier: "---\ntitle: Schema\n---\n".to_owned(),
+                        schema: std::collections::BTreeMap::from([(
+                            "secret_tag".to_owned(),
+                            notarium_core::query::FieldSchema {
+                                kind: notarium_core::query::FieldType::Scalar(
+                                    notarium_core::query::ScalarType::String,
+                                ),
+                                nullable: true,
+                            },
+                        )]),
+                        expected_schema_revision: None,
+                    },
+                },
+            )
+            .await
+            .expect("create schema note");
+
+        let count_schemas = || async {
+            if pg {
+                let mut conn = fixtures.open_raw_pg().await;
+                let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM \"{schema}\".space_field_schemas WHERE space_id = $1 AND schema_note_id = $2"
+                )))
+                .bind(space_id.as_str())
+                .bind(schema_note.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                let _ = conn.close().await;
+                count
+            } else {
+                let mut conn = temp.open_raw_sqlite().await;
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM space_field_schemas WHERE space_id = ? AND schema_note_id = ?",
+                )
+                .bind(space_id.as_str())
+                .bind(schema_note.as_str())
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                let _ = conn.close().await;
+                count
+            }
+        };
+        assert_eq!(
+            count_schemas().await,
+            1,
+            "pg={pg}: schema note creation must populate space_field_schemas"
+        );
+
+        store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([96; 16]),
+                        hash: ContentDigest::from_bytes([96; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .expect("trash schema note");
+        store
+            .delete_note(
+                ctx,
+                Mutation {
+                    identity: CommandIdentity {
+                        scope,
+                        actor: owner,
+                        key: CommandKey::from_bytes([97; 16]),
+                        hash: ContentDigest::from_bytes([97; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .expect("hard purge schema note");
+
+        assert_eq!(
+            count_schemas().await,
+            0,
+            "pg={pg}: hard purge of schema note must delete its space_field_schemas row"
+        );
+        runtime.shutdown().await.unwrap();
+    }
+    fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test]
+async fn l1_mismatched_sqlite_cas_pair_does_not_bootstrap_tables_or_clean_staging() {
+    // Prepare a valid non-empty SQLite DB that has zero tables (e.g. created then dropped)
+    // alongside a foreign populated CAS directory containing a `.staging` file and `.pairing.json`.
+    let temp = TempDataRoot::new("l1-pairing-no-mutate");
+    let root = temp.data_root();
+    std::fs::create_dir_all(root.canonical().parent().unwrap()).unwrap();
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(root.canonical())
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query("CREATE TABLE dummy(x INT); DROP TABLE dummy;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let _ = conn.close().await;
+    }
+    assert!(
+        std::fs::metadata(root.canonical()).unwrap().len() > 0,
+        "precondition: empty-table SQLite file must have non-zero size"
+    );
+
+    let blobs_root = root.root().join("blobs");
+    let staging_dir = blobs_root.join(".staging");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    let staging_sentinel = staging_dir.join("keep-me.tmp");
+    std::fs::write(&staging_sentinel, b"staging-data").unwrap();
+    let foreign_blob_dir = blobs_root.join("ForeignSpace").join("00");
+    std::fs::create_dir_all(&foreign_blob_dir).unwrap();
+    std::fs::write(foreign_blob_dir.join("pub_foreign.zst"), b"foreign-blob").unwrap();
+    std::fs::write(
+        blobs_root.join(".pairing.json"),
+        br#"{"installation_id":"00000000-0000-0000-0000-000000000099"}"#,
+    )
+    .unwrap();
+
+    let cfg = CanonicalConfig::local_default(sample_installation_id(98), root.clone());
+    let opened = CanonicalRuntime::open(cfg).await;
+    assert!(
+        opened.is_err(),
+        "mismatched empty-table SQLite + populated foreign CAS must fail pairing check"
+    );
+
+    // Neither the SQLite schema nor the CAS `.staging` directory may have been mutated!
+    assert!(
+        staging_sentinel.exists(),
+        "failed pairing check must NOT delete CAS .staging files"
+    );
+    let mut conn = temp.open_raw_sqlite().await;
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let _ = conn.close().await;
+    assert_eq!(
+        table_count, 0,
+        "failed pairing check must NOT bootstrap schema tables into SQLite"
+    );
 }

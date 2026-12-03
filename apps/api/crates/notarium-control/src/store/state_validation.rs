@@ -100,10 +100,148 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 return Err(invalid(ValidationReason::InvalidAuthority));
             }
         }
-        TargetRecord::ProviderResources { wire, .. } => {
-            if !matches!(wire.as_str(), "openai-compatible" | "ollama") {
-                return Err(invalid(ValidationReason::InvalidState));
+        TargetRecord::Credentials {
+            id,
+            owner_id,
+            name,
+            kind,
+            secret,
+            injection,
+            disabled_at,
+            rpm,
+            tpm,
+            consent_epoch,
+            runtime_epoch,
+            revision,
+            created_at,
+            updated_at,
+        } => {
+            if kind == "oidc-client-secret" {
+                CredentialId::parse(id)?;
+                PrincipalId::parse(owner_id)?;
+                let injection_val: serde_json::Value = parse(injection)?;
+                if name.trim().is_empty()
+                    || secret.is_empty()
+                    || !injection_val.is_object()
+                    || *consent_epoch <= 0
+                    || *runtime_epoch <= 0
+                    || *revision <= 0
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            } else {
+                crate::service::provider::records::credential_info(
+                    &super::target::CredentialsRow {
+                        id: id.clone(),
+                        owner_id: owner_id.clone(),
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        secret: secret.clone(),
+                        injection: injection.clone(),
+                        disabled_at: *disabled_at,
+                        rpm: *rpm,
+                        tpm: *tpm,
+                        consent_epoch: *consent_epoch,
+                        runtime_epoch: *runtime_epoch,
+                        revision: *revision,
+                        created_at: *created_at,
+                        updated_at: *updated_at,
+                    },
+                )?;
             }
+        }
+        TargetRecord::ProviderResources {
+            id,
+            owner_id,
+            name,
+            wire,
+            base_url,
+            headers,
+            credential_id,
+            consent_epoch,
+            runtime_epoch,
+            default_model,
+            timeouts,
+            rpm,
+            tpm,
+            disabled_at,
+            revision,
+        } => {
+            crate::service::provider::records::resource_info(
+                &super::target::ProviderResourcesRow {
+                    id: id.clone(),
+                    owner_id: owner_id.clone(),
+                    name: name.clone(),
+                    wire: wire.clone(),
+                    base_url: base_url.clone(),
+                    headers: headers.clone(),
+                    credential_id: credential_id.clone(),
+                    consent_epoch: *consent_epoch,
+                    runtime_epoch: *runtime_epoch,
+                    default_model: default_model.clone(),
+                    timeouts: timeouts.clone(),
+                    rpm: *rpm,
+                    tpm: *tpm,
+                    disabled_at: *disabled_at,
+                    revision: *revision,
+                },
+            )?;
+        }
+        TargetRecord::ProviderModels {
+            resource_id,
+            model_id,
+            wire_model_name,
+            kind,
+            tokenizer_profile,
+            max_input,
+            max_output,
+            dimension,
+            capabilities,
+            revision,
+        } => {
+            crate::service::provider::records::model_info(&super::target::ProviderModelsRow {
+                resource_id: resource_id.clone(),
+                model_id: model_id.clone(),
+                wire_model_name: wire_model_name.clone(),
+                kind: kind.clone(),
+                tokenizer_profile: tokenizer_profile.clone(),
+                max_input: *max_input,
+                max_output: *max_output,
+                dimension: *dimension,
+                capabilities: capabilities.clone(),
+                revision: *revision,
+            })?;
+        }
+        TargetRecord::ProviderAttachments {
+            id,
+            resource_id,
+            target_kind,
+            target_owner,
+            target_space,
+            target_project,
+            resource_epoch,
+            credential_epoch,
+            state,
+            disclosure,
+            expires_at,
+            revision,
+        } => {
+            crate::service::provider::records::attachment_info(
+                &super::target::ProviderAttachmentsRow {
+                    id: id.clone(),
+                    resource_id: resource_id.clone(),
+                    target_kind: target_kind.clone(),
+                    target_owner: target_owner.clone(),
+                    target_space: target_space.clone(),
+                    target_project: target_project.clone(),
+                    resource_epoch: *resource_epoch,
+                    credential_epoch: *credential_epoch,
+                    state: state.clone(),
+                    disclosure: disclosure.clone(),
+                    expires_at: *expires_at,
+                    revision: *revision,
+                },
+            )?;
         }
         TargetRecord::ProviderPreferences { model_kind, .. } => {
             if !matches!(model_kind.as_str(), "completion" | "embedding") {

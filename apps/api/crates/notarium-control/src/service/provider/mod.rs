@@ -8,7 +8,7 @@ mod execution;
 pub(crate) mod inventory;
 pub(crate) mod offers;
 mod ports;
-mod records;
+pub(crate) mod records;
 mod recovery;
 pub(crate) mod selection;
 pub use selection::ResolvedSearchEmbeddingModel;
@@ -238,9 +238,7 @@ impl ProviderService {
             + Send
             + 'a,
     {
-        if ctx.auth().taint().is_tainted() {
-            return Err(notarium_core::DomainError::CrossSpaceTainted.into());
-        }
+        ctx.auth().authorize_human_management()?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
@@ -317,9 +315,7 @@ impl ProviderService {
             ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
             + Send,
     {
-        if ctx.auth().taint().is_tainted() {
-            return Err(notarium_core::DomainError::CrossSpaceTainted.into());
-        }
+        ctx.auth().authorize_human_management()?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;

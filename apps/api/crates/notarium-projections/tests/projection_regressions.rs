@@ -524,16 +524,38 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         )
         .await
         .unwrap();
+    let (allowed_proj, _) = create_folder(&store, &owner_b, None, "allowed-proj", true).await;
+    let (forbidden_proj, _) = create_folder(&store, &owner_b, None, "forbidden-proj", true).await;
     sync(&store, &runtime, &scope_b).await;
-    for notes in [false, true] {
+    #[derive(Clone, Copy, Debug)]
+    enum PlannerMode {
+        Notes,
+        GraphSuperclusters,
+        GraphLensProject,
+    }
+    for mode in [
+        PlannerMode::Notes,
+        PlannerMode::GraphSuperclusters,
+        PlannerMode::GraphLensProject,
+    ] {
         for (key, allowed) in [("weight", false), ("undeclared", false), ("weight", true)] {
             let mut requested = grants.clone();
             if !allowed {
-                requested
-                    .get_mut(&scope_b.space_id)
-                    .unwrap()
-                    .read_classes
-                    .clear();
+                let grant = requested.get_mut(&scope_b.space_id).unwrap();
+                match mode {
+                    PlannerMode::Notes | PlannerMode::GraphLensProject => {
+                        // Valid SpaceContext pinned to `allowed_proj` while querying
+                        // `forbidden_proj` so the planner actually executes and must
+                        // authorize before field schema lookup or cross-space taint.
+                        grant.project_root = Some(allowed_proj.clone());
+                    }
+                    PlannerMode::GraphSuperclusters => {
+                        // Valid SpaceContext with incomplete read_classes so
+                        // `query_graph(Superclusters)` actually executes and must fail
+                        // authorization before interpreting filter fields or tainting.
+                        grant.read_classes = BTreeSet::from([DocClass::UserDoc]);
+                    }
+                }
             }
             let auth = human
                 .for_agent_run(
@@ -543,14 +565,6 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                     requested,
                 )
                 .unwrap();
-            if !allowed {
-                assert!(matches!(
-                    SpaceContext::new(auth.clone(), scope_b.clone(), budget()),
-                    Err(DomainError::ResourceNotFound)
-                ));
-                assert!(!auth.taint().is_tainted());
-                continue;
-            }
             let ctx = SpaceContext::new(auth, scope_b.clone(), budget()).unwrap();
             let filter = FieldFilterAstV1 {
                 version: 1,
@@ -559,14 +573,19 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                     value: ScalarValue::String("high".into()),
                 },
             };
-            let error = if notes {
-                engine
+            let target_folder = if allowed {
+                allowed_proj.clone()
+            } else {
+                forbidden_proj.clone()
+            };
+            let error = match mode {
+                PlannerMode::Notes => engine
                     .list_notes(
                         ctx.clone(),
                         ReadRequest::Open {
                             query: NoteQuery {
                                 tag: None,
-                                folder: None,
+                                folder: Some(target_folder),
                                 recursive: true,
                                 classes: DocClass::all(),
                                 lifecycle: LifecycleMask::Active,
@@ -582,9 +601,8 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                         },
                     )
                     .await
-                    .unwrap_err()
-            } else {
-                engine
+                    .unwrap_err(),
+                PlannerMode::GraphSuperclusters => engine
                     .query_graph(
                         ctx.clone(),
                         GraphQuery {
@@ -594,14 +612,35 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
                         },
                     )
                     .await
-                    .unwrap_err()
+                    .unwrap_err(),
+                PlannerMode::GraphLensProject => engine
+                    .query_graph(
+                        ctx.clone(),
+                        GraphQuery {
+                            tier: GraphTier::Lens {
+                                cluster: None,
+                                project: Some(target_folder),
+                                tags: vec![],
+                            },
+                            filter,
+                            causal: None,
+                        },
+                    )
+                    .await
+                    .unwrap_err(),
             };
             let expected = if allowed {
                 DomainError::validation(ValidationReason::InvalidQuery)
+            } else if matches!(mode, PlannerMode::GraphSuperclusters) {
+                DomainError::AccessDenied
             } else {
                 DomainError::ResourceNotFound
             };
-            assert_eq!(error, PortError::Domain(expected));
+            assert_eq!(
+                error,
+                PortError::Domain(expected),
+                "mode={mode:?}, key={key}, allowed={allowed}: planner must authorize before schema validation"
+            );
             assert_eq!(ctx.auth().taint().is_tainted(), allowed);
         }
     }
@@ -4161,24 +4200,49 @@ async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
     // 2. Permanent publication close while `stopped` remains live (uncertain rotation
     //    commit path) must wake an actively parked EventStream and fail fast with
     //    exact `ValidationReason::NotReady` (not via `shutdown()` cancelling `stopped`).
-    let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    //    Use a separate quiescent Space with zero prior purge/graph-settle traffic so no
+    //    concurrent `GraphSettled` event can race with the parked read or falsely wake it.
+    let (quiet_scope, quiet_owner) = open_space(&store, SpaceKind::Personal).await;
+    sync(&store, &runtime, &quiet_scope).await;
+    let quiet_head = store
+        .read_space(&quiet_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
     let bus = engine.event_bus();
     let mut stream = bus
         .subscribe(
-            owner.clone(),
+            quiet_owner.clone(),
             notarium_core::receipt::ChangeCursor {
-                scope: scope.clone(),
-                after: head,
+                scope: quiet_scope.clone(),
+                after: quiet_head,
             },
         )
         .await
         .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let mut parked_next = tokio::spawn(async move {
-        let outcome = stream.next().await;
+        let outcome = {
+            let mut next_fut = std::pin::pin!(stream.next());
+            let first_poll = std::future::poll_fn(|cx| {
+                let poll = next_fut.as_mut().poll(cx);
+                std::task::Poll::Ready(poll)
+            })
+            .await;
+            if let std::task::Poll::Ready(early) = first_poll {
+                let _ = entered_tx.send(false);
+                return early;
+            }
+            let _ = entered_tx.send(true);
+            next_fut.await
+        };
         drop(stream);
         outcome
     });
-    // Confirm the stream is actively parked waiting for new events before closing publication.
+    assert!(
+        entered_rx.await.unwrap(),
+        "EventStream::next on a quiescent Space must genuinely observe Poll::Pending before publication close"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut parked_next)
             .await

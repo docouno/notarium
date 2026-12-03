@@ -1548,7 +1548,7 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
     await_model(resolver.current_target()).await;
     assert_eq!(
         *provider.project_parts.lock().unwrap(),
-        [first.clone(), next]
+        [first.clone(), next.clone()]
     );
     // Active remote indexing embedded UserDoc notes in both projects (positive control)
     // while sending ZERO EncryptedNote titles or ciphertext bytes to ModelProvider::embed.
@@ -1566,14 +1566,63 @@ pub async fn scoped_backfill_recovers_and_rechecks_selection(
             "EncryptedNote content or title leaked to remote embedder: {embedded:?}"
         );
     }
-    let ctx_enc_check = context(&space.scope, &owner);
-    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
-        let mut q = query(secret_q);
+    // Use an authorized project-scoped query targeting active remote project `next` (P)
+    // so vector search actually invokes the remote embedder instead of falling back to lexical.
+    let ctx_enc_check = context_with_grant(
+        &space.scope,
+        &owner,
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: Some(next.folder_id.clone()),
+        },
+    );
+    let p_user_note = sample_note_id(tag + 3);
+    let q_enc_note = sample_note_id(tag + 4);
+    let p_enc_note = sample_note_id(tag + 5);
+    {
+        let before = provider.queries.lock().unwrap().len();
+        let mut q = query("source from project P");
         q.classes.clear();
+        q.folder = Some(next.folder_id.clone());
         let res = engine.search(ctx_enc_check.clone(), q).await.unwrap();
         assert!(
-            res.hits.is_empty(),
-            "EncryptedNote must never appear in active remote search for `{secret_q}`"
+            provider.queries.lock().unwrap().len() > before,
+            "positive control must actually invoke the remote query embedder"
+        );
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| h.card.document.provenance().reference().note_id == p_user_note),
+            "positive control must return the eligible UserDoc hit in project P, got: {:?}",
+            res.hits
+        );
+        assert!(
+            res.hits.iter().all(|h| {
+                let id = &h.card.document.provenance().reference().note_id;
+                id != &p_enc_note && id != &q_enc_note
+            }),
+            "EncryptedNote must never appear in remote search results"
+        );
+    }
+    for secret_q in ["Secret Encrypted Remote", "BEGIN AGE"] {
+        let before = provider.queries.lock().unwrap().len();
+        let mut q = query(secret_q);
+        q.classes.clear();
+        q.folder = Some(next.folder_id.clone());
+        let res = engine.search(ctx_enc_check.clone(), q).await.unwrap();
+        assert!(
+            provider.queries.lock().unwrap().len() > before,
+            "remote search for `{secret_q}` must invoke the remote embedder rather than lexical fallback"
+        );
+        assert!(
+            res.hits.iter().all(|h| {
+                let id = &h.card.document.provenance().reference().note_id;
+                id != &p_enc_note && id != &q_enc_note
+            }),
+            "EncryptedNote must never appear in active remote search for `{secret_q}`, got: {:?}",
+            res.hits
         );
     }
 

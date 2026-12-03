@@ -203,14 +203,30 @@ impl ControlService {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     }
-                    for entry in entries {
-                        if let ContextEntry::Note(note) = &entry.entry {
+                    let ordered_notes: Vec<NoteRef> = entries
+                        .iter()
+                        .filter_map(|entry| match &entry.entry {
+                            ContextEntry::Note(note) => Some(note.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !ordered_notes.is_empty() {
+                        let visible = budget
+                            .run(
+                                self.catalog_visible_notes_batch(&current, ordered_notes.clone()),
+                                CommitEffect::NotCommitted,
+                            )
+                            .await?;
+                        if let Some(missing) =
+                            ordered_notes.iter().find(|note| !visible.contains(*note))
+                        {
                             budget
                                 .run(
-                                    self.catalog_note(&current, note),
+                                    self.catalog_note(&current, missing),
                                     CommitEffect::NotCommitted,
                                 )
                                 .await?;
+                            return Err(DomainError::ResourceNotFound.into());
                         }
                     }
                     order_sets_out = Some(sets_map);

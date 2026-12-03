@@ -31,33 +31,51 @@ impl ControlService {
         }
         let detail = if let Some(record) = record {
             let mut value: AgentCallDetail = parse(&record.payload)?;
-            let mut resources = Vec::new();
-            for resource in value.resources {
-                let permitted = match &resource {
-                    TelemetryResource::Note(note) => self.catalog_note(ctx, note).await.map(|_| ()),
-                    TelemetryResource::Folder(folder) => {
-                        self.catalog_folder(ctx, folder).await.map(|_| ())
-                    }
+            let mut note_refs = Vec::new();
+            let mut folder_refs = Vec::new();
+            let mut space_ids = std::collections::BTreeSet::new();
+            for resource in &value.resources {
+                match resource {
+                    TelemetryResource::Note(note) => note_refs.push(note.clone()),
+                    TelemetryResource::Folder(folder) => folder_refs.push(folder.clone()),
                     TelemetryResource::Space(space) => {
-                        if ctx
-                            .auth()
-                            .spaces()
-                            .get(space)
-                            .is_none_or(|grant| grant.read_classes.is_empty())
-                        {
-                            Err(DomainError::ResourceNotFound.into())
-                        } else {
-                            self.catalog_space(ctx, space).await.map(|_| ())
-                        }
+                        space_ids.insert(space.clone());
                     }
-                };
-                match permitted {
-                    Ok(()) => resources.push(resource),
+                }
+            }
+            let visible_notes = if note_refs.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                self.catalog_visible_notes_batch(ctx, note_refs).await?
+            };
+            let visible_folders = if folder_refs.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                self.catalog_visible_folders_batch(ctx, folder_refs).await?
+            };
+            let mut visible_spaces = std::collections::BTreeSet::new();
+            for space in space_ids {
+                if ctx
+                    .auth()
+                    .spaces()
+                    .get(&space)
+                    .is_none_or(|grant| grant.read_classes.is_empty())
+                {
+                    continue;
+                }
+                match self.catalog_space(ctx, &space).await {
+                    Ok(_) => {
+                        visible_spaces.insert(space);
+                    }
                     Err(e) if hidden(&e) => (),
                     Err(e) => return Err(e),
                 }
             }
-            value.resources = resources;
+            value.resources.retain(|resource| match resource {
+                TelemetryResource::Note(note) => visible_notes.contains(note),
+                TelemetryResource::Folder(folder) => visible_folders.contains(folder),
+                TelemetryResource::Space(space) => visible_spaces.contains(space),
+            });
             Some(value)
         } else {
             None

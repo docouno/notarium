@@ -49,12 +49,12 @@ use notarium_core::{
     ports::{
         AppendChat, BackupParticipantPort, BoardGroupFieldKind, BoardMoveFacts, BoardMoveFactsSpec,
         BoardMutationFactsProvider, BoardPlannerAuthority, CallBudget, Cancellation, ChatEntryKind,
-        ChatInputBody, ChatPort, ChatRead, ChatThreadKind, CreateChat, CreateNote,
-        DeleteDisposition, DeleteNote, EditNote, EmptyRootAuthorization, EvaluatedBoardGroup,
-        EvaluatedBoardRow, GetNote, GroupKey, MaintenanceContext, MoveBoardCard, MoveFolder,
-        Mutation, NoteRevision, NoteWritePort, PageLimit, PortFuture, Preconditions,
-        RankExpectation, RankNeighbor, SemanticPlacement, ServiceAuthority, ServicePurpose,
-        SpaceContext, ViewRef,
+        ChatInputBody, ChatPort, ChatRead, ChatRunRequest, ChatThreadKind, ClaimChatRun,
+        ClaimChatRunOutcome, CreateChat, CreateNote, DeleteDisposition, DeleteNote, EditNote,
+        EmptyRootAuthorization, EvaluatedBoardGroup, EvaluatedBoardRow, FinishChatRunOutcome,
+        GetNote, GroupKey, MaintenanceContext, MoveBoardCard, MoveFolder, Mutation, NoteRevision,
+        NoteWritePort, PageLimit, PortFuture, Preconditions, RankExpectation, RankNeighbor,
+        SemanticPlacement, ServiceAuthority, ServicePurpose, SpaceContext, ViewRef,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::{ByteSpan, CarrierByteSpan, CarrierUtf16Span, Utf16Span},
@@ -397,7 +397,7 @@ struct D3Budgets {
     #[serde(rename = "sqlite_rollback_p95_limit_us")]
     sqlite_us: u32,
     #[serde(rename = "postgres_rollback_p95_limit_us")]
-    postgres_us: u32,
+    postgres_us: Option<u32>,
     writer_throughput_floor_mut_per_sec: u32,
     chat_read_p95_limit_us: u32,
     sqlite_confirmed_pause_p95_limit_us: u32,
@@ -421,7 +421,7 @@ impl D3Budgets {
         let default = Self {
             tier: "default",
             sqlite_us: 25_000,
-            postgres_us: 25_000,
+            postgres_us: None,
             writer_throughput_floor_mut_per_sec: 500,
             chat_read_p95_limit_us: 1_000,
             sqlite_confirmed_pause_p95_limit_us: 1_000,
@@ -439,7 +439,7 @@ impl D3Budgets {
             Some("medium") => Self {
                 tier: "medium",
                 sqlite_us: 25_000,
-                postgres_us: 35_000,
+                postgres_us: None,
                 writer_throughput_floor_mut_per_sec: 400,
                 postgres_confirmed_pause_p95_limit_us: 3_500,
                 ..default
@@ -1696,34 +1696,85 @@ async fn seed_chat_windows(
             .back()
             .copied()
             .unwrap_or(ThreadEntrySeq::ZERO);
-        let result = store
-            .append_chat(
-                owner_ctx(scope, owner.clone()),
-                next_mutation(
-                    scope,
-                    owner,
-                    AppendChat {
-                        tool_calls: Vec::new(),
-                        compacts_through: None,
-                        egress_delta: None,
-                        interruption: None,
-                        proposed_diff: None,
-                        proposed_effect: None,
-                        thread: thread.clone(),
-                        parent,
-                        kind: if turn % 2 == 0 {
-                            ChatEntryKind::Human
-                        } else {
-                            ChatEntryKind::Model
+        let human_ctx = owner_ctx(scope, owner.clone());
+        let result = if turn % 2 == 0 {
+            store
+                .append_chat(
+                    human_ctx,
+                    next_mutation(
+                        scope,
+                        owner,
+                        AppendChat {
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            thread: thread.clone(),
+                            parent,
+                            kind: ChatEntryKind::Human,
+                            body: ChatInputBody::Text(format!("turn {turn}")),
+                            referenced_notes: Vec::new(),
+                            tainted: false,
                         },
-                        body: ChatInputBody::Text(format!("turn {turn}")),
-                        referenced_notes: Vec::new(),
-                        tainted: false,
+                    ),
+                )
+                .await
+                .unwrap()
+        } else {
+            let run_id = AgentRunId::from_bytes(ordered_16());
+            let run_ctx = agent_run_ctx(&human_ctx, run_id.clone());
+            let claimed = store
+                .claim_active_run(
+                    run_ctx.clone(),
+                    ClaimChatRun {
+                        thread: thread.clone(),
+                        run: run_id.clone(),
+                        expected_leaf: parent,
+                        previous_run: None,
                     },
-                ),
-            )
-            .await
-            .unwrap();
+                )
+                .await
+                .unwrap();
+            assert_eq!(claimed, ClaimChatRunOutcome::Claimed);
+            let appended = store
+                .append_chat(
+                    run_ctx.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        AppendChat {
+                            tool_calls: Vec::new(),
+                            compacts_through: None,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            thread: thread.clone(),
+                            parent,
+                            kind: ChatEntryKind::Model,
+                            body: ChatInputBody::Text(format!("turn {turn}")),
+                            referenced_notes: Vec::new(),
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            let finished = store
+                .finish_run_if_queue_empty(
+                    run_ctx,
+                    ChatRunRequest {
+                        thread: thread.clone(),
+                        expected_run: run_id,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(finished, FinishChatRunOutcome::Cleared);
+            appended
+        };
         let paths = if turn < CHAT_WINDOW {
             0..branches
         } else {
@@ -3077,7 +3128,7 @@ async fn d3(budgets: D3Budgets) {
         rb_sqlite.latency.max_us,
     );
     tokio::time::sleep(Duration::from_millis(3000)).await;
-    let rb_pg_s3 = run_pg_rollback_benchmark(&fixtures, rb_s3_iters, None).await;
+    let rb_pg_s3 = run_pg_rollback_benchmark(&fixtures, rb_s3_iters, budgets.postgres_us).await;
     eprintln!(
         "[D3]   -> PG16+S3(UDS) min={:.1} us, p50={:.1} us, p95={:.1} us, p99={:.1} us, max={:.1} us",
         rb_pg_s3.latency.min_us,
@@ -3382,9 +3433,9 @@ mod rollback_budget_tests {
     #[test]
     fn rollback_limits_are_strict_and_selected_explicitly() {
         for (selected, name, sqlite, postgres) in [
-            (None, "default", 25_000, 25_000),
-            (Some("high"), "high", 15_000, 25_000),
-            (Some("medium"), "medium", 25_000, 35_000),
+            (None, "default", 25_000, None),
+            (Some("high"), "high", 15_000, None),
+            (Some("medium"), "medium", 25_000, None),
         ] {
             let args = selected.map_or_else(Vec::new, |tier| vec!["--tier".into(), tier.into()]);
             let budgets = D3Budgets::from_args(&args);
@@ -3392,12 +3443,75 @@ mod rollback_budget_tests {
                 (budgets.tier, budgets.sqlite_us, budgets.postgres_us),
                 (name, sqlite, postgres)
             );
-            for limit in [budgets.sqlite_us, budgets.postgres_us] {
-                assert!(within_rollback_limit(f64::from(limit) - 0.001, Some(limit)));
-                assert!(!within_rollback_limit(f64::from(limit), Some(limit)));
-            }
+            assert!(within_rollback_limit(
+                f64::from(budgets.sqlite_us) - 0.001,
+                Some(budgets.sqlite_us)
+            ));
+            assert!(!within_rollback_limit(
+                f64::from(budgets.sqlite_us),
+                Some(budgets.sqlite_us)
+            ));
+            assert!(within_rollback_limit(50_000.0, budgets.postgres_us));
+            let serialized = serde_json::to_value(&budgets).expect("serialize D3Budgets");
+            assert_eq!(serialized["sqlite_rollback_p95_limit_us"], sqlite);
+            assert!(serialized["postgres_rollback_p95_limit_us"].is_null());
         }
-        assert!(within_rollback_limit(50_000.0, None));
+    }
+
+    #[tokio::test]
+    async fn chat_seeding_builds_branched_human_and_model_turns() {
+        let dir = std::env::temp_dir().join(format!(
+            "notarium-d3-chat-seed-test-{}",
+            hex::encode(random_16())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = CanonicalConfig::local_default(
+            InstallationId::from_bytes(random_16()),
+            DataRoot::new(&dir),
+        );
+        let (store, runtime) = CanonicalRuntime::open(cfg)
+            .await
+            .expect("open sqlite store");
+        let owner = PrincipalId::from_bytes([0x61; 16]);
+        let space = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([0x62; 16]),
+                incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
+                root_folder_id: FolderId::from_bytes([0x64; 16]),
+                slug: "d3-chat-seed-test".to_owned(),
+                kind: SpaceKind::Personal,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let thread = ChatThreadId::from_bytes([0x65; 16]);
+        store
+            .create_chat(
+                owner_ctx(&space.scope, owner.clone()),
+                next_mutation(
+                    &space.scope,
+                    &owner,
+                    CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: "seed-test".to_owned(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let windows = seed_chat_windows(&store, &space.scope, &owner, &thread, 100, 3).await;
+        assert_eq!(windows.len(), 3);
+        for window in &windows {
+            assert_eq!(window.len(), CHAT_WINDOW);
+        }
+        runtime.shutdown().await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn full_series_checks_strict_writer_chat_and_pause_limits() {

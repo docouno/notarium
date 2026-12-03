@@ -234,6 +234,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         input: SetAbilityMute {
             ability: sys_id.clone(),
             muted: true,
+            expected_revision: None,
         },
     };
     let c1 = service
@@ -255,6 +256,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: note_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -268,6 +270,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: inst_note_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -297,6 +300,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: inst_note_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -313,6 +317,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: note_id.clone(),
                         muted: true,
+                        expected_revision: None
                     },
                 },
             )
@@ -351,6 +356,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: sys_id.clone(),
                         muted: false,
+                        expected_revision: None
                     },
                 },
             )
@@ -414,6 +420,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: sys_id.clone(),
                         muted: false,
+                        expected_revision: None
                     },
                 },
             )
@@ -429,6 +436,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: note_id.clone(),
                         muted: false,
+                        expected_revision: None
                     },
                 },
             )
@@ -445,6 +453,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: inst_note_id.clone(),
                         muted: false,
+                        expected_revision: None
                     },
                 },
             )
@@ -467,6 +476,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                     input: SetAbilityMute {
                         ability: inst_note_id.clone(),
                         muted: false,
+                        expected_revision: None
                     },
                 },
             )
@@ -483,6 +493,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: sys_id.clone(),
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
@@ -544,6 +555,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: p1_mute_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -557,6 +569,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                 input: SetAbilityMute {
                     ability: p2_mute_id.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -1684,6 +1697,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                         input: SetAbilityMute {
                             ability: s2_ability.clone(),
                             muted: true,
+                            expected_revision: None
                         },
                     },
                 )
@@ -1732,6 +1746,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                         input: SetAbilityMute {
                             ability: s2_ability,
                             muted: true,
+                            expected_revision: None
                         },
                     },
                 )

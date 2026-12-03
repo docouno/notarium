@@ -426,13 +426,43 @@ pub(in crate::mcp) async fn apply_links(
             // The committed note revision comes from the exact receipt event.
             // A fresh tip read could include an intervening manual edit and
             // accidentally authorize the next link on content never reviewed.
-            exact_link_revision(call, &scope, &plan.source, &persisted.receipt)
+            let revision = exact_link_revision(call, &scope, &plan.source, &persisted.receipt)
                 .await
-                .map_err(post_commit_link_error)
+                .map_err(post_commit_link_error)?;
+            Ok::<_, PortError>(revision)
         }
         .await;
         match attempt {
             Ok(revision) => {
+                // Revalidate live human authority on the Space, source, and target
+                // after reading the newly committed revision so a revoked member
+                // never receives newly-read metadata while preserving the receipt.
+                let map_post_commit_recheck = |error: PortError| match error {
+                    PortError::Domain(
+                        DomainError::AuthenticationFailed
+                        | DomainError::AccessDenied
+                        | DomainError::ResourceNotFound
+                        | DomainError::SpaceReadOnly
+                        | DomainError::AbilityWriteForbidden,
+                    ) => error,
+                    other => post_commit_link_error(other),
+                };
+                let fresh = call
+                    .registry
+                    .control
+                    .revalidate_proposal_human(
+                        call.account(),
+                        notarium_core::auth::ProposalHumanAccess::Write,
+                    )
+                    .await
+                    .map_err(map_post_commit_recheck)?;
+                call.revalidate_external_reads_with(&fresh)
+                    .map_err(map_post_commit_recheck)?;
+                let fresh_scope = SpaceContext::new(fresh, plan.scope.clone(), call.budget())
+                    .map_err(|err| map_post_commit_recheck(PortError::Domain(err)))?;
+                let _ = authorize_confirmed_link(call, &fresh_scope, plan)
+                    .await
+                    .map_err(map_post_commit_recheck)?;
                 let mut result =
                     json!({"ok": true, "noteId": plan.source, "versionToken": revision});
                 if single {

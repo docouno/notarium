@@ -241,16 +241,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
         call.commit_external_read();
     }
-    let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
-        args.fields.compile(&BTreeMap::new())?
-    } else {
-        let schema = call
-            .registry
-            .engine
-            .space_schema(preflight_scope.clone())
-            .await?;
-        args.fields.compile(&schema)?
-    };
+    let filter_key = args.fields.canonical_key();
     let tag = args.tag.map(|tag| lookup_key(&tag));
     let auth = scope.auth();
     let grant = auth
@@ -275,7 +266,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         &grant.project_root,
         &target.project,
         &folder.reference,
-        &filter,
+        &filter_key,
         &tag,
         limit.get(),
     ))
@@ -319,6 +310,16 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             .clone()
             .map(|cursor| ReadRequest::Continue { cursor })
     } else {
+        let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
+            args.fields.compile(&BTreeMap::new())?
+        } else {
+            let schema = call
+                .registry
+                .engine
+                .space_schema(preflight_scope.clone())
+                .await?;
+            args.fields.compile(&schema)?
+        };
         Some(ReadRequest::Open {
             query: NoteQuery {
                 folder: Some(folder.reference.folder_id.clone()),

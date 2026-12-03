@@ -3120,8 +3120,45 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
 
     // Narrower `scope.primary_classes` must intersect `spaces[primary_space].read_classes`,
     // and `primary_grant.project_root` must backfill `InAppProviderScope.primary_project`.
+    // Grant BOTH `UserDoc` and `Skill` to the source subject AND provider consent so only
+    // `InAppProviderScope.primary_classes` removes `Skill`.
     let pinned_proj = FolderId::from_bytes([0x99; 16]);
-    let narrowed_primary_iap = run_with_inst
+    let mut wide_primary_grants = human_with_inst.spaces().clone();
+    wide_primary_grants
+        .get_mut(&primary_id)
+        .unwrap()
+        .read_classes = BTreeSet::from([DocClass::UserDoc, DocClass::Skill]);
+    let human_wide_primary = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x93; 16]),
+            GrantId::from_bytes([0x94; 16]),
+            wide_primary_grants.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x95; 16],
+        )))
+        .with_human_management(true)
+        .with_instance_space(Some(instance_id.clone())),
+    );
+    let run_wide_primary = human_wide_primary
+        .for_agent_run(
+            AgentRunId::from_bytes([0x96; 16]),
+            primary_id.clone(),
+            ChatAudience::Personal,
+            wide_primary_grants,
+        )
+        .unwrap();
+    assert_eq!(
+        run_wide_primary
+            .spaces()
+            .get(&primary_id)
+            .unwrap()
+            .read_classes,
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        "precondition: source AgentRun must hold both UserDoc and Skill before narrowing"
+    );
+    let narrowed_primary_iap = run_wide_primary
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -3147,6 +3184,42 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
             .read_classes,
         BTreeSet::from([DocClass::UserDoc]),
         "spaces[primary_space].read_classes must be intersected with scope.primary_classes"
+    );
+    // Provider egress narrowing must NOT suppress internal ability-shadowing detection
+    // on Space-root skills owned by the underlying principal.
+    let space_skill_facts = ResourceFacts {
+        space: Space {
+            id: primary_id.clone(),
+            kind: SpaceKind::Shared,
+            lifecycle: SpaceLifecycle::Active,
+        },
+        class: DocClass::Skill,
+        project: None,
+        ancestor_folders: vec![],
+        folder_write_locked: false,
+        note: None,
+    };
+    let iap_with_skill = run_wide_primary
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    assert!(
+        iap_with_skill.can_view_skill_for_shadowing(&space_skill_facts, true),
+        "can_view_skill_for_shadowing must remain independent of in_app_provider narrowing"
     );
     assert_eq!(
         narrowed_primary_iap

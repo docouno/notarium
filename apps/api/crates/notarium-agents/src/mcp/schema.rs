@@ -358,7 +358,49 @@ impl ToolName {
         };
         let mut fields = fields;
         fields.push(opt("session", Input::Episode));
-        object(fields)
+        match self {
+            Link => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::OneOfRequired(&["to", "toTitle"]),
+            },
+            UseRole => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::AnyOfRequired(&["role", "name", "ref"]),
+            },
+            UseSkill => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::AnyOfRequired(&["skill", "name", "ref"]),
+            },
+            _ => object(fields),
+        }
+    }
+}
+
+enum ObjectRule {
+    OneOfRequired(&'static [&'static str]),
+    AnyOfRequired(&'static [&'static str]),
+}
+
+impl ObjectRule {
+    fn satisfies(&self, object: &Map<String, Value>) -> bool {
+        match self {
+            Self::OneOfRequired(keys) => {
+                keys.iter().filter(|k| object.contains_key(**k)).count() == 1
+            }
+            Self::AnyOfRequired(keys) => keys.iter().any(|k| object.contains_key(*k)),
+        }
+    }
+
+    fn apply_schema(&self, schema: &mut Map<String, Value>) {
+        let (keyword, keys) = match self {
+            Self::OneOfRequired(keys) => ("oneOf", *keys),
+            Self::AnyOfRequired(keys) => ("anyOf", *keys),
+        };
+        let branches: Vec<Value> = keys
+            .iter()
+            .map(|key| json!({ "required": [key] }))
+            .collect();
+        schema.insert(keyword.to_owned(), Value::Array(branches));
     }
 }
 
@@ -383,6 +425,10 @@ enum Input {
         max: usize,
     },
     Object(Vec<Field>),
+    ConstrainedObject {
+        fields: Vec<Field>,
+        rule: ObjectRule,
+    },
     Map(Box<Input>),
     AnyOf(Vec<Input>),
     OneOf(Vec<Input>),
@@ -459,6 +505,20 @@ impl Input {
                     None => !field.required,
                 })
             }),
+            Self::ConstrainedObject { fields, rule } => value.as_object().is_some_and(|object| {
+                if !rule.satisfies(object)
+                    || object.len() > fields.len()
+                    || !object
+                        .keys()
+                        .all(|name| fields.iter().any(|field| field.name == name))
+                {
+                    return false;
+                }
+                fields.iter().all(|field| match object.get(field.name) {
+                    Some(value) => field.input.matches(value),
+                    None => !field.required,
+                })
+            }),
             Self::Map(rule) => value.as_object().is_some_and(|object| {
                 object.len() <= 128 && object.values().all(|value| rule.matches(value))
             }),
@@ -520,6 +580,22 @@ impl Input {
                     None => !field.required,
                 })
             }),
+            Self::ConstrainedObject { fields, rule } => {
+                value.as_object_mut().is_some_and(|object| {
+                    if !rule.satisfies(object)
+                        || object.len() > fields.len()
+                        || !object
+                            .keys()
+                            .all(|name| fields.iter().any(|field| field.name == name))
+                    {
+                        return false;
+                    }
+                    fields.iter().all(|field| match object.get_mut(field.name) {
+                        Some(value) => field.input.validate(value),
+                        None => !field.required,
+                    })
+                })
+            }
             Self::Map(rule) => value.as_object_mut().is_some_and(|object| {
                 object.len() <= 128 && object.values_mut().all(|value| rule.validate(value))
             }),
@@ -588,6 +664,24 @@ impl Input {
                     .collect();
                 json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
             }
+            Self::ConstrainedObject { fields, rule } => {
+                let properties: Map<_, _> = fields
+                    .iter()
+                    .map(|field| (field.name.to_owned(), field.input.json_schema()))
+                    .collect();
+                let required: Vec<_> = fields
+                    .iter()
+                    .filter(|field| field.required)
+                    .map(|field| field.name)
+                    .collect();
+                let mut schema = Map::new();
+                schema.insert("type".to_owned(), json!("object"));
+                schema.insert("properties".to_owned(), Value::Object(properties));
+                schema.insert("required".to_owned(), json!(required));
+                schema.insert("additionalProperties".to_owned(), json!(false));
+                rule.apply_schema(&mut schema);
+                Value::Object(schema)
+            }
             Self::Map(rule) => {
                 json!({"type":"object","additionalProperties":rule.json_schema(),"maxProperties":128})
             }
@@ -621,17 +715,19 @@ impl Input {
                 minimum: (*min > 0).then_some(*min as u32),
                 maximum: *max as u32,
             },
-            Self::Object(fields) => ProviderToolSchema::Object {
-                properties: fields
-                    .iter()
-                    .map(|field| (field.name.to_owned(), field.input.provider_schema()))
-                    .collect(),
-                required: fields
-                    .iter()
-                    .filter(|field| field.required)
-                    .map(|field| field.name.to_owned())
-                    .collect(),
-            },
+            Self::Object(fields) | Self::ConstrainedObject { fields, .. } => {
+                ProviderToolSchema::Object {
+                    properties: fields
+                        .iter()
+                        .map(|field| (field.name.to_owned(), field.input.provider_schema()))
+                        .collect(),
+                    required: fields
+                        .iter()
+                        .filter(|field| field.required)
+                        .map(|field| field.name.to_owned())
+                        .collect(),
+                }
+            }
             Self::Map(rule) => ProviderToolSchema::Map {
                 values: Box::new(rule.provider_schema()),
             },

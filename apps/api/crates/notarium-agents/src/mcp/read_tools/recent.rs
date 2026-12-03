@@ -21,9 +21,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SPACE_WINDOW: u16 = 200;
-const MAX_CANDIDATES: usize = 200;
+const MAX_CANDIDATES: usize = 4096;
 const MAX_IN_APP_CANDIDATES: usize = 4096;
 const MAX_METADATA_PROBES: usize = 512;
+const MAX_EXTERNAL_METADATA_PROBES: usize = 4096;
+const MAX_SCAN_PAGES_PER_SPACE: usize = 64;
 const CURSOR_PREFIX: &str = "ra1:";
 const MAX_CURSOR_BYTES: usize = 36_864;
 const MAX_CURSOR_SPACES: usize = 256;
@@ -219,6 +221,7 @@ pub(super) async fn recent(
     let mut space_progress = BTreeMap::<SpaceId, SpaceProgress>::new();
     let mut visible_limit_truncated = false;
     let mut candidate_cap_truncated = false;
+    let mut scan_cap_truncated = false;
     let mut observed_foreign = false;
     let mut observed_foreign_scopes: BTreeMap<SpaceId, SpaceContext> = BTreeMap::new();
     let outcome: Result<Value, PortError> = async {
@@ -356,8 +359,8 @@ pub(super) async fn recent(
                         .entry(target.scope.space_id.clone())
                         .or_insert(SpaceProgress {
                             incarnation: target.scope.incarnation,
-                            start_after: default_window_after,
-                            emitted_through: default_window_after,
+                            start_after: SpaceSeq::ZERO,
+                            emitted_through: SpaceSeq::ZERO,
                             page_end: None,
                             last_seq: target.last_seq,
                             stopped_early: false,
@@ -365,7 +368,7 @@ pub(super) async fn recent(
                             truncated: false,
                             resync_required: false,
                         });
-                    default_window_after
+                    SpaceSeq::ZERO
                 }
                 Since::None => {
                     if external
@@ -417,6 +420,9 @@ pub(super) async fn recent(
                 }
                 continue;
             }
+            let space_project_confined = auth_project_pinned
+                || !call.auth.can_access_space_wide(&target.scope.space_id)
+                || prepared.project_only.is_some();
             prepared_targets[index] = Some(prepared);
             let mut effective_after = start_after;
             let space_window = PageLimit::new(SPACE_WINDOW)?;
@@ -438,110 +444,145 @@ pub(super) async fn recent(
             // here so discarded chat threads never taint clean human callers. Surviving
             // emitted notes still run full metadata authorization on `scope`.
             let scope_for_log = read_scope.with_preflight_taint();
-            let mut page_result = read_once(scope_for_log.clone(), effective_after).await;
-            if cursor_mode
-                && (matches!(page_result, Ok(ChangeReadResult::Seed(_)))
-                    || page_result.as_ref().is_err_and(is_resync_error))
-            {
-                effective_after = default_window_after;
-                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                    prog.resync_required = true;
-                    prog.start_after = effective_after;
-                    prog.emitted_through = effective_after;
-                }
-                page_result = read_once(scope_for_log, effective_after).await;
-                if matches!(page_result, Ok(ChangeReadResult::Seed(_))) {
+            let mut pages_scanned = 0usize;
+            let mut space_candidates = 0usize;
+            loop {
+                let mut page_result = read_once(scope_for_log.clone(), effective_after).await;
+                if pages_scanned == 0
+                    && cursor_mode
+                    && (matches!(page_result, Ok(ChangeReadResult::Seed(_)))
+                        || page_result.as_ref().is_err_and(is_resync_error))
+                {
+                    effective_after = default_window_after;
                     if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                        prog.page_end = Some(target.last_seq);
+                        prog.resync_required = true;
+                        prog.start_after = effective_after;
+                        prog.emitted_through = effective_after;
                     }
-                    if foreign_space {
+                    page_result = read_once(scope_for_log.clone(), effective_after).await;
+                    if matches!(page_result, Ok(ChangeReadResult::Seed(_))) {
+                        if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                            prog.page_end = Some(target.last_seq);
+                        }
+                        if foreign_space {
+                            observed_foreign = true;
+                            observed_foreign_scopes
+                                .entry(target.scope.space_id.clone())
+                                .or_insert_with(|| raw_scope.clone());
+                        }
+                        break;
+                    }
+                }
+                let page = page_result.inspect_err(|error| {
+                    if foreign_space
+                        && !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
+                    {
                         observed_foreign = true;
                         observed_foreign_scopes
                             .entry(target.scope.space_id.clone())
                             .or_insert_with(|| raw_scope.clone());
                     }
-                    continue;
-                }
-            }
-            let page = page_result.inspect_err(|error| {
-                if foreign_space
-                    && !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-                {
+                })?;
+                if foreign_space {
                     observed_foreign = true;
                     observed_foreign_scopes
                         .entry(target.scope.space_id.clone())
                         .or_insert_with(|| raw_scope.clone());
                 }
-            })?;
-            if foreign_space {
-                observed_foreign = true;
-                observed_foreign_scopes
-                    .entry(target.scope.space_id.clone())
-                    .or_insert_with(|| raw_scope.clone());
-            }
-            let ChangeReadResult::Log(page) = page else {
-                return Err(invalid(ValidationReason::InvalidState));
-            };
-            target.scope.check(&page.next.scope)?;
-            if page.cutoff != target.last_seq || page.changes.len() > usize::from(SPACE_WINDOW) {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            if drain_mode {
-                if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                    prog.page_end = Some(match prog.page_end {
-                        Some(prev) => prev.min(page.next.after),
-                        None => page.next.after,
-                    });
-                    prog.truncated |=
-                        !page.complete || (!cursor_mode && effective_after > SpaceSeq::ZERO);
-                }
-            } else if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                prog.truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
-            }
-            for change in page.changes {
-                let EntityId::Note(_) = &change.entity else {
-                    continue;
+                let ChangeReadResult::Log(page) = page else {
+                    return Err(invalid(ValidationReason::InvalidState));
                 };
-                change.cursor.scope.check(&target.scope)?;
-                if change.class == Some(DocClass::EncryptedNote)
-                    || target.project.as_ref().is_some_and(|project| {
-                        change
+                target.scope.check(&page.next.scope)?;
+                if page.cutoff != target.last_seq || page.changes.len() > usize::from(SPACE_WINDOW)
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                pages_scanned += 1;
+                let mut hit_candidate_cap = false;
+                for change in page.changes {
+                    let EntityId::Note(_) = &change.entity else {
+                        continue;
+                    };
+                    change.cursor.scope.check(&target.scope)?;
+                    if change.class == Some(DocClass::EncryptedNote)
+                        || target.project.as_ref().is_some_and(|project| {
+                            change
+                                .provenance
+                                .as_ref()
+                                .and_then(|facts| facts.project.as_ref())
+                                != Some(&project.folder_id)
+                        })
+                    {
+                        continue;
+                    }
+                    if change.provenance.is_none() {
+                        // Rank-only revisions and purged rows have no authored note metadata.
+                        continue;
+                    }
+                    if let Some(since_ts) = since.after_timestamp()
+                        && change
                             .provenance
                             .as_ref()
-                            .and_then(|facts| facts.project.as_ref())
-                            != Some(&project.folder_id)
-                    })
-                {
-                    continue;
-                }
-                if change.provenance.is_none() {
-                    // Rank-only revisions and purged rows have no authored note metadata.
-                    continue;
-                }
-                if let Some(since_ts) = since.after_timestamp()
-                    && change
-                        .provenance
-                        .as_ref()
-                        .is_some_and(|facts| facts.modified_at < since_ts)
-                {
-                    continue;
-                }
-                if !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
-                    if drain_mode {
+                            .is_some_and(|facts| facts.modified_at < since_ts)
+                    {
+                        continue;
+                    }
+                    if !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
+                        if drain_mode {
+                            if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                                prog.stopped_early = true;
+                                prog.truncated = true;
+                            }
+                            hit_candidate_cap = true;
+                            break;
+                        }
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
                         if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                             prog.stopped_early = true;
                             prog.truncated = true;
                         }
+                        hit_candidate_cap = true;
                         break;
                     }
-                    return Err(invalid(ValidationReason::BudgetExceeded));
+                    candidates.push(Candidate { index, change });
+                    space_candidates += 1;
                 }
-                candidates.push(Candidate { index, change });
-            }
-            if !drain_mode && external && candidates.len() > MAX_CANDIDATES {
-                candidates.sort_by(rank);
-                candidates.truncate(MAX_CANDIDATES);
-                candidate_cap_truncated = true;
+                if drain_mode {
+                    if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                        prog.page_end = Some(page.next.after);
+                        if !page.complete {
+                            prog.truncated = true;
+                        }
+                    }
+                    if page.complete || hit_candidate_cap {
+                        if !page.complete {
+                            scan_cap_truncated = true;
+                        }
+                        break;
+                    }
+                    if !space_project_confined && space_candidates > 0 {
+                        break;
+                    }
+                    if pages_scanned >= MAX_SCAN_PAGES_PER_SPACE {
+                        if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                            prog.stopped_early = true;
+                            prog.truncated = true;
+                        }
+                        scan_cap_truncated = true;
+                        break;
+                    }
+                    if page.next.after <= effective_after {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    effective_after = page.next.after;
+                } else {
+                    if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                        prog.truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
+                    }
+                    break;
+                }
             }
         }
         if drain_mode {
@@ -649,18 +690,26 @@ pub(super) async fn recent(
                 advance_cursor(&mut space_progress);
                 continue;
             }
-            if !external {
-                metadata_probes += 1;
-                if metadata_probes > MAX_METADATA_PROBES {
-                    if drain_mode {
-                        if let Some(prog) = space_progress.get_mut(&change.cursor.scope.space_id) {
-                            prog.truncated = true;
-                        }
-                        stopped_at = Some(pos);
-                        break;
+            metadata_probes += 1;
+            if !external && metadata_probes > MAX_METADATA_PROBES {
+                if drain_mode {
+                    if let Some(prog) = space_progress.get_mut(&change.cursor.scope.space_id) {
+                        prog.truncated = true;
                     }
-                    return Err(invalid(ValidationReason::BudgetExceeded));
+                    stopped_at = Some(pos);
+                    break;
                 }
+                return Err(invalid(ValidationReason::BudgetExceeded));
+            }
+            if external && metadata_probes > MAX_EXTERNAL_METADATA_PROBES {
+                candidate_cap_truncated = true;
+                if drain_mode
+                    && let Some(prog) = space_progress.get_mut(&change.cursor.scope.space_id)
+                {
+                    prog.truncated = true;
+                }
+                stopped_at = Some(pos);
+                break;
             }
             if pos >= prefetched_through {
                 let remaining_limit = limit.saturating_sub(items.len()).max(1);
@@ -856,7 +905,7 @@ pub(super) async fn recent(
             }
         }
         let mut result = json!({ "items": items });
-        if external || has_since {
+        if external || has_since || any_project_confined {
             if !external && space_progress.values().any(|prog| prog.foreign) {
                 call.commit_external_read();
             }
@@ -911,7 +960,7 @@ pub(super) async fn recent(
             } else {
                 // Under project-confined InAppProvider reads, never disclose Space-wide
                 // sequence volume from unconsented projects or hidden Spaces.
-                result["truncated"] = json!(visible_limit_truncated);
+                result["truncated"] = json!(visible_limit_truncated || scan_cap_truncated);
             }
         }
         Ok(result)

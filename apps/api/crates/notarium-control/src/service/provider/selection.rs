@@ -1013,9 +1013,9 @@ impl ProviderService {
             }
             let now=self.control.clock.now_ms()?;
             let admit_candidate = async |tx: &mut Transaction, id: ProviderResourceId, model_id: Option<ModelProfileId>| -> Result<ProviderSelection, PortError> {
-                let resource=resource_read(tx,id.as_str()).await.map_err(|_| unavailable())?;
+                let resource=resource_read(tx,id.as_str()).await.map_err(unavailable_if_missing)?;
                 let owner_auth_version = rows!(tx,(i64,),fetch_optional,"SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.ok_or_else(unavailable)?.0;
-                let credential=credential_for_selection(tx,&resource).await.map_err(|_| unavailable())?;
+                let credential=credential_for_selection(tx,&resource).await.map_err(unavailable_if_missing)?;
                 let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
                 let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
                 if request.kind == PreferenceModelKind::Completion
@@ -1024,7 +1024,7 @@ impl ProviderService {
                 {
                     return Err(DomainError::AccessDenied.into());
                 }
-                let loaded=model_info(&model_read(tx,&resource.id,model_id.as_str()).await.map_err(|_| unavailable())?)?;
+                let loaded=model_info(&model_read(tx,&resource.id,model_id.as_str()).await.map_err(unavailable_if_missing)?)?;
                 if !matches_preference_kind(&loaded.model.kind, request.kind) {
                     return Err(unavailable());
                 }
@@ -1221,7 +1221,7 @@ impl ProviderService {
                     .await?;
                     let resource = resource_read(tx.inner_mut(), request.resource.as_str())
                         .await
-                        .map_err(|_| unavailable())?;
+                        .map_err(unavailable_if_missing)?;
                     if resource.disabled_at.is_some() {
                         return Err(unavailable());
                     }
@@ -1239,12 +1239,12 @@ impl ProviderService {
                     }
                     let credential = credential_for_selection(tx.inner_mut(), &resource)
                         .await
-                        .map_err(|_| unavailable())?;
+                        .map_err(unavailable_if_missing)?;
                     let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
                     let loaded = model_info(
                         &model_read(tx.inner_mut(), &resource.id, request.model.as_str())
                             .await
-                            .map_err(|_| unavailable())?,
+                            .map_err(unavailable_if_missing)?,
                     )?;
                     if loaded.model.kind != ProviderModelKind::Completion {
                         return Err(unavailable());
@@ -1557,5 +1557,14 @@ impl ProviderService {
             }
             Ok((input,selectors))
         })).await
+    }
+}
+
+fn unavailable_if_missing(error: PortError) -> PortError {
+    match error {
+        PortError::Domain(DomainError::ResourceNotFound | DomainError::AccessDenied) => {
+            unavailable()
+        }
+        other => other,
     }
 }

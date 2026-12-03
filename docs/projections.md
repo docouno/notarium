@@ -135,10 +135,12 @@ for projection through its command boundary. A deadline or cancellation ends
 that wait. A continuation keeps its opened cut while derived state stays at that
 cut (or across rotation on the retired generation's final cut) and still checks
 current lifecycle and authority; once derived advances in the same generation,
-continuation returns `CursorStale`. Each Space uses its own event broadcast
-channel so bursts in one Space do not lag subscribers in another. Both `Purge`
-and `RedactChatEntry` immediately scrub queued `SpaceEvent` and `BoardDelta`
-payloads in memory before disk or SQL cleanup. The Space worker records
+continuation returns `CursorStale`. Each Space uses its own event broadcast channel so bursts in one Space do not
+lag subscribers in another. Canonical `Purge`, `MintAndPurge`, and
+`RedactChatEntry` advance `required_erasure_seq` synchronously at commit so
+projection reads and subscribers refuse stale pre-erasure cuts immediately; the
+asynchronous Space projector then scrubs queued `SpaceEvent` and `BoardDelta`
+payloads in memory and applies derived SQL cleanup during catch-up. The Space worker records
 lightweight board source and affected-card facts; full-audience subscribers
 compute `BoardDelta` group counts and ranks lazily on delivery when the cut is
 still current, while older cuts deliver a resync after re-checking authority.
@@ -212,8 +214,9 @@ storage commits a `Purge`, `MintAndPurge`, or `RedactChatEntry`, it advances
 derived cleanup callbacks. Projection reads, continuations, causal waits and
 backlink checks refuse any derived cut with `projected_seq < required_erasure_seq`
 until asynchronous catch-up applies the erasure, scrubs derived rows and
-unlinks obsolete local `.mmap` checkpoints (both online and across restarts
-after offline erasures). Portable backups carry canonical data and exclude
+in-memory event queues, and (for note `Purge`/`MintAndPurge`) unlinks obsolete
+local `.mmap` checkpoints in the current history incarnation (both online and
+across restarts after offline erasures). Portable backups carry canonical data and exclude
 installation-local projection cache bindings.
 
 For each new PostgreSQL node using a persistent local mmap volume, call
@@ -233,12 +236,17 @@ owner lease. Each peer keeps its own configured ID. If a persistent mount is
 missing, empty or belongs to another peer, restore the intended volume and
 retry startup.
 
-When the projector catches up past a purge or redaction, it verifies the
-current canonical history while holding the same cache lock used for checkpoint
-publication, removes obsolete checkpoints below the erasure cut in the current
-history (and checkpoints from previous histories at any sequence), and
-publishes the replacement cut once derived state reaches or passes
-`required_erasure_seq`. If `derived.sqlite` is missing or empty while its WAL
+When the projector catches up past a note `Purge` or `MintAndPurge`, it verifies
+the current canonical history while holding the same cache lock used for
+checkpoint publication, removes obsolete `.mmap` checkpoints below the erasure
+cut in the current history incarnation, and publishes the replacement cut once
+derived state reaches or passes `required_erasure_seq`. Standalone
+`RedactChatEntry` scrubs derived SQL rows and queued events and reuses the
+structural `.mmap` checkpoint (which contains no chat text). Checkpoints from
+retired history incarnations are excluded by `HistoryIncarnation` scoping rather
+than deleted during online purge catch-up; retire or clear the local projection
+cache volume offline when physical removal of retired incarnations is required.
+If `derived.sqlite` is missing or empty while its WAL
 or rollback journal remains, startup preserves those files rather than
 silently reinitializing; stop all users of that derived cache, then restore the
 matching SQLite database and journal set or discard the affected disposable

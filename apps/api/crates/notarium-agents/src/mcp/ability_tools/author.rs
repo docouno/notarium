@@ -374,7 +374,7 @@ async fn verify_ability_replay_write(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CreateAbilityPlan {
-    space_id: SpaceId,
+    history: HistoryScope,
     scope: AbilityScope,
     base_folder: Option<FolderId>,
     note_id: NoteId,
@@ -430,7 +430,7 @@ pub(super) async fn create(
                 return Err(invalid(ValidationReason::DuplicateKey));
             }
             Ok(CreateAbilityPlan {
-                space_id: space_ctx.scope().space_id.clone(),
+                history: space_ctx.scope().clone(),
                 scope,
                 base_folder,
                 note_id,
@@ -439,14 +439,15 @@ pub(super) async fn create(
         })
         .await?;
 
-    require_skill_write(call, &plan.space_id)?;
-    if let Some(grant) = call.auth.spaces().get(&plan.space_id)
+    require_skill_write(call, &plan.history.space_id)?;
+    if let Some(grant) = call.auth.spaces().get(&plan.history.space_id)
         && let Some(root) = &grant.project_root
         && plan.base_folder.as_ref() != Some(root)
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let space_ctx = session::space(call, &plan.space_id).await?;
+    let space_ctx = session::space(call, &plan.history.space_id).await?;
+    space_ctx.scope().check(&plan.history)?;
     let replay_observed_live = verify_ability_replay_write(
         call,
         &space_ctx,
@@ -485,11 +486,10 @@ pub(super) async fn create(
             },
         )
         .await?;
-    call.mark_committed();
-    if !replay_observed_live {
-        // Distinguish a fresh create / retry after an interrupted first attempt
-        // (the note now exists) from a replay after the created note was hard-purged
-        // or reclassified (including after the 7-day mcp_dedup TTL expired).
+    if committed.replayed && !replay_observed_live {
+        // Distinguish a concurrent replay whose target is still live from a
+        // replay after the created note was hard-purged or reclassified
+        // (including after the 7-day mcp_dedup TTL expired).
         verify_ability_replay_write(
             call,
             &space_ctx,
@@ -499,6 +499,7 @@ pub(super) async fn create(
         )
         .await?;
     }
+    call.mark_committed();
 
     let note_ref = notarium_core::model::NoteRef {
         space_id: space_ctx.scope().space_id.clone(),
@@ -574,11 +575,20 @@ fn build_edit_plan(
             .collect()
     };
     if let Some(instructions) = instructions {
-        let body = if instructions.ends_with('\n') {
-            instructions.to_owned()
+        let needs_leading_break = carrier.header.is_some()
+            && carrier.body.start() > 0
+            && !matches!(
+                source.as_bytes().get(carrier.body.start() - 1),
+                Some(b'\n' | b'\r')
+            );
+        let mut body = if needs_leading_break {
+            format!("{}{instructions}", carrier.eol)
         } else {
-            format!("{instructions}\n")
+            instructions.to_owned()
         };
+        if !body.ends_with('\n') && !body.ends_with('\r') {
+            body.push_str(carrier.eol);
+        }
         changes.push((CarrierEditOrigin::Body, carrier.body, body));
     }
     Ok(patch::plan(source, carrier.body, changes)?)
@@ -587,6 +597,8 @@ fn build_edit_plan(
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EditAbilityPlan {
     identity: AbilityIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryScope>,
     kind: AbilityKind,
     scope: AbilityScope,
     base_revision: RevisionId,
@@ -826,6 +838,12 @@ async fn edit_mute(
                 }
                 .into());
             }
+            let history = match &identity {
+                AbilityIdentity::Note { note } => {
+                    Some(session::space(call, &note.space_id).await?.scope().clone())
+                }
+                AbilityIdentity::System { .. } => None,
+            };
             let skills = summary
                 .skill_links
                 .iter()
@@ -835,6 +853,7 @@ async fn edit_mute(
                 Some((summary.name, summary.description, skills));
             Ok(EditAbilityPlan {
                 identity,
+                history,
                 kind: summary.kind,
                 scope: summary.reference.scope,
                 base_revision: summary.reference.revision,
@@ -844,6 +863,14 @@ async fn edit_mute(
         })
         .await?;
     authorize_ability_mute(&call.auth, &plan.identity)?;
+    if let AbilityIdentity::Note { note } = &plan.identity {
+        let history = plan
+            .history
+            .as_ref()
+            .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
+        let space_ctx = session::space(call, &note.space_id).await?;
+        space_ctx.scope().check(history)?;
+    }
     let (final_name, final_description, final_skills) = if replayed {
         load_mute_only_metadata(call, &plan).await?
     } else {
@@ -862,6 +889,7 @@ async fn edit_mute(
                 input: SetAbilityMute {
                     ability: plan.identity.clone(),
                     muted: muted_flag,
+                    expected_revision: args.version_token.clone(),
                 },
             },
         )
@@ -1057,6 +1085,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 Some((source, final_name, final_description, final_skills));
             Ok(EditAbilityPlan {
                 identity,
+                history: Some(space_ctx.scope().clone()),
                 kind: parsed.kind,
                 scope,
                 base_revision: current_rev,
@@ -1069,8 +1098,13 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let AbilityIdentity::Note { note } = &saved.identity else {
         return Err(DomainError::AbilityWriteForbidden.into());
     };
+    let saved_history = saved
+        .history
+        .as_ref()
+        .ok_or_else(|| invalid(ValidationReason::ScopeMismatch))?;
     require_skill_write(call, &note.space_id)?;
     let space_ctx = session::space(call, &note.space_id).await?;
+    space_ctx.scope().check(saved_history)?;
     let (source, final_name, final_description, final_skills) = if replayed {
         load_saved_edit_source(
             call,
@@ -1177,7 +1211,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DeleteAbilityPlan {
-    space_id: SpaceId,
+    history: HistoryScope,
     note_id: NoteId,
     revision: RevisionId,
 }
@@ -1196,19 +1230,21 @@ pub(super) async fn delete(
                 return Err(DomainError::AbilityWriteForbidden.into());
             };
             require_skill_write(call, &note.space_id)?;
+            let space_ctx = session::space(call, &note.space_id).await?;
             let summary = call.ability_summary(identity.clone()).await?;
             if let Some(meta) = &summary.metadata {
                 meta.authorize_current_write(&call.auth)?;
             }
             Ok(DeleteAbilityPlan {
-                space_id: note.space_id.clone(),
+                history: space_ctx.scope().clone(),
                 note_id: note.note_id.clone(),
                 revision: summary.reference.revision,
             })
         })
         .await?;
-    require_skill_write(call, &plan.space_id)?;
-    let space_ctx = session::space(call, &plan.space_id).await?;
+    require_skill_write(call, &plan.history.space_id)?;
+    let space_ctx = session::space(call, &plan.history.space_id).await?;
+    space_ctx.scope().check(&plan.history)?;
     if plan_replayed {
         verify_ability_replay_write(
             call,
@@ -1222,7 +1258,7 @@ pub(super) async fn delete(
     let write_ctx = writer(call, space_ctx.scope()).await?;
     let identity = AbilityIdentity::Note {
         note: NoteRef {
-            space_id: plan.space_id.clone(),
+            space_id: plan.history.space_id.clone(),
             note_id: plan.note_id.clone(),
         },
     };
@@ -1249,7 +1285,7 @@ pub(super) async fn delete(
     Ok(json!({
         "ref": identity.mute_key(),
         "noteId": plan.note_id,
-        "spaceId": plan.space_id,
+        "spaceId": plan.history.space_id,
         "versionToken": committed.value.revision,
         "deleted": true,
     }))

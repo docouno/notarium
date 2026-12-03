@@ -5,11 +5,13 @@ use std::{
     sync::Arc,
 };
 
+use notarium_canonical::codec::unknown_commit_outcome;
 use notarium_core::{
     DomainError,
     epoch::DataRoot,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, ProjectionGeneration},
+    ports::Cancellation,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection as _, PgConnection, PgPool};
@@ -19,7 +21,7 @@ use super::{
     records::{decode, encode},
     sql::{
         Database, Kind, SqlColumn, SqlFuture, SqlTransaction, validate_schema_prefix, value,
-        write_postgres_on,
+        write_postgres_on, write_postgres_on_bounded,
     },
 };
 
@@ -32,9 +34,9 @@ pub struct GenerationDescriptor {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct DescriptorState {
-    active: Option<GenerationDescriptor>,
-    candidate: Option<GenerationDescriptor>,
+pub(crate) struct DescriptorState {
+    pub(crate) active: Option<GenerationDescriptor>,
+    pub(crate) candidate: Option<GenerationDescriptor>,
 }
 
 impl DescriptorState {
@@ -52,7 +54,7 @@ enum ControlBackend {
 struct PostgresControl {
     database: Arc<Database>,
     schema_prefix: String,
-    coordinator: Option<tokio::sync::Mutex<PgConnection>>,
+    coordinator: Option<tokio::sync::Mutex<Option<PgConnection>>>,
 }
 
 impl PostgresControl {
@@ -60,12 +62,94 @@ impl PostgresControl {
         &self,
         operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T> + Send + 'static,
     ) -> Result<T, PortError> {
-        if let Some(session) = &self.coordinator {
+        if let Some(session_lock) = &self.coordinator {
             let (_, schema) = self.database.postgres_config().ok_or_else(invalid_row)?;
-            let mut session = session.lock().await;
-            return write_postgres_on(&mut session, schema, operation).await;
+            let mut guard = session_lock.lock().await;
+            let mut session = guard
+                .take()
+                .ok_or_else(|| internal("projection_coordinator_closed"))?;
+            let result = write_postgres_on(&mut session, schema, operation).await;
+            if result.is_ok() || matches!(result, Err(PortError::Domain(_))) {
+                *guard = Some(session);
+            }
+            return result;
         }
         self.database.write(false, operation).await
+    }
+
+    async fn write_bounded<T: Send + 'static>(
+        &self,
+        timeout: std::time::Duration,
+        stop: &Cancellation,
+        cancel: &Cancellation,
+        operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Some(session_lock) = &self.coordinator {
+            let (_, schema) = self.database.postgres_config().ok_or_else(invalid_row)?;
+            let mut guard = session_lock.lock().await;
+            // Take ownership before awaiting so cancellation/timeout drops the
+            // interrupted PgConnection cleanly instead of reusing a mid-protocol socket.
+            let mut session = guard
+                .take()
+                .ok_or_else(|| internal("projection_coordinator_closed"))?;
+            let outcome = tokio::select! {
+                biased;
+                _ = stop.cancelled() => Err(unknown_commit_outcome(
+                    "projection_handoff",
+                    "coordinator write interrupted by stop",
+                )),
+                _ = cancel.cancelled() => Err(unknown_commit_outcome(
+                    "projection_handoff",
+                    "coordinator write interrupted by cancellation",
+                )),
+                _ = tokio::time::sleep_until(deadline) => Err(unknown_commit_outcome(
+                    "projection_handoff",
+                    "coordinator write exceeded deadline",
+                )),
+                res = write_postgres_on_bounded(&mut session, schema, timeout, operation) => res,
+            };
+            if outcome.is_ok() || matches!(outcome, Err(PortError::Domain(_))) {
+                *guard = Some(session);
+            }
+            return outcome;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(unknown_commit_outcome(
+                "projection_handoff",
+                "control write interrupted by stop",
+            )),
+            _ = cancel.cancelled() => Err(unknown_commit_outcome(
+                "projection_handoff",
+                "control write interrupted by cancellation",
+            )),
+            _ = tokio::time::sleep_until(deadline) => Err(unknown_commit_outcome(
+                "projection_handoff",
+                "control write exceeded deadline",
+            )),
+            res = self.database.write(false, operation) => res,
+        }
+    }
+}
+
+struct CloseOnAbortPg(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+impl CloseOnAbortPg {
+    fn new(conn: sqlx::pool::PoolConnection<sqlx::Postgres>) -> Self {
+        Self(Some(conn))
+    }
+    fn as_mut(&mut self) -> &mut sqlx::pool::PoolConnection<sqlx::Postgres> {
+        self.0.as_mut().expect("active witness connection")
+    }
+    fn disarm(mut self) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+        self.0.take().expect("active witness connection")
+    }
+}
+impl Drop for CloseOnAbortPg {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.0.take() {
+            conn.close_on_drop();
+        }
     }
 }
 
@@ -103,7 +187,7 @@ impl GenerationControl {
         Ok(Self(Arc::new(ControlBackend::Postgres(PostgresControl {
             database: Arc::clone(&pg.database),
             schema_prefix: pg.schema_prefix.clone(),
-            coordinator: Some(tokio::sync::Mutex::new(session)),
+            coordinator: Some(tokio::sync::Mutex::new(Some(session))),
         }))))
     }
 
@@ -236,22 +320,32 @@ impl GenerationControl {
     /// `row_id = 1`. Acquiring `FOR UPDATE` in `READ COMMITTED` blocks on that
     /// updater's XID until the transaction definitively commits (returning `next`
     /// via EvalPlanQual) or aborts (linearizing `old`), eliminating MVCC split-brain.
+    ///
+    /// Keeps the connection pool-managed (`PoolConnection`, no `.detach()`) and
+    /// applies one shared deadline across acquire + probe, closing on drop without
+    /// blocking on half-open sockets if aborted or timed out.
     pub(crate) async fn postgres_rotation_witness(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<Option<GenerationDescriptor>, PortError> {
+    ) -> Result<DescriptorState, PortError> {
         let ControlBackend::Postgres(pg) = self.0.as_ref() else {
             return Err(invalid_row());
         };
         let (pool, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
-        let timeout_ms = timeout.as_millis().clamp(10, 5_000) as u64;
-        let mut session = tokio::time::timeout(timeout, pool.acquire())
+        let witness_deadline = tokio::time::Instant::now() + timeout;
+        let conn = tokio::time::timeout_at(witness_deadline, pool.acquire())
             .await
             .map_err(|_| internal("projection_control_witness_timeout"))?
-            .map_err(|_| internal("projection_control_witness_connection"))?
-            .detach();
+            .map_err(|_| internal("projection_control_witness_connection"))?;
+        let remaining = witness_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(internal("projection_control_witness_timeout"));
+        }
+        let timeout_ms = remaining.as_millis().clamp(10, 5_000) as u64;
+        let mut guarded = CloseOnAbortPg::new(conn);
         let probe = async {
-            let mut tx = session
+            let mut tx = guarded
+                .as_mut()
                 .begin()
                 .await
                 .map_err(|_| internal("projection_control_witness_begin"))?;
@@ -261,6 +355,8 @@ impl GenerationControl {
                     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
                      SET LOCAL lock_timeout = '{timeout_ms}ms';
                      SET LOCAL statement_timeout = '{timeout_ms}ms';
+                     SET LOCAL idle_in_transaction_session_timeout = '{timeout_ms}ms';
+                     SET LOCAL client_connection_check_interval = '10ms';
                      SET LOCAL search_path TO \"{schema}\", pg_catalog;"
                 ))
                 .await?;
@@ -268,13 +364,108 @@ impl GenerationControl {
             tx.rollback()
                 .await
                 .map_err(|_| internal("projection_control_witness_rollback"))?;
-            Ok::<_, PortError>(state.active)
+            Ok::<_, PortError>(state)
         };
-        let result = tokio::time::timeout(timeout, probe)
+        let state = tokio::time::timeout_at(witness_deadline, probe)
             .await
-            .map_err(|_| internal("projection_control_witness_timeout"))?;
-        let _ = session.close().await;
-        result
+            .map_err(|_| internal("projection_control_witness_timeout"))??;
+        drop(guarded.disarm());
+        Ok(state)
+    }
+
+    /// Probes `projection_generation_control` with `READ COMMITTED ... FOR UPDATE`
+    /// directly on the coordinator's own session, simultaneously proving the
+    /// session still holds its `pg_try_advisory_lock` and linearizing `(active, candidate)`.
+    pub(crate) async fn coordinator_state_for_update(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<DescriptorState, PortError> {
+        let ControlBackend::Postgres(pg) = self.0.as_ref() else {
+            return Err(invalid_row());
+        };
+        let Some(session_lock) = &pg.coordinator else {
+            return Err(internal("projection_coordinator_missing"));
+        };
+        let (_, schema) = pg.database.postgres_config().ok_or_else(invalid_row)?;
+        let witness_deadline = tokio::time::Instant::now() + timeout;
+        let mut guard = session_lock.lock().await;
+        let mut session = guard
+            .take()
+            .ok_or_else(|| internal("projection_coordinator_closed"))?;
+        let remaining = witness_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(internal("projection_coordinator_witness_timeout"));
+        }
+        let timeout_ms = remaining.as_millis().clamp(10, 5_000) as u64;
+        let probe = async {
+            let mut tx = session
+                .begin()
+                .await
+                .map_err(|_| internal("projection_coordinator_witness_begin"))?;
+            let mut sql_tx = SqlTransaction::Postgres(&mut tx);
+            sql_tx
+                .batch(&format!(
+                    "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+                     SET LOCAL lock_timeout = '{timeout_ms}ms';
+                     SET LOCAL statement_timeout = '{timeout_ms}ms';
+                     SET LOCAL idle_in_transaction_session_timeout = '{timeout_ms}ms';
+                     SET LOCAL client_connection_check_interval = '10ms';
+                     SET LOCAL search_path TO \"{schema}\", pg_catalog;"
+                ))
+                .await?;
+            let state = read_postgres(&mut sql_tx, true).await?;
+            tx.rollback()
+                .await
+                .map_err(|_| internal("projection_coordinator_witness_rollback"))?;
+            Ok::<_, PortError>(state)
+        };
+        let state = tokio::time::timeout_at(witness_deadline, probe)
+            .await
+            .map_err(|_| internal("projection_coordinator_witness_timeout"))??;
+        *guard = Some(session);
+        Ok(state)
+    }
+
+    pub(crate) async fn compare_and_swap_bounded(
+        &self,
+        expected: Option<&GenerationDescriptor>,
+        next: &GenerationDescriptor,
+        timeout: std::time::Duration,
+        stop: &Cancellation,
+        cancel: &Cancellation,
+    ) -> Result<bool, PortError> {
+        if !self.is_postgres() {
+            return self.compare_and_swap(expected, next).await;
+        }
+        validate_transition(expected, next)?;
+        let expected = expected.cloned();
+        let next = next.clone();
+        let ControlBackend::Postgres(pg) = &*self.0 else {
+            unreachable!();
+        };
+        pg.write_bounded(timeout, stop, cancel, move |mut tx| {
+            Box::pin(async move {
+                let mut state = read_postgres(&mut tx, true).await?;
+                if state.active != expected
+                    || (expected.is_some() && state.candidate.is_none())
+                    || state.candidate.as_ref().is_some_and(|candidate| {
+                        candidate.generation != next.generation
+                            || candidate.publication_epoch != next.publication_epoch
+                    })
+                {
+                    return Ok(false);
+                }
+                state.active = Some(next);
+                state.candidate = None;
+                tx.execute(
+                    "UPDATE projection_generation_control SET descriptor = ? WHERE row_id = 1",
+                    vec![value(&encode(&state)?)],
+                )
+                .await?;
+                Ok(true)
+            })
+        })
+        .await
     }
 
     /// A CAS whose rename may have succeeded is inspected after taking the

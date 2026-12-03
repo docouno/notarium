@@ -8,7 +8,7 @@ use notarium_canonical::{
 use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
-    ids::{NoteId, SpaceSeq},
+    ids::{FolderId, NoteId, SpaceSeq},
     model::LifecycleMask,
     ports::{
         CallBudget, ChatBacklinkCursor, ChatBacklinkPage, GraphQuery, GraphResult, GraphTier,
@@ -92,7 +92,7 @@ impl ProjectionEngine {
             if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
                 && let Ok(permit) = live.try_read()
             {
-                super::read::authorize_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+                can_view_graph_query(&permit, ctx, permit.root_folder_id(), &query.tier)?;
             }
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
             let base = match self.published_cut(scope) {
@@ -166,18 +166,8 @@ impl ProjectionEngine {
             if cut.cut.projected_seq < permit.required_erasure_seq() {
                 return Err(stale());
             }
+            can_view_graph_query(&permit, ctx, &cut.root_folder_id, &query.tier)?;
             authorize_graph_entry(&permit, ctx, &cut)?;
-            if matches!(
-                query.tier,
-                GraphTier::Superclusters
-                    | GraphTier::Lens {
-                        cluster: Some(_),
-                        ..
-                    }
-            ) && !has_full_plain_graph_access(ctx)
-            {
-                return Err(DomainError::AccessDenied.into());
-            }
             query.filter.validate_declared(&cut.fields)?;
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
             let (authorized, permit) = current_bitmap(
@@ -417,6 +407,41 @@ impl ProjectionEngine {
             next,
         })
     }
+}
+
+fn requires_full_plain_graph(tier: &GraphTier) -> bool {
+    matches!(
+        tier,
+        GraphTier::Superclusters
+            | GraphTier::Lens {
+                cluster: Some(_),
+                ..
+            }
+    )
+}
+
+fn can_view_graph_query(
+    permit: &LiveReadPermit,
+    ctx: &SpaceContext,
+    root_folder_id: &FolderId,
+    tier: &GraphTier,
+) -> Result<(), PortError> {
+    super::read::can_view_space_entry(permit, ctx, root_folder_id, true)?;
+    if requires_full_plain_graph(tier) && !has_full_plain_graph_access(ctx) {
+        return Err(DomainError::AccessDenied.into());
+    }
+    if let GraphTier::Lens {
+        project: Some(project),
+        ..
+    } = tier
+    {
+        let facts = permit
+            .active_folder_facts(project, true)
+            .ok_or(DomainError::ResourceNotFound)?;
+        ctx.auth()
+            .can_view_folder(&facts.space, project, &facts.ancestor_folders)?;
+    }
+    Ok(())
 }
 
 fn authorize_graph_entry(

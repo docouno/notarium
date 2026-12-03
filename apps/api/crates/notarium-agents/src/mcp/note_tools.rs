@@ -783,6 +783,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
     let committed = Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
+        replayed: committed.replayed,
     };
     receipt_result(call, scope, &route.note, committed, "moved")
         .await

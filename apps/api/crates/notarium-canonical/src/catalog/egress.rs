@@ -330,8 +330,11 @@ impl CanonicalStore {
                 SqlDriverState::Postgres {
                     pool,
                     hold_for_share_sem,
+                    statement_timeout,
                     ..
                 } => {
+                    const PG_DISCLOSURE_HOLD_LIMIT: std::time::Duration =
+                        std::time::Duration::from_secs(30);
                     let hold_for_share = matches!(pg_mode, PgDisclosureMode::HoldForShare);
                     let hold_permit =
                         if hold_for_share {
@@ -354,15 +357,48 @@ impl CanonicalStore {
                         )
                     })?;
                     let mut guarded = CloseOnAbort::new(conn);
+                    let now = Instant::now();
+                    let snapshot_deadline = if hold_for_share {
+                        deadline.min(now + PG_DISCLOSURE_HOLD_LIMIT)
+                    } else {
+                        deadline.min(now + crate::runtime::PG_READ_SNAPSHOT_LIMIT)
+                    };
+                    let remaining_snap = snapshot_deadline.saturating_duration_since(now);
+                    if remaining_snap.is_zero() {
+                        return Err(expired());
+                    }
+                    let idle_ms = remaining_snap.as_millis().clamp(1, i32::MAX as u128);
+                    let stmt_ms = if hold_for_share {
+                        remaining_snap.as_millis().clamp(1, i32::MAX as u128)
+                    } else {
+                        (*statement_timeout)
+                            .min(remaining_snap)
+                            .as_millis()
+                            .clamp(1, i32::MAX as u128)
+                    };
                     let begin_sql = if hold_for_share {
                         // READ COMMITTED lets `FOR SHARE` wait via EvalPlanQual across
                         // concurrent `spaces.last_seq` updates without 40001 aborts; once
                         // the Space lock is acquired, no writer for those Spaces can commit.
-                        "BEGIN ISOLATION LEVEL READ COMMITTED"
+                        // Server-side statement/lock/idle timeouts guarantee a dead or
+                        // partitioned API node never leaves `FOR SHARE` stuck on `spaces`.
+                        format!(
+                            "BEGIN ISOLATION LEVEL READ COMMITTED; \
+                             SET LOCAL statement_timeout = '{stmt_ms}ms'; \
+                             SET LOCAL lock_timeout = '{stmt_ms}ms'; \
+                             SET LOCAL idle_in_transaction_session_timeout = '{idle_ms}ms'; \
+                             SET LOCAL client_connection_check_interval = '20ms'"
+                        )
                     } else {
-                        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                        format!(
+                            "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+                             SET LOCAL statement_timeout = '{stmt_ms}ms'; \
+                             SET LOCAL lock_timeout = '{stmt_ms}ms'; \
+                             SET LOCAL idle_in_transaction_session_timeout = '{idle_ms}ms'; \
+                             SET LOCAL client_connection_check_interval = '20ms'"
+                        )
                     };
-                    sqlx::raw_sql(begin_sql)
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(begin_sql))
                         .execute(&mut **guarded.as_mut())
                         .await
                         .map_err(|e| pg_read_error("egress_begin", e))?;
@@ -397,7 +433,7 @@ impl CanonicalStore {
                             hold_for_share,
                             _hold_permit: hold_permit,
                         },
-                        deadline,
+                        snapshot_deadline,
                     )
                 }
             };

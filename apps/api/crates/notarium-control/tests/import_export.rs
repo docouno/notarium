@@ -561,21 +561,40 @@ async fn verify(store: ControlStore, mut observer: Observer) {
 
     // Drop only an in-flight page future, keeping the import handle alive. A
     // later finish must never commit the prefix of the requested page.
-    let mut import = store
-        .begin_target_import(ctx(ServicePurpose::Restore))
-        .await
-        .unwrap();
-    let records: Vec<_> = (10..210).map(user).collect();
-    {
-        let mut append = Box::pin(import.append(&records));
-        std::future::poll_fn(|cx| {
-            assert!(append.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
+    let records: Vec<_> = (10..210)
+        .map(|n| {
+            let mut rec = user(n);
+            if let TargetRecord::Users { display_name, .. } = &mut rec {
+                *display_name = "d".repeat(4096);
+            }
+            rec
         })
-        .await;
+        .collect();
+    let mut observed_pending = false;
+    for _ in 0..8 {
+        let mut import = store
+            .begin_target_import(ctx(ServicePurpose::Restore))
+            .await
+            .unwrap();
+        let was_pending = {
+            let mut append = Box::pin(import.append(&records));
+            std::future::poll_fn(|cx| std::task::Poll::Ready(append.as_mut().poll(cx).is_pending()))
+                .await
+        };
+        if !was_pending {
+            drop(import);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        observed_pending = true;
+        assert!(import.finish().await.is_err());
+        assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
+        break;
     }
-    assert!(import.finish().await.is_err());
-    assert_eq!(observer.count("SELECT count(*) FROM users").await, 1);
+    assert!(
+        observed_pending,
+        "expected at least one in-flight append future to yield Pending before drop"
+    );
 
     if matches!(observer, Observer::Postgres(_)) {
         // The first row finishes, the second blocks on an uncommitted unique

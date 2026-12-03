@@ -280,6 +280,9 @@ impl ControlService {
                 PortError::Domain(DomainError::ResourceNotFound) => denied(),
                 other => other,
             })?;
+        if observed.owner_id != auth.principal().as_str() {
+            return Err(denied());
+        }
         let info = schedule_info(&observed)?;
         let scope = ScheduleScope::from(&info.definition);
         let schedule_project = scope.project.map(|p| &p.folder_id);
@@ -296,30 +299,73 @@ impl ControlService {
         budget
             .run(
                 async {
-                    let row = read_rows!(&self.store.backend,AgentScheduleRunsRow,fetch_optional,
-                "SELECT * FROM agent_schedule_runs WHERE run_id=$1 AND schedule_id=$2",
-                "SELECT * FROM v1_control.agent_schedule_runs WHERE run_id=$1 AND schedule_id=$2";
-                run.as_str(),schedule.as_str())?
-                    .ok_or_else(denied)?;
-                    if row.config_revision != observed.config_revision
-                        || row.lease_epoch as u64 != lease.get()
-                        || row.keeper_log_id.as_deref() != Some(expected_log.as_str())
-                        || row.expires_at <= self.clock.now_ms()?
-                        || !matches!(row.status.as_str(), "claimed" | "running")
-                    {
-                        return Err(denied());
+                    // Load live run row, schedule owner source, and ability mutes in one
+                    // short Control read tx, then close it BEFORE probing Canonical so
+                    // schedule approval integrity is evaluated against the schedule's real
+                    // Space/Project/Instance catalog (never blinded by InAppProvider narrowing).
+                    let mut rtx = self.store.read(budget.clone()).await?;
+                    let loaded = async {
+                        let row = rows!(
+                            rtx.inner_mut(),
+                            AgentScheduleRunsRow,
+                            fetch_optional,
+                            "SELECT * FROM agent_schedule_runs WHERE run_id=$1 AND schedule_id=$2",
+                            "SELECT * FROM v1_control.agent_schedule_runs WHERE run_id=$1 AND schedule_id=$2";
+                            run.as_str(),
+                            schedule.as_str()
+                        )?
+                        .ok_or_else(denied)?;
+                        if row.config_revision != observed.config_revision
+                            || row.lease_epoch as u64 != lease.get()
+                            || row.keeper_log_id.as_deref() != Some(expected_log.as_str())
+                            || row.expires_at <= self.clock.now_ms()?
+                            || !matches!(row.status.as_str(), "claimed" | "running")
+                        {
+                            return Err(denied());
+                        }
+                        let skills: Vec<AbilityRef> = parse(&row.approved_skills)?;
+                        if skills != info.approved_skills {
+                            return Err(denied());
+                        }
+                        let owner = super::authority::user_read(
+                            rtx.inner_mut(),
+                            &observed.owner_id,
+                        )
+                        .await?;
+                        if owner.disabled_at.is_some() || row.owner_auth_version != owner.auth_version {
+                            return Err(denied());
+                        }
+                        let credential = auth.credential().cloned().ok_or_else(denied)?;
+                        let (source, _) = self
+                            .schedule_source(
+                                rtx.inner_mut(),
+                                &owner,
+                                space,
+                                credential,
+                                super::authority::grant("scheduled-run", run.as_str()),
+                                false,
+                            )
+                            .await?
+                            .ok_or_else(denied)?;
+                        let mutes =
+                            list_ability_mutes_db(rtx.inner_mut(), auth.principal()).await?;
+                        Ok::<_, PortError>((skills, source, mutes))
                     }
-                    let skills: Vec<AbilityRef> = parse(&row.approved_skills)?;
-                    if skills != info.approved_skills {
-                        return Err(denied());
-                    }
-                    let ctx = AccountContext::new(auth.clone(), budget.context(request.clone()));
-                    let history = self.schedule_history(&ctx, scope).await?;
-                    let mut mutes_tx = self.store.read(budget.clone()).await?;
-                    let mutes = list_ability_mutes_db(mutes_tx.inner_mut(), auth.principal()).await;
-                    let finish = mutes_tx.finish().await;
-                    let mutes = mutes?;
+                    .await;
+                    let finish = rtx.finish().await;
+                    let (skills, source, mutes) = loaded?;
                     finish?;
+                    let probe_auth = scope
+                        .keeper(
+                            &source,
+                            run.clone(),
+                            note_refs(&info.definition.approved_role, &skills),
+                            system_names(&info.definition.approved_role, &skills),
+                        )?
+                        .with_verified_keeper_log(expected_log)?
+                        .with_schedule_version(observed.config_revision as u64);
+                    let ctx = AccountContext::new(probe_auth, budget.context(request.clone()));
+                    let history = self.schedule_history(&ctx, scope).await?;
                     let (summaries, has_slug_links) = self
                         .probe_schedule_approval(
                             &ctx,

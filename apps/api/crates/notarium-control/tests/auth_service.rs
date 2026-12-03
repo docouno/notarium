@@ -1734,6 +1734,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                     input: SetAbilityMute {
                         ability: ability_ref.identity,
                         muted: true,
+                        expected_revision: None
                     },
                 },
             )
@@ -2126,6 +2127,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             name: "research".into(),
                         },
                         muted: true,
+                        expected_revision: None
                     },
                 },
             )
@@ -2151,6 +2153,7 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
                             },
                         },
                         muted: true,
+                        expected_revision: None
                     },
                 },
             )

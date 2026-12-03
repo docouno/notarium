@@ -252,6 +252,8 @@ pub const MAX_ATTACHED_SKILLS: usize = 32;
 pub struct SetAbilityMute {
     pub ability: AbilityIdentity,
     pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<RevisionId>,
 }
 
 #[derive(Clone, Debug)]

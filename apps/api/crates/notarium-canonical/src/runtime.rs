@@ -46,7 +46,7 @@ use crate::{
 };
 
 // Ordinary source snapshots are bounded below 250 ms in both storage profiles.
-const PG_READ_SNAPSHOT_LIMIT: Duration = Duration::from_millis(240);
+pub(crate) const PG_READ_SNAPSHOT_LIMIT: Duration = Duration::from_millis(240);
 
 // An arbitrarily long caller budget still permits admission. Keep representable
 // instants and leave room for Tokio's millisecond timer rounding.
@@ -486,12 +486,24 @@ impl CanonicalRuntime {
                 if blob_root != data_root {
                     locks.push(DataRootOwnerLock::acquire(blob_root)?);
                 }
-                let sqlite_absent_or_empty = match std::fs::metadata(data_root.canonical()) {
-                    Ok(meta) => meta.len() == 0,
+                let db_path = data_root.canonical();
+                let sqlite_unbootstrapped = match std::fs::metadata(&db_path) {
+                    Ok(meta) if meta.len() == 0 => true,
+                    Ok(_) => crate::dialect::sqlite::open_rusqlite_readonly_connection(&db_path)
+                        .ok()
+                        .and_then(|ro| {
+                            ro.query_row(
+                                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                                [],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .ok()
+                        })
+                        .is_some_and(|table_count| table_count == 0),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                     Err(_) => false,
                 };
-                if sqlite_absent_or_empty
+                if sqlite_unbootstrapped
                     && crate::blobs::local::LocalBlobStore::has_existing_cas_state(blob_root)?
                 {
                     return Err(internal_not_committed(
@@ -506,7 +518,8 @@ impl CanonicalRuntime {
             }
         }
 
-        let blobs = BlobBackendDriver::open(&config.blobs, custom_s3_transport).await?;
+        let blobs =
+            BlobBackendDriver::open_deferred_staging(&config.blobs, custom_s3_transport).await?;
 
         let (sql, witness, sqlite_pairing) = match &config.sql {
             SqlBackendConfig::Sqlite {
@@ -636,6 +649,14 @@ impl CanonicalRuntime {
                 store
                     .verify_or_bind_local_cas_pairing(&pairing, freshly)
                     .await?;
+            }
+            if let BlobBackendDriver::Local(local) = &store.inner.blobs {
+                let local = Arc::clone(local);
+                tokio::task::spawn_blocking(move || local.clean_staging_orphans())
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("local_cas_clean_staging_join", err.to_string())
+                    })??;
             }
             crate::backup::recover_backup_state(&store).await?;
             crate::peers::reconcile_collab_fences_on_startup(&store).await?;

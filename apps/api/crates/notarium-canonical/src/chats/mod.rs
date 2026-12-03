@@ -159,6 +159,7 @@ impl StoredCommittedChatThreadV1 {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -298,6 +299,7 @@ impl StoredCommittedChatEntryV1 {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
+            replayed: false,
         }
     }
 
@@ -359,6 +361,7 @@ impl StoredCommittedConsumedPendingV1 {
         Committed {
             value: val,
             receipt: self.receipt,
+            replayed: false,
         }
     }
 
@@ -409,6 +412,7 @@ impl StoredCommittedRedactedChatV1 {
                 thread_revision: self.value.thread_revision,
             },
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }

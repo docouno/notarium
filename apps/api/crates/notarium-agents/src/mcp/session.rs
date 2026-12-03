@@ -756,6 +756,19 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             Format::Detailed => 32 * 1024,
         };
         for reference in &context.selection.pinned {
+            if remaining == 0 {
+                if let Some(note) = bootstrap_note_metadata(call, reference).await? {
+                    selection.push(json!({
+                        "noteId": reference.note_id,
+                        "spaceId": reference.space_id,
+                        "revision": note.metadata.revision(),
+                        "title": note.provenance.as_ref().map(|facts| &facts.title),
+                        "content": "",
+                        "truncated": note.byte_size > 0,
+                    }));
+                }
+                continue;
+            }
             if let Some(note) = bootstrap_note(call, reference).await? {
                 let body = ClassEgressFence::mcp_note(&note.document, call.account().auth())?;
                 let summary = bounded_text(body, remaining.min(4096));

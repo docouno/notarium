@@ -1657,56 +1657,6 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
 
     // Subscribe to lifecycle events with a context narrowed to `{Skill}` on `skill_proj`,
     // then trash `skill_proj` and verify fail-closed event and graph behavior.
-    let skill_only_ctx = SpaceContext::new(
-        ab_agent_auth
-            .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::Skill]))
-            .unwrap(),
-        ab_scope.clone(),
-        budget(),
-    )
-    .unwrap();
-    let mut skill_only_stream = bus
-        .subscribe(
-            skill_only_ctx.clone(),
-            ChangeCursor {
-                scope: ab_scope.clone(),
-                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Trash `skill_proj` while `doc_proj` stays active.
-    let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
-    let (_trashed_proj_rev, _) = store
-        .set_folder_lifecycle(
-            &ab_scope,
-            space_meta.active_epoch,
-            &skill_proj,
-            &skill_proj_rev,
-            notarium_core::model::Lifecycle::Trashed,
-            ab_owner.auth().principal(),
-            None,
-        )
-        .await
-        .unwrap();
-    sync(store, runtime, &ab_scope).await;
-
-    // Drain the `Changed` event emitted by trashing `skill_proj` so the later
-    // `Lifecycle(Closing)` event tests `can_view_lifecycle_entry` directly.
-    let drained_changed =
-        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
-    assert!(
-        matches!(
-            drained_changed,
-            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
-        ),
-        "trashed-project Changed event must fail closed with ResourceNotFound, got {drained_changed:?}"
-    );
-    while let Ok(Ok(Some(_)) | Err(_)) =
-        tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
-    {}
-
     // `SpaceEventKind::Job(Export { encrypted: true })` MUST be filtered out for both:
     // 1. A Space-wide `InAppProvider` subscriber without `DocClass::EncryptedNote`, and
     // 2. A non-provider subscriber whose `grant.read_classes` lacks `DocClass::EncryptedNote`.
@@ -1848,6 +1798,61 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             "{label} subscriber must skip Export {{ encrypted: true }} and receive plain positive-control job directly, got {delivered:?}"
         );
     }
+    drop(wide_job_stream);
+    drop(non_provider_job_stream);
+
+    // Subscribe `skill_only_stream` AFTER the `Job(Export)` check so no unrelated `Job`
+    // events ever enter its queue before the `Lifecycle(Archived)` verification below.
+    let skill_only_ctx = SpaceContext::new(
+        ab_agent_auth
+            .restrict_read_classes(&ab_scope.space_id, &BTreeSet::from([DocClass::Skill]))
+            .unwrap(),
+        ab_scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let mut skill_only_stream = bus
+        .subscribe(
+            skill_only_ctx.clone(),
+            ChangeCursor {
+                scope: ab_scope.clone(),
+                after: store.read_space(&ab_scope.space_id).await.unwrap().last_seq,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Trash `skill_proj` while `doc_proj` stays active.
+    let space_meta = store.read_space(&ab_scope.space_id).await.unwrap();
+    let (_trashed_proj_rev, _) = store
+        .set_folder_lifecycle(
+            &ab_scope,
+            space_meta.active_epoch,
+            &skill_proj,
+            &skill_proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            ab_owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &ab_scope).await;
+
+    // Drain the `Changed` event emitted by trashing `skill_proj` and confirm the stream
+    // is completely quiescent so the subsequent `Lifecycle(Archived)` event is the ONLY
+    // event evaluated by `can_view_lifecycle_entry`.
+    let drained_changed =
+        tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
+    assert!(
+        matches!(
+            drained_changed,
+            Ok(Err(PortError::Domain(DomainError::ResourceNotFound)))
+        ),
+        "trashed-project Changed event must fail closed with ResourceNotFound, got {drained_changed:?}"
+    );
+    while let Ok(Ok(Some(_)) | Err(_)) =
+        tokio::time::timeout(Duration::from_millis(80), skill_only_stream.next()).await
+    {}
 
     // `query_graph` with future `CausalBasis::Exact` on `skill_only_ctx` (whose only
     // overlapping project is now trashed) must fail fast with ResourceNotFound instead
@@ -1898,9 +1903,28 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         "query_graph must fail closed before wait_for_cut on trashed-project caller, got {graph_err:?}"
     );
 
-    // Transition `ab_scope` to `SpaceLifecycle::Archived` BEFORE publishing `Archived`
-    // so `events.rs` exercises `can_view_lifecycle_entry` directly (unmasked by `authorize_entry`),
-    // and explicitly assert `Ok(Err(DomainError::ResourceNotFound))`.
+    // Transition `ab_scope` to `SpaceLifecycle::Archived` BEFORE publishing `Archived`,
+    // subscribe a fresh positive-control owner stream right before publish, and confirm
+    // `fresh_owner_stream` receives the exact `Lifecycle(Archived)` event while the
+    // already-drained `skill_only_stream` is rejected via `can_view_lifecycle_entry`
+    // with `ResourceNotFound`.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), skill_only_stream.next())
+            .await
+            .is_err(),
+        "skill_only_stream queue must be empty immediately before publishing Lifecycle(Archived)"
+    );
+    let pre_archive_seq = store.read_space(&ab_scope.space_id).await.unwrap().last_seq;
+    let mut fresh_owner_stream = bus
+        .subscribe(
+            ab_owner.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: ab_scope.clone(),
+                after: pre_archive_seq,
+            },
+        )
+        .await
+        .unwrap();
     notarium_core::ports::ControlCatalogPort::change_lifecycle(
         store,
         budget(),
@@ -1929,6 +1953,18 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     )
     .await
     .unwrap();
+    let owner_event = tokio::time::timeout(Duration::from_secs(2), fresh_owner_stream.next())
+        .await
+        .expect("authorized owner must receive Lifecycle(Archived)")
+        .expect("owner stream must not error")
+        .expect("owner stream must stay open");
+    assert!(
+        matches!(
+            owner_event.kind,
+            SpaceEventKind::Lifecycle(SpaceLifecycle::Archived)
+        ),
+        "positive control: owner stream must observe Lifecycle(Archived) directly, got {owner_event:?}"
+    );
     let lifecycle_res =
         tokio::time::timeout(Duration::from_millis(500), skill_only_stream.next()).await;
     assert!(
@@ -2522,7 +2558,7 @@ async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
         )
         .await
         .unwrap();
-    let mem_card_moved = store
+    let mem_card_moved_committed = store
         .move_board_card(
             owner.clone(),
             mutation(
@@ -2544,9 +2580,42 @@ async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
             ),
         )
         .await
-        .unwrap()
-        .value;
-    let mem_card = mem_card_moved.revision;
+        .unwrap();
+    let move_seq = mem_card_moved_committed.receipt.seq();
+    let mem_card = mem_card_moved_committed.value.revision;
+
+    // Read the board-move event BEFORE any unrelated purge occurs so `ResyncRequired`
+    // is proven to come specifically from Board filtering at `move_seq` (not purge scrubbing).
+    sync(store, runtime, &scope).await;
+    let mut saw_move_resync = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = keeper_stream.next().await.unwrap().unwrap();
+            match event.kind {
+                SpaceEventKind::GraphSettled { .. } => {
+                    panic!("whole-space Keeper must not receive Space-wide GraphSettled");
+                }
+                SpaceEventKind::Board(_) => {
+                    panic!("whole-space Keeper must not receive full Board delta for Skill-sourced board");
+                }
+                SpaceEventKind::Changed(change)
+                    if change.entity == EntityId::Note(unapproved_skill_live.note.clone())
+                        || change.entity == EntityId::Note(unapproved_skill_purged.note.clone()) =>
+                {
+                    panic!("whole-space Keeper must not observe unapproved Skill change event");
+                }
+                SpaceEventKind::ResyncRequired if event.seq == move_seq => {
+                    saw_move_resync = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("whole-space Keeper must receive ResyncRequired at exact board move receipt seq before purge");
+    assert!(saw_move_resync);
+
     store
         .delete_note(
             skill_author.clone(),
@@ -2600,10 +2669,8 @@ async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
         "whole-space Keeper must not observe unapproved Skill create or purge in read_changes"
     );
 
-    // 2. Projection event stream must not deliver GraphSettled, full Board deltas for
-    //    Skill-including boards, or Changed events for unapproved Skill notes, while
-    //    converting the visible `mem_card` board move on `skill_board` into ResyncRequired.
-    let mut saw_resync = false;
+    // 2. Subsequent stream events after the unapproved Skill purge must still hide
+    //    GraphSettled, Board deltas, and unapproved Skill changes, while delivering visible_doc.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = keeper_stream.next().await.unwrap().unwrap();
@@ -2613,9 +2680,6 @@ async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
                 }
                 SpaceEventKind::Board(_) => {
                     panic!("whole-space Keeper must not receive full Board delta for Skill-sourced board");
-                }
-                SpaceEventKind::ResyncRequired => {
-                    saw_resync = true;
                 }
                 SpaceEventKind::Changed(change)
                     if change.entity == EntityId::Note(unapproved_skill_live.note.clone())
@@ -2634,10 +2698,6 @@ async fn keeper_readonly_abilities_isolation_on_changes_events_and_graph(
     })
     .await
     .expect("whole-space Keeper still receives visible UserDoc event");
-    assert!(
-        saw_resync,
-        "moving mem_card on Skill-sourced board must emit ResyncRequired (never Board delta) to Keeper"
-    );
 
     // 3. Superclusters graph tier must not bypass Keeper Skill isolation.
     let graph_err = engine

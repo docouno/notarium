@@ -152,7 +152,60 @@ impl ControlService {
             Ok(None)
         }
     }
+}
 
+fn authorize_ability_mute_target(
+    auth: &notarium_core::auth::EngineAuthContext,
+    ability: &AbilityIdentity,
+) -> Result<(), PortError> {
+    if !(auth.human_management() || auth.has_cap(Cap::AbilityWrite)) {
+        return Err(DomainError::AbilityWriteForbidden.into());
+    }
+    if auth.taint().is_tainted() {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    match ability {
+        AbilityIdentity::System { .. } => {
+            if auth.is_space_narrowed()
+                || auth.is_explicitly_project_pinned()
+                || auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.project_root.is_some())
+                || !auth
+                    .spaces()
+                    .values()
+                    .any(|grant| grant.read_classes.contains(&DocClass::Skill))
+            {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            }
+        }
+        AbilityIdentity::Note { note } => {
+            let grant = auth.spaces().get(&note.space_id).ok_or_else(|| {
+                if auth.human_management() {
+                    DomainError::ResourceNotFound.into()
+                } else {
+                    access_denied()
+                }
+            })?;
+            if !grant.read_classes.contains(&DocClass::Skill)
+                || grant.project_root.is_some()
+                || (auth.is_instance_space(&note.space_id)
+                    && (auth.is_space_narrowed()
+                        || auth.is_explicitly_project_pinned()
+                        || auth
+                            .spaces()
+                            .values()
+                            .any(|other| other.project_root.is_some())))
+            {
+                return Err(DomainError::AbilityWriteForbidden.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ControlService {
     pub async fn list_ability_mutes(
         &self,
         ctx: AccountContext,
@@ -236,64 +289,80 @@ impl ControlService {
         {
             return Err(invalid(ValidationReason::InvalidQuery));
         }
-        if ctx.auth().taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
-        }
         if !(ctx.auth().human_management() || ctx.auth().has_cap(Cap::AbilityWrite)) {
             return Err(DomainError::AbilityWriteForbidden.into());
+        }
+        if ctx.auth().taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
         }
         let command = Command::new(request.identity, "set-ability-mute", &input)?;
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
-        let mut tx = self.store.write(budget.clone()).await?;
+        let mut ability_pin: Option<Box<dyn ScheduleAbilityLease>> = None;
+        if let Some(expected) = &input.expected_revision {
+            let (mut rtx, auth) = self
+                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .await?;
+            let replayed = budget
+                .run(
+                    async {
+                        authorize_ability_mute_target(&auth, &input.ability)?;
+                        let _owner = user_read(rtx.inner_mut(), auth.principal().as_str()).await?;
+                        command.replay::<SetAbilityMute>(rtx.inner_mut()).await
+                    },
+                    CommitEffect::NotCommitted,
+                )
+                .await;
+            let finish = budget.run(rtx.finish(), CommitEffect::NotCommitted).await;
+            let replayed = replayed?;
+            finish?;
+            if let Some((revision, saved)) = replayed {
+                return Ok(ControlCommit {
+                    revision,
+                    value: saved.value,
+                });
+            }
+            let catalog_ctx = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+            match &input.ability {
+                AbilityIdentity::Note { note } => {
+                    ability_pin = Some(
+                        self.catalog
+                            .pin_ability_revision(catalog_ctx, note.clone(), expected.clone())
+                            .await?,
+                    );
+                }
+                AbilityIdentity::System { .. } => {
+                    let summary = self
+                        .catalog
+                        .ability_summary(catalog_ctx, input.ability.clone())
+                        .await?;
+                    if &summary.reference.revision != expected {
+                        return Err(DomainError::RevisionConflict {
+                            current: summary.reference.revision,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+        let mut tx = match self.store.write(budget.clone()).await {
+            Ok(tx) => tx,
+            Err(err) => {
+                if let Some(mut pin) = ability_pin {
+                    let _ = pin.close().await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(pin) = ability_pin {
+            tx.hold_schedule_pin(pin);
+        }
         let (revision, saved) = budget
             .run(
                 async {
                     let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
-                    if auth.taint().is_tainted() {
-                        return Err(DomainError::CrossSpaceTainted.into());
-                    }
-                    if !(auth.human_management() || auth.has_cap(Cap::AbilityWrite)) {
-                        return Err(DomainError::AbilityWriteForbidden.into());
-                    }
-                    match &input.ability {
-                        AbilityIdentity::System { .. } => {
-                            if auth.is_space_narrowed()
-                                || auth.is_explicitly_project_pinned()
-                                || auth
-                                    .spaces()
-                                    .values()
-                                    .any(|grant| grant.project_root.is_some())
-                                || !auth
-                                    .spaces()
-                                    .values()
-                                    .any(|grant| grant.read_classes.contains(&DocClass::Skill))
-                            {
-                                return Err(DomainError::AbilityWriteForbidden.into());
-                            }
-                        }
-                        AbilityIdentity::Note { note } => {
-                            let grant = auth.spaces().get(&note.space_id).ok_or_else(|| {
-                                if auth.human_management() {
-                                    DomainError::ResourceNotFound.into()
-                                } else {
-                                    access_denied()
-                                }
-                            })?;
-                            if !grant.read_classes.contains(&DocClass::Skill)
-                                || grant.project_root.is_some()
-                                || (auth.is_instance_space(&note.space_id)
-                                    && (auth.is_space_narrowed()
-                                        || auth.is_explicitly_project_pinned()
-                                        || auth
-                                            .spaces()
-                                            .values()
-                                            .any(|other| other.project_root.is_some())))
-                            {
-                                return Err(DomainError::AbilityWriteForbidden.into());
-                            }
-                        }
-                    }
+                    authorize_ability_mute_target(&auth, &input.ability)?;
                     let owner = user(tx.inner_mut(), auth.principal().as_str()).await?;
                     if let Some((revision, saved)) =
                         command.replay::<SetAbilityMute>(tx.inner_mut()).await?

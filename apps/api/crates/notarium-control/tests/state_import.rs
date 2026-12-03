@@ -1,6 +1,16 @@
 #[allow(dead_code)]
+#[path = "support/provider.rs"]
+mod provider;
+#[allow(dead_code)]
 mod support;
-use notarium_control::{service::AuthenticationMode, store::TargetRecord};
+use notarium_control::{
+    outbound::{NetworkPolicy, OutboundTransport},
+    service::{
+        AuthenticationMode,
+        provider::{ProviderConfig, ProviderService},
+    },
+    store::TargetRecord,
+};
 use notarium_core::{
     auth::*,
     classes::DocClass,
@@ -8,6 +18,7 @@ use notarium_core::{
     model::*,
     ports::{control::*, *},
 };
+use std::sync::Arc;
 use support::*;
 
 fn restore() -> MaintenanceContext {
@@ -253,12 +264,12 @@ async fn state_import(pg: bool) {
         name: "Imported Provider".into(),
         wire: "openai-compatible".into(),
         base_url: "https://provider.example/v1".into(),
-        headers: "[]".into(),
+        headers: "{}".into(),
         credential_id: None,
         consent_epoch: 1,
         runtime_epoch: 1,
         default_model: None,
-        timeouts: r#"{"connect_ms":5000,"request_ms":30000}"#.into(),
+        timeouts: r#"{"version":1,"total_ms":30000}"#.into(),
         rpm: None,
         tpm: None,
         disabled_at: None,
@@ -274,7 +285,7 @@ async fn state_import(pg: bool) {
         resource_epoch: 1,
         credential_epoch: None,
         state: state.into(),
-        disclosure: r#"{"classes":["user_doc"]}"#.into(),
+        disclosure: r#"{"classes":["user-doc"]}"#.into(),
         expires_at: None,
         revision: 1,
     };
@@ -288,10 +299,21 @@ async fn state_import(pg: bool) {
         resource_epoch: 1,
         credential_epoch: None,
         state: state.into(),
-        disclosure: r#"{"classes":["user_doc"]}"#.into(),
+        disclosure: r#"{"classes":["user-doc"]}"#.into(),
         expires_at: None,
         revision: 1,
     };
+    // Invalid provider JSON (headers="[]", wrong timeouts, or user_doc) must be rejected at import time.
+    let mut bad_res = provider_res();
+    if let TargetRecord::ProviderResources { headers, .. } = &mut bad_res {
+        *headers = "[]".into();
+    }
+    let mut bad_import = f.store.begin_target_import(restore()).await.unwrap();
+    assert!(
+        bad_import.append(&[bad_res]).await.is_err(),
+        "TargetImport must reject unreadable provider resource headers JSON"
+    );
+    drop(bad_import);
     let mut mixed_import = f.store.begin_target_import(restore()).await.unwrap();
     mixed_import
         .append(&[
@@ -359,7 +381,7 @@ async fn state_import(pg: bool) {
         .unwrap();
     let entries = service
         .list_context_entries(
-            ctx,
+            ctx.clone(),
             ContextScope::Project(project),
             ControlPageRequest::new(200, None).unwrap(),
         )
@@ -367,6 +389,30 @@ async fn state_import(pg: bool) {
         .unwrap();
     assert_eq!(entries.items.len(), 1);
     assert!(entries.continuation.is_none());
+    let keys = provider::keyring(&mut f).await;
+    let provider = ProviderService::new(
+        service.clone(),
+        keys,
+        Arc::new(OutboundTransport::new(NetworkPolicy::default())),
+        Arc::new(provider::NoEgress),
+        ProviderConfig::default(),
+    )
+    .unwrap();
+    let resources = provider
+        .list_resources(ctx.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .expect("restored provider resources must decode cleanly via public list_resources");
+    assert_eq!(resources.items.len(), 1);
+    let attachments = provider
+        .list_attachments(
+            ctx,
+            ProviderResourceId::parse(&res_id).unwrap(),
+            ControlPageRequest::new(200, None).unwrap(),
+        )
+        .await
+        .expect("restored provider attachments must decode cleanly via public list_attachments");
+    assert_eq!(attachments.items.len(), 2);
+    drop(provider);
     drop(service);
     f.close().await;
 }

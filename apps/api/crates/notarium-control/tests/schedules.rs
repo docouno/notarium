@@ -1683,15 +1683,37 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
         .expect("project-pinned owner must approve a role living inside their project");
     assert_eq!(pinned_candidate.approved_role, proj_a1_role);
 
-    // 3. Narrowed caller missing `DocClass::UserDoc` read class must not mint a wider ScheduledRun.
+    // 3. Narrowed caller that retains project (`UserDoc`) and role (`Skill`) read classes
+    //    but lacks another required Keeper class (`AgentMemory`) must fail with `AccessDenied`,
+    //    while the exact same request with the full class set succeeds.
+    let mut missing_memory_classes = DocClass::all();
+    missing_memory_classes.remove(&DocClass::EncryptedNote);
+    missing_memory_classes.remove(&DocClass::Profile);
+    missing_memory_classes.remove(&DocClass::AgentMemory);
     let narrow_read_auth = proj_a1_auth
-        .restrict_read_classes(&shared_a.space.id, &BTreeSet::from([DocClass::AgentMemory]))
+        .restrict_read_classes(&shared_a.space.id, &missing_memory_classes)
         .unwrap();
     let narrow_acct_rev = control
         .account(interactive.clone(), interactive.auth().principal().clone())
         .await
         .unwrap()
         .revision;
+    let narrow_input = || CreateSchedule {
+        id: ScheduleId::from_bytes([79; 16]),
+        definition: ScheduleDefinition {
+            space: shared_a.space.id.clone(),
+            project: Some(project_a1.clone()),
+            title: "Narrow mint blocked".into(),
+            init_prompt: "Blocked".into(),
+            cron: "0 */5 * * * *".into(),
+            timezone: "UTC".into(),
+            approved_role: proj_a1_role.clone(),
+            limits: RunLimits::default(),
+        },
+        approved_skills: vec![],
+        next_slot: Timestamp::parse("2023-11-14T22:35:00Z").unwrap(),
+        paused: false,
+    };
     let narrow_create = control
         .create_schedule(
             AccountContext::new(narrow_read_auth, budget()),
@@ -1702,29 +1724,32 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     95,
                     narrow_acct_rev,
                 ),
-                input: CreateSchedule {
-                    id: ScheduleId::from_bytes([79; 16]),
-                    definition: ScheduleDefinition {
-                        space: shared_a.space.id.clone(),
-                        project: Some(project_a1.clone()),
-                        title: "Narrow mint blocked".into(),
-                        init_prompt: "Blocked".into(),
-                        cron: "0 */5 * * * *".into(),
-                        timezone: "UTC".into(),
-                        approved_role: proj_a1_role,
-                        limits: RunLimits::default(),
-                    },
-                    approved_skills: vec![],
-                    next_slot: Timestamp::parse("2023-11-14T22:35:00Z").unwrap(),
-                    paused: false,
-                },
+                input: narrow_input(),
             },
         )
         .await;
     assert!(
-        narrow_create.is_err(),
-        "narrowed read_classes caller must not mint wider ScheduledRun, got {narrow_create:?}"
+        matches!(
+            narrow_create,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "narrowed read_classes caller missing AgentMemory must fail with AccessDenied, got {narrow_create:?}"
     );
+    control
+        .create_schedule(
+            AccountContext::new(proj_a1_auth.clone(), budget()),
+            AccountMutation {
+                identity: command(
+                    interactive.auth().principal(),
+                    interactive.auth().principal(),
+                    196,
+                    narrow_acct_rev,
+                ),
+                input: narrow_input(),
+            },
+        )
+        .await
+        .expect("identical schedule creation with full project read_classes must succeed");
 
     // 4. Claiming a schedule with a System role must NOT insert anything into
     // `readonly_abilities`, keeping system abilities isolated from note-backed abilities.

@@ -368,6 +368,9 @@ impl PreparedDraft {
             }
             slug
         };
+        for link in &draft.links {
+            organize::validate_link_args(link)?;
+        }
         let raw_path = clean_path(draft.path.as_deref().unwrap_or_default())?;
         let relative_path = corpus::strip_folder_prefix(&raw_path, &placement.path)
             .unwrap_or_else(|| raw_path.clone());
@@ -732,6 +735,12 @@ async fn prepare_carrier(
     Ok(carrier)
 }
 
+#[derive(Deserialize, Serialize)]
+struct JournaledCreatePath {
+    raw_path: String,
+    suffix: String,
+}
+
 async fn execute(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
@@ -740,18 +749,48 @@ async fn execute(
 ) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
     let scope = placement.write_scope.clone();
     let project_id = placement.project.reference.folder_id.clone();
-    let suffix = super::strip_optional_project_prefix(
-        &prepared.raw_path,
-        &placement.path,
-        placement.project.project_prefix_digest,
-    )?;
+    let (suffix, suffix_replayed) = if matches!(call.target, EgressTarget::ExternalMcp)
+        && prepared.draft.idempotency_key.is_some()
+    {
+        let (planned, replayed) = call
+            .journal_plan_with_key(
+                "create_path_suffix",
+                &prepared.command.key,
+                prepared.command.hash,
+                || async {
+                    let suffix = super::strip_optional_project_prefix(
+                        &prepared.raw_path,
+                        &placement.path,
+                        placement.project.project_prefix_digest,
+                    )?;
+                    Ok(JournaledCreatePath {
+                        raw_path: prepared.raw_path.clone(),
+                        suffix,
+                    })
+                },
+            )
+            .await?;
+        if planned.raw_path != prepared.raw_path {
+            return Err(DomainError::IdempotencyKeyReused.into());
+        }
+        (planned.suffix, replayed)
+    } else {
+        (
+            super::strip_optional_project_prefix(
+                &prepared.raw_path,
+                &placement.path,
+                placement.project.project_prefix_digest,
+            )?,
+            false,
+        )
+    };
     super::admit_destination_anchor_for_replay(
         call,
         &scope,
         &Some(project_id.clone()),
         &suffix,
         DocClass::UserDoc,
-        placement.replayed,
+        placement.replayed || suffix_replayed,
     )
     .await?;
     let destination = if suffix.is_empty() {
@@ -784,8 +823,7 @@ async fn execute(
     .await?;
     let writer = call.corpus_writer(scope.clone()).await?;
     let committed = call.registry.engine.create_note_at(writer, write).await?;
-    call.mark_committed();
-    if !checked_before {
+    if committed.replayed && !checked_before {
         super::verify_note_replay_write(
             call,
             &scope,
@@ -795,10 +833,12 @@ async fn execute(
         )
         .await?;
     }
+    call.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
+        replayed: committed.replayed,
     };
     Ok((committed, parent))
 }
@@ -873,6 +913,7 @@ async fn create_draft(
     let links = prepare_links_journaled(call, placement, &prepared).await?;
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
+    let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
     let build_and_commit = async {
         let (carrier, link_block) =
             carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
@@ -885,6 +926,7 @@ async fn create_draft(
         Err(error) => {
             if crate::mcp::should_abort_tentative_plans(&error) {
                 call.abort_tentative_key(link_targets_key).await;
+                call.abort_tentative_key(path_suffix_key).await;
             }
             return Err(error);
         }

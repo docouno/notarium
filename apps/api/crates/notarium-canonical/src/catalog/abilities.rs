@@ -1063,3 +1063,95 @@ pub(super) async fn pin_schedule(
         abilities,
     }))
 }
+
+pub(super) async fn pin_ability_revision(
+    store: &CanonicalStore,
+    ctx: AccountContext,
+    note: NoteRef,
+    expected: RevisionId,
+) -> Result<Box<dyn ScheduleAbilityLease>, PortError> {
+    if !ctx.auth().spaces().contains_key(&note.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let pin_spaces = BTreeSet::from([note.space_id.clone()]);
+    let mut guard = store
+        .pin_disclosure(
+            &ctx.budget,
+            &pin_spaces,
+            &ctx.budget.cancellation,
+            super::egress::PgDisclosureMode::HoldForShare,
+        )
+        .await?;
+    let snapshot_deadline = guard.snapshot_deadline();
+    let attempt = {
+        let query = async {
+            let (history, summary) = {
+                let mut tx = guard.connection();
+                let space_rec = load_space_record(&mut tx, &note.space_id).await?;
+                if space_rec.space.lifecycle != SpaceLifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if crate::runtime::is_note_purge_fenced_tx(
+                    &mut tx,
+                    &note.space_id,
+                    note.note_id.as_str(),
+                )
+                .await?
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let head = load_note_head_row_tx(&mut tx, &note.space_id, &note.note_id).await?;
+                let mut live_ancestry = FolderAncestryCache::default();
+                let summary = summary_from_note_tx(
+                    &mut tx,
+                    ctx.auth(),
+                    &space_rec,
+                    &note.note_id,
+                    &head.parent_folder_id,
+                    &head.slug,
+                    &head.head_rev_id,
+                    head.doc_class,
+                    head.lifecycle,
+                    head.content_digest,
+                    head.updated_seq,
+                    None,
+                    None,
+                    &mut live_ancestry,
+                    false,
+                )
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?;
+                if summary.reference.revision != expected {
+                    return Err(DomainError::RevisionConflict {
+                        current: summary.reference.revision,
+                        lineage: None,
+                    }
+                    .into());
+                }
+                (space_rec.scope, summary)
+            };
+            guard.check()?;
+            Ok::<_, PortError>((history, summary))
+        };
+        tokio::select! {
+            biased;
+            _ = ctx.budget.cancellation.cancelled() => Err(super::egress::cancelled()),
+            _ = tokio::time::sleep_until(snapshot_deadline) => Err(super::egress::expired()),
+            result = query => result,
+        }
+    };
+    let (history, summary) = match attempt {
+        Ok(pair) => pair,
+        Err(error) => {
+            return Err(guard
+                .finish_snapshot_error(error, &ctx.budget.cancellation)
+                .await);
+        }
+    };
+    guard.finish_snapshot().await;
+    Ok(Box::new(SchedulePin {
+        guard: Some(guard),
+        history,
+        abilities: vec![summary],
+    }))
+}

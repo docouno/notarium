@@ -842,7 +842,7 @@ struct PgFixture {
     pg_database: String,
 }
 
-async fn postgres_fixture() -> PgPool {
+fn postgres_connect_options() -> PgConnectOptions {
     let manifest = std::env::var_os("NOTARIUM_STORAGE_FIXTURES_MANIFEST")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -857,17 +857,19 @@ async fn postgres_fixture() -> PgPool {
         .into_iter()
         .find(|directory| directory.join(&socket_name).exists())
         .expect("PostgreSQL fixture socket");
+    PgConnectOptions::new()
+        .socket(socket)
+        .port(fixture.pg_port)
+        .username(&fixture.pg_user)
+        .password(&fixture.pg_password)
+        .database(&fixture.pg_database)
+        .ssl_mode(PgSslMode::Disable)
+}
+
+async fn postgres_fixture() -> PgPool {
     PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(
-            PgConnectOptions::new()
-                .socket(socket)
-                .port(fixture.pg_port)
-                .username(&fixture.pg_user)
-                .password(&fixture.pg_password)
-                .database(&fixture.pg_database)
-                .ssl_mode(PgSslMode::Disable),
-        )
+        .connect_with(postgres_connect_options())
         .await
         .expect("PostgreSQL fixture pool")
 }
@@ -1118,4 +1120,95 @@ async fn sqlite_explain_query_plan_covers_slot_occupant_and_replay_edges_without
             .any(|detail| detail.contains("COVERING INDEX projected_link_resolved")),
         "single-target graph_edges_page must use covering index projected_link_resolved without ANALYZE: {target_edge_plan:?}"
     );
+}
+
+#[tokio::test]
+async fn postgres_rotation_witness_honors_single_deadline_and_linearizes_for_update() {
+    use std::time::{Duration, Instant};
+
+    use sqlx::{AssertSqlSafe, Connection as _, postgres::PgPoolOptions};
+
+    let connect_opts = postgres_connect_options();
+    let mut suffix = [0u8; 6];
+    getrandom::fill(&mut suffix).expect("random prefix");
+    let prefix = format!("test_witness_{}", hex::encode(suffix));
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(connect_opts.clone())
+        .await
+        .expect("connect witness fixture pool");
+    let control = GenerationControl::open_postgres(pool.clone(), &prefix)
+        .await
+        .expect("open postgres GenerationControl");
+    let old = GenerationDescriptor {
+        generation: ProjectionGeneration::new(1).unwrap(),
+        publication_epoch: 1,
+        cut_fingerprint: ContentDigest::from_bytes([0x11; 32]),
+    };
+    assert!(control.compare_and_swap(None, &old).await.unwrap());
+
+    // 1. Hold FOR UPDATE on a separate connection AND hold the remaining pool connection
+    //    for 220 ms while calling `postgres_rotation_witness(320 ms)`. Under one shared
+    //    deadline across acquire + FOR UPDATE, the witness MUST time out around ~320 ms
+    //    instead of doubling the budget to 220 + 320 = 540 ms.
+    let mut locker = sqlx::PgConnection::connect_with(&connect_opts)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    let lock_sql = format!(
+        "SELECT descriptor FROM \"{prefix}_ctrl\".projection_generation_control WHERE row_id = 1 FOR UPDATE"
+    );
+    sqlx::query(AssertSqlSafe(lock_sql.as_str()))
+        .fetch_one(&mut locker)
+        .await
+        .unwrap();
+
+    // Occupy both pool slots for 220 ms so `pool.acquire()` consumes most of the 320 ms budget.
+    let held_a = pool.acquire().await.unwrap();
+    let held_b = pool.acquire().await.unwrap();
+    let release_pool = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        drop(held_a);
+        drop(held_b);
+    });
+    let start = Instant::now();
+    let timed_out = control
+        .postgres_rotation_witness(Duration::from_millis(320))
+        .await;
+    let elapsed = start.elapsed();
+    release_pool.await.unwrap();
+    assert!(
+        timed_out.is_err(),
+        "witness blocked by pool wait + FOR UPDATE must fail at shared deadline"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "witness exceeded shared 320ms deadline (likely double-counted acquire + query): {elapsed:?}"
+    );
+
+    // 2. While `locker` still holds FOR UPDATE, roll it back after 100 ms: the witness
+    //    must wait for the rollback and linearize `active == Some(old)`.
+    let witness_handle = {
+        let control = control.clone();
+        tokio::spawn(async move {
+            control
+                .postgres_rotation_witness(Duration::from_secs(2))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+    let state_after_rollback = witness_handle
+        .await
+        .unwrap()
+        .expect("witness after rollback");
+    assert_eq!(state_after_rollback.active, Some(old));
+
+    let _ = locker.close().await;
+    let cleanup = format!("DROP SCHEMA IF EXISTS \"{prefix}_ctrl\" CASCADE;");
+    sqlx::raw_sql(AssertSqlSafe(cleanup.as_str()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 }

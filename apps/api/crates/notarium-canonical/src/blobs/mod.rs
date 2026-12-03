@@ -511,13 +511,25 @@ pub(crate) enum BlobBackendDriver {
 }
 
 impl BlobBackendDriver {
-    pub async fn open(
+    pub(crate) async fn open_deferred_staging(
         cfg: &BlobBackendConfig,
         custom_s3_transport: Option<Arc<dyn S3Transport>>,
     ) -> Result<Self, PortError> {
+        Self::open_inner(cfg, custom_s3_transport, true).await
+    }
+
+    async fn open_inner(
+        cfg: &BlobBackendConfig,
+        custom_s3_transport: Option<Arc<dyn S3Transport>>,
+        defer_staging: bool,
+    ) -> Result<Self, PortError> {
         match cfg {
             BlobBackendConfig::Local { data_root } => {
-                let store = LocalBlobStore::open(data_root)?;
+                let store = if defer_staging {
+                    LocalBlobStore::open_deferred_staging(data_root)?
+                } else {
+                    LocalBlobStore::open(data_root)?
+                };
                 Ok(Self::Local(Arc::new(store)))
             }
             BlobBackendConfig::S3(s3_cfg) => {

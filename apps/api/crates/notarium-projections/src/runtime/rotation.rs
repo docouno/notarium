@@ -9,7 +9,7 @@ use notarium_canonical::codec::{
 use notarium_core::{
     DomainError,
     auth::Space,
-    error::{CommitEffect, PortError, ValidationReason},
+    error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ContentDigest, FolderId, ProjectionGeneration, SpaceSeq},
     model::HistoryScope,
     ports::{CallBudget, Cancellation},
@@ -339,8 +339,19 @@ async fn prepare_local(
                 Ok(false) => return Err(not_ready()),
                 Err(error) => {
                     if engine.control.is_postgres() {
-                        if engine.control.active().await?.as_ref() != Some(old)
-                            || engine.control.candidate().await?.as_ref() != Some(&planned)
+                        // Linearize directly on the coordinator session: if the
+                        // session disconnected, its advisory lock was released
+                        // and rotation must NOT continue unlocked.
+                        let left = budget
+                            .remaining
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_secs(5));
+                        let observed = match coordinator.coordinator_state_for_update(left).await {
+                            Ok(state) => state,
+                            Err(_) => return Err(error),
+                        };
+                        if observed.active.as_ref() != Some(old)
+                            || observed.candidate.as_ref() != Some(&planned)
                         {
                             return Err(error);
                         }
@@ -514,7 +525,10 @@ pub(super) async fn commit_rotation(
     stop: &Cancellation,
 ) -> Result<Result<(), PortError>, PortError> {
     let deadline = Instant::now() + remaining;
-    let uncertain = match coordinator.compare_and_swap(Some(old), next).await {
+    let uncertain = match coordinator
+        .compare_and_swap_bounded(Some(old), next, remaining, stop, &budget.cancellation)
+        .await
+    {
         Ok(true) => return Ok(Ok(())),
         Ok(false) => not_ready(),
         Err(error) if commit_unknown(&error) => error,
@@ -528,6 +542,7 @@ pub(super) async fn commit_rotation(
                 return Err(unknown_switch());
             }
             let witness = tokio::select! {
+                biased;
                 _ = stop.cancelled() => {
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
@@ -536,11 +551,17 @@ pub(super) async fn commit_rotation(
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
                 }
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
                 result = engine.control.postgres_rotation_witness(left) => result,
             };
             match witness {
-                Ok(active) if active.as_ref() == Some(next) => return Ok(Ok(())),
-                Ok(active) if active.as_ref() == Some(old) => return Err(uncertain),
+                Ok(observed) if observed.active.as_ref() == Some(next) => return Ok(Ok(())),
+                Ok(observed) if observed.active.as_ref() == Some(old) => {
+                    return Err(resolve_not_committed(uncertain));
+                }
                 Ok(_) => {
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
@@ -558,7 +579,9 @@ pub(super) async fn commit_rotation(
                         Err(unknown_switch())
                     });
                 }
-                Ok(observed) if observed.active.as_ref() == Some(old) => return Err(uncertain),
+                Ok(observed) if observed.active.as_ref() == Some(old) => {
+                    return Err(resolve_not_committed(uncertain));
+                }
                 Ok(_) => {
                     engine.close_publication_permanently();
                     return Err(unknown_switch());
@@ -601,6 +624,28 @@ fn unknown_switch() -> PortError {
         "projection_handoff",
         "local generation activation was not confirmed",
     )
+}
+
+/// Downgrades an initially-uncertain (`CommitEffect::Unknown`) CAS error once a
+/// linearizing witness proves `active == Some(old)` so callers clean up the
+/// aborted candidate generation and reservation instead of leaking it.
+fn resolve_not_committed(error: PortError) -> PortError {
+    if !commit_unknown(&error) {
+        return error;
+    }
+    match error {
+        PortError::Cancelled(_) => handoff_cancelled(),
+        PortError::DeadlineExceeded(_) => handoff_deadline(),
+        _ => PortError::Internal(
+            OperationalFailure::new(
+                ContentDigest::from_bytes(*blake3::hash(b"projection_handoff:rollback").as_bytes()),
+                CommitEffect::NotCommitted,
+                RetryAdvice::Never,
+                false,
+            )
+            .expect("static failure classification"),
+        ),
+    }
 }
 
 fn handoff_cancelled() -> PortError {

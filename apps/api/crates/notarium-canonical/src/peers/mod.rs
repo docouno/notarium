@@ -253,6 +253,7 @@ impl StoredCommittedJobV1 {
         Committed {
             value: self.value.into(),
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }

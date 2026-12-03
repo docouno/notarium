@@ -224,9 +224,11 @@ impl ControlService {
             || !grant
                 .write_classes
                 .contains(&notarium_core::classes::DocClass::AgentMemory)
-            || current.auth().taint().is_tainted()
         {
             return Err(DomainError::SpaceReadOnly.into());
+        }
+        if current.auth().taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
         }
         if let MemoryTarget::Project { folder } = target {
             budget

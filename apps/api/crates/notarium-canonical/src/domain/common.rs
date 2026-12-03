@@ -849,20 +849,51 @@ impl RoomFenceTable {
         })
     }
 
-    pub async fn consume_reservation(
+    /// Validates a closed-room reservation against a clone of the locked fence
+    /// and stages the epoch increment on `item_ctx` so failed pre-write checks
+    /// or rolled-back SQL batches leave `RoomFenceState::epoch` untouched.
+    pub(crate) fn stage_locked_reservation(
+        item_ctx: &mut crate::writer::ItemExecCtx,
+        guard: tokio::sync::OwnedMutexGuard<RoomFenceState>,
+        reservation: ClosedRoomReservation,
+        identity: &CommandIdentity,
+    ) -> Result<(), PortError> {
+        let mut next = (*guard).clone();
+        next.consume(reservation, identity)?;
+        item_ctx.on_commit_or_unknown(move || {
+            let mut guard = guard;
+            *guard = next;
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn stage_reservation(
+        &self,
+        item_ctx: &mut crate::writer::ItemExecCtx,
+        scope: &HistoryScope,
+        note: &NoteId,
+        mut reservation: ClosedRoomReservation,
+        identity: &CommandIdentity,
+    ) -> Result<(), PortError> {
+        let guard = self.lock_for_consume(scope, note, &mut reservation)?;
+        Self::stage_locked_reservation(item_ctx, guard, reservation, identity)
+    }
+
+    #[cfg(test)]
+    async fn consume_for_test(
         &self,
         scope: &HistoryScope,
         note: &NoteId,
         mut reservation: ClosedRoomReservation,
         identity: &CommandIdentity,
-    ) -> Result<tokio::sync::OwnedMutexGuard<RoomFenceState>, PortError> {
+    ) -> Result<(), PortError> {
         let mut guard = self.lock_for_consume(scope, note, &mut reservation)?;
         guard.consume(reservation, identity)?;
-        Ok(guard)
+        Ok(())
     }
 
     /// Locks the per-note fence in ascending order and reserves a closed-room permit without mutating
-    /// the fence epoch until all pre-write validations pass and `guard.consume(...)` is invoked.
+    /// the fence epoch until all pre-write validations pass and the batch settles.
     pub async fn try_lock_closed_for_rollback(
         &self,
         scope: &HistoryScope,
@@ -1033,7 +1064,7 @@ pub(crate) fn require_empty_preconditions(pre: &Preconditions) -> Result<(), Por
 
 /// Folders and chat threads have revisions, but do not own a collaborative note room.
 pub(crate) fn require_revision_only(pre: &Preconditions) -> Result<(), PortError> {
-    if pre.lease.is_some() || pre.lineage.is_some() {
+    if pre.lease.is_some() || pre.lineage.is_some() || pre.schema_revision.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     Ok(())
@@ -3194,6 +3225,18 @@ pub(crate) async fn check_collab_preconditions_tx(
     note_id: &NoteId,
     preconditions: &Preconditions,
 ) -> Result<(), PortError> {
+    if preconditions.schema_revision.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    check_collab_only_preconditions_tx(tx, space_id, note_id, preconditions).await
+}
+
+pub(crate) async fn check_collab_only_preconditions_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &NoteId,
+    preconditions: &Preconditions,
+) -> Result<(), PortError> {
     if preconditions.lease.is_none() && preconditions.lineage.is_none() {
         return Ok(());
     }
@@ -3524,9 +3567,18 @@ pub(crate) struct StoredCommittedNoteRevV1 {
 
 impl StoredCommittedNoteRevV1 {
     pub fn into_committed(self) -> Committed<NoteRevision> {
+        self.into_committed_with_replay(false)
+    }
+
+    pub fn into_replayed(self) -> Committed<NoteRevision> {
+        self.into_committed_with_replay(true)
+    }
+
+    pub fn into_committed_with_replay(self, replayed: bool) -> Committed<NoteRevision> {
         Committed {
             value: self.value,
             receipt: self.receipt,
+            replayed,
         }
     }
 }
@@ -3539,9 +3591,21 @@ pub(crate) struct StoredCommittedNotePlacementV1 {
 
 impl StoredCommittedNotePlacementV1 {
     pub fn into_committed(self) -> Committed<notarium_core::ports::NotePlacement> {
+        self.into_committed_with_replay(false)
+    }
+
+    pub fn into_replayed(self) -> Committed<notarium_core::ports::NotePlacement> {
+        self.into_committed_with_replay(true)
+    }
+
+    pub fn into_committed_with_replay(
+        self,
+        replayed: bool,
+    ) -> Committed<notarium_core::ports::NotePlacement> {
         Committed {
             value: self.value,
             receipt: self.receipt,
+            replayed,
         }
     }
 }
@@ -3557,6 +3621,7 @@ impl StoredCommittedFolderRefV1 {
         Committed {
             value: self.value,
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3572,6 +3637,7 @@ impl StoredCommittedFolderRevV1 {
         Committed {
             value: self.value,
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3630,6 +3696,10 @@ impl StoredCommittedLinkV1 {
     }
 
     pub fn into_committed(self) -> Committed<Link> {
+        self.into_committed_with_replay(false)
+    }
+
+    pub fn into_committed_with_replay(self, replayed: bool) -> Committed<Link> {
         Committed {
             value: Link {
                 source: self.source,
@@ -3638,6 +3708,7 @@ impl StoredCommittedLinkV1 {
                 target_title: self.target_title,
             },
             receipt: self.receipt,
+            replayed,
         }
     }
 }
@@ -3657,6 +3728,7 @@ impl StoredCommittedMintAndPurgeV1 {
                 new_note: self.new_note,
             },
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3680,6 +3752,7 @@ impl StoredCommittedBoardMoveV1 {
                 rank: self.rank,
             },
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3738,6 +3811,7 @@ impl StoredCommittedRollbackV1 {
                 skipped_room_active: self.skipped_room_active,
             },
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3753,6 +3827,7 @@ impl StoredCommittedSchemaRevV1 {
         Committed {
             value: self.value,
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }
@@ -3835,7 +3910,7 @@ mod room_fence_bounds_tests {
                 .unwrap();
             assert!(
                 table
-                    .consume_reservation(&scope, &note, res, &id)
+                    .consume_for_test(&scope, &note, res, &id)
                     .await
                     .is_ok()
             );
@@ -3864,7 +3939,7 @@ mod room_fence_bounds_tests {
         }
         assert!(
             table
-                .consume_reservation(&scope, &pinned_note, pinned_res, &pinned_id)
+                .consume_for_test(&scope, &pinned_note, pinned_res, &pinned_id)
                 .await
                 .is_ok(),
             "pinned in-flight reservation must not suffer spurious SourceMismatch on eviction"
@@ -3903,7 +3978,7 @@ mod room_fence_bounds_tests {
             "victim entry should have been evicted"
         );
         let stale_err = stale_table
-            .consume_reservation(&scope, &victim, stale_res, &victim_id)
+            .consume_for_test(&scope, &victim, stale_res, &victim_id)
             .await
             .unwrap_err();
         assert!(

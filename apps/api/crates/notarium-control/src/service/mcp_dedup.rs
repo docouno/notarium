@@ -89,6 +89,11 @@ impl ControlService {
         if !needs_share {
             return Ok(Some(hit));
         }
+        // Promoting another caller's `tentative` plan to `shared` is a durable
+        // Control mutation that disables abort cleanup; enforce BranchTaint write fence.
+        if auth.taint().is_tainted() {
+            return Err(DomainError::CrossSpaceTainted.into());
+        }
         // Promote another caller's tentative plan to `shared` before returning it,
         // so the original creator cannot abort a plan that a concurrent caller adopted.
         let keeper = self
@@ -127,6 +132,9 @@ impl ControlService {
                         return Err(DomainError::IdempotencyKeyReused.into());
                     }
                     if row.state == "tentative" && row.owner_call.as_deref() != caller {
+                        if auth.taint().is_tainted() {
+                            return Err(DomainError::CrossSpaceTainted.into());
+                        }
                         execute!(
                             tx.inner_mut(),
                             "UPDATE mcp_dedup SET state='shared', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative'",
@@ -169,9 +177,6 @@ impl ControlService {
         if record.tentative && record.key.caller.is_none() {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        if ctx.auth().taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
-        }
         if record.safe_result.len() > 65536
             || record.safe_result.contains('\0')
             || record.ttl_ms == 0
@@ -197,11 +202,11 @@ impl ControlService {
                     let auth = self
                         .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
                         .await?;
-                    if auth.taint().is_tainted() {
-                        return Err(DomainError::CrossSpaceTainted.into());
-                    }
                     if !dedup_actor_allowed(&auth, &record.key.actor) {
                         return Err(DomainError::AccessDenied.into());
+                    }
+                    if auth.taint().is_tainted() {
+                        return Err(DomainError::CrossSpaceTainted.into());
                     }
                     if auth.bearer_scope() == Some(BearerScope::Read)
                         && record.effect == AgentEffect::Write
@@ -397,7 +402,7 @@ fn expected_dedup_actor(auth: &notarium_core::auth::EngineAuthContext) -> &str {
 fn dedup_actor_allowed(auth: &notarium_core::auth::EngineAuthContext, actor: &str) -> bool {
     actor == expected_dedup_actor(auth)
         || (matches!(auth.kind(), PrincipalKind::DirectHuman)
-            && auth.authorize_human_management().is_ok()
+            && auth.human_management()
             && actor == auth.principal().as_str())
 }
 

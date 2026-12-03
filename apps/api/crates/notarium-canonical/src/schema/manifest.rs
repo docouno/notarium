@@ -711,10 +711,11 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "materialized_observations",
-        primary_key: &["space_id", "note_id", "rel_path"],
+        primary_key: &["space_id", "note_id", "rel_path_blake3"],
         columns: &[
             col("space_id", Text, false),
             col("note_id", Text, false),
+            col("rel_path_blake3", Bytes, false),
             col("rel_path", Text, false),
             col("inode", Int, true),
             col("mtime_ns", Int, true),

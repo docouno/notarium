@@ -1,5 +1,5 @@
 //! Read-only preparation and guarded execution of confirmed note actions.
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use notarium_core::{
     DomainError,
@@ -225,19 +225,78 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        0
+fn ends_with_line_break(text: &str) -> bool {
+    matches!(text.as_bytes().last(), Some(b'\n' | b'\r'))
+}
+
+fn trim_line_break(text: &str) -> &str {
+    if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\r') {
+        stripped
     } else {
-        text.split_inclusive('\n').count()
+        text
     }
 }
 
+struct LineSpans<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LineSpans<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+}
+
+impl Iterator for LineSpans<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        if start >= self.bytes.len() {
+            return None;
+        }
+        let mut i = start;
+        while i < self.bytes.len() {
+            match self.bytes[i] {
+                b'\n' => {
+                    self.pos = i + 1;
+                    return Some((start, self.pos));
+                }
+                b'\r' => {
+                    self.pos = if self.bytes.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    return Some((start, self.pos));
+                }
+                _ => i += 1,
+            }
+        }
+        self.pos = self.bytes.len();
+        Some((start, self.pos))
+    }
+}
+
+fn count_lines(text: &str) -> usize {
+    LineSpans::new(text).count()
+}
+
 /// Render a multi-hunk unified diff directly from `ByteSpan` edits without
-/// cloning the full target document. Bounds unchanged context lines and huge
-/// single-line edits so changed bytes remain visible within the display cap
-/// (leaving JSON-escaping headroom under `MAX_DISPLAY_BYTES`), and reports
-/// `truncated = true` whenever any byte or hunk is omitted.
+/// cloning the full target document or building an `O(lines)` index. Bounds
+/// unchanged context lines and huge single-line edits so changed bytes remain
+/// visible within the display cap (leaving JSON-escaping headroom under
+/// `MAX_DISPLAY_BYTES`), recognizes LF, CRLF, and bare CR line endings
+/// consistently with `Carrier`, and reports `truncated = true` whenever any
+/// byte or hunk is omitted.
 fn unified_preview_from_plan(
     before: &str,
     plan: &notarium_core::patch::CarrierPatchPlan,
@@ -267,15 +326,6 @@ fn unified_preview_from_plan(
         return None;
     }
 
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    let mut offset = 0usize;
-    for line in before.split_inclusive('\n') {
-        let end = offset + line.len();
-        lines.push((offset, end));
-        offset = end;
-    }
-    let total_lines = lines.len();
-
     struct EditSpan {
         start: usize,
         end: usize,
@@ -284,46 +334,112 @@ fn unified_preview_from_plan(
         last_line_excl: usize,
     }
 
-    let mut mapped = Vec::with_capacity(active_edits.len());
-    for (idx, &(start, end, replacement)) in active_edits.iter().enumerate() {
+    let mut window: std::collections::VecDeque<(usize, (usize, usize))> =
+        std::collections::VecDeque::with_capacity(CONTEXT_LINES + 1);
+    let mut saved_lines: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let mut mapped_opt: Vec<Option<EditSpan>> = (0..active_edits.len()).map(|_| None).collect();
+    let mut edit_cursor = 0usize;
+    let mut open_edits: Vec<(usize, usize, usize, usize, &str)> = Vec::new();
+    let mut collect_until = 0usize;
+    let mut total_lines = 0usize;
+
+    for (line_idx, (ls, le)) in LineSpans::new(before).enumerate() {
+        total_lines = line_idx + 1;
+        while edit_cursor < active_edits.len() {
+            let (start, end, replacement) = active_edits[edit_cursor];
+            if start >= le {
+                break;
+            }
+            for &(prev_idx, prev_span) in &window {
+                saved_lines.insert(prev_idx, prev_span);
+            }
+            saved_lines.insert(line_idx, (ls, le));
+            if start == end {
+                let (first_line, last_line_excl) =
+                    if start == ls && ends_with_line_break(replacement) {
+                        (line_idx, line_idx)
+                    } else {
+                        (line_idx, line_idx + 1)
+                    };
+                mapped_opt[edit_cursor] = Some(EditSpan {
+                    start,
+                    end,
+                    replacement: edit_cursor,
+                    first_line,
+                    last_line_excl,
+                });
+                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES);
+            } else {
+                open_edits.push((edit_cursor, start, end, line_idx, replacement));
+            }
+            edit_cursor += 1;
+        }
+        let mut remaining_open = Vec::new();
+        for (idx, start, end, first_line, replacement) in open_edits {
+            if end <= le {
+                saved_lines.insert(line_idx, (ls, le));
+                let mut last_line_excl = line_idx + 1;
+                let first_ls = saved_lines[&first_line].0;
+                if le == end
+                    && end < before.len()
+                    && ends_with_line_break(&before[..end])
+                    && !ends_with_line_break(replacement)
+                    && (!replacement.is_empty() || start > first_ls)
+                {
+                    last_line_excl += 1;
+                }
+                mapped_opt[idx] = Some(EditSpan {
+                    start,
+                    end,
+                    replacement: idx,
+                    first_line,
+                    last_line_excl,
+                });
+                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES);
+            } else {
+                remaining_open.push((idx, start, end, first_line, replacement));
+            }
+        }
+        open_edits = remaining_open;
+
+        if line_idx < collect_until {
+            saved_lines.insert(line_idx, (ls, le));
+        }
+        if window.len() == CONTEXT_LINES + 1 {
+            window.pop_front();
+        }
+        window.push_back((line_idx, (ls, le)));
+    }
+    while edit_cursor < active_edits.len() {
+        let (start, end, _) = active_edits[edit_cursor];
+        for &(prev_idx, prev_span) in &window {
+            saved_lines.insert(prev_idx, prev_span);
+        }
         let (first_line, last_line_excl) = if total_lines == 0 {
             (0, 0)
-        } else if start == end {
-            if start == before.len() {
-                if before.ends_with('\n') {
-                    (total_lines, total_lines)
-                } else {
-                    (total_lines - 1, total_lines)
-                }
-            } else {
-                let line_idx = lines.partition_point(|&(_, line_end)| line_end <= start);
-                if start == lines[line_idx].0 && replacement.ends_with('\n') {
-                    (line_idx, line_idx)
-                } else {
-                    (line_idx, (line_idx + 1).min(total_lines))
-                }
-            }
+        } else if ends_with_line_break(before) {
+            (total_lines, total_lines)
         } else {
-            let first = lines.partition_point(|&(_, line_end)| line_end <= start);
-            let mut last_excl = lines.partition_point(|&(_, line_end)| line_end < end) + 1;
-            if last_excl < total_lines
-                && lines[last_excl - 1].1 == end
-                && before.as_bytes().get(end - 1) == Some(&b'\n')
-                && !replacement.ends_with('\n')
-                && (!replacement.is_empty() || start > lines[first].0)
-            {
-                last_excl += 1;
-            }
-            (first.min(total_lines), last_excl.min(total_lines))
+            (total_lines - 1, total_lines)
         };
-        mapped.push(EditSpan {
+        mapped_opt[edit_cursor] = Some(EditSpan {
             start,
             end,
-            replacement: idx,
+            replacement: edit_cursor,
             first_line,
             last_line_excl,
         });
+        edit_cursor += 1;
     }
+    let mapped: Vec<EditSpan> = mapped_opt
+        .into_iter()
+        .map(|slot| {
+            let mut span = slot.expect("every active edit mapped");
+            span.first_line = span.first_line.min(total_lines);
+            span.last_line_excl = span.last_line_excl.min(total_lines);
+            span
+        })
+        .collect();
 
     struct HunkGroup {
         ctx_start: usize,
@@ -387,7 +503,7 @@ fn unified_preview_from_plan(
         {
             was_capped = true;
             *truncated = true;
-            let trimmed = line.trim_end_matches('\n');
+            let trimmed = trim_line_break(line);
             let end = floor_char_boundary(trimmed, limit.saturating_sub(4));
             &trimmed[..end]
         } else {
@@ -404,10 +520,16 @@ fn unified_preview_from_plan(
             }
             return push_raw(out, "...\n", truncated);
         }
+        if let Some(stripped) = display.strip_suffix('\r') {
+            if !push_raw(out, stripped, truncated) {
+                return false;
+            }
+            return push_raw(out, "\n", truncated);
+        }
         if !push_raw(out, display, truncated) {
             return false;
         }
-        if !display.ends_with('\n') {
+        if !ends_with_line_break(display) {
             if out.len().saturating_add(NO_NEWLINE_MARKER.len()) <= PREVIEW_CAP_BYTES {
                 out.push_str(NO_NEWLINE_MARKER);
             } else {
@@ -420,14 +542,14 @@ fn unified_preview_from_plan(
 
     'hunks: for hunk in hunks {
         let region_start = if hunk.edit_start < total_lines {
-            lines[hunk.edit_start].0
+            saved_lines[&hunk.edit_start].0
         } else {
             before.len()
         };
         let region_end = if hunk.edit_end == hunk.edit_start {
             region_start
         } else {
-            lines[hunk.edit_end - 1].1
+            saved_lines[&(hunk.edit_end - 1)].1
         };
         let old_region = &before[region_start..region_end];
         let old_region_lines = hunk.edit_end - hunk.edit_start;
@@ -472,7 +594,8 @@ fn unified_preview_from_plan(
             if !push_raw(&mut output, &header, &mut truncated) {
                 break 'hunks;
             }
-            for &(ls, le) in &lines[hunk.ctx_start..hunk.edit_start] {
+            for idx in hunk.ctx_start..hunk.edit_start {
+                let (ls, le) = saved_lines[&idx];
                 if !push_diff_line(
                     &mut output,
                     ' ',
@@ -483,17 +606,18 @@ fn unified_preview_from_plan(
                     break 'hunks;
                 }
             }
-            for line in old_region.split_inclusive('\n') {
-                if !push_diff_line(&mut output, '-', line, None, &mut truncated) {
+            for (ls, le) in LineSpans::new(old_region) {
+                if !push_diff_line(&mut output, '-', &old_region[ls..le], None, &mut truncated) {
                     break 'hunks;
                 }
             }
-            for line in new_region.split_inclusive('\n') {
-                if !push_diff_line(&mut output, '+', line, None, &mut truncated) {
+            for (ls, le) in LineSpans::new(&new_region) {
+                if !push_diff_line(&mut output, '+', &new_region[ls..le], None, &mut truncated) {
                     break 'hunks;
                 }
             }
-            for &(ls, le) in &lines[hunk.edit_end..hunk.ctx_end] {
+            for idx in hunk.edit_end..hunk.ctx_end {
+                let (ls, le) = saved_lines[&idx];
                 if !push_diff_line(
                     &mut output,
                     ' ',
@@ -509,38 +633,49 @@ fn unified_preview_from_plan(
             // replacement): window directly around each edited ByteSpan without
             // allocating a full copy of the untouched prefix/suffix.
             truncated = true;
-            let mut new_newlines = 0usize;
+            let mut new_breaks = 0usize;
             let mut cursor = region_start;
+            let mut prev_was_cr = false;
             let mut last_byte: Option<u8> = None;
             let mut non_empty = false;
+            let mut feed_piece = |piece: &str| {
+                if piece.is_empty() {
+                    return;
+                }
+                non_empty = true;
+                for &b in piece.as_bytes() {
+                    match b {
+                        b'\n' => {
+                            if !prev_was_cr {
+                                new_breaks += 1;
+                            }
+                            prev_was_cr = false;
+                        }
+                        b'\r' => {
+                            new_breaks += 1;
+                            prev_was_cr = true;
+                        }
+                        _ => {
+                            prev_was_cr = false;
+                        }
+                    }
+                    last_byte = Some(b);
+                }
+            };
             for &edit_idx in &hunk.edits {
                 let edit = &mapped[edit_idx];
                 let repl = active_edits[edit.replacement].2;
-                let unchanged = &before[cursor..edit.start];
-                if !unchanged.is_empty() {
-                    non_empty = true;
-                    last_byte = unchanged.as_bytes().last().copied();
-                    new_newlines += unchanged.bytes().filter(|&b| b == b'\n').count();
-                }
-                if !repl.is_empty() {
-                    non_empty = true;
-                    last_byte = repl.as_bytes().last().copied();
-                    new_newlines += repl.bytes().filter(|&b| b == b'\n').count();
-                }
+                feed_piece(&before[cursor..edit.start]);
+                feed_piece(repl);
                 cursor = edit.end;
             }
-            let tail = &before[cursor..region_end];
-            if !tail.is_empty() {
-                non_empty = true;
-                last_byte = tail.as_bytes().last().copied();
-                new_newlines += tail.bytes().filter(|&b| b == b'\n').count();
-            }
+            feed_piece(&before[cursor..region_end]);
             let new_region_lines = if !non_empty {
                 0
-            } else if last_byte == Some(b'\n') {
-                new_newlines
+            } else if matches!(last_byte, Some(b'\n' | b'\r')) {
+                new_breaks
             } else {
-                new_newlines + 1
+                new_breaks + 1
             };
 
             let old_count = pre_count + old_region_lines + post_count;
@@ -554,7 +689,8 @@ fn unified_preview_from_plan(
             if !push_raw(&mut output, &header, &mut truncated) {
                 break 'hunks;
             }
-            for &(ls, le) in &lines[hunk.ctx_start..hunk.edit_start] {
+            for idx in hunk.ctx_start..hunk.edit_start {
+                let (ls, le) = saved_lines[&idx];
                 if !push_diff_line(
                     &mut output,
                     ' ',
@@ -596,11 +732,17 @@ fn unified_preview_from_plan(
                     old_snippet.push_str("...");
                 }
                 if !old_snippet.is_empty() {
-                    if !old_snippet.ends_with('\n') {
+                    if !ends_with_line_break(&old_snippet) {
                         old_snippet.push('\n');
                     }
-                    for line in old_snippet.split_inclusive('\n') {
-                        if !push_diff_line(&mut output, '-', line, None, &mut truncated) {
+                    for (ls, le) in LineSpans::new(&old_snippet) {
+                        if !push_diff_line(
+                            &mut output,
+                            '-',
+                            &old_snippet[ls..le],
+                            None,
+                            &mut truncated,
+                        ) {
                             break 'hunks;
                         }
                     }
@@ -619,17 +761,24 @@ fn unified_preview_from_plan(
                     new_snippet.push_str("...");
                 }
                 if !new_snippet.is_empty() {
-                    if !new_snippet.ends_with('\n') {
+                    if !ends_with_line_break(&new_snippet) {
                         new_snippet.push('\n');
                     }
-                    for line in new_snippet.split_inclusive('\n') {
-                        if !push_diff_line(&mut output, '+', line, None, &mut truncated) {
+                    for (ls, le) in LineSpans::new(&new_snippet) {
+                        if !push_diff_line(
+                            &mut output,
+                            '+',
+                            &new_snippet[ls..le],
+                            None,
+                            &mut truncated,
+                        ) {
                             break 'hunks;
                         }
                     }
                 }
             }
-            for &(ls, le) in &lines[hunk.edit_end..hunk.ctx_end] {
+            for idx in hunk.edit_end..hunk.ctx_end {
+                let (ls, le) = saved_lines[&idx];
                 if !push_diff_line(
                     &mut output,
                     ' ',
@@ -1231,18 +1380,24 @@ pub(in crate::mcp) async fn apply_proposal(
                 }
                 .into());
             }
-            if let Some(view_key) = edited_view {
+            let expected_schema_revision = if let Some(view_key) = edited_view {
                 let changed = notarium_syntax::patch::apply(original, &plan)?;
-                super::edit::validate_confirmed_view_with_schema_journal(
-                    owner,
-                    &fenced,
-                    "confirmed-edit-note-view-schema",
-                    &changed,
-                    &route.note,
-                    &view_key,
+                Some(
+                    super::edit::validate_confirmed_view_with_schema_journal(
+                        owner,
+                        &fenced,
+                        "confirmed-edit-note-view-schema",
+                        &changed,
+                        &route.note,
+                        &view_key,
+                    )
+                    .await?,
                 )
-                .await?;
-            }
+            } else {
+                None
+            };
+            let mut pre = preconditions(&route);
+            pre.schema_revision = expected_schema_revision;
             let result = owner
                 .registry
                 .engine
@@ -1250,7 +1405,7 @@ pub(in crate::mcp) async fn apply_proposal(
                     fenced,
                     Mutation {
                         identity,
-                        preconditions: preconditions(&route),
+                        preconditions: pre,
                         input: EditNote {
                             note: route.note.clone(),
                             plan,
@@ -1332,6 +1487,7 @@ pub(in crate::mcp) async fn apply_proposal(
             let result = notarium_core::ports::Committed {
                 value: result.value.note_revision(),
                 receipt: result.receipt,
+                replayed: result.replayed,
             };
             receipt_result(owner, scope, &route.note, result, "moved")
                 .await

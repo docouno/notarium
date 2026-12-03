@@ -2115,12 +2115,6 @@ impl EngineAuthContext {
                     return Err(DomainError::SpaceReadOnly);
                 }
             }
-            if require_ability_write
-                && self.has_cap(Cap::AbilityWrite)
-                && !fresh.has_cap(Cap::AbilityWrite)
-            {
-                return Err(DomainError::AbilityWriteForbidden);
-            }
         }
         if !self.taint.is_tainted() && fresh.taint.is_tainted() {
             return Err(DomainError::CrossSpaceTainted);
@@ -2361,7 +2355,6 @@ impl EngineAuthContext {
         {
             let allow_space_skill = matches!(self.kind, PrincipalKind::Keeper(_))
                 && !self.readonly_abilities_in_project_only()
-                && self.in_app_provider.is_none()
                 && is_space_scope
                 && resource.project.is_none();
             if !allow_space_skill {

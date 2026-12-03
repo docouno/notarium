@@ -212,6 +212,25 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    // Hold an ACCESS EXCLUSIVE lock on `v1_control.revocation_events` across
+    // backend termination so reconnect catch-up (`poll_pg_events`) is deterministically
+    // blocked until we commit the missed version-5 event. This eliminates the race where
+    // reconnect finishes before INSERT and proves admissions stay closed until catch-up
+    // completes.
+    let mut locker = sqlx::PgConnection::connect_with(
+        &sqlx::postgres::PgConnectOptions::new()
+            .socket(&socket)
+            .username("postgres")
+            .database("auth_pg_revocation_listener"),
+    )
+    .await
+    .unwrap();
+    sqlx::query("BEGIN").execute(&mut locker).await.unwrap();
+    sqlx::query("LOCK TABLE v1_control.revocation_events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut locker)
+        .await
+        .unwrap();
+
     for pid in &listener_pids {
         sqlx::query("SELECT pg_terminate_backend($1)")
             .bind(pid)
@@ -219,6 +238,37 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
             .await
             .unwrap();
     }
+
+    wait_for(
+        Duration::from_secs(5),
+        || async { drop_cancel.is_cancelled() && secondary.listener_failures() >= 1 },
+        "fail-closed cancellation after pg_terminate_backend",
+    )
+    .await;
+
+    // Give reconnect enough time to establish LISTEN and block on the locked table;
+    // admissions MUST stay closed while catch-up is blocked.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        secondary.is_authority_lost(),
+        "admissions must stay closed while reconnect catch-up is blocked on revocation_events"
+    );
+    let gated_cancel = Cancellation::default();
+    let gated_reg = secondary
+        .register(
+            maintenance_ctx(21),
+            vec![VersionedSelector::new(principal_selector.clone(), 5)],
+            gated_cancel.clone(),
+        )
+        .await;
+    assert!(
+        matches!(gated_reg, Err(PortError::Unavailable(_))),
+        "register must fail closed with Unavailable while catch-up is blocked: {:?}",
+        gated_reg.err()
+    );
+
+    // Insert the missed version-5 event under the same lock and release via COMMIT
+    // (without NOTIFY) so catch-up MUST observe version 5 BEFORE opening admissions.
     sqlx::query(
         "INSERT INTO v1_control.revocation_events
          (event_id, selector, reason, authority_version, committed_at, delivered_at, attempts)
@@ -228,16 +278,11 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     .bind(&selector_json)
     .bind(&reason_str)
     .bind(now_ms)
-    .execute(&mut killer)
+    .execute(&mut locker)
     .await
     .unwrap();
-
-    wait_for(
-        Duration::from_secs(5),
-        || async { drop_cancel.is_cancelled() && secondary.listener_failures() >= 1 },
-        "fail-closed cancellation after pg_terminate_backend",
-    )
-    .await;
+    sqlx::query("COMMIT").execute(&mut locker).await.unwrap();
+    drop(locker);
 
     // 4. After reconnect + catch-up restores health, registering with an older
     //    authority version (< 5) must be cancelled immediately because catch-up

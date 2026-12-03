@@ -559,12 +559,28 @@ impl ControlService {
             let mut required = BTreeMap::from([(request.input.home.clone(), true)]);
             for note in &request.input.notes {
                 required.entry(note.space_id.clone()).or_insert(false);
-                budget
+            }
+            if !request.input.notes.is_empty() {
+                let visible = budget
                     .run(
-                        self.catalog_note(&current, note),
+                        self.catalog_visible_notes_batch(&current, request.input.notes.clone()),
                         CommitEffect::NotCommitted,
                     )
                     .await?;
+                if let Some(missing) = request
+                    .input
+                    .notes
+                    .iter()
+                    .find(|note| !visible.contains(*note))
+                {
+                    budget
+                        .run(
+                            self.catalog_note(&current, missing),
+                            CommitEffect::NotCommitted,
+                        )
+                        .await?;
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             }
             budget
                 .run(
@@ -648,13 +664,16 @@ impl ControlService {
             budget
                 .run(
                     async {
+                        let visible_set = self
+                            .catalog_visible_notes_batch(&current_ctx, request.input.notes.clone())
+                            .await?;
                         let mut visible = Vec::with_capacity(request.input.notes.len());
                         let mut unavailable = 0u16;
                         for note in request.input.notes {
-                            match self.catalog_note(&current_ctx, &note).await {
-                                Ok(_) => visible.push(note),
-                                Err(error) if hidden(&error) => unavailable += 1,
-                                Err(error) => return Err(error),
+                            if visible_set.contains(&note) {
+                                visible.push(note);
+                            } else {
+                                unavailable += 1;
                             }
                         }
                         Ok::<_, PortError>(ContextSetInfo {

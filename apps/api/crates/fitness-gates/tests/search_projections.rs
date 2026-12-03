@@ -1454,6 +1454,7 @@ async fn verify_run_query_disclosure(
                 input: SetAbilityMute {
                     ability: skill.identity,
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )

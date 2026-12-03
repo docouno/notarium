@@ -70,6 +70,7 @@ impl StoredMemoryAppend {
                 summary_updated: self.summary_updated,
             },
             receipt: self.receipt,
+            replayed: false,
         }
     }
 }

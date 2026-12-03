@@ -1177,3 +1177,179 @@ async fn exercise_split_backlinks(
         },
     )
 }
+
+#[tokio::test]
+async fn postgres_shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
+    use std::time::Duration;
+
+    use super::{
+        CanonicalConfig, CanonicalRuntime, InstallationId, PgFixture, PgPoolOptions,
+        ProjectionConfig, Scratch, SqlBackendConfig, WriterConfig, default_postgres_backup_budget,
+        projection_context, random_bytes,
+    };
+    use notarium_core::{
+        DomainError,
+        error::PortError,
+        ports::{DeleteDisposition, DeleteNote},
+    };
+
+    let fixture = PgFixture::required();
+    let cache = Scratch::new();
+    let id = hex::encode(&random_bytes()[..6]);
+    let canonical_schema = format!("test_pclose_{id}");
+    let derived_schema = format!("test_pclose_{id}_d");
+    let cfg = CanonicalConfig {
+        installation_id: InstallationId::from_bytes(random_bytes()),
+        sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
+        blobs: fixture.s3_blobs(&canonical_schema).await,
+        writer: WriterConfig::default(),
+        snapshot_retention: Duration::from_secs(60),
+        default_backup_budget: default_postgres_backup_budget(),
+    };
+    let (store, canonical) = CanonicalRuntime::open(cfg).await.unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(fixture.pool_options())
+        .await
+        .unwrap();
+    let (scope, owner) = open_space(&store).await;
+    let keep = note(&store, &owner, "pg-keep", DocClass::UserDoc, "Keep".into()).await;
+    let purge_me = note(
+        &store,
+        &owner,
+        "pg-purge",
+        DocClass::UserDoc,
+        "Purge".into(),
+    )
+    .await;
+    let (quiet_scope, quiet_owner) = open_space(&store).await;
+
+    let runtime = ProjectorRuntime::start_postgres(
+        store.clone(),
+        projection_context(),
+        pool.clone(),
+        &derived_schema,
+        PostgresProjectionCache::provision(cache.root())
+            .await
+            .unwrap(),
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    sync(&store, &runtime, &quiet_scope).await;
+    let engine = runtime.engine();
+
+    // 1. Snapshot taken before a hard purge must fail `hydrate` with `CursorStale` on PG16.
+    let pre_purge_snapshot = engine
+        .acquire_snapshot(
+            owner.clone(),
+            CausalBasis::Await(AwaitWatermarks::default()),
+        )
+        .await
+        .unwrap();
+    let descriptor = pre_purge_snapshot.cut().clone();
+    store
+        .delete_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                DeleteNote {
+                    note: purge_me.note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let hydrate_err = engine
+        .hydrate(owner.clone(), descriptor, vec![keep.note.clone()])
+        .await;
+    assert!(
+        matches!(
+            hydrate_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "PG16 hydrate across a hard-purge erasure fence must fail CursorStale, got {:?}",
+        hydrate_err.err()
+    );
+
+    // 2. Permanent publication close on an idle quiescent PG16 Space wakes a genuinely parked
+    //    EventStream::next promptly with exact `ValidationReason::NotReady`.
+    let quiet_head = store
+        .read_space(&quiet_scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let bus = engine.event_bus();
+    let mut stream = bus
+        .subscribe(
+            quiet_owner.clone(),
+            notarium_core::receipt::ChangeCursor {
+                scope: quiet_scope.clone(),
+                after: quiet_head,
+            },
+        )
+        .await
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let mut parked_next = tokio::spawn(async move {
+        let outcome = {
+            let mut next_fut = std::pin::pin!(stream.next());
+            let first_poll = std::future::poll_fn(|cx| {
+                let poll = next_fut.as_mut().poll(cx);
+                std::task::Poll::Ready(poll)
+            })
+            .await;
+            if let std::task::Poll::Ready(early) = first_poll {
+                let _ = entered_tx.send(false);
+                return early;
+            }
+            let _ = entered_tx.send(true);
+            next_fut.await
+        };
+        drop(stream);
+        outcome
+    });
+    assert!(
+        entered_rx.await.unwrap(),
+        "PG16 EventStream::next on quiescent Space must reach Poll::Pending before publication close"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut parked_next)
+            .await
+            .is_err(),
+        "PG16 EventStream::next must remain parked while runtime is Serving and idle"
+    );
+    engine.close_publication_permanently_for_test();
+    let closed_outcome = tokio::time::timeout(Duration::from_secs(3), parked_next)
+        .await
+        .expect("PG16 EventStream::next must wake promptly on close_publication_permanently()")
+        .unwrap();
+    assert!(
+        matches!(
+            closed_outcome,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+        ),
+        "PG16 permanently closed EventStream must fail exact ValidationReason::NotReady, got {closed_outcome:?}"
+    );
+
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+    for schema in [
+        canonical_schema,
+        format!("{derived_schema}_g1"),
+        format!("{derived_schema}_ctrl"),
+    ] {
+        let ddl = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+}

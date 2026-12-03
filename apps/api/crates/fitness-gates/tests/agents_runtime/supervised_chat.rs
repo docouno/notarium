@@ -1132,7 +1132,13 @@ async fn resilience_submit_gate_and_archival(
         };
         tokio::spawn(async move { supervisor.start(owner, start_req).await })
     };
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    timeout(Duration::from_secs(5), async {
+        while supervisor.thread_gate_waiters(&shared.history, &shared_thread) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("concurrent start must actually reach the busy thread_gate before release");
     assert!(
         !waiting_start.is_finished(),
         "concurrent start must wait on thread_gate during SpaceGroup peer-head refresh"
@@ -1504,7 +1510,13 @@ async fn settle_lost_claim_acknowledgements(
         let request = request.clone();
         tokio::spawn(async move { supervisor.start(account, request).await })
     };
-    tokio::task::yield_now().await;
+    timeout(Duration::from_secs(5), async {
+        while supervisor.thread_gate_waiters(&scope, &thread) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second start must actually reach the busy thread_gate before release");
     assert!(!next.is_finished());
     release.send(()).unwrap();
     assert!(matches!(

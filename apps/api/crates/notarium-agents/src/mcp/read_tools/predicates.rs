@@ -24,6 +24,21 @@ impl Filters {
             && self.field_bad.is_empty()
     }
 
+    pub(super) fn canonical_key(&self) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+        let norm = |src: &[String]| {
+            let mut v = src.to_vec();
+            v.sort();
+            v.dedup();
+            v
+        };
+        (
+            norm(&self.field),
+            norm(&self.field_day),
+            norm(&self.field_any),
+            norm(&self.field_bad),
+        )
+    }
+
     pub(super) fn compile(
         &self,
         schema: &BTreeMap<String, FieldSchema>,

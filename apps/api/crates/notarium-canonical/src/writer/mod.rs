@@ -152,7 +152,7 @@ pub struct ItemExecCtx {
     pending_dir_syncs: PendingDirSyncs,
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
-    after_commit: Option<CommitAction>,
+    after_commit: Vec<CommitAction>,
 }
 
 impl ItemExecCtx {
@@ -213,11 +213,13 @@ impl ItemExecCtx {
     }
 
     pub(crate) fn on_commit(&mut self, action: impl FnOnce() + Send + 'static) {
-        self.after_commit = Some(CommitAction::Confirmed(Box::new(action)));
+        self.after_commit
+            .push(CommitAction::Confirmed(Box::new(action)));
     }
 
     pub(crate) fn on_commit_or_unknown(&mut self, action: impl FnOnce() + Send + 'static) {
-        self.after_commit = Some(CommitAction::ConfirmedOrUnknown(Box::new(action)));
+        self.after_commit
+            .push(CommitAction::ConfirmedOrUnknown(Box::new(action)));
     }
 }
 
@@ -284,7 +286,12 @@ impl BatchWriteIntent {
     }
 }
 
-type BatchGroupReply = Result<(Vec<Result<Vec<u8>, PortError>>, SpaceSeq), PortError>;
+pub(crate) struct RawWriteOutcome {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) replayed: bool,
+}
+
+type BatchGroupReply = Result<(Vec<Result<RawWriteOutcome, PortError>>, SpaceSeq), PortError>;
 type BoxedAny = Box<dyn std::any::Any + Send>;
 type StandaloneOpFn = Box<
     dyn for<'a> FnOnce(
@@ -340,12 +347,12 @@ enum QueuedWriteEntry {
     Single {
         intent: BatchWriteIntent,
         reservation: QueueReservation,
-        reply_tx: oneshot::Sender<Result<Vec<u8>, PortError>>,
+        reply_tx: oneshot::Sender<Result<RawWriteOutcome, PortError>>,
     },
     RoomWal {
         intent: BatchWriteIntent,
         reservation: QueueReservation,
-        reply_tx: oneshot::Sender<Result<Vec<u8>, PortError>>,
+        reply_tx: oneshot::Sender<Result<RawWriteOutcome, PortError>>,
     },
     Group {
         space_id: SpaceId,
@@ -793,6 +800,7 @@ impl WriteCoordinator {
     ) -> Result<Vec<u8>, PortError> {
         self.submit_raw_inner(inner, WriterWait::from_budget(budget), intent.into(), None)
             .await
+            .map(|outcome| outcome.bytes)
     }
 
     async fn submit_raw_inner(
@@ -801,7 +809,7 @@ impl WriteCoordinator {
         wait: WriterWait<'_>,
         intent: BatchWriteIntent,
         pretracked_guard: Option<ActiveWriteOpGuard>,
-    ) -> Result<Vec<u8>, PortError> {
+    ) -> Result<RawWriteOutcome, PortError> {
         let space = &intent.prepared.scope.space_id;
         if let Some(expected) = intent.expected_epoch() {
             inner.check_writer_epoch(space, expected)?;
@@ -903,7 +911,7 @@ impl WriteCoordinator {
         budget: &CallBudget,
         space_id: &SpaceId,
         intents: Vec<PreparedWriteIntent>,
-    ) -> Result<(Vec<Result<Vec<u8>, PortError>>, SpaceSeq), PortError> {
+    ) -> Result<(Vec<Result<RawWriteOutcome, PortError>>, SpaceSeq), PortError> {
         let wait = WriterWait::from_budget(budget);
         for intent in &intents {
             inner.check_writer_epoch(&intent.scope.space_id, intent.active_epoch)?;
@@ -1242,6 +1250,26 @@ impl crate::CanonicalStore {
         .await
     }
 
+    pub(crate) async fn submit_write_command_until_with_replay<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: tokio::time::Instant,
+        intent: PreparedWriteIntent,
+        pretracked_guard: Option<ActiveWriteOpGuard>,
+    ) -> Result<(R, bool), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
+        self.submit_write_command_until_with_effect_replay(
+            budget,
+            deadline,
+            intent,
+            None,
+            pretracked_guard,
+        )
+        .await
+    }
+
     pub(crate) async fn submit_write_command_until_with_effect<R>(
         &self,
         budget: &CallBudget,
@@ -1253,11 +1281,33 @@ impl crate::CanonicalStore {
     where
         R: Serialize + DeserializeOwned + Send + 'static,
     {
+        self.submit_write_command_until_with_effect_replay(
+            budget,
+            deadline,
+            intent,
+            canonical_effect,
+            pretracked_guard,
+        )
+        .await
+        .map(|(value, _)| value)
+    }
+
+    pub(crate) async fn submit_write_command_until_with_effect_replay<R>(
+        &self,
+        budget: &CallBudget,
+        deadline: tokio::time::Instant,
+        intent: PreparedWriteIntent,
+        canonical_effect: Option<notarium_core::ports::AuthorityGuard>,
+        pretracked_guard: Option<ActiveWriteOpGuard>,
+    ) -> Result<(R, bool), PortError>
+    where
+        R: Serialize + DeserializeOwned + Send + 'static,
+    {
         let is_idempotent = intent.idempotency.is_some();
         let writer = self.inner.writer()?;
         let mut batch_intent: BatchWriteIntent = intent.into();
         batch_intent.canonical_effect = canonical_effect;
-        let raw_bytes = writer
+        let outcome = writer
             .submit_raw_inner(
                 &self.inner,
                 WriterWait {
@@ -1269,13 +1319,14 @@ impl crate::CanonicalStore {
                 pretracked_guard,
             )
             .await?;
-        rmp_serde::from_slice(&raw_bytes).map_err(|err| {
+        let decoded = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
             if is_idempotent {
                 unknown_commit_outcome("decode_writer_command_outcome", err.to_string())
             } else {
                 unknown_commit_non_idempotent("decode_writer_command_outcome", err.to_string())
             }
-        })
+        })?;
+        Ok((decoded, outcome.replayed))
     }
 
     pub(crate) async fn submit_room_wal(
@@ -1311,7 +1362,7 @@ impl crate::CanonicalStore {
                 None,
             )
             .await?;
-        rmp_serde::from_slice(&raw).map_err(|error| {
+        rmp_serde::from_slice(&raw.bytes).map_err(|error| {
             if replay_safe {
                 unknown_commit_outcome("decode_room_wal_outcome", error.to_string())
             } else {
@@ -1435,8 +1486,8 @@ impl crate::CanonicalStore {
         let mut decoded = Vec::with_capacity(raw_items.len());
         for raw_res in raw_items {
             match raw_res {
-                Ok(bytes) => {
-                    let val = rmp_serde::from_slice(&bytes).map_err(|err| {
+                Ok(outcome) => {
+                    let val = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
                         unknown_commit_outcome("decode_writer_batch_item_outcome", err.to_string())
                     })?;
                     decoded.push(Ok(val));
@@ -2161,13 +2212,14 @@ pub(crate) enum ItemOutcomeSlot {
     Succeeded {
         response_bytes: Vec<u8>,
         has_idempotency: bool,
+        replayed: bool,
     },
     Failed(PortError),
 }
 
 enum ReplyTarget {
     Single {
-        reply_tx: oneshot::Sender<Result<Vec<u8>, PortError>>,
+        reply_tx: oneshot::Sender<Result<RawWriteOutcome, PortError>>,
     },
     Group {
         space_id: SpaceId,
@@ -2404,9 +2456,14 @@ async fn flush_single_batch(
                     ReplyTarget::Single { reply_tx } => {
                         if let Some(slot) = slot_iter.next() {
                             let res = match slot {
-                                ItemOutcomeSlot::Succeeded { response_bytes, .. } => {
-                                    Ok(response_bytes)
-                                }
+                                ItemOutcomeSlot::Succeeded {
+                                    response_bytes,
+                                    replayed,
+                                    ..
+                                } => Ok(RawWriteOutcome {
+                                    bytes: response_bytes,
+                                    replayed,
+                                }),
                                 ItemOutcomeSlot::Failed(err) => Err(err),
                             };
                             let _ = reply_tx.send(res);
@@ -2425,8 +2482,13 @@ async fn flush_single_batch(
                                     if let Some(slot) = slot_iter.next() {
                                         let res = match slot {
                                             ItemOutcomeSlot::Succeeded {
-                                                response_bytes, ..
-                                            } => Ok(response_bytes),
+                                                response_bytes,
+                                                replayed,
+                                                ..
+                                            } => Ok(RawWriteOutcome {
+                                                bytes: response_bytes,
+                                                replayed,
+                                            }),
                                             ItemOutcomeSlot::Failed(err) => Err(err),
                                         };
                                         group_res.push(res);
@@ -2681,6 +2743,7 @@ async fn execute_batch_on_conn(
         match item_res {
             Ok(SingleItemSuccess {
                 response_bytes,
+                replayed,
                 new_effective_cut,
                 item_purge_seq,
                 committed_events,
@@ -2721,6 +2784,7 @@ async fn execute_batch_on_conn(
                 slots.push(ItemOutcomeSlot::Succeeded {
                     response_bytes,
                     has_idempotency: has_idemp,
+                    replayed,
                 });
             }
             Err(item_err) => {
@@ -2985,6 +3049,7 @@ async fn execute_batch_on_conn(
 
 struct SingleItemSuccess {
     response_bytes: Vec<u8>,
+    replayed: bool,
     new_effective_cut: SpaceSeq,
     item_purge_seq: Option<SpaceSeq>,
     committed_events: Vec<BatchEventDraft>,
@@ -2993,7 +3058,7 @@ struct SingleItemSuccess {
     retained_tickets: Vec<StagedBlobTicket>,
     retained_guards: Vec<Box<dyn Send>>,
     authority_guard: Option<AuthorityGuard>,
-    after_commit: Option<CommitAction>,
+    after_commit: Vec<CommitAction>,
 }
 
 async fn execute_single_item_in_savepoint(
@@ -3057,6 +3122,7 @@ async fn execute_single_item_in_savepoint(
         return match existing.status.as_str() {
             "completed" => Ok(SingleItemSuccess {
                 response_bytes: existing.response_blob,
+                replayed: true,
                 // Replay consumes ZERO new sequence numbers!
                 new_effective_cut: current_effective_cut,
                 item_purge_seq: None,
@@ -3065,7 +3131,7 @@ async fn execute_single_item_in_savepoint(
                 retained_tickets: Vec::new(),
                 retained_guards: Vec::new(),
                 authority_guard: item_guard,
-                after_commit: None,
+                after_commit: Vec::new(),
                 item_changes: crate::projection_fence::VisibilityChanges::default(),
             }),
             _ => Err(unavailable_retryable(
@@ -3108,7 +3174,7 @@ async fn execute_single_item_in_savepoint(
         pending_dir_syncs: PendingDirSyncs::default(),
         retained_tickets: Vec::new(),
         retained_guards: Vec::new(),
-        after_commit: None,
+        after_commit: Vec::new(),
     };
 
     let artifacts = (intent.execute)(tx, &mut item_ctx).await?;
@@ -3126,6 +3192,7 @@ async fn execute_single_item_in_savepoint(
         }
         return Ok(SingleItemSuccess {
             response_bytes: artifacts.response_bytes,
+            replayed: false,
             new_effective_cut: current_effective_cut,
             item_purge_seq: None,
             committed_events: Vec::new(),
@@ -3213,6 +3280,7 @@ async fn execute_single_item_in_savepoint(
 
     Ok(SingleItemSuccess {
         response_bytes: artifacts.response_bytes,
+        replayed: false,
         new_effective_cut: last_seq,
         item_purge_seq,
         committed_events: artifacts.events,

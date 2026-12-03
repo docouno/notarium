@@ -48,12 +48,12 @@ use crate::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
         StoredCommittedLinkV1, StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1,
         StoredCommittedSchemaRevV1, StoredExternalObsOutcomeV1, UpdateSpaceSchema,
-        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_preconditions_tx,
-        derive_command_identity_spec, enforce_abilities_folder_note_cap_tx,
-        extract_agent_run_from_auth, extract_note_preview, extract_note_title,
-        insert_note_alias_tx, is_note_room_active_tx, load_current_space_schema_tx,
-        load_folder_ancestry_tx, load_note_head_row_opt_tx, load_note_head_row_tx,
-        note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
+        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_only_preconditions_tx,
+        check_collab_preconditions_tx, derive_command_identity_spec,
+        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, extract_note_preview,
+        extract_note_title, insert_note_alias_tx, is_note_room_active_tx,
+        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
+        load_note_head_row_tx, note_rank_version_digest, schema_descriptor_bytes_and_fingerprint,
         upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
@@ -589,6 +589,42 @@ fn hash_preconditions(hash: &mut blake3::Hasher, preconditions: &Preconditions) 
         preconditions.lineage.map(|v| v.get()),
     ] {
         hash.update(&epoch.unwrap_or(u64::MAX).to_be_bytes());
+    }
+    match &preconditions.schema_revision {
+        None => {
+            hash.update(&[0]);
+        }
+        Some(None) => {
+            hash.update(&[1]);
+        }
+        Some(Some(rev)) => {
+            hash.update(&[2]);
+            hash.update(rev.as_str().as_bytes());
+        }
+    }
+}
+
+fn check_schema_revision_precondition(
+    current: &Option<super::common::CurrentSpaceSchema>,
+    expected: &Option<Option<RevisionId>>,
+) -> Result<(), PortError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    match (current, expected) {
+        (Some(cur), exp_opt) if exp_opt.as_ref() != Some(&cur.schema_revision) => {
+            Err(DomainError::RevisionConflict {
+                current: cur.schema_revision.clone(),
+                lineage: None,
+            }
+            .into())
+        }
+        (None, Some(unexpected)) => Err(DomainError::RevisionConflict {
+            current: unexpected.clone(),
+            lineage: None,
+        }
+        .into()),
+        _ => Ok(()),
     }
 }
 
@@ -1284,7 +1320,7 @@ pub(crate) async fn create_note_at_impl(
         .await?
     {
         deadline.remaining(&budget)?;
-        return Ok(replayed.into_committed());
+        return Ok(replayed.into_replayed());
     }
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
@@ -1322,15 +1358,15 @@ pub(crate) async fn create_note_at_impl(
         ticket,
     );
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    store
-        .submit_write_command_until::<StoredCommittedNotePlacementV1>(
+    let (stored, replayed) = store
+        .submit_write_command_until_with_replay::<StoredCommittedNotePlacementV1>(
             &ctx.budget,
             deadline.at,
             intent,
             Some(active_op_guard),
         )
-        .await
-        .map(StoredCommittedNotePlacementV1::into_committed)
+        .await?;
+    Ok(stored.into_committed_with_replay(replayed))
 }
 
 enum EditBaseRead {
@@ -1446,13 +1482,21 @@ pub(crate) async fn edit_note_impl(
                                 }
                                 .into());
                             }
-                            check_collab_preconditions_tx(
+                            check_collab_only_preconditions_tx(
                                 tx,
                                 &scope_p1.space_id,
                                 &nid_p1,
                                 &prec_p1,
                             )
                             .await?;
+                            if prec_p1.schema_revision.is_some() {
+                                let current_schema =
+                                    load_current_space_schema_tx(tx, &scope_p1.space_id).await?;
+                                check_schema_revision_precondition(
+                                    &current_schema,
+                                    &prec_p1.schema_revision,
+                                )?;
+                            }
 
                             let base_digest = head.content_digest.ok_or_else(|| {
                                 internal_not_committed(
@@ -1494,7 +1538,7 @@ pub(crate) async fn edit_note_impl(
 
     let (space_rec, base_head, base_digest, base_read) = match phase1 {
         EditPhase1Read::Replayed(replayed) => {
-            return Ok(replayed.into_committed());
+            return Ok(replayed.into_replayed());
         }
         EditPhase1Read::Proceed {
             space_rec,
@@ -1615,7 +1659,7 @@ pub(crate) async fn edit_note_impl(
                         )
                         .await?
                     {
-                        return Ok(replayed.into_committed());
+                        return Ok(replayed.into_replayed());
                     }
                     return Err(err.into());
                 }
@@ -1663,10 +1707,15 @@ pub(crate) async fn edit_note_impl(
     );
 
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    let stored: StoredCommittedNoteRevV1 = store
-        .submit_write_command_until(&ctx.budget, deadline.at, intent, Some(active_op_guard))
+    let (stored, replayed) = store
+        .submit_write_command_until_with_replay::<StoredCommittedNoteRevV1>(
+            &ctx.budget,
+            deadline.at,
+            intent,
+            Some(active_op_guard),
+        )
         .await?;
-    Ok(stored.into_committed())
+    Ok(stored.into_committed_with_replay(replayed))
 }
 
 pub(crate) enum CarrierRoomWrite {
@@ -1709,21 +1758,19 @@ async fn prepare_carrier_room_tx(
     identity: &CommandIdentity,
     note: &NoteId,
 ) -> Result<CarrierRoomCommit, PortError> {
-    let scope = &item_ctx.scope;
+    let scope = item_ctx.scope.clone();
     let state = match room {
         Some(CarrierRoomWrite::Accepted(transition)) => {
             return Ok(CarrierRoomCommit::Accepted(transition));
         }
         Some(CarrierRoomWrite::Reserved(reservation)) => {
-            let guard = fences
-                .consume_reservation(scope, note, reservation, identity)
+            fences
+                .stage_reservation(item_ctx, &scope, note, reservation, identity)
                 .await?;
-            item_ctx.retain_until_batch_commit(guard);
-            crate::domain::common::durable_note_room_state_tx(tx, &item_ctx.scope.space_id, note)
-                .await?
+            crate::domain::common::durable_note_room_state_tx(tx, &scope.space_id, note).await?
         }
         None => {
-            crate::domain::common::check_note_room_direct_write_tx(tx, fences, scope, note).await?
+            crate::domain::common::check_note_room_direct_write_tx(tx, fences, &scope, note).await?
         }
     };
     Ok(CarrierRoomCommit::Direct {
@@ -1853,8 +1900,25 @@ pub(crate) fn build_carrier_replacement_intent(
                     }
                     .into());
                 }
-                check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
+                if matches!(operation, CarrierReplacement::Edit) {
+                    check_collab_only_preconditions_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &note_id,
+                        &preconditions,
+                    )
                     .await?;
+                } else {
+                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
+                        .await?;
+                }
+                let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
+                if matches!(operation, CarrierReplacement::Edit) {
+                    check_schema_revision_precondition(
+                        &current_schema,
+                        &preconditions.schema_revision,
+                    )?;
+                }
 
                 let (final_slug, final_slug_fold) = match &operation {
                     CarrierReplacement::Rename(slug, folded) => {
@@ -1994,7 +2058,6 @@ pub(crate) fn build_carrier_replacement_intent(
                     .await?;
                 }
 
-                let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = if head.doc_class == DocClass::EncryptedNote {
                     BTreeMap::new()
                 } else {
@@ -4520,8 +4583,18 @@ fn build_batch_edit_intent(
                     }
                     .into());
                 }
-                check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
-                    .await?;
+                check_collab_only_preconditions_tx(
+                    tx,
+                    &scope_cl.space_id,
+                    &note_id,
+                    &preconditions,
+                )
+                .await?;
+                let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
+                check_schema_revision_precondition(
+                    &current_schema,
+                    &preconditions.schema_revision,
+                )?;
                 if is_note_room_active_tx(tx, &room_fences, &scope_cl, &note_id).await? {
                     return Err(unavailable_retryable(
                         "batch_edit_blocked_by_active_or_fenced_room",
@@ -4647,7 +4720,6 @@ fn build_batch_edit_intent(
                     .await?;
                 }
 
-                let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 let eval_fields = if head.doc_class == DocClass::EncryptedNote {
                     BTreeMap::new()
                 } else {
@@ -6327,6 +6399,8 @@ fn build_observation_intent(
                 } else {
                     format!("{}/{}.md", anc.folder_path, head.slug)
                 };
+                let rel_path_blake3 = blake3::hash(rel_path.as_bytes());
+                let rel_path_owner_id = rel_path_blake3.to_hex().to_string();
 
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -6354,10 +6428,11 @@ fn build_observation_intent(
 
                         sqlx::query(
                             "INSERT INTO materialized_observations (
-                                space_id, note_id, rel_path, inode, mtime_ns, byte_size,
+                                space_id, note_id, rel_path_blake3, rel_path, inode, mtime_ns, byte_size,
                                 blake3_hash, disk_identity, observed_revision, applied_seq
-                             ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
-                             ON CONFLICT (space_id, note_id, rel_path) DO UPDATE SET
+                             ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
+                             ON CONFLICT (space_id, note_id, rel_path_blake3) DO UPDATE SET
+                                rel_path = excluded.rel_path,
                                 byte_size = excluded.byte_size,
                                 blake3_hash = excluded.blake3_hash,
                                 disk_identity = excluded.disk_identity,
@@ -6366,6 +6441,7 @@ fn build_observation_intent(
                         )
                         .bind(scope_cl.space_id.as_str())
                         .bind(obs_input.note.as_str())
+                        .bind(rel_path_blake3.as_bytes().as_slice())
                         .bind(&rel_path)
                         .bind(observed_bytes as i64)
                         .bind(obs_input.observed_digest.as_bytes().as_slice())
@@ -6384,7 +6460,7 @@ fn build_observation_intent(
                              ) VALUES (?, 'materialized_observation', ?, ?)",
                         )
                         .bind(scope_cl.space_id.as_str())
-                        .bind(&rel_path)
+                        .bind(&rel_path_owner_id)
                         .bind(obs_input.note.as_str())
                         .execute(&mut **conn)
                         .await
@@ -6417,10 +6493,11 @@ fn build_observation_intent(
 
                         sqlx::query(
                             "INSERT INTO materialized_observations (
-                                space_id, note_id, rel_path, inode, mtime_ns, byte_size,
+                                space_id, note_id, rel_path_blake3, rel_path, inode, mtime_ns, byte_size,
                                 blake3_hash, disk_identity, observed_revision, applied_seq
-                             ) VALUES ($1, $2, $3, NULL, NULL, $4, $5, $6, $7, $8)
-                             ON CONFLICT (space_id, note_id, rel_path) DO UPDATE SET
+                             ) VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9)
+                             ON CONFLICT (space_id, note_id, rel_path_blake3) DO UPDATE SET
+                                rel_path = EXCLUDED.rel_path,
                                 byte_size = EXCLUDED.byte_size,
                                 blake3_hash = EXCLUDED.blake3_hash,
                                 disk_identity = EXCLUDED.disk_identity,
@@ -6429,6 +6506,7 @@ fn build_observation_intent(
                         )
                         .bind(scope_cl.space_id.as_str())
                         .bind(obs_input.note.as_str())
+                        .bind(rel_path_blake3.as_bytes().as_slice())
                         .bind(&rel_path)
                         .bind(observed_bytes as i64)
                         .bind(obs_input.observed_digest.as_bytes().as_slice())
@@ -6446,7 +6524,7 @@ fn build_observation_intent(
                              ON CONFLICT DO NOTHING",
                         )
                         .bind(scope_cl.space_id.as_str())
-                        .bind(&rel_path)
+                        .bind(&rel_path_owner_id)
                         .bind(obs_input.note.as_str())
                         .execute(&mut **conn)
                         .await
@@ -6814,7 +6892,7 @@ pub(crate) async fn update_space_schema_impl(
                 if existing_note.is_none() && preconditions.revision.is_some() {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (mut guard, reservation) = room_fences
+                let (guard, reservation) = room_fences
                     .try_lock_closed_for_rollback(&scope_cl, &input.schema_note, &schema_identity)
                     .await?
                     .ok_or_else(|| {
@@ -6824,8 +6902,12 @@ pub(crate) async fn update_space_schema_impl(
                             std::time::Duration::from_millis(50),
                         )
                     })?;
-                guard.consume(reservation, &schema_identity)?;
-                item_ctx.retain_until_batch_commit(guard);
+                crate::RoomFenceTable::stage_locked_reservation(
+                    item_ctx,
+                    guard,
+                    reservation,
+                    &schema_identity,
+                )?;
                 let has_closed_room = crate::domain::common::durable_note_room_state_tx(
                     tx,
                     &scope_cl.space_id,
@@ -7564,6 +7646,7 @@ pub(super) async fn get_note_metadata_impl(
         recorded_lifecycle,
         live_lifecycle,
         digest,
+        byte_size,
         parent_opt,
         provenance,
     ) = store
@@ -7722,6 +7805,7 @@ pub(super) async fn get_note_metadata_impl(
                     effective_lc,
                     live_effective_lc,
                     digest,
+                    nm.byte_size,
                     parent_opt,
                     provenance,
                 ))
@@ -7745,6 +7829,7 @@ pub(super) async fn get_note_metadata_impl(
     Ok(notarium_core::ports::NoteMetadataSnapshot {
         metadata,
         parent: parent_opt,
+        byte_size,
         provenance: Some(provenance),
     })
 }
@@ -7771,6 +7856,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             Lifecycle,
             Lifecycle,
             ContentDigest,
+            u64,
             Option<notarium_core::ids::FolderId>,
             notarium_core::ports::NoteProvenance,
         )>,
@@ -8012,6 +8098,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                         effective_lc,
                         live_effective_lc,
                         digest,
+                        nm.byte_size,
                         parent_opt,
                         provenance,
                     )));
@@ -8031,6 +8118,7 @@ pub(super) async fn get_note_metadata_batch_impl(
             recorded_lifecycle,
             live_lifecycle,
             digest,
+            byte_size,
             parent_opt,
             provenance,
         )) = entry
@@ -8052,6 +8140,7 @@ pub(super) async fn get_note_metadata_batch_impl(
         snapshots.push(Some(notarium_core::ports::NoteMetadataSnapshot {
             metadata,
             parent: parent_opt,
+            byte_size,
             provenance: Some(provenance),
         }));
     }

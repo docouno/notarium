@@ -970,106 +970,77 @@ pub(super) async fn handle(
         .await?
         .unwrap_or(false);
     if unchanged_settled {
+        call.mark_replayed();
+        return replay_folder_unchanged(
+            call,
+            name,
+            &scope,
+            &route.revision,
+            &route.ancestor_revisions,
+            &folder,
+            in_app,
+        )
+        .await;
+    }
+    let live_attempt = async {
         let fenced = call.corpus_writer(scope.clone()).await?;
-        let snapshot = match snapshot_by_id(call, &scope, &folder).await {
-            Ok(current) => Some(current),
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
-            Err(error) if in_app && corpus::hidden(&error) => {
-                // Verify live write authority even when provider disclosure is hidden.
-                let folder_ref = FolderRef {
-                    space_id: route.scope.space_id.clone(),
-                    folder_id: folder.clone(),
-                };
-                authorize_settled_unchanged_replay(call, &fenced, &route.scope, &folder_ref)
-                    .await?;
-                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                return Ok(json!({"outcome": "unchanged"}));
+        call.registry
+            .catalog
+            .authorize_folder_subtree_write(fenced, folder.clone(), route.revision.clone())
+            .await?;
+        let current = snapshot_by_id(call, &scope, &folder).await?;
+        if current.revision != route.revision {
+            return Err(DomainError::RevisionConflict {
+                current: current.revision,
+                lineage: None,
             }
-            Err(error) => return Err(error),
-        };
-        let mut result = json!({
-            "outcome": "unchanged",
-            "folderId": folder,
-            "versionToken": route.revision,
-        });
-        if let Some(current) = snapshot {
-            call.registry
-                .catalog
-                .authorize_folder_subtree_write(fenced, folder.clone(), current.revision.clone())
-                .await?;
-            let stable_ancestors = if current.revision == route.revision {
-                match ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await {
-                    Ok(stable) => stable,
-                    Err(error) if in_app && corpus::hidden(&error) => {
-                        tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                        return Ok(json!({"outcome": "unchanged"}));
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                false
-            };
-            if current.revision == route.revision && stable_ancestors {
-                let proof = match corpus::folder_metadata(call, &scope, &current).await {
-                    Ok(proof) => proof,
-                    Err(error) if in_app && corpus::hidden(&error) => {
-                        tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                        return Ok(json!({"outcome": "unchanged"}));
-                    }
-                    Err(error) => return Err(error),
-                };
-                result["path"] = proof["path"].clone();
-                if name == ToolName::RenameProject {
-                    let space = proof["spaceSlug"]
-                        .as_str()
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    let slug = proof["projectSlug"]
-                        .as_str()
-                        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    result["handle"] = Value::String(format!("{space}/{slug}"));
-                    result["displayName"] = proof["name"].clone();
-                }
-            } else if in_app
-                && let Err(error) = corpus::folder_metadata(call, &scope, &current).await
+            .into());
+        }
+        Ok::<_, PortError>(current)
+    }
+    .await;
+    let current = match live_attempt {
+        Ok(current) => current,
+        Err(error)
+            if matches!(
+                error,
+                PortError::Domain(
+                    DomainError::ResourceNotFound
+                        | DomainError::RevisionConflict { .. }
+                        | DomainError::PathConflict { .. }
+                        | DomainError::ValidationFailed { .. }
+                )
+            ) =>
+        {
+            if call
+                .lookup_journal::<bool>("folder-unchanged-settled")
+                .await?
+                .unwrap_or(false)
             {
-                if corpus::hidden(&error) {
-                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                    return Ok(json!({"outcome": "unchanged"}));
-                }
-                return Err(error);
+                call.mark_replayed();
+                return replay_folder_unchanged(
+                    call,
+                    name,
+                    &scope,
+                    &route.revision,
+                    &route.ancestor_revisions,
+                    &folder,
+                    in_app,
+                )
+                .await;
             }
-        } else {
-            let folder_ref = FolderRef {
-                space_id: route.scope.space_id.clone(),
-                folder_id: folder.clone(),
-            };
-            authorize_settled_unchanged_replay(call, &fenced, &route.scope, &folder_ref).await?;
-            if in_app && let Err(error) = admit_trashed_replay_folder(call, &scope, &folder).await {
-                if corpus::hidden(&error) {
-                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                    return Ok(json!({"outcome": "unchanged"}));
-                }
-                return Err(error);
-            }
+            return Err(error);
         }
-        return Ok(result);
-    }
-    let fenced = call.corpus_writer(scope.clone()).await?;
-    call.registry
-        .catalog
-        .authorize_folder_subtree_write(fenced, folder.clone(), route.revision.clone())
-        .await?;
-    let current = snapshot_by_id(call, &scope, &folder).await?;
-    if current.revision != route.revision {
-        return Err(DomainError::RevisionConflict {
-            current: current.revision,
-            lineage: None,
-        }
-        .into());
-    }
-    let _ = call
+        Err(error) => return Err(error),
+    };
+    let (_, settled_replayed) = call
         .journal_plan("folder-unchanged-settled", || async { Ok(true) })
         .await?;
+    if settled_replayed {
+        call.mark_replayed();
+    } else {
+        call.mark_committed();
+    }
     let stable_ancestors =
         ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await?;
     let proof = corpus::folder_metadata(call, &scope, &current).await?;
@@ -1089,6 +1060,98 @@ pub(super) async fn handle(
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             result["handle"] = Value::String(format!("{space}/{slug}"));
             result["displayName"] = proof["name"].clone();
+        }
+    }
+    Ok(result)
+}
+
+async fn replay_folder_unchanged(
+    call: &mut ToolCallContext<'_>,
+    name: ToolName,
+    scope: &SpaceContext,
+    route_revision: &RevisionId,
+    ancestor_revisions: &[(FolderId, RevisionId)],
+    folder: &FolderId,
+    in_app: bool,
+) -> Result<Value, PortError> {
+    let route_scope = scope.scope();
+    let fenced = call.corpus_writer(scope.clone()).await?;
+    let snapshot = match snapshot_by_id(call, scope, folder).await {
+        Ok(current) => Some(current),
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
+        Err(error) if in_app && corpus::hidden(&error) => {
+            // Verify live write authority even when provider disclosure is hidden.
+            let folder_ref = FolderRef {
+                space_id: route_scope.space_id.clone(),
+                folder_id: folder.clone(),
+            };
+            authorize_settled_unchanged_replay(call, &fenced, route_scope, &folder_ref).await?;
+            tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+            return Ok(json!({"outcome": "unchanged"}));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut result = json!({
+        "outcome": "unchanged",
+        "folderId": folder,
+        "versionToken": route_revision,
+    });
+    if let Some(current) = snapshot {
+        call.registry
+            .catalog
+            .authorize_folder_subtree_write(fenced, folder.clone(), current.revision.clone())
+            .await?;
+        let stable_ancestors = if &current.revision == route_revision {
+            match ancestors_unchanged(call, scope, &current, ancestor_revisions).await {
+                Ok(stable) => stable,
+                Err(error) if in_app && corpus::hidden(&error) => {
+                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                    return Ok(json!({"outcome": "unchanged"}));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if &current.revision == route_revision && stable_ancestors {
+            let proof = match corpus::folder_metadata(call, scope, &current).await {
+                Ok(proof) => proof,
+                Err(error) if in_app && corpus::hidden(&error) => {
+                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                    return Ok(json!({"outcome": "unchanged"}));
+                }
+                Err(error) => return Err(error),
+            };
+            result["path"] = proof["path"].clone();
+            if name == ToolName::RenameProject {
+                let space = proof["spaceSlug"]
+                    .as_str()
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let slug = proof["projectSlug"]
+                    .as_str()
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                result["handle"] = Value::String(format!("{space}/{slug}"));
+                result["displayName"] = proof["name"].clone();
+            }
+        } else if in_app && let Err(error) = corpus::folder_metadata(call, scope, &current).await {
+            if corpus::hidden(&error) {
+                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                return Ok(json!({"outcome": "unchanged"}));
+            }
+            return Err(error);
+        }
+    } else {
+        let folder_ref = FolderRef {
+            space_id: route_scope.space_id.clone(),
+            folder_id: folder.clone(),
+        };
+        authorize_settled_unchanged_replay(call, &fenced, route_scope, &folder_ref).await?;
+        if in_app && let Err(error) = admit_trashed_replay_folder(call, scope, folder).await {
+            if corpus::hidden(&error) {
+                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                return Ok(json!({"outcome": "unchanged"}));
+            }
+            return Err(error);
         }
     }
     Ok(result)

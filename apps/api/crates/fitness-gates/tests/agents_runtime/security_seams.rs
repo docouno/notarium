@@ -1458,6 +1458,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
@@ -1472,6 +1473,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -1492,6 +1494,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 input: SetAbilityMute {
                     ability: owned_ability.clone(),
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
@@ -1515,6 +1518,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     input: SetAbilityMute {
                         ability: owned_ability.clone(),
                         muted: true,
+                        expected_revision: None,
                     },
                 },
             )
@@ -1723,6 +1727,11 @@ async fn exact_causal_graph_and_control_replay_seams(
             .unwrap(),
         budget(),
     );
+    let episode_before_restricted = fixture
+        .control
+        .get_episode(owner.clone(), ep_id.clone())
+        .await
+        .unwrap();
     for (tag, caller) in [(137u8, agent_run_ctx), (141u8, read_pat_ctx)] {
         fixture
             .control
@@ -1782,6 +1791,15 @@ async fn exact_causal_graph_and_control_replay_seams(
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
         "Keeper is episode-free and must fail ResourceNotFound on begin_agent_call with an episode"
+    );
+    let episode_after_restricted = fixture
+        .control
+        .get_episode(owner.clone(), ep_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        episode_after_restricted.updated_at_ms, episode_before_restricted.updated_at_ms,
+        "restricted AgentRun / read-only PAT / unbound / Keeper begin_agent_call must NOT advance episode updated_at"
     );
     // Advance +15 min (35 min since ep_id creation, only 15 min since the
     // forbidden heartbeat attempts). Because none updated last_seen_at, ep_id

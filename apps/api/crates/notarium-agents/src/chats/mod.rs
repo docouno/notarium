@@ -213,8 +213,29 @@ struct SupervisorState {
 #[derive(Default)]
 struct ThreadRuns {
     gates: BTreeMap<ThreadKey, Weak<AsyncMutex<()>>>,
+    gate_waiters: BTreeMap<ThreadKey, usize>,
     admitting: BTreeMap<AgentRunId, Cancellation>,
     active: BTreeMap<ThreadKey, Arc<ActiveRun>>,
+}
+
+struct GateWaitGuard<'a> {
+    threads: &'a Mutex<ThreadRuns>,
+    key: ThreadKey,
+}
+
+impl Drop for GateWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut threads = self
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = threads.gate_waiters.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                threads.gate_waiters.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Track the candidate while its predecessor remains active during admission.
@@ -837,7 +858,7 @@ impl AgentRunSupervisor {
         account: &AccountContext,
     ) -> Result<EngineAuthContext, PortError> {
         if account.auth().authorize_proposal_confirmation().is_err() {
-            return Ok(account.auth().clone());
+            return Ok(account.auth().with_staged_taint());
         }
         self.inner
             .registry
@@ -1001,6 +1022,18 @@ impl AgentRunSupervisor {
         gate
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn thread_gate_waiters(&self, scope: &HistoryScope, thread: &ChatThreadId) -> usize {
+        self.inner
+            .threads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .gate_waiters
+            .get(&(scope.space_id.clone(), thread.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     async fn lock_thread_gate(
         &self,
         scope: &HistoryScope,
@@ -1009,6 +1042,22 @@ impl AgentRunSupervisor {
         deadline: Instant,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, PortError> {
         let gate = self.thread_gate(scope, thread);
+        if let Ok(guard) = gate.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        let key = (scope.space_id.clone(), thread.clone());
+        {
+            let mut threads = self
+                .inner
+                .threads
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *threads.gate_waiters.entry(key.clone()).or_insert(0) += 1;
+        }
+        let _wait_guard = GateWaitGuard {
+            threads: &self.inner.threads,
+            key,
+        };
         lock_gate(gate, &self.inner.shutdown, budget, deadline).await
     }
 

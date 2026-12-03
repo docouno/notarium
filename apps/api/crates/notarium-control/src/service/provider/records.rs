@@ -167,7 +167,7 @@ pub(super) async fn model_read(
 ) -> Result<ProviderModelsRow, PortError> {
     rows!(tx,ProviderModelsRow,fetch_optional,"SELECT * FROM provider_models WHERE resource_id=$1 AND model_id=$2","SELECT * FROM v1_control.provider_models WHERE resource_id=$1 AND model_id=$2";resource,id)?.ok_or(DomainError::ResourceNotFound.into())
 }
-pub(super) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredentialInfo, PortError> {
+pub(crate) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredentialInfo, PortError> {
     Ok(ProviderCredentialInfo {
         id: CredentialId::parse(&row.id)?,
         name: row.name.clone(),
@@ -221,7 +221,7 @@ pub(super) fn scope(
         },
     }
 }
-pub(super) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
+pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
     let headers: BTreeMap<String, String> = parse(&row.headers)?;
     Ok(ProviderResourceInfo {
         id: ProviderResourceId::parse(&row.id)?,
@@ -253,7 +253,7 @@ pub(super) struct Capabilities {
     pub version: u8,
     pub tools: bool,
 }
-pub(super) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, PortError> {
+pub(crate) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, PortError> {
     let capabilities: Capabilities = parse(&row.capabilities)?;
     if capabilities.version != 1 || row.tokenizer_profile != "conservative-model-cap-v1" {
         return Err(invalid(ValidationReason::InvalidState));
@@ -356,7 +356,7 @@ pub(super) fn target_space(target: &ProviderAttachmentTarget) -> &SpaceId {
         ProviderAttachmentTarget::Project(project) => &project.space_id,
     }
 }
-pub(super) fn attachment_info(
+pub(crate) fn attachment_info(
     row: &ProviderAttachmentsRow,
 ) -> Result<ProviderAttachmentInfo, PortError> {
     Ok(ProviderAttachmentInfo {

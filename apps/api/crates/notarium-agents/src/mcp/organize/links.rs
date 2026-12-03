@@ -826,13 +826,18 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         };
         if response.items.len() != batch.len() {
-            if response.items.iter().any(Result::is_ok) {
-                for (prepared, outcome) in batch.iter().zip(&response.items) {
-                    if outcome.is_ok() {
-                        call.mark_batch_item_committed(
-                            &call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                        );
+            for (prepared, outcome) in batch.iter().zip(&response.items) {
+                let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
+                match outcome {
+                    Ok(_) => call.mark_batch_item_committed(&route_key),
+                    Err(error)
+                        if crate::mcp::should_abort_tentative_plans(&PortError::Domain(
+                            error.clone(),
+                        )) =>
+                    {
+                        call.abort_tentative_key(route_key).await;
                     }
+                    Err(_) => {}
                 }
             }
             let err = invalid(ValidationReason::SourceMismatch);
@@ -842,23 +847,34 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 err
             });
         }
+        // Finalize every item's tentative dedup state before performing
+        // response-rendering reads so a deadline/error while rendering one
+        // committed item cannot strand another failed item's tentative route.
+        let mut committed_items = Vec::with_capacity(batch.len());
         for (prepared, outcome) in batch.into_iter().zip(response.items) {
             let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
             let index = usize::from(prepared.ordinal);
-            let mut value = match outcome {
+            match outcome {
                 Ok(committed) => {
                     call.mark_batch_item_committed(&route_key);
-                    render(call, &scope, &prepared.plan, committed)
-                        .await
-                        .map_err(|error| {
-                            super::super::note_tools::post_commit_error(LABEL, error)
-                        })?
+                    committed_items.push((index, prepared, committed));
                 }
                 Err(error) => {
-                    call.abort_tentative_key(route_key).await;
-                    json!({"ok": false, "error": error.code()})
+                    if crate::mcp::should_abort_tentative_plans(&PortError::Domain(error.clone())) {
+                        call.abort_tentative_key(route_key).await;
+                    }
+                    results[index] = Some(json!({
+                        "index": index,
+                        "ok": false,
+                        "error": error.code(),
+                    }));
                 }
-            };
+            }
+        }
+        for (index, prepared, committed) in committed_items {
+            let mut value = render(call, &scope, &prepared.plan, committed)
+                .await
+                .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
             value["index"] = json!(index);
             results[index] = Some(value);
         }

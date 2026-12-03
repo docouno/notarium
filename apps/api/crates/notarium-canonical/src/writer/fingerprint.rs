@@ -74,9 +74,20 @@ impl UnboundCommand {
         let revision = pre.revision.as_ref().map_or("", RevisionId::as_str);
         let lease = pre.lease.map_or(u64::MAX, |v| v.get()).to_be_bytes();
         let lineage = pre.lineage.map_or(u64::MAX, |v| v.get()).to_be_bytes();
+        let (schema_tag, schema_rev): (&[u8], &str) = match &pre.schema_revision {
+            None => (&[0], ""),
+            Some(None) => (&[1], ""),
+            Some(Some(rev)) => (&[2], rev.as_str()),
+        };
         self.0.command_hash = hash_parts(
             self.0.command_hash,
-            &[revision.as_bytes(), &lease, &lineage],
+            &[
+                revision.as_bytes(),
+                &lease,
+                &lineage,
+                schema_tag,
+                schema_rev.as_bytes(),
+            ],
         );
         self
     }

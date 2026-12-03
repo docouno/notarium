@@ -879,7 +879,7 @@ impl ProjectionEngine {
     pub(super) fn close_publication_permanently(&self) {
         self.publication_state
             .store(PublicationState::Closed as u8, Ordering::Release);
-        self.reads.clear();
+        self.reads.close_and_clear();
         self.activation
             .send_modify(|value| *value = value.wrapping_add(1));
     }

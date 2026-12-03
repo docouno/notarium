@@ -15,6 +15,7 @@ mod projection_rank_history;
 #[path = "l6_board_pma_and_rollback/rollback_deadline.rs"]
 mod rollback_deadline;
 mod support;
+use crate::support::RawDbInspector;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -488,7 +489,10 @@ struct BoardEffects {
     column_change: SpaceSeq,
 }
 
-async fn run_move_board_card_suite(store: &CanonicalStore) -> BoardEffects {
+async fn run_move_board_card_suite(
+    store: &CanonicalStore,
+    raw_db: &RawDbInspector<'_>,
+) -> BoardEffects {
     let owner = sample_principal_id(30);
     let (scope, _root) = seed_space(
         store,
@@ -860,6 +864,14 @@ async fn run_move_board_card_suite(store: &CanonicalStore) -> BoardEffects {
         retitled_2_meta.title, "Board Final Title",
         "board_move retitle step 2 must update live title before alias lookup"
     );
+    raw_db
+        .assert_title_fold_and_alias(
+            &scope.space_id,
+            &card_3,
+            "board final title",
+            "board interim title",
+        )
+        .await;
     assert_eq!(
         store
             .resolve_note_alias(ctx.clone(), Some(project.clone()), "Board Interim Title")
@@ -1776,7 +1788,11 @@ async fn l6_move_board_card_planner_cutoff_and_pma_dual_dialect_parity() {
         let root = TempDataRoot::new("l6-move-sqlite");
         let cfg = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
         let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open sqlite");
-        let evidence = Box::pin(run_move_board_card_suite(&store)).await;
+        let evidence = Box::pin(run_move_board_card_suite(
+            &store,
+            &RawDbInspector::Sqlite(&root),
+        ))
+        .await;
         let mut conn = root.open_raw_sqlite().await;
         let bytes: Vec<u8> = sqlx::query_scalar(
             "SELECT effect_msgpack FROM change_payloads WHERE created_seq=? AND codec='effect_v1'",
@@ -1804,7 +1820,14 @@ async fn l6_move_board_card_planner_cutoff_and_pma_dual_dialect_parity() {
             .expect("ensure S3 bucket");
         let cfg = fixtures.pg_s3_config(sample_installation_id(2), &schema, s3_cfg);
         let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open pg+s3");
-        let evidence = Box::pin(run_move_board_card_suite(&store)).await;
+        let evidence = Box::pin(run_move_board_card_suite(
+            &store,
+            &RawDbInspector::Postgres {
+                fixtures: &fixtures,
+                schema: &schema,
+            },
+        ))
+        .await;
         let mut conn = fixtures.open_raw_pg().await;
         let bytes: Vec<u8> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT effect_msgpack FROM {schema}.change_payloads WHERE created_seq=$1 AND codec='effect_v1'")))
             .bind(evidence.column_change.get() as i64).fetch_one(&mut conn).await.unwrap();
@@ -3009,7 +3032,7 @@ async fn l6_note_only_rollback_dual_dialect_parity() {
     }
 }
 
-async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
+async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore, raw_db: &RawDbInspector<'_>) {
     let owner = sample_principal_id(46);
     let (scope, _root) = seed_space(
         store,
@@ -3455,6 +3478,14 @@ async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
             alias_after.title, "Rollback Alias Original",
             "live title must revert to original before checking note_aliases for overwritten title"
         );
+        raw_db
+            .assert_title_fold_and_alias(
+                &scope.space_id,
+                &alias_note,
+                "rollback alias original",
+                "rollback alias mutated",
+            )
+            .await;
         assert_eq!(
             store
                 .resolve_note_alias(human_ctx.clone(), parent.clone(), "Rollback Alias Mutated")
@@ -3475,7 +3506,7 @@ async fn l6_rollback_sibling_slug_swap_and_chains_dual_dialect_parity() {
         let root = TempDataRoot::new("l6-swap-sqlite");
         let cfg = CanonicalConfig::local_default(sample_installation_id(11), root.data_root());
         let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open sqlite");
-        run_sibling_slug_swap_rollback_suite(&store).await;
+        run_sibling_slug_swap_rollback_suite(&store, &RawDbInspector::Sqlite(&root)).await;
         runtime.shutdown().await.expect("shutdown sqlite");
     }
     {
@@ -3488,7 +3519,14 @@ async fn l6_rollback_sibling_slug_swap_and_chains_dual_dialect_parity() {
             .expect("ensure S3 bucket");
         let cfg = fixtures.pg_s3_config(sample_installation_id(12), &schema, s3_cfg);
         let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open pg+s3");
-        run_sibling_slug_swap_rollback_suite(&store).await;
+        run_sibling_slug_swap_rollback_suite(
+            &store,
+            &RawDbInspector::Postgres {
+                fixtures: &fixtures,
+                schema: &schema,
+            },
+        )
+        .await;
         runtime.shutdown().await.expect("shutdown pg+s3");
         fixtures.drop_pg_schema(&schema).await;
     }

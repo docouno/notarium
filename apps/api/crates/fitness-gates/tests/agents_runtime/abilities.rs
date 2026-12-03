@@ -972,6 +972,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                     input: SetAbilityMute {
                         ability: muted_target.clone(),
                         muted: true,
+                        expected_revision: None,
                     },
                 },
             )
@@ -1008,6 +1009,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                     input: SetAbilityMute {
                         ability: muted_target,
                         muted: false,
+                        expected_revision: None,
                     },
                 },
             )
@@ -1478,6 +1480,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                 input: SetAbilityMute {
                     ability: shadow_identity.clone(),
                     muted: true,
+                    expected_revision: None,
                 },
             },
         )
@@ -1512,6 +1515,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                 input: SetAbilityMute {
                     ability: shadow_identity,
                     muted: false,
+                    expected_revision: None,
                 },
             },
         )
