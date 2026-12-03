@@ -2068,11 +2068,40 @@ async fn tainted_chat_below_limit(
         )
         .await
         .unwrap();
+    let lower_run = notarium_core::ids::AgentRunId::from_bytes([0x61; 16]);
+    let lower_agent = notarium_core::ports::SpaceContext::new(
+        ctx.auth()
+            .for_agent_run(
+                lower_run.clone(),
+                ctx.scope().space_id.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        ctx.scope().clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                lower_agent.clone(),
+                notarium_core::ports::ClaimChatRun {
+                    thread: tainted_thread.clone(),
+                    run: lower_run.clone(),
+                    expected_leaf: ThreadEntrySeq::ZERO,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        notarium_core::ports::ClaimChatRunOutcome::Claimed
+    );
     let lower = store
         .append_chat(
-            ctx.clone(),
+            lower_agent.clone(),
             mutation(
-                &ctx,
+                &lower_agent,
                 AppendChat {
                     tool_calls: Vec::new(),
                     interruption: None,
@@ -2091,6 +2120,19 @@ async fn tainted_chat_below_limit(
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                lower_agent,
+                notarium_core::ports::ChatRunRequest {
+                    thread: tainted_thread.clone(),
+                    expected_run: lower_run,
+                },
+            )
+            .await
+            .unwrap(),
+        notarium_core::ports::FinishChatRunOutcome::Cleared
+    );
     assert!(lower.value.tainted);
     let mut view = View::new(scope.clone(), folder);
     view.advance(lower.receipt.seq());
@@ -3085,11 +3127,40 @@ async fn lexical_evidence_and_live_chat_pagination() {
             .await
             .unwrap();
         assert!(!sticky_reader.auth().taint().is_tainted());
+        let sticky_run = notarium_core::ids::AgentRunId::from_bytes([0x62; 16]);
+        let sticky_agent = notarium_core::ports::SpaceContext::new(
+            ctx.auth()
+                .for_agent_run(
+                    sticky_run.clone(),
+                    ctx.scope().space_id.clone(),
+                    notarium_core::auth::ChatAudience::Personal,
+                    ctx.auth().spaces().clone(),
+                )
+                .unwrap(),
+            ctx.scope().clone(),
+            ctx.budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .claim_active_run(
+                    sticky_agent.clone(),
+                    notarium_core::ports::ClaimChatRun {
+                        thread: thread.clone(),
+                        run: sticky_run.clone(),
+                        expected_leaf: parent,
+                        previous_run: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            notarium_core::ports::ClaimChatRunOutcome::Claimed
+        );
         store
             .append_chat(
-                ctx.clone(),
+                sticky_agent.clone(),
                 mutation(
-                    &ctx,
+                    &sticky_agent,
                     AppendChat {
                         tool_calls: Vec::new(),
                         interruption: None,
@@ -3108,6 +3179,19 @@ async fn lexical_evidence_and_live_chat_pagination() {
             )
             .await
             .unwrap();
+        assert_eq!(
+            store
+                .finish_run_if_queue_empty(
+                    sticky_agent,
+                    notarium_core::ports::ChatRunRequest {
+                        thread: thread.clone(),
+                        expected_run: sticky_run,
+                    },
+                )
+                .await
+                .unwrap(),
+            notarium_core::ports::FinishChatRunOutcome::Cleared
+        );
         carriers.release_chat.notify_one();
     });
     assert_eq!(retained.unwrap().chat_hits.len(), 1);
@@ -3125,9 +3209,11 @@ async fn lexical_evidence_and_live_chat_pagination() {
             },
         )
     };
-    assert!(ctx.auth().taint().is_tainted());
+    assert!(sticky_reader.auth().taint().is_tainted());
     assert!(matches!(
-        store.fork_chat(ctx.clone(), fork(&ctx)).await,
+        store
+            .fork_chat(sticky_reader.clone(), fork(&sticky_reader))
+            .await,
         Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
     ));

@@ -94,6 +94,38 @@ pub(super) async fn handle(
     }
 }
 
+pub(super) async fn ensure_space_wide_episode_admitted(
+    call: &ToolCallContext<'_>,
+) -> Result<(), PortError> {
+    if !call
+        .auth
+        .spaces()
+        .iter()
+        .any(|(id, grant)| !call.auth.is_instance_space(id) && !grant.read_classes.is_empty())
+        || call.auth.is_explicitly_project_pinned()
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if call.auth.is_space_narrowed() {
+        let personal = call
+            .registry
+            .control
+            .whoami(call.account())
+            .await?
+            .personal_space;
+        let admitted_personal = personal.as_ref().is_some_and(|ps| {
+            call.auth
+                .spaces()
+                .get(ps)
+                .is_some_and(|grant| !grant.read_classes.is_empty() && grant.project_root.is_none())
+        });
+        if !admitted_personal {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn selected_project_for_hint(
     call: &ToolCallContext<'_>,
     project: Option<&str>,
@@ -235,19 +267,14 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     .spaces()
                     .get(&space.id)
                     .and_then(|grant| grant.project_root.clone());
-                let (source, project_arg) = match project_root.as_ref() {
-                    Some(folder_id) => {
-                        let folder = FolderRef {
-                            space_id: space.id.clone(),
-                            folder_id: folder_id.clone(),
-                        };
-                        (CatalogDisclosure::Folder(folder.clone()), Some(folder))
-                    }
-                    None => (CatalogDisclosure::Space(ctx.scope().clone()), None),
+                let source = match project_root.as_ref() {
+                    Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
+                        space_id: space.id.clone(),
+                        folder_id: folder_id.clone(),
+                    }),
+                    None => CatalogDisclosure::Space(ctx.scope().clone()),
                 };
-                let Some((proof, taint)) =
-                    project_metadata(call, ctx, source, project_arg, true).await?
-                else {
+                let Some((proof, taint)) = project_metadata(call, ctx, source, true).await? else {
                     continue;
                 };
                 if let Some(taint) = taint {
@@ -361,7 +388,6 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             call,
                             scope,
                             CatalogDisclosure::Folder(folder.clone()),
-                            Some(folder.clone()),
                             true,
                         )
                         .await?
@@ -384,13 +410,12 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                         }
                         continue;
                     }
-                    let space_wide_proof = match call.provider_selection(&scope, None).await {
+                    let space_wide_proof = match call.provider_selection(&scope).await {
                         Ok(Some(sel)) if sel.project_only.is_none() => {
                             project_metadata(
                                 call,
                                 scope,
                                 CatalogDisclosure::SpaceProjects(space.history.clone()),
-                                None,
                                 true,
                             )
                             .await?
@@ -482,7 +507,6 @@ async fn project_metadata(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
     source: CatalogDisclosure,
-    project: Option<FolderRef>,
     record_origin: bool,
 ) -> Result<Option<(Value, Option<PendingMetadataTaint>)>, PortError> {
     let auth = call.account();
@@ -491,8 +515,7 @@ async fn project_metadata(
             .auth()
             .pinned_write_space()
             .is_some_and(|space| space != &scope.scope().space_id);
-    let project = corpus::provider_selection_project(call, &scope.scope().space_id, project);
-    let selection = match call.provider_selection(&scope, project.clone()).await {
+    let selection = match call.provider_selection(&scope).await {
         Ok(value) => value,
         Err(PortError::Domain(DomainError::Provider {
             error: ProviderErrorCode::Unavailable,
@@ -636,28 +659,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                 EpisodeSelector::New { .. } => None,
             };
             if preflight_episode.is_none() && project.is_none() {
-                if !call.auth.spaces().iter().any(|(id, grant)| {
-                    !call.auth.is_instance_space(id) && !grant.read_classes.is_empty()
-                }) || call.auth.is_explicitly_project_pinned()
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if call.auth.is_space_narrowed() {
-                    let personal = call
-                        .registry
-                        .control
-                        .whoami(call.account())
-                        .await?
-                        .personal_space;
-                    let admitted_personal = personal.as_ref().is_some_and(|ps| {
-                        call.auth.spaces().get(ps).is_some_and(|grant| {
-                            !grant.read_classes.is_empty() && grant.project_root.is_none()
-                        })
-                    });
-                    if !admitted_personal {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
+                ensure_space_wide_episode_admitted(call).await?;
             }
             if let Some(project) = &project {
                 project_for_folder(call, project).await?;

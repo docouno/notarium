@@ -1735,7 +1735,7 @@ impl CanonicalStore {
                                     &note_meta.slug,
                                     note_meta.title.clone(),
                                     rev_rec.actor_id,
-                                    rev_rec.created_at,
+                                    note_meta.logical_updated_at.unwrap_or(rev_rec.created_at),
                                 );
                                 collected_notes.push(PendingSeedNote {
                                     note_id: note_meta.note_id.clone(),

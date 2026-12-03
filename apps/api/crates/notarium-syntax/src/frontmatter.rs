@@ -717,7 +717,7 @@ pub(crate) fn edit_nested_mapping(
         }
         let mut child_desired = match desired.get(*parent_key) {
             Some(YamlValue::Mapping(fields)) => fields.clone(),
-            None => BTreeMap::new(),
+            None | Some(YamlValue::Null) => BTreeMap::new(),
             Some(_) => return Err(failure(ValidationReason::FmNotWritable)),
         };
         let mut child_seen = BTreeSet::new();

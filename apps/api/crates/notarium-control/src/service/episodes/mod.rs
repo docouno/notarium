@@ -524,7 +524,7 @@ impl ControlService {
             request.input.selector,
             EpisodeSelector::New { .. } | EpisodeSelector::Name(_)
         ) && request.input.project_hint.is_some();
-        let (prechecked_project, prechecked_role) =
+        let (prechecked_project, prechecked_role, prechecked_preserved) =
             if needs_project_precheck || request.input.active_role.is_some() {
                 let current_pre = self.current_account(&ctx, &budget).await?;
                 let project_check =
@@ -539,6 +539,66 @@ impl ControlService {
                     } else {
                         Ok(())
                     };
+                let preserved = if request.input.active_role.is_some() {
+                    let existing_row = match &request.input.selector {
+                        EpisodeSelector::Id(id) => {
+                            let mut rtx = self.store.read(budget.clone()).await?;
+                            let res = budget
+                                .run(
+                                    episode(rtx.inner_mut(), current_pre.auth().principal(), id),
+                                    CommitEffect::NotCommitted,
+                                )
+                                .await;
+                            budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+                            match res {
+                                Ok(row) => Some(row),
+                                Err(PortError::Domain(DomainError::ResourceNotFound)) => None,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        EpisodeSelector::Name(name) => {
+                            let mut rtx = self.store.read(budget.clone()).await?;
+                            let res = budget
+                                .run(
+                                    session_by_name(
+                                        rtx.inner_mut(),
+                                        current_pre.auth().principal().as_str(),
+                                        name,
+                                    ),
+                                    CommitEffect::NotCommitted,
+                                )
+                                .await;
+                            budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+                            res?
+                        }
+                        EpisodeSelector::New { .. } => None,
+                    };
+                    match existing_row {
+                        Some(row) => match stored_project_ref(&row) {
+                            Ok(Some(reference)) => {
+                                let checked = match budget
+                                    .run(
+                                        self.catalog_project(&current_pre, &reference),
+                                        CommitEffect::NotCommitted,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => Ok(reference),
+                                    Err(error) if hidden(&error) => {
+                                        Err(DomainError::ResourceNotFound.into())
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                Some(checked)
+                            }
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let role_check = if let Some(role) = &request.input.active_role {
                     self.precheck_episode_role(&current_pre, &budget, role)
                         .await
@@ -546,9 +606,9 @@ impl ControlService {
                 } else {
                     Ok(None)
                 };
-                (project_check, role_check)
+                (project_check, role_check, preserved)
             } else {
-                (Ok(()), Ok(None))
+                (Ok(()), Ok(None), None)
             };
         let keeper = self
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
@@ -633,6 +693,15 @@ impl ControlService {
                             return Err(invalid(ValidationReason::ScopeMismatch));
                         }
                         if let Some(summary) = prechecked_role? {
+                            if let Some(preserved) = &old_project {
+                                match prechecked_preserved {
+                                    Some(Ok(checked)) if checked == *preserved => {}
+                                    Some(Ok(_)) | None => {
+                                        return Err(DomainError::ResourceNotFound.into());
+                                    }
+                                    Some(Err(error)) => return Err(error),
+                                }
+                            }
                             if !super::abilities::role_scope_matches_project(
                                 &summary.reference.scope,
                                 old_project.as_ref(),

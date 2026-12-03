@@ -13007,7 +13007,113 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .unwrap();
-    // Flip current head class to `encrypted_note` while the historical revision stays `user_doc`.
+    // Also prepare a Personal-chat `link` proposal targeting `link_dst_id` BEFORE it is
+    // reclassified to `EncryptedNote`, so `confirm_proposed_diff` directly exercises
+    // `organize/links/proposal.rs::authorize_confirmed_link`'s `current_class()` check.
+    let link_call_key = CommandKey::from_bytes([0xEA, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let link_args = json!({
+        "from": link_src_id,
+        "to": link_dst_id,
+        "relation": "relates-to",
+    });
+    let link_model = fixture
+        .canonical
+        .append_chat(
+            prop_run_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: prop_thread.clone(),
+                    parent: leaf,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("Proposing link".into()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(link_call_key.as_str().into()).unwrap(),
+                        name: "link".into(),
+                        arguments: link_args.as_object().unwrap().clone().into_iter().collect(),
+                    }],
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let link_prop_prep = local
+        .registry
+        .call_personal_tool(
+            McpInvocationContext {
+                account: AccountContext::new(prop_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: link_call_key.clone(),
+            },
+            PersonalToolInvocation {
+                source: personal_scope.scope().clone(),
+                thread: prop_thread.clone(),
+                leaf: link_model.value.seq,
+                owner: human.clone(),
+            },
+            "link",
+            link_args,
+        )
+        .await
+        .unwrap();
+    let link_proposal = link_prop_prep
+        .proposal()
+        .expect("tainted personal-chat link must yield proposal");
+    let link_tool_entry = fixture
+        .canonical
+        .append_chat(
+            prop_run_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xEA, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEB; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: prop_thread.clone(),
+                    parent: link_model.value.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: link_call_key,
+                    },
+                    body: ChatInputBody::Text(link_prop_prep.content[0].text.clone()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: Some(link_prop_prep.egress.clone()),
+                    interruption: None,
+                    proposed_diff: Some(link_proposal.envelope().to_owned()),
+                    proposed_effect: Some(link_proposal.effect()),
+                    referenced_notes: Vec::new(),
+                    tainted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let _ = link_tool_entry.value.seq;
+    // Flip current head class to `encrypted-note` while the historical revision stays `user-doc`.
     let flipped = fixture
         .canonical
         .execute_diagnostic_write_sql_for_test(&format!(
@@ -13018,6 +13124,26 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .unwrap();
     assert_eq!(flipped, 1);
+    let link_confirm_after_encrypt = local
+        .registry
+        .apply_proposed_diff(
+            human.clone(),
+            ConfirmProposedDiff {
+                source: personal_scope.scope().clone(),
+                thread: prop_thread.clone(),
+                entry: link_tool_entry.value.seq,
+                proposal: link_proposal.id(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            link_confirm_after_encrypt,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: confirming link proposal after target reclassifies to EncryptedNote must fail closed in authorize_confirmed_link, got {:?}",
+        link_confirm_after_encrypt.err()
+    );
     let link_replay_after_encrypt = local
         .registry
         .call_tool(
@@ -13535,6 +13661,112 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .expect("explicit space must override ProjectUnavailable episode hint in use_role");
     assert_eq!(
         role_over_unavail.structured_content["name"],
+        json!("shared-space-role")
+    );
+
+    // Space-narrowed PAT (two Shared Spaces, excluding Personal Space) attempting
+    // `use_role(space: proj_only_s)` on an episode bound to `shared_s/shared_proj` tries to
+    // clear `project_hint` -> `None`, which must fail BEFORE journaling `RoleBindPlan` into `mcp_dedup`.
+    let owner_whoami = fixture.control.whoami(human.clone()).await.unwrap();
+    let shared_only_pat = fixture
+        .control
+        .create_pat(
+            human.clone(),
+            CreatePat {
+                name: "shared-only-role-check".into(),
+                scope: BearerScope::Write,
+                ability_write: false,
+                selected_spaces: Some(vec![
+                    shared_s.history.space_id.clone(),
+                    proj_only_s.history.space_id.clone(),
+                ]),
+                expires_at_ms: None,
+                expected: owner_whoami.account_revision,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let shared_only_auth = fixture
+        .control
+        .resolve(support::evidence(
+            AuthEvidenceKind::Pat,
+            shared_only_pat.token.expose(),
+        ))
+        .await
+        .unwrap();
+    let shared_only_acc = AccountContext::new(shared_only_auth, budget());
+    let shared_proj_ep_id = EpisodeId::parse(
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: shared_only_acc.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "start_session",
+                json!({
+                    "session": { "name": "shared-only-proj-ep" },
+                    "project": shared_proj_handle,
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content["session"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let clear_reject_key =
+        CommandKey::from_bytes([0xEC, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let clear_reject_err = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: shared_only_acc,
+                target: EgressTarget::ExternalMcp,
+                request_key: clear_reject_key.clone(),
+            },
+            "use_role",
+            json!({
+                "role": "system:research",
+                "space": proj_only_s.slug,
+                "session": shared_proj_ep_id.as_str(),
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            clear_reject_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: space-narrowed PAT without Personal Space must not clear project_hint on use_role, got {:?}",
+        clear_reject_err.err()
+    );
+    // Reusing `clear_reject_key` with different arguments under `human` must succeed
+    // (NOT fail with `IdempotencyKeyReused`), proving the rejected attempt did not poison `mcp_dedup`.
+    let clean_reuse = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: clear_reject_key,
+            },
+            "use_role",
+            json!({
+                "role": "shared-space-role",
+                "space": shared_s.slug,
+                "session": ep_unavail_id.as_str(),
+            }),
+        )
+        .await
+        .expect("rejected space-narrowed use_role must NOT poison mcp_dedup with RoleBindPlan");
+    assert_eq!(
+        clean_reuse.structured_content["name"],
         json!("shared-space-role")
     );
 

@@ -1391,7 +1391,7 @@ impl EngineAuthContext {
                 grant.write_classes.clear();
             }
         }
-        if result.proposal_read && result.in_app_provider.is_some() {
+        if result.proposal_read && result.kind != PrincipalKind::DirectHuman {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority));
         }
         if current.chat_audience == Some(ChatAudience::Shared) {

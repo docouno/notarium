@@ -71,6 +71,9 @@ pub async fn interactive(
         .ability_summary(reader.account(), reference.identity.clone())
         .await?;
     validate_summary(&role, AbilityKind::Role)?;
+    if role.reference != reference {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let hint = current.project_hint.as_ref().or(selection.project.as_ref());
     let is_shared = matches!(selection.policy.audience, ProviderAudience::Shared { .. });
     if !role_scope_matches_interactive(
@@ -450,10 +453,13 @@ impl<'a> Reader<'a> {
                 },
             )
             .await?;
+        let metadata = snapshot.document.metadata();
         if snapshot.document.reference() != note_ref
             || snapshot.document.revision() != &summary.reference.revision
             || snapshot.document.class() != DocClass::Skill
             || snapshot.document.lifecycle() != Lifecycle::Active
+            || metadata.current_class() != DocClass::Skill
+            || metadata.current_lifecycle() != Lifecycle::Active
         {
             return Err(DomainError::ResourceNotFound.into());
         }

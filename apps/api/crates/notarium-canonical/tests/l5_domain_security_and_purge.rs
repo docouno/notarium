@@ -3081,6 +3081,388 @@ async fn run_purge_and_mint_suite(
         "completed pending_purges rows must scrub new_note_rev_id and sanitized_response_msgpack"
     );
 
+    // Post-purge receipt replay invalidation for Create, Edit, Move, Rename, and Link,
+    // while DeleteNote(Purge) remains idempotently replayable.
+    let replay_folder = sample_folder_id(77);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: replay_folder.clone(),
+            parent: None,
+            slug: "replay-purge-folder".into(),
+            display_name: "Replay Purge Folder".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .expect("create replay_folder");
+    let replay_note = sample_note_id(77);
+    let replay_link_target = sample_note_id(78);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: replay_link_target.clone(),
+                    parent: None,
+                    slug: "replay-link-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Target\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create replay link target");
+    let replay_carrier = "# Replay Purge\nBody.\n";
+    let create_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        CreateNote {
+            folder_page: false,
+            note: replay_note.clone(),
+            parent: None,
+            slug: "replay-purge-note".into(),
+            class: DocClass::UserDoc,
+            carrier: replay_carrier.into(),
+        },
+    );
+    let created_r = store
+        .create_note(ctx.clone(), create_replay_mut.clone())
+        .await
+        .expect("create replay_note");
+    let edit_replay_plan = extract::finalize_document(
+        replay_carrier,
+        DocClass::UserDoc,
+        &replay_note,
+        &[FieldEdit::Set {
+            key: "status".to_owned(),
+            value: YamlValue::String("edited".to_owned()),
+        }],
+    )
+    .expect("edit replay plan");
+    let edit_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        created_r.value.revision.clone(),
+        EditNote {
+            note: replay_note.clone(),
+            plan: edit_replay_plan,
+        },
+    );
+    let edited_r = store
+        .edit_note(ctx.clone(), edit_replay_mut.clone())
+        .await
+        .expect("edit replay_note");
+    let move_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        edited_r.value.revision.clone(),
+        MoveNote {
+            note: replay_note.clone(),
+            parent: Some(replay_folder.clone()),
+            slug: "replay-purge-note".into(),
+        },
+    );
+    let moved_r = store
+        .move_note(ctx.clone(), move_replay_mut.clone())
+        .await
+        .expect("move replay_note");
+    let rename_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        moved_r.value.revision.clone(),
+        RenameNote {
+            note: replay_note.clone(),
+            slug: "replay-purge-renamed".into(),
+            title: Some("Replay Purge Renamed".into()),
+            plan: None,
+        },
+    );
+    let _renamed_r = store
+        .rename_note(ctx.clone(), rename_replay_mut.clone())
+        .await
+        .expect("rename replay_note");
+    let link_replay_mut = next_mutation(
+        &scope,
+        &owner,
+        Link {
+            source: replay_note.clone(),
+            target: LinkTarget::Note(replay_link_target),
+            relation: "references".into(),
+            target_title: None,
+        },
+    );
+    let linked_r = store
+        .link(ctx.clone(), link_replay_mut.clone())
+        .await
+        .expect("link replay_note");
+    let linked_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: replay_note.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([linked_r.receipt.clone()]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("read replay_note after link");
+    let purge_replay_mut = next_mutation_rev(
+        &scope,
+        &owner,
+        linked_doc.document.revision().clone(),
+        DeleteNote {
+            note: replay_note.clone(),
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    let purged_r = store
+        .delete_note(ctx.clone(), purge_replay_mut.clone())
+        .await
+        .expect("purge replay_note");
+    let purge_replay_ok = store
+        .delete_note(ctx.clone(), purge_replay_mut)
+        .await
+        .expect("purge replay must remain idempotent");
+    assert_eq!(purge_replay_ok.receipt, purged_r.receipt);
+    assert!(matches!(
+        store.create_note(ctx.clone(), create_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.edit_note(ctx.clone(), edit_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.move_note(ctx.clone(), move_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.rename_note(ctx.clone(), rename_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        store.link(ctx.clone(), link_replay_mut).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // Dual-DB parity on `provenance.modified_at` after `rollback_agent_run`:
+    // SQLite fast path, PG16 path, pinned-revision reads, and metadata/batch reads all agree on T1.
+    let rb_note = sample_note_id(79);
+    let rb_carrier = "# Rollback TS\nInitial.\n";
+    let rb_created = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: rb_note.clone(),
+                    parent: None,
+                    slug: "rollback-ts-parity".into(),
+                    class: DocClass::UserDoc,
+                    carrier: rb_carrier.into(),
+                },
+            ),
+        )
+        .await
+        .expect("create rb_note");
+    let t1_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Exact(
+                    notarium_core::receipt::ReceiptSet::new([rb_created.receipt.clone()]).unwrap(),
+                ),
+            },
+        )
+        .await
+        .expect("read rb_note at T1");
+    let t1_modified = t1_doc.provenance.unwrap().modified_at;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let rb_run = sample_run_id(79);
+    let rb_agent_ctx = SpaceContext::new(
+        ctx.auth()
+            .for_agent_run(
+                rb_run.clone(),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let rb_edit_plan = extract::finalize_document(
+        rb_carrier,
+        DocClass::UserDoc,
+        &rb_note,
+        &[FieldEdit::Set {
+            key: "tag".to_owned(),
+            value: YamlValue::String("agent".to_owned()),
+        }],
+    )
+    .expect("rb edit plan");
+    let rb_edited = store
+        .edit_note(
+            rb_agent_ctx,
+            next_mutation_rev(
+                &scope,
+                &owner,
+                rb_created.value.revision,
+                EditNote {
+                    note: rb_note.clone(),
+                    plan: rb_edit_plan,
+                },
+            ),
+        )
+        .await
+        .expect("agent edit rb_note");
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let rb_done = store
+        .rollback_agent_run_by_id(ctx.clone(), next_mutation(&scope, &owner, rb_run))
+        .await
+        .expect("rollback agent edit");
+    assert_eq!(rb_done.value.restored.len(), 1);
+    let causal_rb = notarium_core::receipt::CausalBasis::Exact(
+        notarium_core::receipt::ReceiptSet::new([rb_done.receipt.clone()]).unwrap(),
+    );
+    let head_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note(None) after rollback");
+    let pinned_doc = store
+        .get_note(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: Some(head_doc.document.revision().clone()),
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note(Some(head)) after rollback");
+    let meta_one = store
+        .get_note_metadata(
+            ctx.clone(),
+            GetNote {
+                note: rb_note.clone(),
+                revision: None,
+                causal: causal_rb.clone(),
+            },
+        )
+        .await
+        .expect("get_note_metadata after rollback");
+    let meta_batch = store
+        .get_note_metadata_batch(
+            ctx.clone(),
+            vec![GetNote {
+                note: rb_note.clone(),
+                revision: Some(head_doc.document.revision().clone()),
+                causal: causal_rb,
+            }],
+        )
+        .await
+        .expect("get_note_metadata_batch after rollback");
+    assert_ne!(head_doc.document.revision(), &rb_edited.value.revision);
+    assert_eq!(head_doc.provenance.unwrap().modified_at, t1_modified);
+    assert_eq!(pinned_doc.provenance.unwrap().modified_at, t1_modified);
+    assert_eq!(meta_one.provenance.unwrap().modified_at, t1_modified);
+    assert_eq!(
+        meta_batch[0]
+            .as_ref()
+            .unwrap()
+            .provenance
+            .as_ref()
+            .unwrap()
+            .modified_at,
+        t1_modified
+    );
+
+    // `update_space_schema` relocating/renaming an existing schema note onto an active sibling
+    // must return `DomainError::PathConflict` (never an unhandled unique-constraint Internal error).
+    let schema_note_id = sample_note_id(80);
+    let sibling_note_id = sample_note_id(81);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sibling_note_id,
+                    parent: Some(replay_folder.clone()),
+                    slug: "occupied-schema-slug".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Occupied\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("create occupied sibling");
+    let schema_init = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id.clone(),
+                    parent: None,
+                    slug: "space-schema-initial".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .expect("create initial schema note");
+    let schema_conflict = store
+        .update_space_schema(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_note_id,
+                    parent: Some(replay_folder),
+                    slug: "occupied-schema-slug".into(),
+                    carrier: "---\ntitle: Schema\n---\n# Schema\n".into(),
+                    schema: BTreeMap::new(),
+                    expected_schema_revision: Some(schema_init.value.schema_revision),
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            schema_conflict,
+            Err(PortError::Domain(DomainError::PathConflict { .. }))
+        ),
+        "update_space_schema existing-note sibling collision must return PathConflict, got {schema_conflict:?}"
+    );
+
     // Execute Step-1 SQL erasure of `note_crash` and simulate process crash right before Step-2/3 CAS retirement!
     let note_crash = sample_note_id(75);
     let crash_secret =

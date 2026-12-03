@@ -147,7 +147,6 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             call,
             &ctx,
             (&note, snapshot.document.revision()),
-            snapshot.document.metadata().current_project().as_ref(),
             &view,
             index,
             head,
@@ -178,14 +177,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                 })
                 .collect(),
         );
-        payload["links"] = graph(
-            call,
-            &ctx,
-            &note,
-            snapshot.document.metadata().current_project().as_ref(),
-            head,
-        )
-        .await?;
+        payload["links"] = graph(call, &ctx, &note, head).await?;
         if !views_out.is_empty() {
             payload["views"] = Value::Array(views_out);
             if view_rows_truncated {
@@ -202,12 +194,10 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn describe_view(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
     (note, note_revision): (&NoteId, &notarium_core::ids::RevisionId),
-    note_project: Option<&notarium_core::model::FolderRef>,
     view: &ViewBlock,
     index: usize,
     head: Option<SpaceSeq>,
@@ -260,20 +250,7 @@ async fn describe_view(
     let mut groups = None;
     let mut query_scope = call.space(ctx.scope().clone())?;
     if !external {
-        let project_opt = corpus::provider_selection_project(
-            call,
-            &ctx.scope().space_id,
-            call.auth
-                .spaces()
-                .get(&ctx.scope().space_id)
-                .and_then(|grant| grant.project_root.as_ref())
-                .map(|folder_id| notarium_core::model::FolderRef {
-                    space_id: ctx.scope().space_id.clone(),
-                    folder_id: folder_id.clone(),
-                })
-                .or_else(|| note_project.cloned()),
-        );
-        match call.provider_selection(&query_scope, project_opt).await {
+        match call.provider_selection(&query_scope).await {
             Ok(Some(selection)) => {
                 query_scope =
                     query_scope.restrict_read_classes(&selection.policy.allowed_classes)?;
@@ -391,26 +368,12 @@ async fn graph(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
     note: &NoteId,
-    note_project: Option<&notarium_core::model::FolderRef>,
     head: SpaceSeq,
 ) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let mut query_scope = call.space(ctx.scope().clone())?;
     if !external {
-        let project_opt = corpus::provider_selection_project(
-            call,
-            &ctx.scope().space_id,
-            call.auth
-                .spaces()
-                .get(&ctx.scope().space_id)
-                .and_then(|grant| grant.project_root.as_ref())
-                .map(|folder_id| notarium_core::model::FolderRef {
-                    space_id: ctx.scope().space_id.clone(),
-                    folder_id: folder_id.clone(),
-                })
-                .or_else(|| note_project.cloned()),
-        );
-        match call.provider_selection(&query_scope, project_opt).await {
+        match call.provider_selection(&query_scope).await {
             Ok(Some(selection)) => {
                 query_scope =
                     query_scope.restrict_read_classes(&selection.policy.allowed_classes)?;

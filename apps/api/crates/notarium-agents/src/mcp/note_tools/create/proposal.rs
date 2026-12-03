@@ -190,20 +190,14 @@ pub(in crate::mcp::note_tools) async fn prepare(
         provider,
         &provider_scope,
         &project.reference,
-        Some(project.reference.clone()),
         &project_info.ancestor_folders,
         DocClass::UserDoc,
     )
     .await
     .map_err(collapse)?;
-    corpus::record_folder_origin(
-        provider,
-        &provider_scope,
-        &project.reference,
-        Some(project.reference.clone()),
-    )
-    .await
-    .map_err(collapse)?;
+    corpus::record_folder_origin(provider, &provider_scope, &project.reference)
+        .await
+        .map_err(collapse)?;
     let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
@@ -221,20 +215,14 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 provider,
                 &provider_scope,
                 &destination.anchor,
-                Some(place.project.reference.clone()),
                 &destination.ancestors,
                 DocClass::UserDoc,
             )
             .await
             .map_err(collapse)?;
-            corpus::record_folder_origin(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                Some(place.project.reference.clone()),
-            )
-            .await
-            .map_err(collapse)?;
+            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
+                .await
+                .map_err(collapse)?;
             authorize_folder(
                 owner,
                 &place.write_scope,

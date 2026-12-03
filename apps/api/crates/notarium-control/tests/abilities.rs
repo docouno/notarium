@@ -1072,7 +1072,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                     SelectProvider {
                         kind: PreferenceModelKind::Completion,
                         resource: Some(res_id.clone()),
-                        model: Some(model2_id),
+                        model: Some(model2_id.clone()),
                         project: None,
                     },
                 )
@@ -1140,8 +1140,29 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     assert_eq!(embed_sel.provider, res2_id);
     assert_eq!(embed_sel.model, embed_model_id);
 
-    // `query_disclosure` must reject ProposalRead, SearchIndexing, and revoked credentials
-    // BEFORE probing `catalog.folder(...)` for an unknown folder id.
+    // Primary Space project confinement, project-pinned callers passing `project: None`,
+    // secondary Space class intersection + project confinement, and implicit default rejection.
+    let personal_proj_ref = FolderRef {
+        space_id: personal_space.clone(),
+        folder_id: FolderId::from_bytes([77; 16]),
+    };
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(narrowed.clone(), personal_scope.clone(), budget()).unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res_id.clone()),
+                        model: Some(model_id.clone()),
+                        project: Some(personal_proj_ref),
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "Space-wide InAppProvider must reject passing an unpinned project to select_provider(Completion)"
+    );
     let s1_scope = fixture
         .catalog
         .entries
@@ -1152,6 +1173,312 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         .2
         .history
         .clone();
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(narrowed_no_skill.clone(), s1_scope.clone(), budget())
+                        .unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res_id.clone()),
+                        model: Some(model_id.clone()),
+                        project: None,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned caller must be rejected when passing project: None to select_provider(Completion)"
+    );
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(narrowed_no_skill.clone(), s1_scope.clone(), budget())
+                        .unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Embedding,
+                        resource: Some(res2_id.clone()),
+                        model: Some(embed_model_id.clone()),
+                        project: None,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned caller must be rejected when passing project: None to select_provider(Embedding)"
+    );
+    let pinned_s1_ok = provider
+        .select_provider(
+            SpaceContext::new(narrowed_no_skill.clone(), s1_scope.clone(), budget()).unwrap(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(res_id.clone()),
+                model: Some(model_id.clone()),
+                project: Some(proj_a.clone()),
+            },
+        )
+        .await
+        .expect("project-pinned InAppProvider must allow select_provider(Completion) on its pinned project");
+    assert_eq!(pinned_s1_ok.project, Some(proj_a.clone()));
+    assert_eq!(
+        pinned_s1_ok.policy.allowed_classes,
+        BTreeSet::from([DocClass::UserDoc])
+    );
+
+    // Consent Shared S2 Space-wide for `{UserDoc, Skill}` and verify secondary Space confinement
+    // + monotonic `read_classes` intersection in `select_provider(Completion)`.
+    let c_s2_p = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 14, _c_p2.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([95; 16]),
+                    expected: None,
+                    resource: res_id.clone(),
+                    resource_consent_epoch: consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: s2.value.space.id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let s2_att_id = RequestId::from_bytes([96; 16]);
+    let c_s2_req = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 15, c_s2_p.revision),
+                input: RequestProviderAttachment {
+                    id: s2_att_id.clone(),
+                    expected: None,
+                    resource: res_id.clone(),
+                    resource_consent_epoch: consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Space(s2.value.space.id.clone()),
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let c_s2_app = provider
+        .approve_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 16, c_s2_req.revision),
+                input: ApproveProviderAttachment {
+                    id: s2_att_id,
+                    expected: c_s2_req.value.revision,
+                    resource_consent_epoch: consent_epoch,
+                    credential_consent_epoch: None,
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let narrowed_with_s2 = provider
+        .narrow_auth_for_provider(
+            run_personal_ctx.clone(),
+            NarrowProviderAuth {
+                resource: res_id.clone(),
+                model: model_id.clone(),
+                primary_space: personal_space.clone(),
+                primary_project: None,
+            },
+        )
+        .await
+        .unwrap();
+    let s2_scope = fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get(&s2.value.space.id)
+        .unwrap()
+        .2
+        .history
+        .clone();
+    let s2_proj = FolderRef {
+        space_id: s2.value.space.id.clone(),
+        folder_id: FolderId::from_bytes([78; 16]),
+    };
+    let s2_narrowed_classes = narrowed_with_s2
+        .restrict_read_classes(&s2.value.space.id, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    let s2_sel = provider
+        .select_provider(
+            SpaceContext::new(s2_narrowed_classes, s2_scope.clone(), budget()).unwrap(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(res_id.clone()),
+                model: Some(model_id.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s2_sel.policy.allowed_classes,
+        BTreeSet::from([DocClass::UserDoc]),
+        "select_provider(Completion) on secondary Space must intersect allowed_classes with grant.read_classes"
+    );
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(narrowed_with_s2.clone(), s2_scope.clone(), budget())
+                        .unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res_id.clone()),
+                        model: Some(model_id.clone()),
+                        project: Some(s2_proj.clone()),
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "select_provider(Completion) on secondary Space must reject project-scoped requests"
+    );
+    let s2_pinned_secondary = narrowed_with_s2.restrict_to_project(&s2_proj).unwrap();
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(s2_pinned_secondary, s2_scope, budget()).unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res_id.clone()),
+                        model: Some(model_id.clone()),
+                        project: Some(s2_proj),
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "select_provider(Completion) on secondary Space must reject project-pinned secondary grants"
+    );
+    // Implicit default resolution (`resource: None, model: None`) pointing to a non-pinned provider must fail.
+    let c_pref = provider
+        .set_preference(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 17, c_s2_app.revision),
+                input: SetProviderPreference {
+                    kind: PreferenceModelKind::Completion,
+                    scope: ProviderPreferenceScope::Personal,
+                    resource: res2_id.clone(),
+                    model: model2_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    SpaceContext::new(narrowed.clone(), personal_scope, budget()).unwrap(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: None,
+                        model: None,
+                        project: None,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "implicit default select_provider(Completion) must reject resolving to a non-pinned provider"
+    );
+
+    // `start_or_resume_episode` must refuse binding `active_role` when resuming a `ProjectUnavailable` episode.
+    let resume_role = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "research".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0xE2; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: resume_role.clone(),
+            kind: notarium_core::classes::AbilityKind::Role,
+            name: "research".into(),
+            description: None,
+            lifecycle: notarium_core::model::Lifecycle::Active,
+            healthy: true,
+            skill_links: vec![],
+            metadata: None,
+        });
+    let ep_id = EpisodeId::from_bytes([0xE1; 16]);
+    let c_ep = service
+        .start_or_resume_episode(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 18, c_pref.revision),
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: ep_id.clone(),
+                        name: Some("resume-proj-unavailable".into()),
+                    },
+                    project_hint: Some(proj_a.clone()),
+                    active_role: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .catalog
+        .project_entries
+        .lock()
+        .unwrap()
+        .remove(&(proj_a.space_id.clone(), proj_a.folder_id.clone()));
+    let resume_err = service
+        .start_or_resume_episode(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 19, c_ep.revision),
+                input: StartEpisode {
+                    selector: EpisodeSelector::Id(ep_id),
+                    project_hint: None,
+                    active_role: Some(resume_role),
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            resume_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "start_or_resume_episode must reject binding active_role onto a ProjectUnavailable episode, got {resume_err:?}"
+    );
+
+    // `query_disclosure` must reject ProposalRead, SearchIndexing, and revoked credentials
+    // BEFORE probing `catalog.folder(...)` for an unknown folder id.
     let unseeded_folder = FolderId::from_bytes([0xFE; 16]);
     let proposal_ro = EngineAuthContext::for_proposal_human(
         owner_ctx.auth(),

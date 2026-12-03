@@ -149,12 +149,7 @@ pub(in super::super) async fn admit_in_app_address(
     ) {
         return Ok(());
     }
-    let selection_project = super::super::corpus::provider_selection_project(
-        call,
-        &scope.scope().space_id,
-        project.cloned(),
-    );
-    let selection = match call.provider_selection(scope, selection_project).await {
+    let selection = match call.provider_selection(scope).await {
         Ok(Some(selection)) => selection,
         Ok(None) => return Ok(()),
         Err(PortError::Domain(DomainError::Provider {

@@ -3793,6 +3793,7 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
             .unwrap();
         receipts.push(committed.receipt);
     }
+    sync(&store, &runtime, &scope).await;
 
     // Active listing separates cover note into `FolderPage.page` and leaves only `child_id` in `children`.
     let active_query = NoteQuery {

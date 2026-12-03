@@ -1824,6 +1824,24 @@ mod event_scrub_tests {
             .wait_for_cut(&scope, through_seq, &make_budget(), Duration::from_secs(5))
             .await
             .unwrap();
+        // Open a cursor at `projected_seq >= through` whose base checkpoint is still `< through`
+        // (pinning a pre-purge checkpoint `.mmap`); `hydrate_erasure` must evict it from RAM.
+        let page_stale_base = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: make_query(),
+                    causal: CausalBasis::Await(AwaitWatermarks::from_receipts(vec![
+                        committed_3.receipt.clone(),
+                    ])),
+                },
+            )
+            .await
+            .unwrap();
+        let stale_base_cursor = page_stale_base
+            .children
+            .next
+            .expect("pre-checkpoint at-cutoff read retains cursor");
         let checkpointed_at_through =
             apply::checkpoint(&engine, &cut_at_through, false, &Cancellation::default())
                 .await
@@ -1898,12 +1916,22 @@ mod event_scrub_tests {
             ));
         let queued_lazy =
             board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
-                view,
+                view.clone(),
                 board_events::BoardNoticePayload::Lazy {
                     descriptor: sample_descriptor("purged-board-tag"),
                     budget: 64,
                 },
             ));
+        let queued_resync =
+            board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
+                view,
+                board_events::BoardNoticePayload::ResyncOnly,
+            ));
+        let queued_space = events::ScrubbableSpaceEvent::new(notarium_core::ports::SpaceEvent {
+            scope: scope.clone(),
+            seq: SpaceSeq::new(2).unwrap(),
+            kind: notarium_core::ports::SpaceEventKind::ResyncRequired,
+        });
         {
             let mut channels = engine.space_events.write().unwrap();
             let channel = channels
@@ -1921,11 +1949,26 @@ mod event_scrub_tests {
                 SpaceSeq::new(2).unwrap(),
                 &queued_lazy,
             );
+            SpaceEventChannel::track_board_notice(
+                &channel.scrub,
+                &scope,
+                SpaceSeq::new(2).unwrap(),
+                &queued_resync,
+            );
+            SpaceEventChannel::track_space_event(
+                &channel.scrub,
+                &scope,
+                SpaceSeq::new(2).unwrap(),
+                &queued_space,
+            );
         }
         assert!(queued_published.clone_data().is_some());
         assert!(queued_lazy.clone_data().is_some());
+        assert!(queued_resync.clone_data().is_some());
+        assert!(queued_space.clone_event().is_some());
 
         assert!(engine.reads.contains(&pre_purge_cursor.effective_read));
+        assert!(engine.reads.contains(&stale_base_cursor.effective_read));
         assert!(engine.reads.contains(&post_purge_cursor.effective_read));
 
         // Invoke `hydrate_erasure` directly without triggering the background canonical
@@ -1950,12 +1993,24 @@ mod event_scrub_tests {
             "hydrate_erasure must scrub queued Lazy BoardNotices in RAM"
         );
         assert!(
+            queued_resync.clone_data().is_none(),
+            "hydrate_erasure must scrub queued ResyncOnly BoardNotices in RAM"
+        );
+        assert!(
+            queued_space.clone_event().is_none(),
+            "hydrate_erasure must scrub tracked SpaceEvents in RAM"
+        );
+        assert!(
             !stale_checkpoint_path.exists(),
             "hydrate_erasure must physically unlink pre-purge checkpoint .mmap files even after a cut was published"
         );
         assert!(
             !engine.reads.contains(&pre_purge_cursor.effective_read),
             "hydrate_erasure must evict pre-purge RetainedReads entries from RAM"
+        );
+        assert!(
+            !engine.reads.contains(&stale_base_cursor.effective_read),
+            "hydrate_erasure must evict cursors pinning a pre-purge checkpoint base even when projected_seq >= through"
         );
         assert!(
             engine.reads.contains(&post_purge_cursor.effective_read),
@@ -1976,6 +2031,22 @@ mod event_scrub_tests {
                     if diagnostic.reason == ValidationReason::CursorStale
             ),
             "hydrate_erasure must evict pre-purge RetainedReads cursors from RAM, got {pre_cont:?}"
+        );
+        let stale_base_cont = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Continue {
+                    cursor: stale_base_cursor,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                stale_base_cont,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+            ),
+            "hydrate_erasure must reject Continuation on cursors pinning pre-purge checkpoint bases, got {stale_base_cont:?}"
         );
         let post_cont = engine
             .list_notes(

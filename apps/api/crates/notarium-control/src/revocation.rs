@@ -42,6 +42,7 @@ const PG_LISTENER_LOOKBACK_MS: i64 = 60_000;
 const PG_FALLBACK_OVERLAP_MS: i64 = 30_000;
 const PG_POLL_PAGE_LIMIT: i64 = 200;
 const PG_LISTENER_REVOKE_BUDGET: Duration = Duration::from_secs(10);
+const PG_LISTENER_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -670,9 +671,17 @@ pub fn spawn_pg_revocation_listener(
         let mut watermark_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
         let mut seen_events: HashMap<String, i64> = HashMap::new();
         while !shutdown.is_cancelled() && !registry.is_closed() {
-            let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
-                Ok(listener) => listener,
-                Err(_) => {
+            let connect_res = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                res = tokio::time::timeout(
+                    PG_LISTENER_OP_TIMEOUT,
+                    sqlx::postgres::PgListener::connect_with(&pool),
+                ) => res,
+            };
+            let mut listener = match connect_res {
+                Ok(Ok(listener)) => listener,
+                Ok(Err(_)) | Err(_) => {
                     registry.record_listener_failure();
                     registry.mark_authority_lost();
                     tokio::select! {
@@ -686,7 +695,15 @@ pub fn spawn_pg_revocation_listener(
             // `Ok(None)` from `try_recv()`, letting us fail closed immediately
             // and run a full catch-up drain before reopening admissions.
             listener.eager_reconnect(false);
-            if listener.listen(REVOCATION_PG_CHANNEL).await.is_err() {
+            let listen_res = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                res = tokio::time::timeout(
+                    PG_LISTENER_OP_TIMEOUT,
+                    listener.listen(REVOCATION_PG_CHANNEL),
+                ) => res,
+            };
+            if !matches!(listen_res, Ok(Ok(()))) {
                 registry.record_listener_failure();
                 registry.mark_authority_lost();
                 tokio::select! {
@@ -825,7 +842,7 @@ async fn poll_pg_events(
         if shutdown.is_cancelled() || registry.is_closed() {
             return Err(());
         }
-        let rows = sqlx::query_as::<_, (String, String, String, i64, i64)>(
+        let query_fut = sqlx::query_as::<_, (String, String, String, i64, i64)>(
             "SELECT event_id, selector, reason, authority_version, committed_at \
              FROM v1_control.revocation_events \
              WHERE committed_at >= $1 \
@@ -836,11 +853,15 @@ async fn poll_pg_events(
         .bind(page_ms)
         .bind(page_event_id.as_str())
         .bind(PG_POLL_PAGE_LIMIT)
-        .fetch_all(pool)
-        .await;
+        .fetch_all(pool);
+        let rows = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Err(()),
+            res = tokio::time::timeout(PG_LISTENER_OP_TIMEOUT, query_fut) => res,
+        };
         let rows = match rows {
-            Ok(rows) => rows,
-            Err(_) => {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(_)) | Err(_) => {
                 registry.record_listener_failure();
                 return Err(());
             }

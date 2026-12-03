@@ -1885,9 +1885,12 @@ async fn append_chat_impl(
         ctx.auth().kind(),
         PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
     );
-    if ctx.auth().is_proposal_read()
-        || (request.input.kind == ChatEntryKind::Human && !ctx.auth().is_interactive_direct_human())
-    {
+    let kind_authorized = match request.input.kind {
+        ChatEntryKind::Human => ctx.auth().is_interactive_direct_human(),
+        ChatEntryKind::Model | ChatEntryKind::Tool { .. } | ChatEntryKind::Compaction => is_run,
+        ChatEntryKind::Redacted => false,
+    };
+    if ctx.auth().is_proposal_read() || !kind_authorized {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     if (!request.input.tool_calls.is_empty()
@@ -2434,6 +2437,11 @@ async fn append_chat_tx(
     if let PrincipalKind::AgentRun(run) = auth.kind() {
         queue::authorize_run_claim(store, &live_space, &th, run)?;
     }
+    // Non-run callers are already restricted to interactive `DirectHuman`
+    // `ChatEntryKind::Human` messages in `append_chat_impl`. Allowing a
+    // concurrent human message on `head_leaf_seq` intentionally advances the
+    // leaf so an in-flight `AgentRun` fails CAS cleanly rather than replying
+    // to stale context, while branching off an older `parent` stays rejected.
     if th.active_run_id.is_some() && input.parent != th.head_leaf_seq {
         return Err(DomainError::RevisionConflict {
             current: th.head_rev_id,

@@ -360,20 +360,15 @@ async fn admit_folder_snapshot(
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<(), PortError> {
-    let project = folder.project.clone().map(|folder_id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id,
-    });
     corpus::admit_folder_write(
         call,
         scope,
         &folder.reference,
-        project.clone(),
         &folder.ancestor_folders,
         DocClass::UserDoc,
     )
     .await?;
-    corpus::record_folder_origin(call, scope, &folder.reference, project).await
+    corpus::record_folder_origin(call, scope, &folder.reference).await
 }
 
 async fn resolve_snapshot(
@@ -523,19 +518,7 @@ async fn admit_trashed_replay_folder(
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let project_ref = live.project.map(|id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id: id,
-    });
-    corpus::admit_folder_write(
-        call,
-        scope,
-        &reference,
-        project_ref,
-        &live.ancestors,
-        DocClass::UserDoc,
-    )
-    .await
+    corpus::admit_folder_write(call, scope, &reference, &live.ancestors, DocClass::UserDoc).await
 }
 
 async fn authorize_settled_unchanged_replay(

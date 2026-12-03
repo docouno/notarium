@@ -363,7 +363,7 @@ async fn purge_note_inner(
     let fp = format!("purge_note={}", request.input.note.as_str());
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "purge_note", fp.as_bytes())
         .with_preconditions(&request.preconditions)
-        .for_note(ctx.auth(), &request.input.note);
+        .for_purge_note(ctx.auth(), &request.input.note);
 
     let step1_capture: Arc<StdMutex<Option<PendingPurgeExecution>>> = Arc::new(StdMutex::new(None));
     let step1_capture_cl = Arc::clone(&step1_capture);

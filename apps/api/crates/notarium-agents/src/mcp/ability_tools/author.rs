@@ -454,6 +454,7 @@ pub(super) async fn create(
             },
         )
         .await?;
+    call.mark_committed();
     if !replay_observed_live {
         // Distinguish a fresh create / retry after an interrupted first attempt
         // (the note now exists) from a replay after the created note was hard-purged
@@ -467,7 +468,6 @@ pub(super) async fn create(
         )
         .await?;
     }
-    call.mark_committed();
 
     let note_ref = notarium_core::model::NoteRef {
         space_id: space_ctx.scope().space_id.clone(),

@@ -417,8 +417,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             space_id: scope.scope().space_id.clone(),
             folder_id: parent_id,
         };
-        let project = observed.metadata.current_project();
-        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref, project).await
+        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref).await
             && !corpus::hidden(&error)
         {
             return Err(error);
@@ -535,20 +534,15 @@ async fn admit_destination_anchor(
     } else {
         base_snap
     };
-    let project = anchor.project.clone().map(|folder_id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id,
-    });
     corpus::admit_folder_write(
         call,
         scope,
         &anchor.reference,
-        project.clone(),
         &anchor.ancestor_folders,
         class,
     )
     .await?;
-    corpus::record_folder_origin(call, scope, &anchor.reference, project).await
+    corpus::record_folder_origin(call, scope, &anchor.reference).await
 }
 
 pub(super) fn join_folder_path(base: &str, rel: &str) -> String {
@@ -684,12 +678,7 @@ pub(super) async fn admit_destination_anchor_for_replay(
             if trashed.reference != base_ref {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let project = trashed.project.map(|folder_id| FolderRef {
-                space_id: scope.scope().space_id.clone(),
-                folder_id,
-            });
-            corpus::admit_folder_write(call, scope, &base_ref, project, &trashed.ancestors, class)
-                .await
+            corpus::admit_folder_write(call, scope, &base_ref, &trashed.ancestors, class).await
         }
         Err(error) => Err(error),
     }

@@ -6827,14 +6827,19 @@ pub(crate) async fn update_space_schema_impl(
                         }
                         .into());
                     }
-                } else if active_note_sibling_exists_tx(
-                    tx,
-                    &scope_cl.space_id,
-                    &parent_id,
-                    &slug_fold,
-                    None,
-                )
-                .await?
+                }
+                let placement_changed = existing_note
+                    .as_ref()
+                    .is_none_or(|ex| ex.parent_folder_id != parent_id || ex.slug_fold != slug_fold);
+                if placement_changed
+                    && active_note_sibling_exists_tx(
+                        tx,
+                        &scope_cl.space_id,
+                        &parent_id,
+                        &slug_fold,
+                        existing_note.as_ref().map(|ex| &ex.note_id),
+                    )
+                    .await?
                 {
                     return Err(DomainError::PathConflict {
                         target: PathTarget {
@@ -7366,7 +7371,8 @@ pub(super) async fn get_note_impl(
                 };
                 let provenance = ancestry.note_provenance(
                     &req_note, &nm.slug, nm.title, notarium_core::ids::PrincipalId::parse(&actor)?,
-                    crate::codec::decode_timestamp_parts(seconds, nanos)?,
+                    nm.logical_updated_at
+                        .unwrap_or(crate::codec::decode_timestamp_parts(seconds, nanos)?),
                 );
                 let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
                 let effective_lc = if target_rev_id == live_head.head_rev_id {
@@ -7628,7 +7634,8 @@ pub(super) async fn get_note_metadata_impl(
                     &nm.slug,
                     nm.title,
                     notarium_core::ids::PrincipalId::parse(&actor)?,
-                    crate::codec::decode_timestamp_parts(seconds, nanos)?,
+                    nm.logical_updated_at
+                        .unwrap_or(crate::codec::decode_timestamp_parts(seconds, nanos)?),
                 );
                 let parent_opt =
                     (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
@@ -7924,10 +7931,11 @@ pub(super) async fn get_note_metadata_batch_impl(
                         &nm.slug,
                         nm.title,
                         notarium_core::ids::PrincipalId::parse(&rev_row.actor_id)?,
-                        crate::codec::decode_timestamp_parts(
-                            rev_row.created_at_sec,
-                            rev_row.created_at_nsec,
-                        )?,
+                        nm.logical_updated_at
+                            .unwrap_or(crate::codec::decode_timestamp_parts(
+                                rev_row.created_at_sec,
+                                rev_row.created_at_nsec,
+                            )?),
                     );
                     let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
                         .then_some(nm.parent_folder_id);

@@ -240,15 +240,7 @@ pub(super) async fn recent(
             };
             let mut recorded_folder_origin = false;
             if !external {
-                let selection_project = corpus::provider_selection_project(
-                    call,
-                    &target.scope.space_id,
-                    target.project.clone(),
-                );
-                let selection = match call
-                    .provider_selection(&read_scope, selection_project)
-                    .await
-                {
+                let selection = match call.provider_selection(&read_scope).await {
                     Ok(selection) => selection,
                     Err(error) if corpus::hidden(&error) => continue,
                     Err(error) => return Err(error),
@@ -275,17 +267,7 @@ pub(super) async fn recent(
                                 Ok(narrowed) => narrowed,
                                 Err(_) => continue,
                             };
-                            match corpus::record_folder_origin(
-                                call,
-                                &origin_scope,
-                                project,
-                                prepared
-                                    .project_only
-                                    .clone()
-                                    .or_else(|| Some(project.clone())),
-                            )
-                            .await
-                            {
+                            match corpus::record_folder_origin(call, &origin_scope, project).await {
                                 Ok(()) => recorded_folder_origin = true,
                                 Err(error) if corpus::hidden(&error) => continue,
                                 Err(error) => return Err(error),
@@ -323,13 +305,7 @@ pub(super) async fn recent(
                     && !recorded_folder_origin
                     && let Some(project) = &target.project
                 {
-                    corpus::record_folder_origin(
-                        call,
-                        &read_scope,
-                        project,
-                        prepared.project_only.clone(),
-                    )
-                    .await?;
+                    corpus::record_folder_origin(call, &read_scope, project).await?;
                 }
             }
             let default_window_after = SpaceSeq::new(

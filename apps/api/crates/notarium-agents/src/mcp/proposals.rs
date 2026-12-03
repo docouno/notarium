@@ -109,10 +109,7 @@ async fn precheck_project_proposal_space(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let selection = call
-            .provider_selection(&scope, None)
-            .await
-            .map_err(collapse)?;
+        let selection = call.provider_selection(&scope).await.map_err(collapse)?;
         if let Some(sel) = selection {
             if sel.project_only.is_some() {
                 return Err(DomainError::ResourceNotFound.into());
@@ -197,20 +194,14 @@ async fn admit_proposal_targets(
                     call,
                     &scope,
                     &project.folder,
-                    Some(project.folder.clone()),
                     &folder.ancestor_folders,
                     notarium_core::classes::DocClass::UserDoc,
                 )
                 .await
                 .map_err(collapse)?;
-                corpus::record_folder_origin(
-                    call,
-                    &scope,
-                    &project.folder,
-                    Some(project.folder.clone()),
-                )
-                .await
-                .map_err(collapse)?;
+                corpus::record_folder_origin(call, &scope, &project.folder)
+                    .await
+                    .map_err(collapse)?;
                 let owner_scope = planning.space(scope.scope().clone())?;
                 let owner_write_scope = owner_scope.clone().restrict_to_project(&project.folder)?;
                 let facts = notarium_core::auth::ResourceFacts {
@@ -282,10 +273,10 @@ async fn admit_proposal_targets(
             let required_class = parsed
                 .has_version_token()
                 .then_some(notarium_core::classes::DocClass::AgentMemory);
-            corpus::admit_folder_boundary(call, &scope, &folder_ref, None, &[], required_class)
+            corpus::admit_folder_boundary(call, &scope, &folder_ref, &[], required_class)
                 .await
                 .map_err(collapse)?;
-            corpus::record_folder_origin(call, &scope, &folder_ref, None)
+            corpus::record_folder_origin(call, &scope, &folder_ref)
                 .await
                 .map_err(collapse)?;
             if parsed.has_version_token() && snapshot.revision.is_some() {
@@ -1025,10 +1016,10 @@ async fn plan_memory(
                 .version_token
                 .is_some()
                 .then_some(notarium_core::classes::DocClass::AgentMemory);
-            corpus::admit_folder_boundary(provider, &scope, &folder_ref, None, &[], required_class)
+            corpus::admit_folder_boundary(provider, &scope, &folder_ref, &[], required_class)
                 .await
                 .map_err(collapse)?;
-            corpus::record_folder_origin(provider, &scope, &folder_ref, None)
+            corpus::record_folder_origin(provider, &scope, &folder_ref)
                 .await
                 .map_err(collapse)?;
             scope

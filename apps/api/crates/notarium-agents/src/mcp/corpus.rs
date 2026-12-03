@@ -106,19 +106,6 @@ pub(super) async fn locate_note_preflight(
     Ok((scope, note))
 }
 
-pub(super) fn provider_selection_project(
-    call: &ToolCallContext<'_>,
-    space_id: &SpaceId,
-    _project: Option<FolderRef>,
-) -> Option<FolderRef> {
-    match &call.target {
-        EgressTarget::InAppProvider {
-            primary_project, ..
-        } if call.auth.pinned_write_space() == Some(space_id) => primary_project.clone(),
-        _ => None,
-    }
-}
-
 pub(super) async fn admit_provider_note_read(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -131,11 +118,7 @@ pub(super) async fn admit_provider_note_read(
         return Ok(None);
     }
     let in_project = |project: &FolderRef| note.facts.ancestor_folders.contains(&project.folder_id);
-    let project = note.facts.project.clone().map(|folder_id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id,
-    });
-    let admitted = match source_policy(call, scope, project, in_project).await {
+    let admitted = match source_policy(call, scope, in_project).await {
         Ok(admitted) => admitted,
         Err(error) if hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
         Err(error) => return Err(error),
@@ -162,18 +145,16 @@ pub(super) async fn admit_folder_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
-    project: Option<FolderRef>,
     ancestors: &[FolderId],
     class: DocClass,
 ) -> Result<(), PortError> {
-    admit_folder_boundary(call, scope, folder, project, ancestors, Some(class)).await
+    admit_folder_boundary(call, scope, folder, ancestors, Some(class)).await
 }
 
 pub(super) async fn admit_folder_boundary(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
-    project: Option<FolderRef>,
     ancestors: &[FolderId],
     required_class: Option<DocClass>,
 ) -> Result<(), PortError> {
@@ -183,7 +164,7 @@ pub(super) async fn admit_folder_boundary(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    let admitted = match source_policy(call, scope, project, |boundary| {
+    let admitted = match source_policy(call, scope, |boundary| {
         folder.space_id == boundary.space_id
             && (folder.folder_id == boundary.folder_id || ancestors.contains(&boundary.folder_id))
     })
@@ -227,11 +208,9 @@ pub(super) fn strip_folder_prefix(path: &str, prefix: &str) -> Option<String> {
 async fn source_policy(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    project: Option<FolderRef>,
     in_project: impl Fn(&FolderRef) -> bool,
 ) -> Result<Option<ProviderSelection>, PortError> {
-    let selection_project = provider_selection_project(call, &scope.scope().space_id, project);
-    let Some(selection) = call.provider_selection(scope, selection_project).await? else {
+    let Some(selection) = call.provider_selection(scope).await? else {
         return Ok(None);
     };
     if selection
@@ -255,10 +234,7 @@ async fn note_policy(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(None);
     }
-    let admitted = source_policy(call, scope, metadata.current_project(), |project| {
-        metadata.in_project(project)
-    })
-    .await?;
+    let admitted = source_policy(call, scope, |project| metadata.in_project(project)).await?;
     if admitted.as_ref().is_some_and(|rule| {
         !rule
             .policy
@@ -366,7 +342,6 @@ pub(super) async fn record_folder_origin(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
-    project: Option<FolderRef>,
 ) -> Result<(), PortError> {
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
@@ -389,10 +364,8 @@ pub(super) async fn record_folder_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) = source_policy(call, scope, project, |project| {
-        proof.current().in_project(project)
-    })
-    .await?
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
         call.record_current(proof.current())?;
@@ -421,10 +394,8 @@ pub(super) async fn record_space_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) = source_policy(call, scope, None, |project| {
-        proof.current().in_project(project)
-    })
-    .await?
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
         call.record_current(proof.current())?;
@@ -514,15 +485,10 @@ pub(super) async fn folder_metadata(
     folder: &FolderSnapshot,
 ) -> Result<Value, PortError> {
     scope.scope().check(&folder.history)?;
-    let project = folder.project.clone().map(|folder_id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id,
-    });
     admit_folder_boundary(
         call,
         scope,
         &folder.reference,
-        project,
         &folder.ancestor_folders,
         None,
     )
@@ -553,15 +519,10 @@ pub(super) async fn folder_metadata_batch(
         if folder.reference.space_id != scope.scope().space_id {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
-        let project = folder.project.clone().map(|folder_id| FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id,
-        });
         match admit_folder_boundary(
             call,
             scope,
             &folder.reference,
-            project,
             &folder.ancestor_folders,
             None,
         )
@@ -620,14 +581,8 @@ async fn admit_folder_disclosure(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let project = folder.project.clone().map(|folder_id| FolderRef {
-        space_id: scope.scope().space_id.clone(),
-        folder_id,
-    });
-    if let Some(selection) = source_policy(call, scope, project, |project| {
-        proof.current().in_project(project)
-    })
-    .await?
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
         call.record_current(proof.current())?;

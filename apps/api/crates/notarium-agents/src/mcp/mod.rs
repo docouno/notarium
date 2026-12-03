@@ -879,7 +879,7 @@ struct ExternalMcpAudit {
 }
 
 const MAX_SELECTION_CACHE: usize = 4096;
-type SelectionCacheKey = (SpaceId, Option<FolderId>);
+type SelectionCacheKey = SpaceId;
 type SelectionCache =
     std::sync::Mutex<std::collections::HashMap<SelectionCacheKey, Option<ProviderSelection>>>;
 
@@ -1356,7 +1356,6 @@ impl<'a> ToolCallContext<'a> {
     async fn provider_selection(
         &self,
         source: &SpaceContext,
-        _project: Option<FolderRef>,
     ) -> Result<Option<ProviderSelection>, PortError> {
         let EgressTarget::InAppProvider {
             provider,
@@ -1366,11 +1365,17 @@ impl<'a> ToolCallContext<'a> {
         else {
             return Ok(None);
         };
+        let Some(source_grant) = source.auth().spaces().get(&source.scope().space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
         if self.auth.is_instance_space(&source.scope().space_id) {
-            let instance_key = (
-                source.scope().space_id.clone(),
-                primary_project.as_ref().map(|p| p.folder_id.clone()),
-            );
+            if !source_grant
+                .read_classes
+                .contains(&notarium_core::classes::DocClass::Skill)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let instance_key = source.scope().space_id.clone();
             if let Some(cached) = self
                 .selection_cache
                 .lock()
@@ -1433,19 +1438,13 @@ impl<'a> ToolCallContext<'a> {
             self.cache_selection(instance_key, Some(selection.clone()));
             return Ok(Some(selection));
         }
-        let Some(source_grant) = source.auth().spaces().get(&source.scope().space_id) else {
-            return Err(DomainError::ResourceNotFound.into());
-        };
         let is_primary = self.auth.pinned_write_space() == Some(&source.scope().space_id);
         let project = if is_primary {
             primary_project.clone()
         } else {
             None
         };
-        let cache_key = (
-            source.scope().space_id.clone(),
-            project.as_ref().map(|p| p.folder_id.clone()),
-        );
+        let cache_key = source.scope().space_id.clone();
         let mut selection = if let Some(cached) = self
             .selection_cache
             .lock()

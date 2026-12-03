@@ -94,12 +94,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             .is_some_and(|pin| pin != &scope.scope().space_id);
     let mut allow_user_doc = true;
     if !external {
-        let selection_project = corpus::provider_selection_project(
-            call,
-            &target.scope.space_id,
-            target.project.clone(),
-        );
-        let selection = match call.provider_selection(&scope, selection_project).await {
+        let selection = match call.provider_selection(&scope).await {
             Ok(selection) => selection,
             Err(error) if corpus::hidden(&error) => {
                 if previous.is_some() {
@@ -181,7 +176,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         // project_hint) observes that Space even when the resulting listing is empty.
         call.auth.taint().mark_external_read();
         if !external && let Some(project) = &target.project {
-            match corpus::record_folder_origin(call, &scope, project, Some(project.clone())).await {
+            match corpus::record_folder_origin(call, &scope, project).await {
                 Ok(()) => {}
                 Err(error) if corpus::hidden(&error) => {
                     if previous.is_some() {
@@ -222,18 +217,10 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             return Err(error);
         }
     };
-    let folder_project = folder
-        .project
-        .clone()
-        .map(|folder_id| notarium_core::model::FolderRef {
-            space_id: scope.scope().space_id.clone(),
-            folder_id,
-        });
     if let Err(error) = corpus::admit_folder_boundary(
         call,
         &scope,
         &folder.reference,
-        folder_project,
         &folder.ancestor_folders,
         None,
     )

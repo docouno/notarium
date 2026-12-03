@@ -76,6 +76,7 @@ pub fn patch_view_block(
         }
         let mut fields = match expected.get(key) {
             Some(YamlValue::Mapping(fields)) => fields.clone(),
+            Some(YamlValue::Null) if key == "options" => BTreeMap::new(),
             Some(_) => return Err(invalid_view()),
             None => BTreeMap::new(),
         };
@@ -171,11 +172,16 @@ fn map_view_edit(
         .find(|(logical, _)| (logical.start()..logical.end()).contains(&span.start()))
         .map(|(logical, physical)| physical.start() + span.start() - logical.start())
         .ok_or_else(invalid_view)?;
-    let end = fence
+    let (end_logical_end, end) = fence
         .lines
         .iter()
         .find(|(logical, _)| (logical.start() + 1..=logical.end()).contains(&span.end()))
-        .map(|(logical, physical)| physical.start() + span.end() - logical.start())
+        .map(|(logical, physical)| {
+            (
+                logical.end(),
+                physical.start() + span.end() - logical.start(),
+            )
+        })
         .ok_or_else(invalid_view)?;
     let mut mapped = String::new();
     for (index, line) in crate::lines::with_endings(replacement).enumerate() {
@@ -183,6 +189,9 @@ fn map_view_edit(
             mapped.push_str(&fence.continuation_prefix);
         }
         mapped.push_str(line);
+    }
+    if replacement.ends_with(['\r', '\n']) && span.end() < end_logical_end {
+        mapped.push_str(&fence.continuation_prefix);
     }
     Ok((ByteSpan::new(start, end)?, mapped))
 }
@@ -708,5 +717,95 @@ mod tests {
 
         let after_leading_doc_start = format!("---\nkind: list\nid: {}\nbad: [", key.as_str());
         assert_eq!(recover_top_level_id(&after_leading_doc_start), Some(key));
+    }
+
+    #[test]
+    fn patch_view_block_preserves_blockquote_prefix_on_merged_nested_insert_and_top_unset() {
+        use crate::{carrier::Carrier, frontmatter::FieldEdit, markdown, patch};
+        use notarium_core::{classes::DocClass, ids::NoteId, value::YamlValue};
+        use std::collections::BTreeMap;
+
+        let key = ViewKey::from_bytes([7; 16]);
+        let note = NoteId::from_bytes([8; 16]);
+        let source = format!(
+            "# View\n\n> ```nota\n> id: {}\n> type: table\n> source:\n>   scope: space\n> sort:\n>   - field: updated_at\n> ```\n",
+            key.as_str()
+        );
+        let plan = super::patch_view_block(
+            &source,
+            DocClass::UserDoc,
+            &super::ViewRef {
+                note: note.clone(),
+                key,
+            },
+            &super::ViewBlockPatch {
+                source: vec![FieldEdit::Set {
+                    key: "recursive".into(),
+                    value: YamlValue::Bool(false),
+                }],
+                common: vec![FieldEdit::Unset { key: "sort".into() }],
+                options: Vec::new(),
+            },
+            &BTreeMap::new(),
+        )
+        .expect("blockquote merged nested insert + adjacent top-level unset must succeed");
+        let updated = patch::apply(&source, &plan).expect("apply patch");
+        let body = Carrier::scan(&updated).unwrap().body;
+        let md = markdown::analyze(&updated, body).unwrap();
+        let parsed = super::analyze(&updated, body, &note, &md, false).unwrap();
+        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks[0].state, super::ViewState::Ready);
+        let Some(YamlValue::Mapping(cfg)) = parsed.blocks[0].config.as_ref() else {
+            panic!("expected mapping config");
+        };
+        assert!(!cfg.contains_key("sort"));
+        let Some(YamlValue::Mapping(src_map)) = cfg.get("source") else {
+            panic!("expected source mapping");
+        };
+        assert_eq!(src_map.get("recursive"), Some(&YamlValue::Bool(false)));
+    }
+
+    #[test]
+    fn patch_view_block_allows_patching_null_options() {
+        use crate::{carrier::Carrier, frontmatter::FieldEdit, markdown, patch};
+        use notarium_core::{classes::DocClass, ids::NoteId, value::YamlValue};
+        use std::collections::BTreeMap;
+
+        let key = ViewKey::from_bytes([9; 16]);
+        let note = NoteId::from_bytes([10; 16]);
+        let source = format!(
+            "# View\n\n```nota\nid: {}\ntype: table\nsource:\n  scope: space\noptions:\n```\n",
+            key.as_str()
+        );
+        let plan = super::patch_view_block(
+            &source,
+            DocClass::UserDoc,
+            &super::ViewRef {
+                note: note.clone(),
+                key,
+            },
+            &super::ViewBlockPatch {
+                source: Vec::new(),
+                common: Vec::new(),
+                options: vec![FieldEdit::Set {
+                    key: "collapsed".into(),
+                    value: YamlValue::Bool(true),
+                }],
+            },
+            &BTreeMap::new(),
+        )
+        .expect("patching options on Ready view with options: null must succeed");
+        let updated = patch::apply(&source, &plan).expect("apply patch");
+        let body = Carrier::scan(&updated).unwrap().body;
+        let md = markdown::analyze(&updated, body).unwrap();
+        let parsed = super::analyze(&updated, body, &note, &md, false).unwrap();
+        assert_eq!(parsed.blocks[0].state, super::ViewState::Ready);
+        let Some(YamlValue::Mapping(cfg)) = parsed.blocks[0].config.as_ref() else {
+            panic!("expected mapping config");
+        };
+        let Some(YamlValue::Mapping(opts)) = cfg.get("options") else {
+            panic!("expected options mapping");
+        };
+        assert_eq!(opts.get("collapsed"), Some(&YamlValue::Bool(true)));
     }
 }

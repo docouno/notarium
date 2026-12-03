@@ -177,12 +177,11 @@ pub(super) async fn admit_project_boundary(
         call,
         &scope,
         folder,
-        Some(folder.clone()),
         &info.ancestor_folders,
         has_version_token.then_some(DocClass::AgentMemory),
     )
     .await?;
-    corpus::record_folder_origin(call, &scope, folder, Some(folder.clone())).await?;
+    corpus::record_folder_origin(call, &scope, folder).await?;
     Ok(scope)
 }
 
@@ -248,12 +247,11 @@ pub(super) async fn handle(
             call,
             &scope,
             &folder_ref,
-            None,
             &[],
             input.version_token.as_ref().map(|_| DocClass::AgentMemory),
         )
         .await?;
-        corpus::record_folder_origin(call, &scope, &folder_ref, None).await?;
+        corpus::record_folder_origin(call, &scope, &folder_ref).await?;
     }
     if matches!(call.target, EgressTarget::InAppProvider { .. }) && input.version_token.is_some() {
         match call
@@ -335,19 +333,11 @@ async fn admit_receipt_metadata(
         MemoryTarget::User { .. } => None,
         MemoryTarget::Project { folder } => Some(folder.clone()),
     };
-    let primary = match &call.target {
-        EgressTarget::InAppProvider {
-            primary_project, ..
-        } => primary_project.as_ref(),
-        EgressTarget::ExternalMcp => return Err(DomainError::AccessDenied.into()),
-    };
-    let project = if call.auth.pinned_write_space() == Some(&note.space_id) {
-        primary.cloned()
-    } else {
-        target_project.clone()
-    };
+    if !matches!(call.target, EgressTarget::InAppProvider { .. }) {
+        return Err(DomainError::AccessDenied.into());
+    }
     let selection = call
-        .provider_selection(&scope, project.clone())
+        .provider_selection(&scope)
         .await?
         .ok_or(DomainError::AccessDenied)?;
     let revision = &committed.value.revision.revision;

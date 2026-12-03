@@ -629,7 +629,7 @@ fn verify_board_move_request(
     let mut idemp = build_move_board_card_identity_spec(ctx, request)?.with_policy(
         ctx.auth(),
         crate::writer::replay::ReplayPolicy::Documents(vec![
-            crate::writer::replay::ReplayResource::Write(request.input.note.clone()),
+            crate::writer::replay::ReplayResource::WriteUnpurged(request.input.note.clone()),
             crate::writer::replay::ReplayResource::View(request.input.view.note.clone()),
         ]),
     );

@@ -447,7 +447,7 @@ pub(super) async fn policy(
         .spaces()
         .get(&space.id)
         .and_then(|grant| grant.project_root.as_ref())
-        && project.is_some_and(|p| &p.folder_id != root)
+        && project.map(|p| &p.folder_id) != Some(root)
     {
         return Err(DomainError::AccessDenied.into());
     }
@@ -960,17 +960,17 @@ impl ProviderService {
         let Some(pre_grant) = pre_auth.spaces().get(&ctx.scope().space_id) else {
             return Err(unavailable());
         };
-        if let Some(project) = request.project.as_ref() {
-            if project.space_id != ctx.scope().space_id {
-                return Err(invalid(ValidationReason::ScopeMismatch));
-            }
-            if pre_grant
-                .project_root
-                .as_ref()
-                .is_some_and(|root| root != &project.folder_id)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+        if let Some(project) = request.project.as_ref()
+            && project.space_id != ctx.scope().space_id
+        {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
+        if pre_grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| request.project.as_ref().map(|p| &p.folder_id) != Some(root))
+        {
+            return Err(DomainError::ResourceNotFound.into());
         }
         if request.kind == PreferenceModelKind::Completion
             && let Some(iap) = pre_auth.in_app_provider()
@@ -990,7 +990,7 @@ impl ProviderService {
                 if request.project != iap.primary_project {
                     return Err(DomainError::AccessDenied.into());
                 }
-            } else if request.project.is_some() {
+            } else if request.project.is_some() || pre_grant.project_root.is_some() {
                 return Err(DomainError::AccessDenied.into());
             }
         }
@@ -1044,6 +1044,9 @@ impl ProviderService {
             if request.kind == PreferenceModelKind::Completion
                 && let Some(iap) = auth.in_app_provider()
             {
+                let Some(grant) = auth.spaces().get(&space.space.id) else {
+                    return Err(invalid(ValidationReason::ProviderConsentRequired));
+                };
                 if space.space.id == iap.primary_space {
                     if request.project != iap.primary_project {
                         return Err(DomainError::AccessDenied.into());
@@ -1051,12 +1054,27 @@ impl ProviderService {
                     admission
                         .policy
                         .allowed_classes
-                        .retain(|class| iap.primary_classes.contains(class));
+                        .retain(|class| {
+                            iap.primary_classes.contains(class)
+                                && grant.read_classes.contains(class)
+                        });
                     if admission.policy.allowed_classes.is_empty() {
                         return Err(invalid(ValidationReason::ProviderConsentRequired));
                     }
-                } else if request.project.is_some() || admission.project_only.is_some() {
-                    return Err(DomainError::AccessDenied.into());
+                } else {
+                    if request.project.is_some()
+                        || admission.project_only.is_some()
+                        || grant.project_root.is_some()
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    admission
+                        .policy
+                        .allowed_classes
+                        .retain(|class| grant.read_classes.contains(class));
+                    if admission.policy.allowed_classes.is_empty() {
+                        return Err(invalid(ValidationReason::ProviderConsentRequired));
+                    }
                 }
             }
             let completion = (loaded.model.kind == ProviderModelKind::Completion).then_some(CompletionModelLimits {

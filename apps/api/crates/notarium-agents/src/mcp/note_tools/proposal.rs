@@ -995,24 +995,16 @@ pub(in crate::mcp) async fn preflight_proposal(
         raw_path
     };
     let destination = resolve_destination(owner, &owner_scope, base, &path).await?;
-    let dest_project = folder_base(owner, &owner_scope, &destination.anchor.folder_id)
-        .await?
-        .project
-        .map(|folder_id| FolderRef {
-            space_id: provider_scope.scope().space_id.clone(),
-            folder_id,
-        });
     corpus::admit_folder_write(
         provider,
         &provider_scope,
         &destination.anchor,
-        dest_project.clone(),
         &destination.ancestors,
         note.facts.class,
     )
     .await
     .map_err(collapse)?;
-    corpus::record_folder_origin(provider, &provider_scope, &destination.anchor, dest_project)
+    corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
         .await
         .map_err(collapse)?;
     authorize_folder(owner, &owner_scope, &destination.anchor, note.facts.class).await?;
@@ -1178,31 +1170,18 @@ pub(in crate::mcp) async fn plan_proposal(
                 path
             };
             let destination = resolve_destination(owner, &scope, base, &path).await?;
-            let dest_project = folder_base(owner, &scope, &destination.anchor.folder_id)
-                .await?
-                .project
-                .map(|folder_id| FolderRef {
-                    space_id: route.scope.space_id.clone(),
-                    folder_id,
-                });
             corpus::admit_folder_write(
                 provider,
                 &provider_scope,
                 &destination.anchor,
-                dest_project.clone(),
                 &destination.ancestors,
                 class,
             )
             .await
             .map_err(collapse)?;
-            corpus::record_folder_origin(
-                provider,
-                &provider_scope,
-                &destination.anchor,
-                dest_project,
-            )
-            .await
-            .map_err(collapse)?;
+            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
+                .await
+                .map_err(collapse)?;
             authorize_folder(owner, &scope, &destination.anchor, class).await?;
             PreparedNoteAction::Move {
                 route,

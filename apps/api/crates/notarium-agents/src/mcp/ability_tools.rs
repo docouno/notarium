@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use notarium_core::{
     DomainError,
     auth::{ChatAudience, PrincipalKind, SpaceKind},
-    classes::{AbilityKind, DocClass, ProviderAudience},
+    classes::{AbilityKind, DocClass},
     document::estimate_conservative_tokens,
     error::{PortError, ValidationReason},
     ids::*,
@@ -245,7 +245,7 @@ async fn admit_and_witness_foreign_ability_target(
     if grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    match call.provider_selection(&scope, None).await {
+    match call.provider_selection(&scope).await {
         Ok(Some(sel))
             if sel.project_only.is_none()
                 && sel.policy.allowed_classes.contains(&DocClass::Skill) => {}
@@ -255,7 +255,7 @@ async fn admit_and_witness_foreign_ability_target(
     }
     call.commit_external_read();
     let origin = if let Some(proj) = project.filter(|p| &p.space_id == space_id) {
-        corpus::record_folder_origin(call, &scope, proj, None).await
+        corpus::record_folder_origin(call, &scope, proj).await
     } else {
         corpus::record_space_origin(call, &scope).await
     };
@@ -328,6 +328,13 @@ async fn resolve_ability_target_scope(
         };
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
+        space_cache.insert(space_id.clone(), Some(resolved.clone()));
+        let foreign_non_instance = !external && is_foreign_non_instance(call, &space_id);
+        if foreign_non_instance {
+            let _ =
+                admit_and_witness_foreign_ability_target(call, &mut space_cache, &space_id, None)
+                    .await?;
+        }
         let grant_root = call
             .auth
             .spaces()
@@ -362,15 +369,8 @@ async fn resolve_ability_target_scope(
             }
         };
         session::admit_in_app_address(call, &resolved, project.as_ref()).await?;
-        space_cache.insert(space_id.clone(), Some(resolved));
-        if !external && is_foreign_non_instance(call, &space_id) {
-            let _ = admit_and_witness_foreign_ability_target(
-                call,
-                &mut space_cache,
-                &space_id,
-                project.as_ref(),
-            )
-            .await?;
+        if foreign_non_instance && let Some(proj) = project.as_ref() {
+            corpus::record_folder_origin(call, &resolved, proj).await?;
         }
         return Ok(AbilityTargetScope {
             explicit_space_id: Some(space_id),
@@ -1214,7 +1214,7 @@ async fn read_ability_body(
                 }
                 let primary_ctx = session::space(call, &iap.primary_space).await?;
                 let sel = call
-                    .provider_selection(&primary_ctx, iap.primary_project.clone())
+                    .provider_selection(&primary_ctx)
                     .await?
                     .ok_or_else(|| invalid(ValidationReason::ClassEgressForbidden))?;
                 let fenced =
@@ -1288,10 +1288,7 @@ async fn record_omitted_skill_metadata(
                     return Ok(false);
                 };
                 let primary_ctx = session::space(call, &iap.primary_space).await?;
-                let sel = match call
-                    .provider_selection(&primary_ctx, iap.primary_project.clone())
-                    .await
-                {
+                let sel = match call.provider_selection(&primary_ctx).await {
                     Ok(Some(sel)) => sel,
                     Ok(None) => return Ok(false),
                     Err(err) if corpus::hidden(&err) => return Ok(false),
@@ -1846,6 +1843,12 @@ async fn bind_episode_role_from_mcp(
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            if effective_project.is_none() {
+                session::ensure_space_wide_episode_admitted(call).await?;
+            }
+            if let Some(proj) = project {
+                session::project_for_folder(call, proj).await?;
+            }
             let already_active = episode.active_role.as_ref() == Some(&summary.reference)
                 && episode.project_hint == effective_project
                 && !hint_unavailable;
@@ -2291,14 +2294,6 @@ pub async fn bind_chat_role(
         AbilityScope::Project(folder)
             if folder.space_id == primary.scope().space_id && project == Some(folder) => {}
         _ => return Err(DomainError::ResourceNotFound.into()),
-    }
-    if matches!(selection.policy.audience, ProviderAudience::Shared { .. })
-        && matches!(
-            &ability.reference.scope,
-            AbilityScope::Space(s) if s != &primary.scope().space_id
-        )
-    {
-        return Err(DomainError::CrossSpaceTainted.into());
     }
     super::runtime_abilities::preflight_role(registry, &primary, selection, &ability, project)
         .await?;

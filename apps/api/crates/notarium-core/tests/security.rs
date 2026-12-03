@@ -3287,4 +3287,9 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         DomainError::validation(ValidationReason::InvalidAuthority),
         "intersect_current must reject fabricating a DirectHuman + InAppProvider context"
     );
+    assert_eq!(
+        run_with_inst.intersect_current(&prop_ro).unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority),
+        "intersect_current must reject fabricating a non-DirectHuman ProposalRead context"
+    );
 }

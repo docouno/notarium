@@ -75,6 +75,17 @@ impl UnboundCommand {
     pub(crate) fn for_note(self, auth: &EngineAuthContext, note: &NoteId) -> CommandIdentitySpec {
         self.with_policy(
             auth,
+            ReplayPolicy::Documents(vec![ReplayResource::WriteUnpurged(note.clone())]),
+        )
+    }
+
+    pub(crate) fn for_purge_note(
+        self,
+        auth: &EngineAuthContext,
+        note: &NoteId,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
             ReplayPolicy::Documents(vec![ReplayResource::Write(note.clone())]),
         )
     }
@@ -167,7 +178,7 @@ impl UnboundCommand {
         source: &NoteId,
         target: &LinkTarget,
     ) -> CommandIdentitySpec {
-        let mut resources = vec![ReplayResource::Write(source.clone())];
+        let mut resources = vec![ReplayResource::WriteUnpurged(source.clone())];
         match target {
             LinkTarget::Note(note) => resources.push(ReplayResource::Read(note.clone())),
             LinkTarget::Folder(folder) => resources.push(ReplayResource::ReadLinkFolder(
@@ -485,7 +496,10 @@ async fn authorize_resource(
         ReplayResource::Read(_)
             | ReplayResource::View(_)
             | ReplayResource::WriteUnpurged(_)
+            | ReplayResource::Create(..)
             | ReplayResource::CreateAt(..)
+            | ReplayResource::Move(..)
+            | ReplayResource::MoveAt(_)
     ) && crate::runtime::is_note_purge_fenced_tx(tx, &srec.space.id, note.as_str()).await?
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -569,7 +583,12 @@ pub(crate) fn authorize_head(
     }
     if matches!(
         target,
-        ReplayResource::Read(_) | ReplayResource::WriteUnpurged(_) | ReplayResource::CreateAt(..)
+        ReplayResource::Read(_)
+            | ReplayResource::WriteUnpurged(_)
+            | ReplayResource::Create(..)
+            | ReplayResource::CreateAt(..)
+            | ReplayResource::Move(..)
+            | ReplayResource::MoveAt(_)
     ) && lifecycle == notarium_core::model::Lifecycle::Purged
     {
         return Err(DomainError::ResourceNotFound.into());

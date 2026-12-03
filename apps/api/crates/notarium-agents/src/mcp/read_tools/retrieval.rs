@@ -208,12 +208,7 @@ pub(super) async fn retrieve(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let selection_project = corpus::provider_selection_project(
-                        call,
-                        &target.scope.space_id,
-                        target.project.clone(),
-                    );
-                    let selection = match call.provider_selection(&scope, selection_project).await {
+                    let selection = match call.provider_selection(&scope).await {
                         Ok(Some(selection)) => selection,
                         Ok(None) => continue,
                         Err(error) if corpus::hidden(&error) => continue,
@@ -243,13 +238,7 @@ pub(super) async fn retrieve(
                             .entry(target.scope.space_id.clone())
                             .or_insert_with(|| raw_scope.clone());
                         if let Some(proj) = &effective_project {
-                            corpus::record_folder_origin(
-                                call,
-                                &scope,
-                                proj,
-                                selection.project_only.clone(),
-                            )
-                            .await?;
+                            corpus::record_folder_origin(call, &scope, proj).await?;
                         }
                     }
                     if effective_classes.is_empty() {

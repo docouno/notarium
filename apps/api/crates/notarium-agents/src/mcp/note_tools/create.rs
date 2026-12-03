@@ -193,19 +193,12 @@ async fn project_placement(
         call,
         &read_scope,
         &project.reference,
-        Some(project.reference.clone()),
         &ancestor_folders,
         DocClass::UserDoc,
     )
     .await?;
     if !is_trashed_replay {
-        corpus::record_folder_origin(
-            call,
-            &read_scope,
-            &project.reference,
-            Some(project.reference.clone()),
-        )
-        .await?;
+        corpus::record_folder_origin(call, &read_scope, &project.reference).await?;
     }
     let facts = ResourceFacts {
         space,

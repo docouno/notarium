@@ -471,14 +471,10 @@ impl EventStream {
                     if event_scope != *scope || generation != self.generation {
                         continue;
                     }
-                    let Some(event) = event.clone_event() else {
+                    let Some(peeked) = event.clone_event() else {
                         if scrubbable && seq >= self.delivered && seq > self.floor {
                             let target = engine.erasure_floor(&event_scope).max(seq);
-                            self.pending = Some(PendingEvent::Space(SpaceEvent {
-                                scope: event_scope,
-                                seq: target,
-                                kind: SpaceEventKind::ResyncRequired,
-                            }));
+                            self.pending = Some(PendingEvent::ResyncRequired(target));
                         }
                         continue;
                     };
@@ -486,19 +482,28 @@ impl EventStream {
                     // settlement, content job notices and Space lifecycle
                     // transitions can arrive at the current floor sequence.
                     let same_seq_allowed = matches!(
-                        event.kind,
+                        peeked.kind,
                         SpaceEventKind::GraphSettled { .. }
                             | SpaceEventKind::Job(_)
                             | SpaceEventKind::Lifecycle(_)
                     );
-                    if !matches!(event.kind, SpaceEventKind::ResyncRequired)
-                        && (event.seq < self.delivered
-                            || (event.seq <= self.floor && !same_seq_allowed)
-                            || matches!(event.kind, SpaceEventKind::GraphSettled { generation } if generation != self.generation))
+                    if !matches!(peeked.kind, SpaceEventKind::ResyncRequired)
+                        && (peeked.seq < self.delivered
+                            || (peeked.seq <= self.floor && !same_seq_allowed)
+                            || matches!(peeked.kind, SpaceEventKind::GraphSettled { generation } if generation != self.generation))
                     {
                         continue;
                     }
-                    self.pending = Some(PendingEvent::Space(event));
+                    if matches!(peeked.kind, SpaceEventKind::ResyncRequired) {
+                        self.pending = Some(PendingEvent::ResyncRequired(peeked.seq));
+                    } else {
+                        self.pending = Some(PendingEvent::Space {
+                            scope: event_scope,
+                            seq,
+                            scrubbable,
+                            event,
+                        });
+                    }
                 }
                 Ok(QueuedEvent::Board(notice)) => {
                     if notice.scope != *scope
@@ -547,14 +552,14 @@ impl EventStream {
                     {
                         continue;
                     }
-                    self.pending = Some(PendingEvent::Command(PendingCommandRefresh {
+                    self.pending = Some(PendingEvent::Command(Box::new(PendingCommandRefresh {
                         range,
                         after: SpaceSeq::new(range.first_seq.get() - 1)?,
                         proof: None,
                         page_limit: PageLimit::new(64)?,
                         page_in_flight: false,
                         direct,
-                    }));
+                    })));
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
@@ -887,9 +892,15 @@ enum PendingEvent {
     Initial(SpaceSeq),
     AwaitInitialCut(SpaceSeq),
     RecoveryReady(SpaceSeq),
+    ResyncRequired(SpaceSeq),
     Board(BoardNotice),
-    Command(PendingCommandRefresh),
-    Space(SpaceEvent),
+    Command(Box<PendingCommandRefresh>),
+    Space {
+        scope: HistoryScope,
+        seq: SpaceSeq,
+        scrubbable: bool,
+        event: ScrubbableSpaceEvent,
+    },
     Lagged,
 }
 
@@ -951,11 +962,28 @@ async fn pending_delivery<'engine>(
             *pending = PendingEvent::Initial(seq);
             initial_refresh(engine, ctx, generation, delivered, seq).await
         }
-        PendingEvent::Space(event) if matches!(event.kind, SpaceEventKind::ResyncRequired) => {
-            transport_refresh(engine, ctx, generation, delivered, Some(event.seq)).await
+        PendingEvent::ResyncRequired(seq) => {
+            transport_refresh(engine, ctx, generation, delivered, Some(*seq)).await
         }
-        PendingEvent::Space(event) => {
-            space_delivery(engine, ctx, generation, delivered, event).await
+        PendingEvent::Space {
+            scope,
+            seq,
+            scrubbable,
+            event,
+        } => {
+            let Some(live) = event.clone_event() else {
+                return if *scrubbable {
+                    let target = engine.erasure_floor(scope).max(*seq);
+                    transport_refresh(engine, ctx, generation, delivered, Some(target)).await
+                } else {
+                    Ok(None)
+                };
+            };
+            if matches!(live.kind, SpaceEventKind::ResyncRequired) {
+                transport_refresh(engine, ctx, generation, delivered, Some(live.seq)).await
+            } else {
+                space_delivery(engine, ctx, generation, delivered, &live).await
+            }
         }
         PendingEvent::Lagged => transport_refresh(engine, ctx, generation, delivered, None).await,
         PendingEvent::Board(notice) => board_delivery(engine, ctx, delivered, notice).await,

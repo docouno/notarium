@@ -131,6 +131,36 @@ async fn claim_run(
     agent_ctx
 }
 
+async fn append_as_run(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    audience: ChatAudience,
+    request: Mutation<AppendChat>,
+) -> (
+    notarium_core::ports::Committed<notarium_core::ports::ChatEntry>,
+    SpaceContext,
+) {
+    let run = AgentRunId::from_bytes(random_bytes_16());
+    let thread = request.input.thread.clone();
+    let parent = request.input.parent;
+    let agent = claim_run(store, ctx, audience, &thread, &run, parent).await;
+    let committed = store.append_chat(agent.clone(), request).await.unwrap();
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                agent.clone(),
+                ChatRunRequest {
+                    thread,
+                    expected_run: run,
+                },
+            )
+            .await
+            .unwrap(),
+        FinishChatRunOutcome::Cleared
+    );
+    (committed, agent)
+}
+
 fn next_mutation<T>(scope: &HistoryScope, actor: &PrincipalId, input: T) -> Mutation<T> {
     Mutation {
         identity: CommandIdentity {
@@ -536,7 +566,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     proposed_effect: None,
                     thread: thread.clone(),
                     parent: e1.seq,
-                    kind: ChatEntryKind::Model,
+                    kind: ChatEntryKind::Human,
                     body: ChatInputBody::Text(too_big_body),
                     referenced_notes: Vec::new(),
                     tainted: false,
@@ -545,6 +575,216 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         )
         .await;
     assert_validation_err(&too_big_res, ValidationReason::InvalidRange);
+
+    // Non-run principals (DirectHuman, PAT, OAuth) must NOT append Model/Tool/Compaction entries,
+    // bearer principals (PAT, OAuth) and AgentRuns must NOT append Human entries, and during an
+    // active run rival runs and out-of-head human branches must fail with RevisionConflict.
+    let base_owner_ctx = owner_ctx(&scope, owner.clone());
+    let pat_write_ctx = SpaceContext::new(
+        base_owner_ctx
+            .auth()
+            .for_pat(base_owner_ctx.auth().spaces().clone())
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let oauth_write_ctx = SpaceContext::new(
+        base_owner_ctx
+            .auth()
+            .for_oauth(
+                GrantId::from_bytes([0xE3; 16]),
+                base_owner_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    for (label, bad_ctx) in [
+        ("direct_human", base_owner_ctx.clone()),
+        ("pat_write", pat_write_ctx.clone()),
+        ("oauth_write", oauth_write_ctx.clone()),
+    ] {
+        for (kind, compacts_through) in [
+            (ChatEntryKind::Model, None),
+            (
+                ChatEntryKind::Tool {
+                    call_id: CommandKey::from_bytes([0xE4; 16]),
+                },
+                None,
+            ),
+            (ChatEntryKind::Compaction, Some(e1.seq)),
+        ] {
+            let forged = store
+                .append_chat(
+                    bad_ctx.clone(),
+                    next_mutation(
+                        &scope,
+                        &owner,
+                        AppendChat {
+                            tool_calls: Vec::new(),
+                            compacts_through,
+                            egress_delta: None,
+                            interruption: None,
+                            proposed_diff: None,
+                            proposed_effect: None,
+                            thread: thread.clone(),
+                            parent: e1.seq,
+                            kind,
+                            body: ChatInputBody::Text("forged entry".into()),
+                            referenced_notes: Vec::new(),
+                            tainted: false,
+                        },
+                    ),
+                )
+                .await;
+            assert!(
+                matches!(
+                    forged,
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == ValidationReason::InvalidAuthority
+                ),
+                "{label} must be rejected on non-Human append_chat, got {forged:?}"
+            );
+        }
+    }
+    let active_guard_run = AgentRunId::from_bytes(random_bytes_16());
+    let active_guard_ctx = claim_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        &thread,
+        &active_guard_run,
+        e1.seq,
+    )
+    .await;
+    for (label, non_human_ctx) in [
+        ("pat_write", pat_write_ctx),
+        ("oauth_write", oauth_write_ctx),
+        ("agent_run", active_guard_ctx.clone()),
+    ] {
+        let forged_human = store
+            .append_chat(
+                non_human_ctx,
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        thread: thread.clone(),
+                        parent: e1.seq,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("forged human".into()),
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                ),
+            )
+            .await;
+        assert!(
+            matches!(
+                forged_human,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidAuthority
+            ),
+            "{label} must be rejected on Human append_chat, got {forged_human:?}"
+        );
+    }
+    let rival_run = AgentRunId::from_bytes(random_bytes_16());
+    let rival_run_ctx = SpaceContext::new(
+        base_owner_ctx
+            .auth()
+            .for_agent_run(
+                rival_run,
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                base_owner_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        scope.clone(),
+        make_budget(),
+    )
+    .unwrap();
+    let rival_res = store
+        .append_chat(
+            rival_run_ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    thread: thread.clone(),
+                    parent: e1.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("rival run model reply".into()),
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            rival_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ),
+        "rival AgentRun append during an active run must fail with InvalidAuthority, got {rival_res:?}"
+    );
+    let stale_branch_res = store
+        .append_chat(
+            owner_ctx(&scope, owner.clone()),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    thread: thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("stale branch during active run".into()),
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            stale_branch_res,
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+        ),
+        "DirectHuman branch off non-head parent during an active run must fail with RevisionConflict, got {stale_branch_res:?}"
+    );
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                active_guard_ctx,
+                ChatRunRequest {
+                    thread: thread.clone(),
+                    expected_run: active_guard_run,
+                },
+            )
+            .await
+            .unwrap(),
+        FinishChatRunOutcome::Cleared
+    );
 
     // Payloads > 32 KiB (`ChatInputBody::INLINE_MAX_BYTES`) and <= 256 KiB transparently
     // stage a CAS blob inside `append_chat` and store `ChatBody::Blob(digest)`!
@@ -560,34 +800,35 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         .prepare_blob(body_over_32k.as_bytes())
         .unwrap()
         .digest();
-    let e2 = store
-        .append_chat(
-            owner_ctx(&scope, owner.clone()),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    tool_calls: Vec::new(),
-                    compacts_through: None,
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    thread: thread.clone(),
-                    parent: e1.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text(body_over_32k),
-                    referenced_notes: vec![NoteRef {
-                        space_id: scope.space_id.clone(),
-                        note_id: ref_note.clone(),
-                    }],
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .expect("append transparent >32KiB chat blob")
-        .value;
+    let e2 = append_as_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                tool_calls: Vec::new(),
+                compacts_through: None,
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+                thread: thread.clone(),
+                parent: e1.seq,
+                kind: ChatEntryKind::Model,
+                body: ChatInputBody::Text(body_over_32k),
+                referenced_notes: vec![NoteRef {
+                    space_id: scope.space_id.clone(),
+                    note_id: ref_note.clone(),
+                }],
+                tainted: false,
+            },
+        ),
+    )
+    .await
+    .0
+    .value;
     assert_eq!(e2.body, ChatBody::Blob(expected_blob_digest));
     assert_eq!(e2.depth, 1);
     assert_eq!(e2.parent, Some(e1.seq));
@@ -662,7 +903,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                             proposed_effect: None,
                             thread: thread.clone(),
                             parent: branch_b_tip,
-                            kind: ChatEntryKind::Model,
+                            kind: ChatEntryKind::Human,
                             body: ChatInputBody::Text(format!("sibling-gap-at-{target_depth}")),
                             referenced_notes: Vec::new(),
                             tainted: false,
@@ -690,11 +931,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                         proposed_effect: None,
                         thread: thread.clone(),
                         parent: cur_a,
-                        kind: if target_depth % 2 == 0 {
-                            ChatEntryKind::Human
-                        } else {
-                            ChatEntryKind::Model
-                        },
+                        kind: ChatEntryKind::Human,
                         body: ChatInputBody::Text(format!("branch-a-depth-{target_depth}")),
                         referenced_notes: Vec::new(),
                         tainted: false,
@@ -1444,7 +1681,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
     );
     let fast_appended = store
         .append_chat(
-            owner_ctx(&scope, owner.clone()),
+            queue_agent.clone(),
             next_mutation(
                 &scope,
                 &owner,
@@ -1457,7 +1694,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     proposed_effect: None,
                     thread: thread.clone(),
                     parent: cur_a,
-                    kind: ChatEntryKind::Human,
+                    kind: ChatEntryKind::Model,
                     body: ChatInputBody::Text("append-only delta message".into()),
                     referenced_notes: vec![],
                     tainted: false,
@@ -1564,10 +1801,13 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             tainted: false,
         },
     );
-    let appended = store
-        .append_chat(owner_ctx(&scope, owner.clone()), summary.clone())
-        .await
-        .unwrap();
+    let (appended, summary_agent_ctx) = append_as_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        summary.clone(),
+    )
+    .await;
     let comp_a = appended.value;
     // A later checkpoint must not turn an earlier append-only interval into a branch scan.
     assert_eq!(
@@ -1600,7 +1840,36 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             .unwrap(),
         notarium_canonical::chats::search::SearchChatDeltaPlan::FullReconcile
     );
-    let child = store
+    let child = append_as_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                tool_calls: Vec::new(),
+                compacts_through: None,
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+                thread: thread.clone(),
+                parent: comp_a.seq,
+                kind: ChatEntryKind::Model,
+                body: ChatInputBody::Text("active child of summary".into()),
+                referenced_notes: Vec::new(),
+                tainted: false,
+            },
+        ),
+    )
+    .await
+    .0
+    .value
+    .seq;
+    cur_a = comp_a.seq;
+
+    branch_b_tip = store
         .append_chat(
             owner_ctx(&scope, owner.clone()),
             next_mutation(
@@ -1614,45 +1883,44 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     proposed_diff: None,
                     proposed_effect: None,
                     thread: thread.clone(),
-                    parent: comp_a.seq,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("active child of summary".into()),
+                    parent: branch_b_tip,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("activate branch B before compaction".to_owned()),
                     referenced_notes: Vec::new(),
                     tainted: false,
                 },
             ),
         )
         .await
-        .unwrap()
+        .expect("activate branch B")
         .value
         .seq;
-    cur_a = comp_a.seq;
-
-    let comp_b = store
-        .append_chat(
-            owner_ctx(&scope, owner.clone()),
-            next_mutation(
-                &scope,
-                &owner,
-                AppendChat {
-                    tool_calls: Vec::new(),
-                    compacts_through: Some(branch_b_tip),
-                    egress_delta: None,
-                    interruption: None,
-                    proposed_diff: None,
-                    proposed_effect: None,
-                    thread: thread.clone(),
-                    parent: branch_b_tip,
-                    kind: ChatEntryKind::Compaction,
-                    body: ChatInputBody::Text("branch B compaction summary".to_owned()),
-                    referenced_notes: Vec::new(),
-                    tainted: false,
-                },
-            ),
-        )
-        .await
-        .expect("append compaction B (now MAX(entry_seq) in thread!)")
-        .value;
+    let comp_b = append_as_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                tool_calls: Vec::new(),
+                compacts_through: Some(branch_b_tip),
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+                thread: thread.clone(),
+                parent: branch_b_tip,
+                kind: ChatEntryKind::Compaction,
+                body: ChatInputBody::Text("branch B compaction summary".to_owned()),
+                referenced_notes: Vec::new(),
+                tainted: false,
+            },
+        ),
+    )
+    .await
+    .0
+    .value;
     branch_b_tip = comp_b.seq;
 
     // Redact `e2` and verify descendant compaction invalidation and blob retirement.
@@ -1735,6 +2003,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
     let stale = StaleCompactionCase {
         scope: scope.clone(),
         owner: owner.clone(),
+        agent_ctx: summary_agent_ctx,
         request: summary,
         receipt: appended.receipt,
         invalidated: comp_a.seq,
@@ -1853,7 +2122,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
 
     // 5. Taint latch & `SpaceGroup` taint rejection & `ChangeSeed` thread hydration:
     // Tainted append on Personal thread sets `tainted = true`, and subsequent `tainted = false` NEVER clears it!
-    let tainted_append = store
+    let pre_taint_human = store
         .append_chat(
             owner_ctx(&scope, owner.clone()),
             next_mutation(
@@ -1868,16 +2137,42 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                     proposed_effect: None,
                     thread: thread.clone(),
                     parent: cur_a,
-                    kind: ChatEntryKind::Model,
-                    body: ChatInputBody::Text("cross-space tainted insight".to_owned()),
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("activate branch A for tainted run".to_owned()),
                     referenced_notes: Vec::new(),
-                    tainted: true,
+                    tainted: false,
                 },
             ),
         )
         .await
-        .expect("append tainted on Personal thread")
+        .expect("activate branch A for tainted run")
         .value;
+    let tainted_append = append_as_run(
+        store,
+        owner_ctx(&scope, owner.clone()),
+        ChatAudience::Personal,
+        next_mutation(
+            &scope,
+            &owner,
+            AppendChat {
+                tool_calls: Vec::new(),
+                compacts_through: None,
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+                thread: thread.clone(),
+                parent: pre_taint_human.seq,
+                kind: ChatEntryKind::Model,
+                body: ChatInputBody::Text("cross-space tainted insight".to_owned()),
+                referenced_notes: Vec::new(),
+                tainted: true,
+            },
+        ),
+    )
+    .await
+    .0
+    .value;
     assert!(tainted_append.tainted);
 
     let untainted_followup = store
@@ -1997,9 +2292,19 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         )
         .await
         .expect("create SpaceGroup thread");
+    let group_taint_run = AgentRunId::from_bytes(random_bytes_16());
+    let group_taint_agent = claim_run(
+        store,
+        owner_ctx(&shared_scope, owner.clone()),
+        ChatAudience::Shared,
+        &group_thread,
+        &group_taint_run,
+        ThreadEntrySeq::ZERO,
+    )
+    .await;
     let group_taint_res = store
         .append_chat(
-            owner_ctx(&shared_scope, owner.clone()),
+            group_taint_agent.clone(),
             next_mutation(
                 &shared_scope,
                 &owner,
@@ -2020,6 +2325,19 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             ),
         )
         .await;
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                group_taint_agent,
+                ChatRunRequest {
+                    thread: group_thread.clone(),
+                    expected_run: group_taint_run,
+                },
+            )
+            .await
+            .unwrap(),
+        FinishChatRunOutcome::Cleared
+    );
     assert!(
         matches!(
             group_taint_res,
@@ -2128,6 +2446,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
 struct StaleCompactionCase {
     scope: HistoryScope,
     owner: PrincipalId,
+    agent_ctx: SpaceContext,
     request: Mutation<AppendChat>,
     receipt: notarium_core::receipt::MutationReceiptToken,
     invalidated: ThreadEntrySeq,
@@ -2166,7 +2485,7 @@ impl StaleCompactionCase {
                 .is_err()
         );
         let replay = store
-            .append_chat(ctx.clone(), self.request.clone())
+            .append_chat(self.agent_ctx.clone(), self.request.clone())
             .await
             .unwrap();
         assert_eq!(replay.receipt, self.receipt);
@@ -2280,11 +2599,7 @@ async fn run_ten_thousand_entry_chat_dag_read_suite(store: &CanonicalStore) {
                                 proposed_effect: None,
                                 thread: th.clone(),
                                 parent: tip,
-                                kind: if step % 2 == 0 {
-                                    ChatEntryKind::Model
-                                } else {
-                                    ChatEntryKind::Human
-                                },
+                                kind: ChatEntryKind::Human,
                                 body: ChatInputBody::Text(format!("b{b}-s{step}")),
                                 referenced_notes: Vec::new(),
                                 tainted: false,
@@ -4372,7 +4687,7 @@ async fn batched_chat_search_hydration_handles_multi_thread_deep_chains_and_bran
                         proposed_effect: None,
                         thread: t1.clone(),
                         parent: t1_e3,
-                        kind: ChatEntryKind::Model,
+                        kind: ChatEntryKind::Human,
                         body: ChatInputBody::Text("t1 orphaned sibling".into()),
                         referenced_notes: Vec::new(),
                         tainted: false,
@@ -4484,31 +4799,32 @@ async fn batched_chat_search_hydration_handles_multi_thread_deep_chains_and_bran
         let mut t3_parent = ThreadEntrySeq::ZERO;
         let mut t3_e2 = ThreadEntrySeq::ZERO;
         for step in 1..=4u32 {
-            let entry = store
-                .append_chat(
-                    ctx.clone(),
-                    next_mutation(
-                        &scope,
-                        &owner,
-                        AppendChat {
-                            tool_calls: Vec::new(),
-                            compacts_through: None,
-                            egress_delta: None,
-                            interruption: None,
-                            proposed_diff: None,
-                            proposed_effect: None,
-                            thread: t3.clone(),
-                            parent: t3_parent,
-                            kind: ChatEntryKind::Model,
-                            body: ChatInputBody::Text(format!("t3 entry {step}")),
-                            referenced_notes: Vec::new(),
-                            tainted: false,
-                        },
-                    ),
-                )
-                .await
-                .unwrap()
-                .value;
+            let entry = append_as_run(
+                &store,
+                ctx.clone(),
+                ChatAudience::Personal,
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        tool_calls: Vec::new(),
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        thread: t3.clone(),
+                        parent: t3_parent,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text(format!("t3 entry {step}")),
+                        referenced_notes: Vec::new(),
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .0
+            .value;
             if step == 2 {
                 t3_e2 = entry.seq;
             }
