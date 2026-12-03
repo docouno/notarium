@@ -4158,8 +4158,9 @@ async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
         hydrate_err.err()
     );
 
-    // 2. Permanent publication close (`shutdown()`) must terminate live EventStreams
-    //    promptly instead of waiting for caller budget timeout.
+    // 2. Permanent publication close while `stopped` remains live (uncertain rotation
+    //    commit path) must wake an actively parked EventStream and fail fast with
+    //    exact `ValidationReason::NotReady` (not via `shutdown()` cancelling `stopped`).
     let head = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let bus = engine.event_bus();
     let mut stream = bus
@@ -4172,16 +4173,32 @@ async fn shutdown_closes_event_stream_fast_and_purge_fences_hydrate() {
         )
         .await
         .unwrap();
-    let shutdown_task = tokio::spawn(async move { runtime.shutdown().await });
-    let next_outcome = tokio::time::timeout(Duration::from_secs(3), stream.next())
-        .await
-        .expect("EventStream::next must not hang after shutdown closes publication");
+    let mut parked_next = tokio::spawn(async move {
+        let outcome = stream.next().await;
+        drop(stream);
+        outcome
+    });
+    // Confirm the stream is actively parked waiting for new events before closing publication.
     assert!(
-        matches!(next_outcome, Ok(None) | Err(_)),
-        "closed EventStream must terminate with Ok(None) or NotReady error, got {next_outcome:?}"
+        tokio::time::timeout(Duration::from_millis(50), &mut parked_next)
+            .await
+            .is_err(),
+        "EventStream::next must remain parked while runtime is Serving and idle"
     );
-    drop(stream);
-    shutdown_task.await.unwrap().unwrap();
+    engine.close_publication_permanently_for_test();
+    let closed_outcome = tokio::time::timeout(Duration::from_secs(3), parked_next)
+        .await
+        .expect("EventStream::next must wake promptly on close_publication_permanently()")
+        .unwrap();
+    assert!(
+        matches!(
+            closed_outcome,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::NotReady
+        ),
+        "permanently closed EventStream (with live stopped token) must fail exact ValidationReason::NotReady, got {closed_outcome:?}"
+    );
+    runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }
 

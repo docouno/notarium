@@ -522,7 +522,23 @@ pub(super) async fn commit_rotation(
     };
     loop {
         if engine.control.is_postgres() {
-            match engine.control.active().await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop.is_cancelled() || budget.cancellation.is_cancelled() {
+                engine.close_publication_permanently();
+                return Err(unknown_switch());
+            }
+            let witness = tokio::select! {
+                _ = stop.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                _ = budget.cancellation.cancelled() => {
+                    engine.close_publication_permanently();
+                    return Err(unknown_switch());
+                }
+                result = engine.control.postgres_rotation_witness(left) => result,
+            };
+            match witness {
                 Ok(active) if active.as_ref() == Some(next) => return Ok(Ok(())),
                 Ok(active) if active.as_ref() == Some(old) => return Err(uncertain),
                 Ok(_) => {

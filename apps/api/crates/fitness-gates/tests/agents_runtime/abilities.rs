@@ -1270,6 +1270,270 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         paused,
         ScheduleClaim::Paused(notarium_core::ports::SchedulePauseReason::RoleChanged)
     ));
+    // Mid-run Slug skill shadowing & unmute shadowing must fail closed inside
+    // `precheck_keeper_catalog` / `runtime_abilities::keeper` (not only at claim time).
+    let slug_role_note = NoteId::from_bytes([197; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([197; 16]),
+                    hash: ContentDigest::from_bytes([197; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: slug_role_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "slug-shadow-role".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: role\nname: slug-shadow-role\nskills:\n  - global-policy\n---\nSLUG_SHADOW_ROLE_BODY\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_role_id = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: shared.history.space_id.clone(),
+            note_id: slug_role_note,
+        },
+    };
+    let slug_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            admin_refreshed.clone(),
+            ScheduleAbilitySelection {
+                space: shared.history.space_id.clone(),
+                project: None,
+                role: slug_role_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(slug_approval.approved_skills.len(), 1);
+    assert_eq!(
+        slug_approval.approved_skills[0].scope,
+        AbilityScope::Instance
+    );
+    let slug_sched_id = ScheduleId::from_bytes([198; 16]);
+    let slug_sched = fixture
+        .control
+        .create_schedule(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 60).await,
+                input: CreateSchedule {
+                    id: slug_sched_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: shared.history.space_id.clone(),
+                        project: None,
+                        title: "Slug Shadow Keeper".into(),
+                        init_prompt: "Check mid-run slug shadowing.".into(),
+                        cron: "0 0 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: slug_approval.approved_role.clone(),
+                        limits: notarium_core::ports::control::RunLimits::default(),
+                    },
+                    approved_skills: slug_approval.approved_skills.clone(),
+                    next_slot: slot2,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let slug_claimed = fixture
+        .control
+        .claim_schedule(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+                budget: budget(),
+            },
+            ClaimSchedule {
+                schedule: slug_sched_id,
+                slot: slot2,
+                current_role: slug_approval.approved_role.clone(),
+                expected: slug_sched.value.revision,
+            },
+        )
+        .await
+        .unwrap();
+    let ScheduleClaim::Claimed {
+        context: slug_keeper_ctx,
+        ..
+    } = slug_claimed
+    else {
+        panic!("expected slug shadow keeper schedule claim to succeed");
+    };
+    let slug_keeper_sel = local
+        .provider
+        .select_provider(
+            (*slug_keeper_ctx).clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(local.resource.id.clone()),
+                model: Some(local.model.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime_abilities::keeper(
+            &local.registry,
+            &slug_keeper_ctx,
+            &slug_keeper_sel,
+            &slug_approval.approved_role,
+            &slug_approval.approved_skills,
+        )
+        .await
+        .unwrap()
+        .parts
+        .len(),
+        2
+    );
+    // Create higher-precedence Space skill shadowing `global-policy` mid-run -> must fail closed.
+    let space_shadow_note = NoteId::from_bytes([199; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            SpaceContext::new(
+                admin_refreshed.auth().clone(),
+                shared.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([199; 16]),
+                    hash: ContentDigest::from_bytes([199; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: space_shadow_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "global-policy-space-shadow".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: global-policy\n---\nSPACE_SHADOW_OVERRIDE\n"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let shadowed_err = runtime_abilities::keeper(
+        &local.registry,
+        &slug_keeper_ctx,
+        &slug_keeper_sel,
+        &slug_approval.approved_role,
+        &slug_approval.approved_skills,
+    )
+    .await;
+    assert!(
+        matches!(
+            shadowed_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "mid-run Space skill shadowing a Slug link must reject active Keeper run, got {:?}",
+        shadowed_err.err()
+    );
+    // Muting the Space shadowing skill restores active Keeper execution; unmuting blocks it again.
+    let shadow_identity = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: shared.history.space_id.clone(),
+            note_id: space_shadow_note,
+        },
+    };
+    fixture
+        .control
+        .set_ability_mute(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: notarium_core::receipt::AccountCommandIdentity {
+                    actor: admin_refreshed.auth().principal().clone(),
+                    owner: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([201; 16]),
+                    hash: ContentDigest::from_bytes([201; 32]),
+                    expected: ControlRevision::ZERO,
+                },
+                input: SetAbilityMute {
+                    ability: shadow_identity.clone(),
+                    muted: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime_abilities::keeper(
+            &local.registry,
+            &slug_keeper_ctx,
+            &slug_keeper_sel,
+            &slug_approval.approved_role,
+            &slug_approval.approved_skills,
+        )
+        .await
+        .expect("muting higher-precedence shadowing Space skill must restore active Keeper")
+        .parts
+        .len(),
+        2
+    );
+    fixture
+        .control
+        .set_ability_mute(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: notarium_core::receipt::AccountCommandIdentity {
+                    actor: admin_refreshed.auth().principal().clone(),
+                    owner: admin_refreshed.auth().principal().clone(),
+                    key: CommandKey::from_bytes([202; 16]),
+                    hash: ContentDigest::from_bytes([202; 32]),
+                    expected: ControlRevision::ZERO,
+                },
+                input: SetAbilityMute {
+                    ability: shadow_identity,
+                    muted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let unmuted_shadow_err = runtime_abilities::keeper(
+        &local.registry,
+        &slug_keeper_ctx,
+        &slug_keeper_sel,
+        &slug_approval.approved_role,
+        &slug_approval.approved_skills,
+    )
+    .await;
+    assert!(
+        matches!(
+            unmuted_shadow_err,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "unmuting higher-precedence shadowing Space skill mid-run must reject active Keeper, got {:?}",
+        unmuted_shadow_err.err()
+    );
+
     fixture
         .storage
         .clock

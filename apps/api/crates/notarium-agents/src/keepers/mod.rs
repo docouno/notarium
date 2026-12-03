@@ -690,17 +690,24 @@ impl KeeperScheduler {
                 result.clone(),
             )
             .await;
-        if first.as_ref().err().is_some_and(unknown_effect) && !cancellation.is_cancelled() {
-            // Exact terminal replay can finish delivery of the revocation outbox
-            // after an ambiguous commit. It never executes the turn again.
-            return control
-                .record_schedule_result(
-                    maintenance(ServicePurpose::Scheduler, request, cancellation),
-                    result,
-                )
-                .await;
+        match first {
+            Err(error) if unknown_effect(&error) && !cancellation.is_cancelled() => {
+                // Exact terminal replay can finish delivery of the revocation outbox
+                // after an ambiguous commit. It never executes the turn again.
+                let retry = control
+                    .record_schedule_result(
+                        maintenance(ServicePurpose::Scheduler, request, cancellation),
+                        result,
+                    )
+                    .await;
+                match retry {
+                    Ok(receipt) => Ok(receipt),
+                    Err(retry_err) if unknown_effect(&retry_err) => Err(retry_err),
+                    Err(_) => Err(error),
+                }
+            }
+            other => other,
         }
-        first
     }
 }
 

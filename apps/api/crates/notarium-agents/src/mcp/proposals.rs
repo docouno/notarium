@@ -451,7 +451,6 @@ pub(super) async fn confirm(
         ProposedAction::Memory(memory) => commit_memory(&owner, authority, memory).await,
     };
     if let Err(ref error) = outcome
-        && !owner.has_committed()
         && super::should_abort_tentative_plans(error)
     {
         owner.abort_tentative_plans().await;

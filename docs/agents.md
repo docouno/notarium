@@ -20,8 +20,12 @@ write-token opt-in, and is unavailable to chat runs and Keepers. See the
 
 Use the same command key when retrying a logical request within the seven-day
 tool journal window. The registry binds it to the credential and normalized
-arguments. Compound actions reserve a content-free plan and use canonical
-receipts for individual effects. Each external corpus mutation registers its
+arguments. Invocation keys stay committed to enforce `IdempotencyKeyReused` on
+mismatched payloads, while compound actions journal tentative content-free plans
+(`tentative -> shared -> committed`) that are aborted by their owning call on
+deterministic pre-commit domain rejections and promoted to `shared` once
+observed by another retry, using canonical receipts for individual effects. Each
+external corpus mutation registers its
 credential and target Space with Control, including intermediate folder creation
 inside atomic `create_note_at` and `move_note_to` commands.
 The canonical writer checks the synchronous `AuthorityGuard` (covering live
@@ -48,13 +52,14 @@ callers retry with the same key; a `linkError` on a successful item reports a
 deterministic domain failure of the link upgrade.
 Confirmed creation proposals persist the title links shown during review.
 
-`start_session` creates or resumes a flat session row in place by `session.id`
-or unique `(owner, session.name)` (or opens a fresh unnamed session when only
-`task` is supplied) and returns profile, project/context pointers and visible
-abilities without server-side delta cursors or bootstrap continuations. Pass
-the returned `session.id` on subsequent calls to reuse the session's bound
-project and role. Folder listing, moves and renames resolve relative paths
-using the explicit project, then the project bound to the session.
+`start_session` resumes an existing flat session by `session.id`, finds or
+creates a session by unique `(owner, session.name)`, or opens a fresh unnamed
+session when no selector (or only `task`) is supplied, and returns profile,
+project/context pointers and visible abilities without server-side delta cursors
+or bootstrap continuations. Pass the returned `session.id` on subsequent calls
+to reuse the session's bound project and role. Folder listing, moves and renames
+resolve relative paths using the explicit project, then the project bound to the
+session.
 `list_notes` cursors bind the caller, folder, filter criteria and cut
 (`cursor_scope_mismatch` on same-Space scope mismatch, `ResourceNotFound` when
 the target resolves in a different Space, `cursor_stale` on expiry or failover)
@@ -63,12 +68,17 @@ global cap. Multi-instance MCP deployments should use sticky session routing
 for `list_notes` paging; when a `list_notes` cursor misses after failover or
 expiry, callers receive `cursor_stale` and restart from the page start.
 `recent_activity` is stateless and accepts an optional `since` parameter: either
-an RFC-3339 timestamp or an opaque multi-Space `ra1:` watermark cursor returned
-by an earlier `recent_activity` call. When `since` carries an `ra1:` cursor,
-`recent_activity` drains changes in ascending `(space_id, seq)` order across
-accessible Spaces without missing entries across small page limits, emits the
-next `cursor` and `truncated` flag, and sets `resyncRequired: true` if any
-Space's history incarnation shifted, rewound, or required resync. Read-scoped
+an RFC-3339 timestamp or, when the caller has unpinned Space-wide visibility
+(no `project_root` on any grant and not a project-scoped in-app provider call),
+an opaque multi-Space `ra1:` watermark cursor returned by an earlier
+`recent_activity` call. Project-pinned callers omit `cursor` and
+`resyncRequired` (reporting only visible-limit `truncated`) and receive
+`InvalidQuery` if they pass an `ra1:` cursor. When Space-wide `since` carries an
+`ra1:` cursor, `recent_activity` reads a bounded change-log window per Space,
+orders the returned page in ascending `(space_id, seq)` order without missing
+entries across small page limits, emits the next `cursor` and `truncated` flag,
+and sets `resyncRequired: true` if any Space's history incarnation shifted,
+rewound, or required resync. Read-scoped
 bearer tokens (`BearerScope::Read`) passing `role` to `start_session` render
 the role inline without persisting a session role binding, and `use_role` with
 `session` returns `AccessDenied`.

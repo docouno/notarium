@@ -49,7 +49,9 @@ authority.
 Explicit proposal confirmation uses two independently revalidated interactive
 contexts with fresh taint latches. The proposal reader has read authority and
 cannot derive a run or perform management or document writes. The write context
-retains the original credential, project and membership ceilings. A typed
+retains the original credential, project and membership ceilings while
+restricting `write_classes` to `{DocClass::UserDoc, DocClass::AgentMemory}`
+(excluding `Profile`, `Skill`, and `EncryptedNote`). A typed
 confirmation witness binds each approved mutation step to its source chat entry.
 
 Canonical owners create classified documents. `ClassEgressFence` creates private
@@ -442,7 +444,7 @@ ports.
 | `list_abilities` | Discover `.abilities/*.md` and system abilities (filtered by `ability_mutes`) |
 | `use_role`, `use_skill` | Resolve exact ability; only role selection updates the session |
 | `whoami`, `get_my_projects` | Principal read, accessible project listing |
-| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page with optional `since` (`ra1:` cursor or RFC-3339 timestamp) |
+| `list_notes`, `recent_activity` | Note listing, stateless scoped activity/change page with optional `since` (RFC-3339 timestamp, or `ra1:` watermark cursor for unpinned Space-wide callers; per-page `(space_id, seq)` order) |
 | `search`, `recall` | Search/recall and structural snapshots |
 | `get_note`, `get_ability` | Note snapshot/view query, ability Markdown note/system read |
 | `create_ability`, `edit_ability`, `delete_ability` | Create, edit, mute or delete `.abilities/*.md` (`DocClass::Skill`) ability notes |

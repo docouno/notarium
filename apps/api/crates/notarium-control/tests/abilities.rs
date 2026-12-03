@@ -1812,15 +1812,92 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         acc_rev = added.revision;
         cand_epochs.insert(rid.clone(), created.value.consent_epoch + 1);
     }
-    // Consent ONLY `cand_res_c` (the third resource by ID order) on `s2`;
-    // `cand_res_a` and `cand_res_b` share the model ID but lack consent on `s2`.
+    // Give `cand_res_a` and `cand_res_b` BOTH approved Personal ({UserDoc}) and approved
+    // Space ({Skill}) attachments on `s2` so BOTH pass the preliminary SQL join (and would
+    // hit the old `LIMIT 2` truncation!) yet fail full consent intersection in Rust,
+    // while `cand_res_c` (third in ID order) has overlapping `{UserDoc}` consent on both.
+    let mut next_cmd = 148u8;
+    let mut a_s2_att = None;
+    for rid in [&cand_res_a, &cand_res_b] {
+        let p_req = provider
+            .request_attachment(
+                owner_ctx.clone(),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, next_cmd, acc_rev),
+                    input: RequestProviderAttachment {
+                        id: RequestId::from_bytes([next_cmd; 16]),
+                        expected: None,
+                        resource: rid.clone(),
+                        resource_consent_epoch: cand_epochs[rid],
+                        credential_consent_epoch: None,
+                        target: ProviderAttachmentTarget::Personal {
+                            owner: owner_id.clone(),
+                            space: s2.value.space.id.clone(),
+                        },
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                        }),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        next_cmd += 1;
+        let s_att_id = RequestId::from_bytes([next_cmd; 16]);
+        let s_req = provider
+            .request_attachment(
+                owner_ctx.clone(),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, next_cmd, p_req.revision),
+                    input: RequestProviderAttachment {
+                        id: s_att_id.clone(),
+                        expected: None,
+                        resource: rid.clone(),
+                        resource_consent_epoch: cand_epochs[rid],
+                        credential_consent_epoch: None,
+                        target: ProviderAttachmentTarget::Space(s2.value.space.id.clone()),
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: BTreeSet::from([DocClass::Skill]),
+                        }),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        next_cmd += 1;
+        let s_app = provider
+            .approve_attachment(
+                owner_ctx.clone(),
+                AccountMutation {
+                    identity: command(&owner_id, &owner_id, next_cmd, s_req.revision),
+                    input: ApproveProviderAttachment {
+                        id: s_att_id.clone(),
+                        expected: s_req.value.revision,
+                        resource_consent_epoch: cand_epochs[rid],
+                        credential_consent_epoch: None,
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: BTreeSet::from([DocClass::Skill]),
+                        }),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        if rid == &cand_res_a {
+            a_s2_att = Some((s_att_id, s_app.value.revision));
+        }
+        next_cmd += 1;
+        acc_rev = s_app.revision;
+    }
     let c_p_req = provider
         .request_attachment(
             owner_ctx.clone(),
             AccountMutation {
-                identity: command(&owner_id, &owner_id, 150, acc_rev),
+                identity: command(&owner_id, &owner_id, 160, acc_rev),
                 input: RequestProviderAttachment {
-                    id: RequestId::from_bytes([150; 16]),
+                    id: RequestId::from_bytes([160; 16]),
                     expected: None,
                     resource: cand_res_c.clone(),
                     resource_consent_epoch: cand_epochs[&cand_res_c],
@@ -1838,12 +1915,12 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         )
         .await
         .unwrap();
-    let c_s2_att_id = RequestId::from_bytes([151; 16]);
+    let c_s2_att_id = RequestId::from_bytes([161; 16]);
     let c_s2_req = provider
         .request_attachment(
             owner_ctx.clone(),
             AccountMutation {
-                identity: command(&owner_id, &owner_id, 151, c_p_req.revision),
+                identity: command(&owner_id, &owner_id, 161, c_p_req.revision),
                 input: RequestProviderAttachment {
                     id: c_s2_att_id.clone(),
                     expected: None,
@@ -1864,7 +1941,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         .approve_attachment(
             owner_ctx.clone(),
             AccountMutation {
-                identity: command(&owner_id, &owner_id, 152, c_s2_req.revision),
+                identity: command(&owner_id, &owner_id, 162, c_s2_req.revision),
                 input: ApproveProviderAttachment {
                     id: c_s2_att_id,
                     expected: c_s2_req.value.revision,
@@ -1888,8 +1965,12 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         .2
         .history
         .clone();
-    let owner_s2_ctx =
-        SpaceContext::new(owner_ctx.auth().clone(), s2_history_for_sel, budget()).unwrap();
+    let owner_s2_ctx = SpaceContext::new(
+        owner_ctx.auth().clone(),
+        s2_history_for_sel.clone(),
+        budget(),
+    )
+    .unwrap();
     let unique_sel = provider
         .select_provider(
             owner_s2_ctx.clone(),
@@ -1902,46 +1983,47 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         )
         .await
         .expect(
-            "model-only select_provider must skip inadmissible candidates beyond LIMIT 2 and pick the unique admitted resource",
+            "model-only select_provider must skip SQL-matching disjoint-consent candidates beyond LIMIT 2 and pick the unique admitted resource",
         );
     assert_eq!(unique_sel.provider, cand_res_c);
     assert_eq!(unique_sel.model, shared_model_id);
-
-    // Once a second candidate (`cand_res_a`) is also consented on `s2`, model-only selection
-    // becomes genuinely ambiguous and must fail with `ProviderUnavailable`.
-    let a_p_req = provider
-        .request_attachment(
-            owner_ctx.clone(),
-            AccountMutation {
-                identity: command(&owner_id, &owner_id, 153, c_s2_app.revision),
-                input: RequestProviderAttachment {
-                    id: RequestId::from_bytes([153; 16]),
-                    expected: None,
-                    resource: cand_res_a.clone(),
-                    resource_consent_epoch: cand_epochs[&cand_res_a],
-                    credential_consent_epoch: None,
-                    target: ProviderAttachmentTarget::Personal {
-                        owner: owner_id.clone(),
-                        space: s2.value.space.id.clone(),
-                    },
-                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
-                        classes: BTreeSet::from([DocClass::UserDoc]),
-                    }),
-                    expires_at_ms: None,
-                },
+    // Caller whose `read_classes` on `s2` excludes `UserDoc` (`{Skill}` only) must fail
+    // `ProviderConsentRequired` consistently with `narrow_auth_for_provider`.
+    let skill_only_s2_auth = owner_ctx
+        .auth()
+        .restrict_read_classes(&s2.value.space.id, &BTreeSet::from([DocClass::Skill]))
+        .unwrap();
+    let no_overlap_sel = provider
+        .select_provider(
+            SpaceContext::new(skill_only_s2_auth, s2_history_for_sel, budget()).unwrap(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: None,
+                model: Some(shared_model_id.clone()),
+                project: None,
             },
         )
-        .await
-        .unwrap();
-    let a_s2_att_id = RequestId::from_bytes([154; 16]);
+        .await;
+    assert!(
+        matches!(
+            no_overlap_sel,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ProviderConsentRequired
+        ),
+        "select_provider(Completion) must intersect consent with caller read_classes, got {no_overlap_sel:?}"
+    );
+
+    // Once `cand_res_a` also has overlapping `{UserDoc}` consent on `s2` (updating its
+    // disjoint Space attachment), model-only selection becomes genuinely ambiguous (`Unavailable`).
+    let (a_s2_att_id, a_s2_att_rev) = a_s2_att.expect("cand_res_a Space attachment recorded");
     let a_s2_req = provider
         .request_attachment(
             owner_ctx.clone(),
             AccountMutation {
-                identity: command(&owner_id, &owner_id, 154, a_p_req.revision),
+                identity: command(&owner_id, &owner_id, 164, c_s2_app.revision),
                 input: RequestProviderAttachment {
                     id: a_s2_att_id.clone(),
-                    expected: None,
+                    expected: Some(a_s2_att_rev),
                     resource: cand_res_a.clone(),
                     resource_consent_epoch: cand_epochs[&cand_res_a],
                     credential_consent_epoch: None,
@@ -1959,7 +2041,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         .approve_attachment(
             owner_ctx.clone(),
             AccountMutation {
-                identity: command(&owner_id, &owner_id, 155, a_s2_req.revision),
+                identity: command(&owner_id, &owner_id, 165, a_s2_req.revision),
                 input: ApproveProviderAttachment {
                     id: a_s2_att_id,
                     expected: a_s2_req.value.revision,
@@ -2041,7 +2123,7 @@ async fn postgres_narrow_auth_for_provider() {
 async fn episode_role_revalidation_inside_write_tx(pg: bool) {
     use std::sync::atomic::Ordering;
     let _guard = AUTH_TEST_LOCK.lock().await;
-    let fixture = Fixture::new(pg, "episode_role_reval").await;
+    let mut fixture = Fixture::new(pg, "episode_role_reval").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
 
     let boot = service
@@ -2404,6 +2486,14 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
     assert!(
         ep_after.active_role.is_none(),
         "revoked Space role must never be persisted onto episode"
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM agent_sessions WHERE active_role_id IS NOT NULL")
+            .await,
+        0,
+        "agent_sessions.active_role_id must remain NULL in raw DB storage after rejected role bindings"
     );
     fixture.close().await;
 }

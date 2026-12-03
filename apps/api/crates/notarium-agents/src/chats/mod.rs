@@ -1496,17 +1496,27 @@ impl AgentRunSupervisor {
             thread: thread.clone(),
             expected_run: previous.clone(),
         };
-        let mut recovered = engine
+        let first = engine
             .recover_active_run(human.clone(), recovery.clone())
             .await;
-        if recovered.as_ref().is_err_and(queue::unknown_commit) {
-            check_live()?;
-            if let Some(effect) = human.canonical_effect() {
-                effect.check()?;
+        match first {
+            Err(error) if queue::unknown_commit(&error) => {
+                let retry: Result<FinishChatRunOutcome, PortError> = async {
+                    check_live()?;
+                    if let Some(effect) = human.canonical_effect() {
+                        effect.check()?;
+                    }
+                    engine.recover_active_run(human, recovery).await
+                }
+                .await;
+                match retry {
+                    Ok(outcome) => Ok(outcome),
+                    Err(retry_err) if queue::unknown_commit(&retry_err) => Err(retry_err),
+                    Err(_) => Err(error),
+                }
             }
-            recovered = engine.recover_active_run(human, recovery).await;
+            other => other,
         }
-        recovered
     }
 
     fn spawn_run(&self, run: Arc<ActiveRun>, start: RunTaskStart) {

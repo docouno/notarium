@@ -772,6 +772,29 @@ async fn rbac(pg: bool) {
         management.auth().spaces().is_empty()
             && management.auth().inactive_management_space() == Some(&shared.value.space.id)
     );
+    // An inactive-Space lifecycle context must NOT satisfy general human_management
+    // or mint PATs (even with empty `selected_spaces`), while still authorizing
+    // `change_space_lifecycle` on its own Space.
+    let inactive_pat_err = recovered
+        .create_pat(
+            AccountContext::new(management.auth().clone(), budget()),
+            CreatePat {
+                name: "inactive-escape-pat".into(),
+                scope: BearerScope::Write,
+                ability_write: false,
+                selected_spaces: Some(Vec::new()),
+                expires_at_ms: None,
+                expected: ControlRevision::ZERO,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            inactive_pat_err,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "for_inactive_space_management must not pass create_pat, got {inactive_pat_err:?}"
+    );
     let archived = recovered
         .change_space_lifecycle(management.clone(), archive)
         .await

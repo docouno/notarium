@@ -3765,42 +3765,67 @@ fn normalize_invariants_and_external_narrowing_tiers() {
     );
     assert_eq!(normalized.spaces()[&inst].project_root, None);
 
-    // 2. Keeper readonly ability pins are pruned when Skill read grant is removed.
+    // 2. Keeper Instance Space and readonly ability pins are ALL revoked when write_space loses Skill.
     let s1_skill_note = NoteRef {
         space_id: s1.clone(),
         note_id: NoteId::from_bytes([0xD8; 16]),
     };
-    let owner_s1 = EngineAuthContext::for_human(VerifiedHuman::attest(
-        principal.clone(),
-        grant_id.clone(),
-        BTreeMap::from([(s1.clone(), full_grant())]),
-        true,
-    ));
+    let inst_skill_note = NoteRef {
+        space_id: inst.clone(),
+        note_id: NoteId::from_bytes([0xDC; 16]),
+    };
+    let owner_s1 = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal.clone(),
+            grant_id.clone(),
+            BTreeMap::from([
+                (s1.clone(), full_grant()),
+                (
+                    inst.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Viewer,
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        write_classes: BTreeSet::new(),
+                        project_root: None,
+                    },
+                ),
+            ]),
+            true,
+        )
+        .with_instance_space(Some(inst.clone())),
+    );
     let keeper = owner_s1
         .for_keeper_with_abilities(
             AgentRunId::from_bytes([0xD9; 16]),
             s1.clone(),
             None,
-            BTreeSet::from([s1_skill_note.clone()]),
+            BTreeSet::from([s1_skill_note.clone(), inst_skill_note.clone()]),
             BTreeSet::from(["research".to_owned()]),
         )
         .unwrap();
+    assert!(keeper.spaces().contains_key(&inst));
     assert!(keeper.readonly_abilities().contains(&s1_skill_note));
+    assert!(keeper.readonly_abilities().contains(&inst_skill_note));
     assert!(keeper.readonly_system_abilities().contains("research"));
     let keeper_no_skill = keeper
         .restrict_read_classes(&s1, &BTreeSet::from([DocClass::UserDoc]))
         .unwrap();
     assert!(
+        !keeper_no_skill.spaces().contains_key(&inst),
+        "Instance Space must be dropped from Keeper when write_space loses Skill"
+    );
+    assert!(
         keeper_no_skill.readonly_abilities().is_empty(),
-        "Keeper readonly_abilities must be pruned when Skill read grant is narrowed away"
+        "Keeper readonly_abilities (including Instance pins) must be cleared when write_space loses Skill"
     );
     assert!(
         keeper_no_skill.readonly_system_abilities().is_empty(),
         "Keeper readonly_system_abilities must be cleared when no live Skill read grant remains"
     );
 
-    // 3. for_inactive_space_management carries zero readable Spaces, permits SpaceContext
-    //    only for the inactive Space being managed, rejects all other Spaces, and denies reads.
+    // 3. for_inactive_space_management carries zero readable Spaces, rejects general
+    //    human_management/proposal confirmation/external checks, permits ONLY its own
+    //    authorize_inactive_space_lifecycle, and preserves its isolation latch monotonically.
     let inactive = EngineAuthContext::for_inactive_space_management(
         principal.clone(),
         grant_id.clone(),
@@ -3812,6 +3837,42 @@ fn normalize_invariants_and_external_narrowing_tiers() {
     assert!(inactive.spaces().is_empty());
     assert!(inactive.is_space_narrowed());
     assert!(!inactive.has_cap(Cap::AbilityWrite));
+    assert!(!inactive.human_management());
+    assert_eq!(
+        inactive.authorize_human_management(),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        inactive.authorize_proposal_confirmation(),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(inactive.authorize_inactive_space_lifecycle(&s1), Ok(()));
+    assert_eq!(
+        inactive.authorize_inactive_space_lifecycle(&s2),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        inactive.check_external_read_not_narrowed(&inactive),
+        Err(DomainError::AccessDenied)
+    );
+    let restricted_inactive = inactive.restrict_to_spaces(&BTreeSet::new());
+    assert_eq!(restricted_inactive.inactive_management_space(), Some(&s1));
+    assert!(!restricted_inactive.human_management());
+    assert!(!restricted_inactive.is_interactive_direct_human());
+    assert!(!restricted_inactive.is_external_principal());
+    assert_eq!(
+        restricted_inactive.authorize_inactive_space_lifecycle(&s1),
+        Err(DomainError::AccessDenied)
+    );
+    let preflight_inactive = inactive.with_preflight_taint();
+    assert_eq!(preflight_inactive.inactive_management_space(), Some(&s1));
+    assert!(!preflight_inactive.human_management());
+    assert!(!preflight_inactive.is_interactive_direct_human());
+    assert!(!preflight_inactive.is_external_principal());
+    assert_eq!(
+        preflight_inactive.authorize_inactive_space_lifecycle(&s1),
+        Err(DomainError::AccessDenied)
+    );
     assert_eq!(inactive.inactive_management_space(), Some(&s1));
     let test_budget = || notarium_core::ports::CallBudget {
         request: notarium_core::ids::RequestId::from_bytes([0xDB; 16]),
@@ -3874,14 +3935,14 @@ fn normalize_invariants_and_external_narrowing_tiers() {
     ))
     .mark_spaces_narrowed();
     assert_eq!(
-        base.check_external_not_narrowed(&expanded_with_new_space, false),
+        base.check_external_not_narrowed(&expanded_with_new_space, true, false),
         Ok(()),
         "adding a brand-new Space mid-call (even with spaces_narrowed=true) must not fail"
     );
 
     // Editor -> Viewer on the only writable Space clears ability_write via normalize();
-    // non-ability write tools must still report SpaceReadOnly, while ability-write tools
-    // report AbilityWriteForbidden.
+    // pure read-only tools (`check_writes=false`) tolerate role/write/ability-write downgrades,
+    // non-ability write tools report SpaceReadOnly, and ability-write tools report AbilityWriteForbidden.
     let mut viewer_only_map = BTreeMap::from([(s1.clone(), full_grant())]);
     viewer_only_map.get_mut(&s1).unwrap().role = SpaceRole::Viewer;
     let viewer_only = EngineAuthContext::for_human(VerifiedHuman::attest(
@@ -3892,11 +3953,32 @@ fn normalize_invariants_and_external_narrowing_tiers() {
     ));
     assert!(!viewer_only.has_cap(Cap::AbilityWrite));
     assert_eq!(
-        base.check_external_not_narrowed(&viewer_only, false),
+        base.check_external_not_narrowed(&viewer_only, false, false),
+        Ok(())
+    );
+    assert_eq!(
+        base.check_external_not_narrowed(&viewer_only, true, false),
         Err(DomainError::SpaceReadOnly)
     );
     assert_eq!(
-        base.check_external_not_narrowed(&viewer_only, true),
+        base.check_external_not_narrowed(&viewer_only, true, true),
+        Err(DomainError::AbilityWriteForbidden)
+    );
+
+    // Non-ability write tool (`require_ability_write=false`) must tolerate AbilityWrite revocation
+    // when Space write grants remain intact.
+    let no_ability_write = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(s1.clone(), full_grant())]),
+        false,
+    ));
+    assert_eq!(
+        base.check_external_not_narrowed(&no_ability_write, true, false),
+        Ok(())
+    );
+    assert_eq!(
+        base.check_external_not_narrowed(&no_ability_write, true, true),
         Err(DomainError::AbilityWriteForbidden)
     );
 
@@ -3915,7 +3997,7 @@ fn normalize_invariants_and_external_narrowing_tiers() {
         false,
     ));
     assert_eq!(
-        base.check_external_not_narrowed(&read_and_write_lost, true),
+        base.check_external_not_narrowed(&read_and_write_lost, true, true),
         Err(DomainError::ResourceNotFound)
     );
 }

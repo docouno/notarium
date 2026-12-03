@@ -51,7 +51,12 @@ impl ControlService {
         if request.lifecycle == SpaceLifecycle::Closing {
             return Err(access_denied());
         }
-        ctx.auth().authorize_human_management()?;
+        if ctx.auth().inactive_management_space().is_some() {
+            ctx.auth()
+                .authorize_inactive_space_lifecycle(&ctx.scope().space_id)?;
+        } else {
+            ctx.auth().authorize_human_management()?;
+        }
         require_unpinned_project(ctx.auth())?;
         let digest = ContentDigest::from_bytes(
             *blake3::hash(

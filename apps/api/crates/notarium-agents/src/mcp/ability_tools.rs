@@ -1596,18 +1596,20 @@ async fn use_ability(
         return Err(invalid(ValidationReason::InvalidLimit));
     }
 
-    if kind == AbilityKind::Role
-        && let Some(episode_id) = &args.session
+    let can_replay_bind = kind == AbilityKind::Role
+        && args.session.is_some()
         && !matches!(
             call.auth.kind(),
             PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-        )
+        );
+    if can_replay_bind
+        && let Some(episode_id) = &args.session
         && let Some(saved) = call
             .lookup_journal::<RoleBindPlan>("bind-episode-role")
             .await?
     {
         if !saved.already_active {
-            call.mark_committed();
+            call.mark_replayed();
         }
         replay_bind_episode_role(call, episode_id, &saved).await?;
         let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
@@ -1625,7 +1627,7 @@ async fn use_ability(
         return Ok(payload);
     }
 
-    let resolved = resolve_ability(
+    let resolved = match resolve_ability(
         call,
         &selector,
         Some(kind),
@@ -1635,7 +1637,48 @@ async fn use_ability(
         args.session.as_ref(),
         false,
     )
-    .await?;
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error)
+            if can_replay_bind
+                && matches!(
+                    error,
+                    PortError::Domain(
+                        DomainError::ResourceNotFound
+                            | DomainError::RevisionConflict { .. }
+                            | DomainError::PathConflict { .. }
+                            | DomainError::ValidationFailed { .. }
+                    )
+                ) =>
+        {
+            if let Some(episode_id) = &args.session
+                && let Some(saved) = call
+                    .lookup_journal::<RoleBindPlan>("bind-episode-role")
+                    .await?
+            {
+                if !saved.already_active {
+                    call.mark_replayed();
+                }
+                replay_bind_episode_role(call, episode_id, &saved).await?;
+                let payload = replay_pinned_role_payload(call, &saved, Some(budget_tokens), false)
+                    .await
+                    .map_err(|err| {
+                        if !saved.already_active
+                            && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
+                        {
+                            super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
+                        } else {
+                            err
+                        }
+                    })?
+                    .ok_or(DomainError::ResourceNotFound)?;
+                return Ok(payload);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let summary = resolved.summary;
     let project = resolved.project;
 
@@ -1814,53 +1857,84 @@ async fn bind_episode_role_from_mcp(
     {
         Some(saved) => (saved, true),
         None => {
-            let episode = call
-                .registry
-                .control
-                .get_episode(call.account(), episode_id.clone())
-                .await?;
-            let hint_unavailable = episode
-                .diagnostics
-                .contains(&EpisodeDiagnostic::ProjectUnavailable);
-            let clear_project_hint = project.is_none() && explicit_space_override;
-            let effective_project = if let Some(proj) = project {
-                Some(proj.clone())
-            } else if clear_project_hint {
-                None
-            } else {
-                episode.project_hint.clone()
-            };
-            if (hint_unavailable && project.is_none() && !clear_project_hint)
-                || !role_scope_matches_project(&summary.reference.scope, effective_project.as_ref())
-            {
-                return Err(DomainError::ResourceNotFound.into());
+            let built: Result<RoleBindPlan, PortError> = async {
+                let episode = call
+                    .registry
+                    .control
+                    .get_episode(call.account(), episode_id.clone())
+                    .await?;
+                let hint_unavailable = episode
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable);
+                let clear_project_hint = project.is_none() && explicit_space_override;
+                let effective_project = if let Some(proj) = project {
+                    Some(proj.clone())
+                } else if clear_project_hint {
+                    None
+                } else {
+                    episode.project_hint.clone()
+                };
+                if (hint_unavailable && project.is_none() && !clear_project_hint)
+                    || !role_scope_matches_project(
+                        &summary.reference.scope,
+                        effective_project.as_ref(),
+                    )
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if effective_project.is_none() {
+                    session::ensure_space_wide_episode_admitted(call).await?;
+                }
+                if let Some(proj) = project {
+                    session::project_for_folder(call, proj).await?;
+                }
+                let already_active = episode.active_role.as_ref() == Some(&summary.reference)
+                    && episode.project_hint == effective_project
+                    && !hint_unavailable;
+                Ok(RoleBindPlan {
+                    already_active,
+                    role: summary.reference.clone(),
+                    project_hint: project.cloned(),
+                    clear_project_hint,
+                })
             }
-            if effective_project.is_none() {
-                session::ensure_space_wide_episode_admitted(call).await?;
+            .await;
+            match built {
+                Ok(prepared) => {
+                    call.record_journal_with_key(
+                        "bind-episode-role",
+                        &call.request_key,
+                        call.request_hash,
+                        &prepared,
+                    )
+                    .await?
+                }
+                Err(error)
+                    if matches!(
+                        error,
+                        PortError::Domain(
+                            DomainError::ResourceNotFound
+                                | DomainError::RevisionConflict { .. }
+                                | DomainError::PathConflict { .. }
+                                | DomainError::ValidationFailed { .. }
+                        )
+                    ) =>
+                {
+                    if let Some(saved) = call
+                        .lookup_journal::<RoleBindPlan>("bind-episode-role")
+                        .await?
+                    {
+                        (saved, true)
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            if let Some(proj) = project {
-                session::project_for_folder(call, proj).await?;
-            }
-            let already_active = episode.active_role.as_ref() == Some(&summary.reference)
-                && episode.project_hint == effective_project
-                && !hint_unavailable;
-            let prepared = RoleBindPlan {
-                already_active,
-                role: summary.reference.clone(),
-                project_hint: project.cloned(),
-                clear_project_hint,
-            };
-            call.record_journal_with_key(
-                "bind-episode-role",
-                &call.request_key,
-                call.request_hash,
-                &prepared,
-            )
-            .await?
         }
     };
     if replayed && !plan.already_active {
-        call.mark_committed();
+        call.mark_replayed();
     }
     replay_bind_episode_role(call, episode_id, &plan).await?;
     Ok(plan)

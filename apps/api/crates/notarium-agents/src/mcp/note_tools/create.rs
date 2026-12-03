@@ -871,9 +871,24 @@ async fn create_draft(
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
     let prepared = PreparedDraft::new(call, placement, decode(raw)?, false, index, Some(hash))?;
     let links = prepare_links_journaled(call, placement, &prepared).await?;
-    let (carrier, link_block) =
-        carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
-    let (committed, parent) = execute(call, placement, &prepared, carrier.clone()).await?;
+    let link_targets_key =
+        ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
+    let build_and_commit = async {
+        let (carrier, link_block) =
+            carrier_with_links(&prepared.carrier, link_lines(&links, &BTreeMap::new())?)?;
+        let (committed, parent) = execute(call, placement, &prepared, carrier.clone()).await?;
+        Ok::<_, PortError>((carrier, link_block, committed, parent))
+    }
+    .await;
+    let (carrier, link_block, committed, parent) = match build_and_commit {
+        Ok(values) => values,
+        Err(error) => {
+            if crate::mcp::should_abort_tentative_plans(&error) {
+                call.abort_tentative_key(link_targets_key).await;
+            }
+            return Err(error);
+        }
+    };
     let post_commit_integrity = |reason: &str| {
         PortError::Unavailable(
             OperationalFailure::new(
@@ -948,6 +963,7 @@ async fn resolve_batch_links(
             },
         )
         .await?;
+    let bindings_key = ToolCallContext::journal_key(&command.key, "create_link_bindings");
     let header = notarium_syntax::carrier::Carrier::scan(&draft.carrier)?;
     let resolved = link_lines(&draft.links, &bindings)?;
     let resolved = if header.eol == "\r\n" {
@@ -956,6 +972,7 @@ async fn resolve_batch_links(
         resolved
     };
     if resolved == block.slice(&draft.carrier)? {
+        call.mark_batch_item_committed(&bindings_key);
         return Ok(None);
     }
     let mut identity = command.clone();
@@ -974,24 +991,38 @@ async fn resolve_batch_links(
     let scope = call
         .space(placement.project.scope.clone())?
         .restrict_to_project(&placement.project.reference)?;
-    call.registry
-        .engine
-        .edit_note(
-            call.corpus_writer(scope).await?,
-            Mutation {
-                identity,
-                preconditions: Preconditions {
-                    revision: Some(draft.committed.value.revision.clone()),
-                    ..Preconditions::default()
+    let edited = async {
+        call.registry
+            .engine
+            .edit_note(
+                call.corpus_writer(scope).await?,
+                Mutation {
+                    identity,
+                    preconditions: Preconditions {
+                        revision: Some(draft.committed.value.revision.clone()),
+                        ..Preconditions::default()
+                    },
+                    input: EditNote {
+                        note: draft.prepared.note.clone(),
+                        plan,
+                    },
                 },
-                input: EditNote {
-                    note: draft.prepared.note.clone(),
-                    plan,
-                },
-            },
-        )
-        .await
-        .map(Some)
+            )
+            .await
+    }
+    .await;
+    match edited {
+        Ok(committed) => {
+            call.mark_batch_item_committed(&bindings_key);
+            Ok(Some(committed))
+        }
+        Err(error) => {
+            if crate::mcp::should_abort_tentative_plans(&error) {
+                call.abort_tentative_key(bindings_key).await;
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(in crate::mcp) fn post_commit_error(label: &str, error: PortError) -> PortError {
@@ -1132,6 +1163,9 @@ pub(super) async fn create_many(
         value["index"] = json!(index);
         value["ok"] = json!(true);
         results.push(value);
+    }
+    if !call.has_real_commit() {
+        call.abort_tentative_plans().await;
     }
     Ok(json!({ "results": results }))
 }

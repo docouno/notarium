@@ -3,7 +3,7 @@ use super::*;
 enum ClaimedApproval {
     SpaceUnavailable,
     RoleChanged,
-    Ready(Box<dyn ScheduleAbilityLease>),
+    Ready(Box<dyn ScheduleAbilityLease>, BTreeSet<AbilityIdentity>),
 }
 
 impl ControlService {
@@ -74,7 +74,7 @@ impl ControlService {
                             scope,
                             &info.definition.approved_role,
                             &info.approved_skills,
-                            mutes,
+                            mutes.clone(),
                         )
                         .await?
                     {
@@ -84,7 +84,7 @@ impl ControlService {
                                 let _ = pin.close().await;
                                 return Err(error.into());
                             }
-                            Ok(Some(ClaimedApproval::Ready(pin)))
+                            Ok(Some(ClaimedApproval::Ready(pin, mutes)))
                         }
                     }
                 },
@@ -118,8 +118,8 @@ impl ControlService {
             };
 
             let (prechecked_claim, mut schedule_pin) = match prechecked {
-                Ok(Some(ClaimedApproval::Ready(pin))) => {
-                    let snapshot = (pin.abilities().to_vec(), pin.history().clone());
+                Ok(Some(ClaimedApproval::Ready(pin, mutes))) => {
+                    let snapshot = (pin.abilities().to_vec(), pin.history().clone(), mutes);
                     (Ok(Some(Ok(snapshot))), Some(pin))
                 }
                 Ok(Some(ClaimedApproval::SpaceUnavailable)) => {
@@ -223,7 +223,7 @@ impl ControlService {
                     match prechecked_claim.as_ref().map_err(|error| error.clone())? {
                         None => return Err(DomainError::ControlRevisionConflict { current: info.revision }.into()),
                         Some(Err(reason)) => (Some(*reason), None),
-                        Some(Ok((abilities, history))) => {
+                        Some(Ok((abilities, history, prechecked_mutes))) => {
                             let keeper = scope.keeper(
                                 &auth, run.clone(),
                                 note_refs(&info.definition.approved_role, &info.approved_skills),
@@ -231,10 +231,12 @@ impl ControlService {
                             )?.with_verified_keeper_log(log_id.clone())?
                             .with_schedule_version(row.config_revision as u64);
                             let current = AccountContext::new(keeper.clone(), budget.context(ctx.budget.request.clone()));
-                            if self.verify_schedule_approval_db(tx.inner_mut(), &current, scope, abilities).await? {
-                                (None, Some((keeper, admission, history.clone())))
-                            } else {
-                                (Some(SchedulePauseReason::RoleChanged), None)
+                            match self.verify_schedule_approval_db(tx.inner_mut(), &current, scope, abilities, Some(prechecked_mutes)).await? {
+                                ApprovalDbCheck::Valid => (None, Some((keeper, admission, history.clone()))),
+                                ApprovalDbCheck::Muted => (Some(SchedulePauseReason::RoleChanged), None),
+                                ApprovalDbCheck::MutesDrifted => {
+                                    return Err(DomainError::ControlRevisionConflict { current: info.revision }.into());
+                                }
                             }
                         }
                     }

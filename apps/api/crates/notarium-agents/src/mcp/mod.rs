@@ -575,6 +575,7 @@ impl ToolRegistry {
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
+            replayed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         };
         self.telemetry
@@ -739,6 +740,9 @@ impl ToolRegistry {
                     } else {
                         error
                     };
+                    if should_abort_tentative_plans(&error) {
+                        call.abort_tentative_plans().await;
+                    }
                     if matches!(call.target, EgressTarget::ExternalMcp)
                         && matches!(
                             error,
@@ -767,7 +771,6 @@ impl ToolRegistry {
         }
         .await;
         if let Err(ref error) = result
-            && !call.has_committed()
             && should_abort_tentative_plans(error)
         {
             call.abort_tentative_plans().await;
@@ -889,6 +892,7 @@ struct ToolCallContext<'a> {
     selection_cache: SelectionCache,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     committed: std::sync::atomic::AtomicBool,
+    replayed: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
 }
 
@@ -896,9 +900,32 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
+        self.tentative_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(super) fn mark_batch_item_committed(&self, key: &CommandKey) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.tentative_plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|item| item != key);
+    }
+
+    pub(super) fn mark_replayed(&self) {
+        self.replayed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn has_committed(&self) -> bool {
+        self.committed.load(std::sync::atomic::Ordering::Acquire)
+            || self.replayed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn has_real_commit(&self) -> bool {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
     fn journal_actor(&self) -> &str {
@@ -932,8 +959,9 @@ impl<'a> ToolCallContext<'a> {
         if !allowed(fresh, self.tool) {
             return Err(DomainError::AccessDenied.into());
         }
+        let check_writes = !self.tool.read_only_hint() || matches!(self.tool, ToolName::Whoami);
         self.auth
-            .check_external_not_narrowed(fresh, self.tool.ability_write())?;
+            .check_external_not_narrowed(fresh, check_writes, self.tool.ability_write())?;
         Ok(())
     }
 
@@ -977,6 +1005,7 @@ impl<'a> ToolCallContext<'a> {
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
+            replayed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: false,
         }
     }
@@ -1005,6 +1034,7 @@ impl<'a> ToolCallContext<'a> {
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             committed: std::sync::atomic::AtomicBool::new(false),
+            replayed: std::sync::atomic::AtomicBool::new(false),
             confirmed_proposal: true,
         })
     }
@@ -1169,10 +1199,11 @@ impl<'a> ToolCallContext<'a> {
         Ok((parsed, hit.replayed))
     }
 
+    pub(super) fn journal_key(request_key: &CommandKey, label: &str) -> CommandKey {
+        subcommand_key(request_key, label, 0)
+    }
+
     pub(super) async fn abort_tentative_plans(&self) {
-        if self.has_committed() {
-            return;
-        }
         let keys = std::mem::take(
             &mut *self
                 .tentative_plans
@@ -1256,7 +1287,7 @@ impl<'a> ToolCallContext<'a> {
             .lookup_journal_with_key::<T>(label, request_key, request_hash)
             .await?
         {
-            self.mark_committed();
+            self.mark_replayed();
             return Ok((hit, true));
         }
         let plan = match build().await {
@@ -1276,7 +1307,7 @@ impl<'a> ToolCallContext<'a> {
                     .lookup_journal_with_key::<T>(label, request_key, request_hash)
                     .await?
                 {
-                    self.mark_committed();
+                    self.mark_replayed();
                     return Ok((hit, true));
                 }
                 return Err(error);
@@ -1287,7 +1318,7 @@ impl<'a> ToolCallContext<'a> {
             .record_journal_with_key(label, request_key, request_hash, &plan)
             .await?;
         if replayed {
-            self.mark_committed();
+            self.mark_replayed();
         }
         Ok((saved, replayed))
     }

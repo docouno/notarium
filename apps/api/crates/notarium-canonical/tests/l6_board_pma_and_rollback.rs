@@ -823,7 +823,7 @@ async fn run_move_board_card_suite(store: &CanonicalStore) -> BoardEffects {
         )
         .await
         .expect("board_move retitle step 1");
-    let _retitled_2 = store
+    let retitled_2 = store
         .move_board_card(
             ctx.clone(),
             next_mutation(
@@ -849,6 +849,17 @@ async fn run_move_board_card_suite(store: &CanonicalStore) -> BoardEffects {
         )
         .await
         .expect("board_move retitle step 2");
+    let retitled_2_meta = note_metadata_at(
+        store,
+        &scope,
+        &retitled_2.value.revision,
+        &retitled_2.receipt,
+    )
+    .await;
+    assert_eq!(
+        retitled_2_meta.title, "Board Final Title",
+        "board_move retitle step 2 must update live title before alias lookup"
+    );
     assert_eq!(
         store
             .resolve_note_alias(ctx.clone(), Some(project.clone()), "Board Interim Title")
@@ -3382,7 +3393,7 @@ async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
 
         // Scenario 4: Rollback restoring a pre-existing title must record the
         // rolled-back title in `note_aliases` on both SQLite and PostgreSQL.
-        let alias_note = sample_note_id(base + 40);
+        let alias_note = sample_note_id(base + 18);
         let orig_carrier = "---\ntitle: Rollback Alias Original\n---\n# Rollback Alias Original\n";
         store
             .create_note(
@@ -3402,7 +3413,7 @@ async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
             )
             .await
             .unwrap();
-        let alias_run = sample_run_id(base + 41);
+        let alias_run = sample_run_id(base + 19);
         let alias_ctx = agent_run_ctx(&human_ctx, alias_run.clone());
         let alias_edit_plan = extract::finalize_document(
             orig_carrier,
@@ -3428,10 +3439,22 @@ async fn run_sibling_slug_swap_rollback_suite(store: &CanonicalStore) {
             )
             .await
             .unwrap();
-        store
+        let alias_rb = store
             .rollback_agent_run_by_id(human_ctx.clone(), next_mutation(&scope, &owner, alias_run))
             .await
             .expect("title-edit rollback must succeed");
+        let alias_restored_rev = alias_rb
+            .value
+            .restored
+            .iter()
+            .find(|r| r.note == alias_note)
+            .expect("rollback receipt must include restored alias_note");
+        let alias_after =
+            note_metadata_at(store, &scope, alias_restored_rev, &alias_rb.receipt).await;
+        assert_eq!(
+            alias_after.title, "Rollback Alias Original",
+            "live title must revert to original before checking note_aliases for overwritten title"
+        );
         assert_eq!(
             store
                 .resolve_note_alias(human_ctx.clone(), parent.clone(), "Rollback Alias Mutated")

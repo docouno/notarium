@@ -122,13 +122,10 @@ pub(super) async fn require_owner_for_lifecycle(
     space: &SpaceId,
     state: &str,
 ) -> Result<(), PortError> {
-    auth.authorize_human_management()?;
     if state != "active" && auth.inactive_management_space() == Some(space) {
-        if auth.in_app_provider().is_some() || auth.is_proposal_read() {
+        auth.authorize_inactive_space_lifecycle(space)?;
+        if auth.is_proposal_read() {
             return Err(access_denied());
-        }
-        if auth.taint().is_tainted() {
-            return Err(DomainError::CrossSpaceTainted.into());
         }
         let member = rows!(tx,SpaceMembersRow,fetch_optional,"SELECT * FROM space_members WHERE space_id=$1 AND user_id=$2","SELECT * FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),auth.principal().as_str())?;
         if member.is_none_or(|member| member.role != "owner" || member.admission != "active") {
@@ -136,6 +133,7 @@ pub(super) async fn require_owner_for_lifecycle(
         }
         return Ok(());
     }
+    auth.authorize_human_management()?;
     require_owner_read(tx, auth, space).await
 }
 impl ControlService {
@@ -144,10 +142,7 @@ impl ControlService {
         ctx: AccountContext,
         scope: notarium_core::model::HistoryScope,
     ) -> Result<SpaceContext, PortError> {
-        if ctx.auth().in_app_provider().is_some()
-            || ctx.auth().is_instance_space(&scope.space_id)
-            || ctx.auth().inactive_management_space().is_some()
-        {
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().is_instance_space(&scope.space_id) {
             return Err(access_denied());
         }
         ctx.auth().authorize_human_management()?;

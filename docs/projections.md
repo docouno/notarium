@@ -56,7 +56,9 @@ unauthorized global `projected_seq`. A retained cursor identifies its original
 history, generation and cut; when derived state advances past a cursor's cut in
 the same generation, continuation returns `CursorStale` so callers reopen on the
 current cut, while `StructuralReadPort::hydrate` can fall back to canonical
-storage at the requested cut. Cursor expiry releases the retained checkpoint
+storage at the requested cut unless `snapshot.projected_seq < required_erasure_seq`
+(in which case both derived and canonical fallback paths fail closed with
+`CursorStale` so reads never cross a hard-purge erasure fence). Cursor expiry releases the retained checkpoint
 even when the Space receives no further reads or changes. A restored history gets
 a new identity and requires clients to reopen their reads. Canonical storage
 and CAS are the authoritative recovery inputs. See [canonical storage](storage.md).

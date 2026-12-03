@@ -808,6 +808,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         ) =>
                     {
                         for prepared in batch {
+                            call.abort_tentative_key(
+                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                            )
+                            .await;
                             let index = usize::from(prepared.ordinal);
                             results[index] = Some(json!({
                                 "index": index,
@@ -821,10 +825,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         };
-        if response.items.iter().any(Result::is_ok) {
-            call.mark_committed();
-        }
         if response.items.len() != batch.len() {
+            if response.items.iter().any(Result::is_ok) {
+                for (prepared, outcome) in batch.iter().zip(&response.items) {
+                    if outcome.is_ok() {
+                        call.mark_batch_item_committed(
+                            &call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                        );
+                    }
+                }
+            }
             let err = invalid(ValidationReason::SourceMismatch);
             return Err(if call.has_committed() {
                 super::super::note_tools::post_commit_error(LABEL, err)
@@ -833,12 +843,21 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             });
         }
         for (prepared, outcome) in batch.into_iter().zip(response.items) {
+            let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
             let index = usize::from(prepared.ordinal);
             let mut value = match outcome {
-                Ok(committed) => render(call, &scope, &prepared.plan, committed)
-                    .await
-                    .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?,
-                Err(error) => json!({"ok": false, "error": error.code()}),
+                Ok(committed) => {
+                    call.mark_batch_item_committed(&route_key);
+                    render(call, &scope, &prepared.plan, committed)
+                        .await
+                        .map_err(|error| {
+                            super::super::note_tools::post_commit_error(LABEL, error)
+                        })?
+                }
+                Err(error) => {
+                    call.abort_tentative_key(route_key).await;
+                    json!({"ok": false, "error": error.code()})
+                }
             };
             value["index"] = json!(index);
             results[index] = Some(value);

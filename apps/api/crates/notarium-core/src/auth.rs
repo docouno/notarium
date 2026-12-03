@@ -451,7 +451,18 @@ impl EngineAuthContext {
         {
             self.ability_write = false;
         }
-        if let Some(keeper) = self.keeper.as_deref_mut() {
+        if matches!(self.kind, PrincipalKind::Keeper(_)) && !self.has_live_skill_read_grant() {
+            if let Some(inst) = self.instance_space.as_ref() {
+                self.spaces.remove(inst);
+                if track_narrowing && self.spaces.len() < before_len {
+                    self.spaces_narrowed = true;
+                }
+            }
+            if let Some(keeper) = self.keeper.as_deref_mut() {
+                keeper.readonly_abilities.clear();
+                keeper.readonly_system_abilities.clear();
+            }
+        } else if let Some(keeper) = self.keeper.as_deref_mut() {
             let spaces = &self.spaces;
             keeper.readonly_abilities.retain(|note| {
                 spaces
@@ -459,10 +470,8 @@ impl EngineAuthContext {
                     .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
             });
             let can_sys = self.has_live_skill_read_grant();
-            if !can_sys {
-                if let Some(keeper) = self.keeper.as_deref_mut() {
-                    keeper.readonly_system_abilities.clear();
-                }
+            if !can_sys && let Some(keeper) = self.keeper.as_deref_mut() {
+                keeper.readonly_system_abilities.clear();
             }
         }
         let spaces = &self.spaces;
@@ -481,9 +490,17 @@ impl EngineAuthContext {
             debug_assert!(self.spaces_narrowed);
             debug_assert!(!self.ability_write);
             debug_assert_eq!(self.kind, PrincipalKind::DirectHuman);
-            debug_assert!(self.human_management);
             debug_assert!(self.in_app_provider.is_none());
             debug_assert!(self.keeper.is_none());
+        }
+        if matches!(self.kind, PrincipalKind::Keeper(_)) && !self.has_live_skill_read_grant() {
+            if let Some(inst) = self.instance_space.as_ref() {
+                debug_assert!(!self.spaces.contains_key(inst));
+            }
+            if let Some(keeper) = self.keeper.as_deref() {
+                debug_assert!(keeper.readonly_abilities.is_empty());
+                debug_assert!(keeper.readonly_system_abilities.is_empty());
+            }
         }
         for (id, grant) in &self.spaces {
             debug_assert!(
@@ -1302,7 +1319,7 @@ impl EngineAuthContext {
         }
         let mut preflight = Self {
             spaces,
-            inactive_management_space: None,
+            inactive_management_space: self.inactive_management_space.clone(),
             human_management: false,
             ability_write: false,
             taint,
@@ -1332,9 +1349,15 @@ impl EngineAuthContext {
     pub fn restrict_to_spaces(&self, allowed: &BTreeSet<SpaceId>) -> Self {
         let mut spaces = self.spaces.clone();
         spaces.retain(|space_id, _| allowed.contains(space_id));
+        let keep_human_management = self.human_management
+            && self
+                .inactive_management_space
+                .as_ref()
+                .is_none_or(|id| allowed.contains(id));
         let mut narrowed = Self {
             spaces,
-            inactive_management_space: None,
+            inactive_management_space: self.inactive_management_space.clone(),
+            human_management: keep_human_management,
             spaces_narrowed: true,
             ..self.clone()
         };
@@ -1879,11 +1902,28 @@ impl EngineAuthContext {
     pub fn human_management(&self) -> bool {
         !self.is_search_indexing()
             && self.in_app_provider.is_none()
+            && self.inactive_management_space.is_none()
             && self.human_management
             && self.kind == PrincipalKind::DirectHuman
     }
     pub fn authorize_human_management(&self) -> DomainResult<()> {
         if !self.human_management() {
+            return Err(DomainError::AccessDenied);
+        }
+        if self.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted);
+        }
+        Ok(())
+    }
+    /// Narrow lifecycle-transition authority strictly for an inactive
+    /// (`Closing` or `Archived`) Space admitted via `for_inactive_space_management`.
+    pub fn authorize_inactive_space_lifecycle(&self, space: &SpaceId) -> DomainResult<()> {
+        if self.inactive_management_space.as_ref() != Some(space)
+            || !self.human_management
+            || self.kind != PrincipalKind::DirectHuman
+            || self.in_app_provider.is_some()
+            || self.is_search_indexing()
+        {
             return Err(DomainError::AccessDenied);
         }
         if self.taint.is_tainted() {
@@ -1985,7 +2025,8 @@ impl EngineAuthContext {
             || in_app_provider.is_some()
             || fresh.keeper.is_some()
             || keeper.is_some()
-            || fresh.inactive_management_space != *inactive_management_space
+            || fresh.inactive_management_space.is_some()
+            || inactive_management_space.is_some()
             || fresh.is_search_indexing()
             || self.is_search_indexing()
             || fresh.write_space != *write_space
@@ -2035,41 +2076,51 @@ impl EngineAuthContext {
     /// previews: enforces Tier-2 read visibility (`ResourceNotFound`) BEFORE
     /// Tier-3 write/capability privileges (`AbilityWriteForbidden`, `SpaceReadOnly`,
     /// `AccessDenied`, `CrossSpaceTainted`).
+    ///
+    /// Tier-3 write/role/scope monotonicity is checked only when `check_writes`
+    /// or `require_ability_write` is true, and `Cap::AbilityWrite` loss is
+    /// checked only when `require_ability_write` is true.
     pub fn check_external_not_narrowed(
         &self,
         fresh: &Self,
+        check_writes: bool,
         require_ability_write: bool,
     ) -> DomainResult<()> {
         self.check_external_read_not_narrowed(fresh)?;
         if !self.is_external_principal() || !fresh.is_external_principal() {
             return Err(DomainError::AccessDenied);
         }
-        if self.bearer_scope != Some(BearerScope::Read)
-            && fresh.bearer_scope == Some(BearerScope::Read)
-        {
-            return Err(DomainError::AccessDenied);
-        }
-        if self.human_management && !fresh.human_management {
-            return Err(DomainError::AccessDenied);
-        }
-        if require_ability_write {
-            fresh.authorize_ability_mutation()?;
-        }
-        for (space_id, base_grant) in &self.spaces {
-            let fresh_grant = fresh
-                .spaces
-                .get(space_id)
-                .ok_or(DomainError::ResourceNotFound)?;
-            if Self::role_rank(fresh_grant.role) < Self::role_rank(base_grant.role)
-                || !base_grant
-                    .write_classes
-                    .is_subset(&fresh_grant.write_classes)
+        if check_writes || require_ability_write {
+            if self.bearer_scope != Some(BearerScope::Read)
+                && fresh.bearer_scope == Some(BearerScope::Read)
             {
-                return Err(DomainError::SpaceReadOnly);
+                return Err(DomainError::AccessDenied);
             }
-        }
-        if self.has_cap(Cap::AbilityWrite) && !fresh.has_cap(Cap::AbilityWrite) {
-            return Err(DomainError::AbilityWriteForbidden);
+            if self.human_management && !fresh.human_management {
+                return Err(DomainError::AccessDenied);
+            }
+            if require_ability_write {
+                fresh.authorize_ability_mutation()?;
+            }
+            for (space_id, base_grant) in &self.spaces {
+                let fresh_grant = fresh
+                    .spaces
+                    .get(space_id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if Self::role_rank(fresh_grant.role) < Self::role_rank(base_grant.role)
+                    || !base_grant
+                        .write_classes
+                        .is_subset(&fresh_grant.write_classes)
+                {
+                    return Err(DomainError::SpaceReadOnly);
+                }
+            }
+            if require_ability_write
+                && self.has_cap(Cap::AbilityWrite)
+                && !fresh.has_cap(Cap::AbilityWrite)
+            {
+                return Err(DomainError::AbilityWriteForbidden);
+            }
         }
         if !self.taint.is_tainted() && fresh.taint.is_tainted() {
             return Err(DomainError::CrossSpaceTainted);

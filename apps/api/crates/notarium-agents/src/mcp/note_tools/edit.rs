@@ -454,15 +454,8 @@ async fn with_journaled_view_schema<T>(
     replay_operational_label: Option<&'static str>,
     apply: impl Fn(&BTreeMap<String, FieldSchema>) -> Result<T, PortError>,
 ) -> Result<T, PortError> {
-    if let Some(saved) = call
-        .lookup_journal_with_key::<JournaledViewSchema>(
-            journal_label,
-            &call.request_key,
-            call.request_hash,
-        )
-        .await?
-    {
-        call.mark_committed();
+    let apply = &apply;
+    let apply_saved = |saved: JournaledViewSchema| async move {
         let fields = match saved.revision {
             Some(rev) => {
                 let loaded = call
@@ -481,14 +474,52 @@ async fn with_journaled_view_schema<T>(
             }
             None => BTreeMap::new(),
         };
-        return apply(&fields);
+        apply(&fields)
+    };
+    if let Some(saved) = call
+        .lookup_journal_with_key::<JournaledViewSchema>(
+            journal_label,
+            &call.request_key,
+            call.request_hash,
+        )
+        .await?
+    {
+        call.mark_replayed();
+        return apply_saved(saved).await;
     }
     let snapshot = call
         .registry
         .engine
         .space_schema_snapshot(scope.clone(), None)
         .await?;
-    let outcome = apply(&snapshot.fields)?;
+    let outcome = match apply(&snapshot.fields) {
+        Ok(outcome) => outcome,
+        Err(error)
+            if matches!(
+                error,
+                PortError::Domain(
+                    DomainError::ResourceNotFound
+                        | DomainError::RevisionConflict { .. }
+                        | DomainError::PathConflict { .. }
+                        | DomainError::ValidationFailed { .. }
+                )
+            ) =>
+        {
+            if let Some(saved) = call
+                .lookup_journal_with_key::<JournaledViewSchema>(
+                    journal_label,
+                    &call.request_key,
+                    call.request_hash,
+                )
+                .await?
+            {
+                call.mark_replayed();
+                return apply_saved(saved).await;
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let (recorded, replayed) = call
         .record_journal_with_key(
             journal_label,
@@ -500,28 +531,10 @@ async fn with_journaled_view_schema<T>(
         )
         .await?;
     if replayed {
-        call.mark_committed();
+        call.mark_replayed();
     }
     if recorded.revision != snapshot.revision {
-        let fields = match recorded.revision {
-            Some(rev) => {
-                let loaded = call
-                    .registry
-                    .engine
-                    .space_schema_snapshot(scope.clone(), Some(rev))
-                    .await;
-                let snapshot = match (loaded, replay_operational_label) {
-                    (Ok(snapshot), _) => snapshot,
-                    (Err(error), Some(label)) => {
-                        return Err(super::batch_operational_error(label, error, true));
-                    }
-                    (Err(error), None) => return Err(error),
-                };
-                snapshot.fields
-            }
-            None => BTreeMap::new(),
-        };
-        return apply(&fields);
+        return apply_saved(recorded).await;
     }
     Ok(outcome)
 }

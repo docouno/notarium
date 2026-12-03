@@ -261,7 +261,16 @@ impl ControlService {
                                 {
                                     return Err(DomainError::IdempotencyKeyReused.into());
                                 }
-                                if existing.state == "tentative"
+                                if !record.tentative && existing.state != "committed" {
+                                    execute!(
+                                        tx.inner_mut(),
+                                        "UPDATE mcp_dedup SET state='committed', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state IN ('tentative','shared')",
+                                        "UPDATE v1_control.mcp_dedup SET state='committed', owner_call=NULL WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state IN ('tentative','shared')";
+                                        owner,
+                                        &record.key.actor,
+                                        record.key.request_key.as_str()
+                                    )?;
+                                } else if existing.state == "tentative"
                                     && existing.owner_call.as_deref() != caller
                                 {
                                     execute!(
@@ -317,7 +326,18 @@ impl ControlService {
                             });
                         }
                     }
-                    Err(invalid(ValidationReason::InvalidState))
+                    let digest = notarium_core::ids::ContentDigest::from_bytes(
+                        *blake3::hash(b"mcp_dedup concurrent write contention").as_bytes(),
+                    );
+                    Err(PortError::Unavailable(
+                        notarium_core::error::OperationalFailure::new(
+                            digest,
+                            CommitEffect::NotCommitted,
+                            notarium_core::error::RetryAdvice::RetrySameCommand,
+                            true,
+                        )
+                        .expect("retryable operational failure is valid"),
+                    ))
                 },
                 CommitEffect::NotCommitted,
             )

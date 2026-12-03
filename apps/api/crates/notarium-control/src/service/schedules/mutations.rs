@@ -62,7 +62,9 @@ impl ControlService {
                     }
                     .await;
                     match res {
-                        Ok(pin) => (None, Ok(Some(pin.abilities().to_vec())), Some(pin)),
+                        Ok((pin, mutes)) => {
+                            (None, Ok(Some((pin.abilities().to_vec(), mutes))), Some(pin))
+                        }
                         Err(error) => (None, Err(error), None),
                     }
                 }
@@ -102,9 +104,9 @@ impl ControlService {
                                                 )
                                                 .await
                                             {
-                                                Ok(pin) => (
+                                                Ok((pin, mutes)) => (
                                                     observed_revs,
-                                                    Ok(Some(pin.abilities().to_vec())),
+                                                    Ok(Some((pin.abilities().to_vec(), mutes))),
                                                     Some(pin),
                                                 ),
                                                 Err(error) => (observed_revs, Err(error), None),
@@ -231,13 +233,31 @@ impl ControlService {
                         owner.personal_space_id.as_deref(),
                         active_instance.as_ref(),
                     )?;
-                    let descriptors = approved
+                    let (descriptors, prechecked_mutes) = approved
                         .as_ref()
                         .map_err(Clone::clone)?
-                        .as_deref()
+                        .as_ref()
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    if !self.verify_schedule_approval_db(tx.inner_mut(),&current,scope,descriptors).await? {
-                        return Err(invalid(ValidationReason::InvalidState));
+                    match self
+                        .verify_schedule_approval_db(
+                            tx.inner_mut(),
+                            &current,
+                            scope,
+                            descriptors,
+                            Some(prechecked_mutes),
+                        )
+                        .await?
+                    {
+                        ApprovalDbCheck::Valid => {}
+                        ApprovalDbCheck::Muted => {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        ApprovalDbCheck::MutesDrifted => {
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: ControlRevision::new(owner.revision as u64)?,
+                            }
+                            .into());
+                        }
                     }
                     if rows!(tx.inner_mut(),(i64,),fetch_optional,"SELECT CAST(1 AS BIGINT) FROM agent_schedules WHERE schedule_id=$1","SELECT CAST(1 AS BIGINT) FROM v1_control.agent_schedules WHERE schedule_id=$1";input.id.as_str())?.is_some() {return Err(DomainError::IdempotencyKeyReused.into());}
                     let row = AgentSchedulesRow {
@@ -320,13 +340,31 @@ impl ControlService {
                                 return Err(invalid(ValidationReason::InvalidTimestamp));
                             }
                         }
-                        let descriptors = approved
+                        let (descriptors, prechecked_mutes) = approved
                             .as_ref()
                             .map_err(Clone::clone)?
-                            .as_deref()
+                            .as_ref()
                             .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                        if !self.verify_schedule_approval_db(tx.inner_mut(),&current,scope,descriptors).await? {
-                            return Err(invalid(ValidationReason::InvalidState));
+                        match self
+                            .verify_schedule_approval_db(
+                                tx.inner_mut(),
+                                &current,
+                                scope,
+                                descriptors,
+                                Some(prechecked_mutes),
+                            )
+                            .await?
+                        {
+                            ApprovalDbCheck::Valid => {}
+                            ApprovalDbCheck::Muted => {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            ApprovalDbCheck::MutesDrifted => {
+                                return Err(DomainError::ControlRevisionConflict {
+                                    current: ControlRevision::new(owner.revision as u64)?,
+                                }
+                                .into());
+                            }
                         }
                     }
                     let project = input.definition.project.as_ref().map(|p|p.folder_id.to_string());

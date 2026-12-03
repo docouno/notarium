@@ -20,7 +20,7 @@ use crate::{
         target::*,
     },
 };
-use approvals::{ScheduleScope, note_refs, system_names};
+use approvals::{ApprovalDbCheck, ScheduleScope, note_refs, system_names};
 use calendar::Calendar;
 pub use calendar::compute_next_slot;
 pub(crate) use calendar::validate_stored_calendar;
@@ -231,6 +231,7 @@ pub(super) struct PrecheckedKeeper {
     config_revision: i64,
     budget: CallBudget,
     summaries: Vec<AbilitySummary>,
+    mutes: Option<BTreeSet<AbilityIdentity>>,
 }
 impl PrecheckedKeeper {
     pub(super) fn approved(&self) -> impl Iterator<Item = &AbilityRef> {
@@ -314,12 +315,18 @@ impl ControlService {
                     }
                     let ctx = AccountContext::new(auth.clone(), budget.context(request.clone()));
                     let history = self.schedule_history(&ctx, scope).await?;
-                    let summaries = self
+                    let mut mutes_tx = self.store.read(budget.clone()).await?;
+                    let mutes = list_ability_mutes_db(mutes_tx.inner_mut(), auth.principal()).await;
+                    let finish = mutes_tx.finish().await;
+                    let mutes = mutes?;
+                    finish?;
+                    let (summaries, has_slug_links) = self
                         .probe_schedule_approval(
                             &ctx,
                             scope,
                             &info.definition.approved_role,
                             &skills,
+                            &mutes,
                         )
                         .await?;
                     Ok(Some(PrecheckedKeeper {
@@ -329,6 +336,7 @@ impl ControlService {
                         config_revision: observed.config_revision,
                         budget: ctx.budget,
                         summaries,
+                        mutes: has_slug_links.then_some(mutes),
                     }))
                 },
                 CommitEffect::NotCommitted,
@@ -524,10 +532,17 @@ impl ControlService {
         }
         prechecked.history.check(&history)?;
         let ctx = AccountContext::new(auth.clone(), prechecked.budget.clone());
-        if !self
-            .verify_schedule_approval_db(tx, &ctx, scope, &prechecked.summaries)
-            .await?
-        {
+        if !matches!(
+            self.verify_schedule_approval_db(
+                tx,
+                &ctx,
+                scope,
+                &prechecked.summaries,
+                prechecked.mutes.as_ref(),
+            )
+            .await?,
+            ApprovalDbCheck::Valid
+        ) {
             return Err(denied());
         }
         Ok(auth)

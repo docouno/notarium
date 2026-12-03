@@ -434,7 +434,13 @@ impl ControlService {
                     let reviewer =
                         AccountContext::new(reviewer, budget.context(ctx.budget.request.clone()));
                     let lease = self
-                        .pin_schedule_approval(reviewer, scope, &role.reference, &skills, mutes)
+                        .pin_schedule_approval(
+                            reviewer,
+                            scope,
+                            &role.reference,
+                            &skills,
+                            mutes.clone(),
+                        )
                         .await?
                         .ok_or(DomainError::ResourceNotFound)?;
                     Ok((role.reference, skills, lease))
@@ -460,11 +466,26 @@ impl ControlService {
                     scope.check(fresh_ctx.auth())?;
                     let owner =
                         user_read(rtx.inner_mut(), fresh_ctx.auth().principal().as_str()).await?;
-                    if !self
-                        .verify_schedule_approval_db(rtx.inner_mut(), &fresh_ctx, scope, approved)
+                    match self
+                        .verify_schedule_approval_db(
+                            rtx.inner_mut(),
+                            &fresh_ctx,
+                            scope,
+                            approved,
+                            Some(&mutes),
+                        )
                         .await?
                     {
-                        return Err(DomainError::ResourceNotFound.into());
+                        ApprovalDbCheck::Valid => {}
+                        ApprovalDbCheck::Muted => {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        ApprovalDbCheck::MutesDrifted => {
+                            return Err(DomainError::ControlRevisionConflict {
+                                current: ControlRevision::new(owner.revision as u64)?,
+                            }
+                            .into());
+                        }
                     }
                     Ok(ScheduleAbilityCandidate {
                         account_revision: ControlRevision::new(owner.revision as u64)?,
@@ -542,24 +563,45 @@ impl ControlService {
         ctx: &AccountContext,
         _scope: ScheduleScope<'_>,
         summaries: &[AbilitySummary],
-    ) -> Result<bool, PortError> {
+        prechecked_mutes: Option<&BTreeSet<AbilityIdentity>>,
+    ) -> Result<ApprovalDbCheck, PortError> {
         for summary in summaries {
             if is_ability_muted_db(tx, ctx.auth().principal(), &summary.reference.identity).await? {
-                return Ok(false);
+                return Ok(ApprovalDbCheck::Muted);
             }
         }
-        Ok(true)
+        let has_slug_links = summaries.iter().any(|summary| {
+            summary.kind == AbilityKind::Role
+                && summary
+                    .skill_links
+                    .iter()
+                    .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+        });
+        if has_slug_links
+            && let Some(expected_mutes) = prechecked_mutes
+            && !expected_mutes.is_empty()
+        {
+            let live_mutes = list_ability_mutes_db(tx, ctx.auth().principal()).await?;
+            if expected_mutes.iter().any(|id| !live_mutes.contains(id)) {
+                return Ok(ApprovalDbCheck::MutesDrifted);
+            }
+        }
+        Ok(ApprovalDbCheck::Valid)
     }
 
     /// Non-owning probe for credential revalidation. Provider dispatch already
     /// holds a canonical disclosure lease and checks these exact origins there.
+    /// When the approved role uses slug links, also verifies live Project/Space/Instance
+    /// shadowing and equal-precedence ambiguity against `mutes` and releases the temporary
+    /// canonical pin immediately before returning.
     pub(super) async fn probe_schedule_approval(
         &self,
         ctx: &AccountContext,
         scope: ScheduleScope<'_>,
         role: &AbilityRef,
         skills: &[AbilityRef],
-    ) -> Result<Vec<AbilitySummary>, PortError> {
+        mutes: &BTreeSet<AbilityIdentity>,
+    ) -> Result<(Vec<AbilitySummary>, bool), PortError> {
         let mut summaries = Vec::with_capacity(skills.len() + 1);
         for reference in ability_refs(role, skills) {
             let current = self
@@ -579,7 +621,23 @@ impl ControlService {
         {
             return Err(denied());
         }
-        Ok(summaries)
+        let has_slug_links = summaries.iter().any(|summary| {
+            summary.kind == AbilityKind::Role
+                && summary
+                    .skill_links
+                    .iter()
+                    .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+        });
+        if has_slug_links {
+            let Some(mut lease) = self
+                .pin_schedule_approval(ctx.clone(), scope, role, skills, mutes.clone())
+                .await?
+            else {
+                return Err(denied());
+            };
+            let _ = lease.close().await;
+        }
+        Ok((summaries, has_slug_links))
     }
 
     pub(super) async fn precheck_schedule_definition(
@@ -588,7 +646,7 @@ impl ControlService {
         budget: &OperationBudget,
         definition: &ScheduleDefinition,
         skills: &[AbilityRef],
-    ) -> Result<Box<dyn ScheduleAbilityLease>, PortError> {
+    ) -> Result<(Box<dyn ScheduleAbilityLease>, BTreeSet<AbilityIdentity>), PortError> {
         let (mut rtx, auth) = self
             .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;
@@ -608,7 +666,7 @@ impl ControlService {
             system_names(&definition.approved_role, skills),
         )?;
         let limited = AccountContext::new(keeper, budget.context(ctx.budget.request.clone()));
-        budget
+        let lease = budget
             .run(
                 async {
                     self.pin_schedule_approval(
@@ -616,13 +674,20 @@ impl ControlService {
                         scope,
                         &definition.approved_role,
                         skills,
-                        mutes,
+                        mutes.clone(),
                     )
                     .await?
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))
                 },
                 CommitEffect::NotCommitted,
             )
-            .await
+            .await?;
+        Ok((lease, mutes))
     }
+}
+
+pub(super) enum ApprovalDbCheck {
+    Valid,
+    Muted,
+    MutesDrifted,
 }

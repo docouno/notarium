@@ -528,21 +528,28 @@ impl AgentRunSupervisor {
             .fence_canonical_effect(ctx.auth().clone(), ctx, CanonicalEffect::AgentRuntimeWrite)
             .await?;
         let committed = engine.append_chat(writer, mutation.clone()).await;
-        let result = match committed {
+        match committed {
             Err(error) if queue::unknown_commit(&error) => {
-                let ctx = run.context(budget.remaining())?;
-                let writer = control
-                    .fence_canonical_effect(
-                        ctx.auth().clone(),
-                        ctx,
-                        CanonicalEffect::AgentRuntimeWrite,
-                    )
-                    .await?;
-                engine.append_chat(writer, mutation).await?
+                let retry: Result<Committed<ChatEntry>, PortError> = async {
+                    let ctx = run.context(budget.remaining())?;
+                    let writer = control
+                        .fence_canonical_effect(
+                            ctx.auth().clone(),
+                            ctx,
+                            CanonicalEffect::AgentRuntimeWrite,
+                        )
+                        .await?;
+                    engine.append_chat(writer, mutation).await
+                }
+                .await;
+                match retry {
+                    Ok(entry) => Ok(entry),
+                    Err(retry_err) if queue::unknown_commit(&retry_err) => Err(retry_err),
+                    Err(_) => Err(error),
+                }
             }
-            result => result?,
-        };
-        Ok(result)
+            result => result,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

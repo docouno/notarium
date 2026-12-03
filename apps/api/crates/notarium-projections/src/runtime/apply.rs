@@ -2106,11 +2106,8 @@ async fn publish_cut(
     slot.check_attached()?;
     let scope = &watermark.scope;
     base.register_for_erasure(&engine.pool);
-    let is_active_gen = store.generation() == engine.generation.load().store.generation();
-    if is_active_gen && engine.admissions_permanently_closed() {
-        return Err(DomainError::validation(ValidationReason::NotReady).into());
-    }
-    let active = is_active_gen && engine.is_publication_open_for_workers();
+    let active = store.generation() == engine.generation.load().store.generation()
+        && engine.is_publication_open_for_workers();
     let live = if active {
         bind_lookup(engine, store, scope, &base, slot).await?
     } else {

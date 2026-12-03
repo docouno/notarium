@@ -638,10 +638,11 @@ resends or refunds an abandoned call on an assumption that it was unsent.
 Agent sessions (`agent_sessions`) belong to an account independently of browser
 sessions, storing `(session_id, owner_id, name, project_id, active_role_id,
 updated_at)` with a partial unique index `session_owner_name` on
-`(owner_id, name) WHERE name IS NOT NULL`. Starting by explicit `id` or unique
-`name` creates the row or resumes it in place without forking, idle timeouts, or
-closed lifecycle states; unnamed starts (`name = NULL`) open a fresh session per
-command key. `get_episode_by_name` performs an indexed O(1) lookup by
+`(owner_id, name) WHERE name IS NOT NULL`. Starting by explicit `id`
+(`EpisodeSelector::Id`) resumes an existing row (failing with
+`ResourceNotFound` if absent); starting by unique `name` finds or creates the
+row in place without forking, idle timeouts, or closed lifecycle states; unnamed
+starts (`name = NULL`) open a fresh session per command key. `get_episode_by_name` performs an indexed O(1) lookup by
 `(owner_id, name)` and returns `ResourceNotFound` when a named session belongs
 to a Space outside a narrowed caller's visibility (never revealing or duplicating
 hidden sessions). `StartEpisode` binds an explicit `active_role` atomically
@@ -688,8 +689,11 @@ when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
 and egress witness upfront before probing the foreign catalog. `list_ability_mutes`
 filters muted notes to those visible within a project-pinned caller's project.
 `ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
-`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup/recording
-with explicit `replayed` status. Authoring `.abilities/*.md` notes requires
+`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
+and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and
+`state` (`tentative` / `shared` / `committed`) plus `owner_call` tracking so
+unshared tentative plans can be aborted on deterministic pre-commit rejections
+without affecting concurrently observed or committed entries. Authoring `.abilities/*.md` notes requires
 `Cap::AbilityWrite` and write access to the target Space (with admin authority
 required for `SpaceKind::Instance`). Both PAT and OAuth token issuance require
 the caller to hold `Cap::AbilityWrite` when minting ability-write tokens and to

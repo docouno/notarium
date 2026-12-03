@@ -16851,14 +16851,313 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 .await
                 .unwrap();
         }
-        // 2a. Pre-journal `PathConflict` on `move_folder`, `rename_folder`, `rename_project` (no `mcp_dedup` poison).
-        let mv_plans_before = fixture
-            .storage
-            .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
-            .await;
-        let mv_conflict_err = local
-            .registry
+        // 2a. Pre-journal `PathConflict` on `move_folder`, `rename_folder`, `rename_project`
+        //     must reject BEFORE any `record_mcp_dedup(tentative=true)` call (verified via a
+        //     counting `ControlPort` wrapper, not only post-abort DB row count).
+        struct CountingDedupControl {
+            inner: Arc<dyn ControlPort>,
+            tentative_records: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ControlPort for CountingDedupControl {
+            fn resolve_auth(&self, ctx: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
+                self.inner.resolve_auth(ctx)
+            }
+            fn revalidate_auth(&self, ctx: AccountContext) -> PortFuture<'_, EngineAuthContext> {
+                self.inner.revalidate_auth(ctx)
+            }
+            fn revalidate_chat_viewer(
+                &self,
+                ctx: AccountContext,
+            ) -> PortFuture<'_, (EngineAuthContext, Option<std::time::Instant>)> {
+                self.inner.revalidate_chat_viewer(ctx)
+            }
+            fn fence_canonical_effect(
+                &self,
+                auth: EngineAuthContext,
+                scope: SpaceContext,
+                effect: CanonicalEffect,
+            ) -> PortFuture<'_, SpaceContext> {
+                self.inner.fence_canonical_effect(auth, scope, effect)
+            }
+            fn revalidate_proposal_human(
+                &self,
+                ctx: AccountContext,
+                access: ProposalHumanAccess,
+            ) -> PortFuture<'_, EngineAuthContext> {
+                self.inner.revalidate_proposal_human(ctx, access)
+            }
+            fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo> {
+                self.inner.whoami(ctx)
+            }
+            fn list_spaces(
+                &self,
+                ctx: AccountContext,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<AccessibleSpace>> {
+                self.inner.list_spaces(ctx, page)
+            }
+            fn list_projects(
+                &self,
+                ctx: AccountContext,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<ProjectInfo>> {
+                self.inner.list_projects(ctx, page)
+            }
+            fn create_space(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<CreateSpace>,
+            ) -> PortFuture<'_, ControlCommit<AccessibleSpace>> {
+                self.inner.create_space(ctx, request)
+            }
+            fn change_membership(
+                &self,
+                ctx: SpaceContext,
+                request: MembershipChange,
+            ) -> PortFuture<'_, ControlCommit<MembershipResult>> {
+                self.inner.change_membership(ctx, request)
+            }
+            fn resume_membership_change(
+                &self,
+                ctx: AccountContext,
+                scope: notarium_core::model::HistoryScope,
+                request: MembershipChange,
+            ) -> PortFuture<'_, ControlCommit<MembershipResult>> {
+                self.inner.resume_membership_change(ctx, scope, request)
+            }
+            fn change_space_lifecycle(
+                &self,
+                ctx: SpaceContext,
+                request: SpaceLifecycleChange,
+            ) -> PortFuture<'_, ControlCommit<AccessibleSpace>> {
+                self.inner.change_space_lifecycle(ctx, request)
+            }
+            fn start_or_resume_episode(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<StartEpisode>,
+            ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>> {
+                self.inner.start_or_resume_episode(ctx, request)
+            }
+            fn get_episode(
+                &self,
+                ctx: AccountContext,
+                episode: EpisodeId,
+            ) -> PortFuture<'_, AgentEpisode> {
+                self.inner.get_episode(ctx, episode)
+            }
+            fn get_episode_by_name(
+                &self,
+                ctx: AccountContext,
+                name: String,
+            ) -> PortFuture<'_, Option<AgentEpisode>> {
+                self.inner.get_episode_by_name(ctx, name)
+            }
+            fn update_episode(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<EpisodeMutation>,
+            ) -> PortFuture<'_, ControlCommit<AgentEpisode>> {
+                self.inner.update_episode(ctx, request)
+            }
+            fn bootstrap_context(
+                &self,
+                ctx: AccountContext,
+                episode: EpisodeId,
+                space: Option<SpaceId>,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, BootstrapContext> {
+                self.inner.bootstrap_context(ctx, episode, space, page)
+            }
+            fn list_ability_mutes(
+                &self,
+                ctx: AccountContext,
+            ) -> PortFuture<'_, BTreeSet<AbilityIdentity>> {
+                self.inner.list_ability_mutes(ctx)
+            }
+            fn set_ability_mute(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<SetAbilityMute>,
+            ) -> PortFuture<'_, ControlCommit<SetAbilityMute>> {
+                self.inner.set_ability_mute(ctx, request)
+            }
+            fn narrow_auth_for_provider(
+                &self,
+                ctx: AccountContext,
+                request: NarrowProviderAuth,
+            ) -> PortFuture<'_, EngineAuthContext> {
+                self.inner.narrow_auth_for_provider(ctx, request)
+            }
+            fn lookup_mcp_dedup(
+                &self,
+                ctx: AccountContext,
+                key: McpDedupKey,
+            ) -> PortFuture<'_, Option<McpDedupHit>> {
+                self.inner.lookup_mcp_dedup(ctx, key)
+            }
+            fn record_mcp_dedup(
+                &self,
+                ctx: AccountContext,
+                record: McpDedupRecord,
+            ) -> PortFuture<'_, McpDedupHit> {
+                if record.tentative {
+                    self.tentative_records
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.record_mcp_dedup(ctx, record)
+            }
+            fn abort_tentative_mcp_dedup(
+                &self,
+                ctx: MaintenanceContext,
+                owner: PrincipalId,
+                actor: String,
+                keys: Vec<CommandKey>,
+                owner_call: RequestId,
+            ) -> PortFuture<'_, ()> {
+                self.inner
+                    .abort_tentative_mcp_dedup(ctx, owner, actor, keys, owner_call)
+            }
+            fn inspect_memory_target(
+                &self,
+                ctx: AccountContext,
+                target: MemoryTarget,
+                category: String,
+            ) -> PortFuture<'_, MemoryTargetSnapshot> {
+                self.inner.inspect_memory_target(ctx, target, category)
+            }
+            fn create_schedule(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<CreateSchedule>,
+            ) -> PortFuture<'_, ControlCommit<AgentSchedule>> {
+                self.inner.create_schedule(ctx, request)
+            }
+            fn schedule_ability_candidate(
+                &self,
+                ctx: AccountContext,
+                selection: ScheduleAbilitySelection,
+            ) -> PortFuture<'_, ScheduleAbilityCandidate> {
+                self.inner.schedule_ability_candidate(ctx, selection)
+            }
+            fn get_schedule(
+                &self,
+                ctx: SpaceContext,
+                schedule: ScheduleId,
+            ) -> PortFuture<'_, AgentSchedule> {
+                self.inner.get_schedule(ctx, schedule)
+            }
+            fn list_schedules(
+                &self,
+                ctx: SpaceContext,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<AgentSchedule>> {
+                self.inner.list_schedules(ctx, page)
+            }
+            fn update_schedule(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<UpdateSchedule>,
+            ) -> PortFuture<'_, ControlCommit<AgentSchedule>> {
+                self.inner.update_schedule(ctx, request)
+            }
+            fn delete_schedule(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<DeleteSchedule>,
+            ) -> PortFuture<'_, ControlCommit<()>> {
+                self.inner.delete_schedule(ctx, request)
+            }
+            fn list_due_schedules(
+                &self,
+                ctx: MaintenanceContext,
+                now: Timestamp,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<AgentSchedule>> {
+                self.inner.list_due_schedules(ctx, now, page)
+            }
+            fn list_expired_schedule_runs(
+                &self,
+                ctx: MaintenanceContext,
+                now: Timestamp,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>> {
+                self.inner.list_expired_schedule_runs(ctx, now, page)
+            }
+            fn get_schedule_run(
+                &self,
+                ctx: ScheduleRunContext,
+                schedule: ScheduleId,
+                run: AgentRunId,
+            ) -> PortFuture<'_, ScheduleRunReceipt> {
+                self.inner.get_schedule_run(ctx, schedule, run)
+            }
+            fn list_schedule_runs(
+                &self,
+                ctx: ScheduleRunContext,
+                schedule: ScheduleId,
+                page: ControlPageRequest,
+            ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>> {
+                self.inner.list_schedule_runs(ctx, schedule, page)
+            }
+            fn claim_schedule(
+                &self,
+                ctx: MaintenanceContext,
+                request: ClaimSchedule,
+            ) -> PortFuture<'_, ScheduleClaim> {
+                self.inner.claim_schedule(ctx, request)
+            }
+            fn record_schedule_result(
+                &self,
+                ctx: MaintenanceContext,
+                result: ScheduleResult,
+            ) -> PortFuture<'_, ScheduleRunReceipt> {
+                self.inner.record_schedule_result(ctx, result)
+            }
+            fn ensure_run_inactive(
+                &self,
+                ctx: AccountContext,
+                space: SpaceId,
+                run: AgentRunId,
+            ) -> PortFuture<'_, ()> {
+                self.inner.ensure_run_inactive(ctx, space, run)
+            }
+            fn select_provider(
+                &self,
+                ctx: SpaceContext,
+                request: SelectProvider,
+            ) -> PortFuture<'_, ProviderSelection> {
+                self.inner.select_provider(ctx, request)
+            }
+            fn update_provider_preference(
+                &self,
+                ctx: AccountContext,
+                request: AccountMutation<SetProviderPreference>,
+            ) -> PortFuture<'_, ControlCommit<SetProviderPreference>> {
+                self.inner.update_provider_preference(ctx, request)
+            }
+            fn complete(
+                &self,
+                ctx: SpaceContext,
+                request: CompletionRequest,
+            ) -> PortFuture<'_, Box<dyn PortStream<CompletionEvent>>> {
+                self.inner.complete(ctx, request)
+            }
+        }
+        let tentative_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting_dedup_reg = ToolRegistry::new(
+            Arc::new(CountingDedupControl {
+                inner: real_control.clone(),
+                tentative_records: tentative_writes.clone(),
+            }),
+            real_catalog.clone(),
+            Arc::new(TestEngine(
+                fixture.canonical.clone(),
+                fixture.projections.clone(),
+            )),
+            fixture.control.clone(),
+        );
+        let mv_conflict_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -16884,21 +17183,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             mv_conflict_err.err()
         );
         assert_eq!(
-            fixture
-                .storage
-                .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='move_folder' AND safe_result<>'true'")
-                .await,
-            mv_plans_before,
-            "pg={pg}: move_folder PathConflict must not journal folder-route"
+            tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pg={pg}: move_folder PathConflict must never invoke record_mcp_dedup(tentative=true)"
         );
-        let rn_plans_before = fixture
-            .storage
-            .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
-            .await;
-        let rn_conflict_err = local
-            .registry
+        let rn_conflict_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -16924,21 +17213,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             rn_conflict_err.err()
         );
         assert_eq!(
-            fixture
-                .storage
-                .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_folder' AND safe_result<>'true'")
-                .await,
-            rn_plans_before,
-            "pg={pg}: rename_folder PathConflict must not journal folder-route"
+            tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pg={pg}: rename_folder PathConflict must never invoke record_mcp_dedup(tentative=true)"
         );
-        let rp_plans_before = fixture
-            .storage
-            .observer
-            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_project' AND safe_result<>'true'")
-            .await;
-        let rp_abilities_err = local
-            .registry
+        let rp_abilities_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -16963,8 +17242,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             "pg={pg}: rename_project to .abilities must fail InvalidPathComponent, got {:?}",
             rp_abilities_err.err()
         );
-        let rp_conflict_err = local
-            .registry
+        let rp_conflict_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
                     account: human.clone(),
@@ -16989,13 +17267,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             rp_conflict_err.err()
         );
         assert_eq!(
-            fixture
-                .storage
-                .observer
-                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='rename_project' AND safe_result<>'true'")
-                .await,
-            rp_plans_before,
-            "pg={pg}: rejected rename_project must not journal folder-route"
+            tentative_writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pg={pg}: rejected rename_project must never invoke record_mcp_dedup(tentative=true)"
         );
 
         // 2b. `move_folder` replay mid-call `project_root` narrowing & `rename_project` mid-call
@@ -17742,7 +18016,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 .lookup_mcp_dedup(
                     human.clone(),
                     notarium_core::ports::McpDedupKey {
-                        actor: dedup_actor,
+                        actor: dedup_actor.clone(),
                         request_key: k_shared,
                         request_hash: dedup_hash,
                         operation: "tentative_lifecycle".into(),
@@ -17754,6 +18028,231 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 .is_some(),
             "pg={pg}: creator abort must never delete a tentative plan already promoted to shared"
         );
+        // (d) Monotonic `tentative -> committed` promotion via `record_mcp_dedup(tentative=false)`
+        //     must prevent creator abort from deleting the finalized row.
+        let k_promoted =
+            CommandKey::from_bytes([0xEC, 47, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let call_c = RequestId::from_bytes([0xEC, 47, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        real_control
+            .record_mcp_dedup(
+                human.clone(),
+                notarium_core::ports::McpDedupRecord {
+                    key: notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor.clone(),
+                        request_key: k_promoted.clone(),
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_c.clone()),
+                    },
+                    safe_result: "{\"ok\":true}".into(),
+                    effect: notarium_core::ports::AgentEffect::None,
+                    ttl_ms: 60_000,
+                    tentative: true,
+                },
+            )
+            .await
+            .unwrap();
+        real_control
+            .record_mcp_dedup(
+                human.clone(),
+                notarium_core::ports::McpDedupRecord {
+                    key: notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor.clone(),
+                        request_key: k_promoted.clone(),
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_c.clone()),
+                    },
+                    safe_result: "{\"ok\":true}".into(),
+                    effect: notarium_core::ports::AgentEffect::None,
+                    ttl_ms: 60_000,
+                    tentative: false,
+                },
+            )
+            .await
+            .unwrap();
+        real_control
+            .abort_tentative_mcp_dedup(
+                maint(),
+                owner_id.clone(),
+                dedup_actor.clone(),
+                vec![k_promoted.clone()],
+                call_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            real_control
+                .lookup_mcp_dedup(
+                    human.clone(),
+                    notarium_core::ports::McpDedupKey {
+                        actor: dedup_actor,
+                        request_key: k_promoted,
+                        request_hash: dedup_hash,
+                        operation: "tentative_lifecycle".into(),
+                        caller: Some(call_c),
+                    },
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "pg={pg}: creator abort must never delete a key promoted from tentative to committed"
+        );
+
+        // (e) Batch `create_notes` all-items-failed (`PathConflict` on item with `idempotencyKey`
+        //     + `links: [{to}]`) must abort both item `create_link_targets` and batch `create_project`
+        //     so zero tentative rows remain and retrying the item key with a free filename succeeds.
+        let cn_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+            .await;
+        let cn_fail_res = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_notes",
+                json!({
+                    "project": shared_proj_handle,
+                    "notes": [{
+                        "title": "Tentative Abort Target",
+                        "body": "Collides with existing slug.\n",
+                        "idempotencyKey": "batch-item-k0-abort",
+                        "links": [{ "relation": "relates_to", "to": edit_target_id }],
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cn_fail_res.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='create_notes' AND safe_result<>'true'")
+                .await,
+            cn_plans_before,
+            "pg={pg}: all-failed create_notes batch must abort create_project and item create_link_targets"
+        );
+        let cn_retry_ok = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_notes",
+                json!({
+                    "project": shared_proj_handle,
+                    "notes": [{
+                        "title": "Tentative Abort Retry Free",
+                        "body": "Now succeeds without IdempotencyKeyReused.\n",
+                        "idempotencyKey": "batch-item-k0-abort",
+                        "links": [{ "relation": "relates_to", "to": edit_target_id }],
+                    }],
+                }),
+            )
+            .await
+            .expect("retrying aborted item-level idempotencyKey with fixed title must succeed");
+        assert_eq!(cn_retry_ok.structured_content["results"][0]["ok"], json!(true));
+
+        // (f) Batch `link_many` absorbing per-item domain rejections must abort failed `link-route-*` plans.
+        let lm_plans_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+            .await;
+        let locked_lm_dir =
+            FolderId::from_bytes([0xEC, 47, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: shared_s.history.clone(),
+                active_epoch: shared_rec.active_epoch,
+                folder_id: locked_lm_dir.clone(),
+                parent: Some(shared_proj_id.clone()),
+                slug: "lm-abort-dir".into(),
+                display_name: "LM Abort Dir".into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let lm_src = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_note",
+                json!({
+                    "project": shared_proj_handle,
+                    "path": "lm-abort-dir",
+                    "title": "Link Many Abort Source",
+                    "body": "Body.\n",
+                }),
+            )
+            .await
+            .unwrap();
+        let lm_src_id = lm_src.structured_content["noteId"].as_str().unwrap().to_owned();
+        let shared_owner_ctx =
+            SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
+        fixture
+            .canonical
+            .set_folder_write_lock(shared_owner_ctx.clone(), locked_lm_dir.clone(), true)
+            .await
+            .unwrap();
+        let lm_res = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xEC, 47, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "link_many",
+                json!({
+                    "links": [{
+                        "from": lm_src_id,
+                        "to": edit_target_id,
+                        "relation": "relates_to",
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lm_res.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            fixture
+                .storage
+                .observer
+                .count("SELECT COUNT(*) FROM mcp_dedup WHERE operation='link_many' AND safe_result<>'true'")
+                .await,
+            lm_plans_before,
+            "pg={pg}: link_many absorbed domain rejection must leave zero tentative link-route plans"
+        );
+        fixture
+            .canonical
+            .set_folder_write_lock(shared_owner_ctx.clone(), locked_lm_dir, false)
+            .await
+            .unwrap();
     })
     .await;
 

@@ -884,6 +884,11 @@ impl ProjectionEngine {
             .send_modify(|value| *value = value.wrapping_add(1));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn close_publication_permanently_for_test(&self) {
+        self.close_publication_permanently();
+    }
+
     pub(super) fn admissions_permanently_closed(&self) -> bool {
         self.stopped.is_cancelled() || self.publication_state() == PublicationState::Closed
     }
