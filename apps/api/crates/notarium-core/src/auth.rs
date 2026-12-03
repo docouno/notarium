@@ -886,6 +886,11 @@ impl EngineAuthContext {
                 && &req_proj.folder_id != grant_root
             {
                 effective.primary_classes.clear();
+                primary_grant.read_classes.clear();
+                primary_grant.write_classes.clear();
+                if drop_empty_spaces {
+                    next_spaces.remove(&effective.primary_space);
+                }
             } else {
                 if effective.primary_project.is_none()
                     && let Some(grant_root) = &primary_grant.project_root
@@ -969,6 +974,10 @@ impl EngineAuthContext {
         if self.is_instance_space(&scope.primary_space)
             || self.is_search_indexing()
             || self.proposal_read
+            || !matches!(
+                self.kind,
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            )
         {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority));
         }
@@ -1365,6 +1374,26 @@ impl EngineAuthContext {
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
         };
+        if result.in_app_provider.is_some()
+            && !matches!(
+                result.kind,
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            )
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
+        if current.proposal_read && !result.proposal_read {
+            result.proposal_read = true;
+            result.human_management = false;
+            result.ability_write = false;
+            for grant in result.spaces.values_mut() {
+                grant.role = SpaceRole::Viewer;
+                grant.write_classes.clear();
+            }
+        }
+        if result.proposal_read && result.in_app_provider.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
         if current.chat_audience == Some(ChatAudience::Shared) {
             result.chat_audience = Some(ChatAudience::Shared);
             for grant in result.spaces.values_mut() {
@@ -1467,6 +1496,11 @@ impl EngineAuthContext {
             merged_spaces.insert(space_id.clone(), (old.0.max(fresh.0), old.1.max(fresh.1)));
         }
         result.observed_versions.spaces = merged_spaces;
+        if current.taint.is_tainted() && !result.taint.is_tainted() {
+            let taint = BranchTaint::default();
+            taint.mark_external_read();
+            result.taint = taint;
+        }
         Ok(result)
     }
     pub fn chat_audience(&self) -> Option<ChatAudience> {
@@ -1701,6 +1735,29 @@ impl EngineAuthContext {
         } else {
             Err(DomainError::ResourceNotFound)
         }
+    }
+    /// Whether this context is restricted to read-only proposal witness inspection.
+    pub fn is_proposal_read(&self) -> bool {
+        self.proposal_read
+    }
+    /// Interactive human session authority (excludes `InAppProvider`,
+    /// `ProposalRead`, and `SearchIndexing`).
+    pub fn is_interactive_direct_human(&self) -> bool {
+        self.kind == PrincipalKind::DirectHuman
+            && !self.is_search_indexing()
+            && !self.proposal_read
+            && self.in_app_provider.is_none()
+    }
+    /// External human or bearer principal authority (excludes `AgentRun`,
+    /// `Keeper`, `InAppProvider`, `ProposalRead`, and `SearchIndexing`).
+    pub fn is_external_principal(&self) -> bool {
+        !self.is_search_indexing()
+            && !self.proposal_read
+            && self.in_app_provider.is_none()
+            && matches!(
+                self.kind,
+                PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
+            )
     }
     pub fn has_cap(&self, cap: Cap) -> bool {
         match cap {

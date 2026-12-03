@@ -2922,6 +2922,13 @@ async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
 
     let iap_auth = owner
         .auth()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([0xB0; 16]),
+            space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(
             notarium_core::auth::InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([0xB1; 16]),

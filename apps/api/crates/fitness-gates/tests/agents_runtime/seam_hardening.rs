@@ -12899,6 +12899,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                             episode: ep_personal.clone(),
                             active_role: sched_role.clone(),
                             project_hint: Some(sa_p1.clone()),
+                            clear_project_hint: false,
                         }),
                     },
                 )

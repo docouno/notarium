@@ -234,6 +234,7 @@ async fn exercise_episode_target_commands_replay_old_receipts_and_survive_accoun
             episode: ep.id,
             active_role: next_role.reference.clone(),
             project_hint: None,
+            clear_project_hint: false,
         }),
     };
     let rebound = plane.update_episode(human.clone(), binding).await.unwrap();

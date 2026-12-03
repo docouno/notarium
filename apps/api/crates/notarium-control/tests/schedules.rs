@@ -2466,6 +2466,13 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
     }
     let iap_auth = ctx
         .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x76; 16]),
+            personal.history.space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([0x77; 16]),

@@ -145,8 +145,17 @@ impl RetainedReads {
             .retain(|_, read| {
                 &read.read.cut.scope != scope
                     || (read.read.cut.projected_seq >= through
-                        && read.cut.cut.projected_seq >= through)
+                        && read.cut.cut.projected_seq >= through
+                        && read.cut.base.identity().seq >= through)
             });
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, id: &EffectiveReadId) -> bool {
+        self.by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
     }
 
     pub(super) async fn expire_on_deadline(&self) {

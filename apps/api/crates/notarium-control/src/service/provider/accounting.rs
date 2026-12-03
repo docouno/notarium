@@ -477,13 +477,8 @@ impl ProviderService {
         id: RequestId,
     ) -> Result<ProviderCallStatus, PortError> {
         let check = |auth: &notarium_core::auth::EngineAuthContext| -> Result<(), PortError> {
-            if matches!(
-                auth.kind(),
-                notarium_core::auth::PrincipalKind::AgentRun(_)
-                    | notarium_core::auth::PrincipalKind::Keeper(_)
-            ) || auth.is_space_narrowed()
-                || auth.in_app_provider().is_some()
-                || auth.authorize_proposal_read().is_ok()
+            if !auth.is_external_principal()
+                || auth.is_space_narrowed()
                 || auth.taint().is_tainted()
             {
                 return Err(DomainError::AccessDenied.into());

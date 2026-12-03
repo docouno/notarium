@@ -164,9 +164,11 @@ pub(super) async fn retrieve(
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation: BTreeMap<SpaceId, BTreeSet<&'static str>> = BTreeMap::new();
     let mut observed_foreign = false;
+    let mut observed_foreign_scopes: BTreeMap<SpaceId, SpaceContext> = BTreeMap::new();
     let outcome: Result<Value, PortError> = async {
         for (index, target) in targets.iter().enumerate() {
             let mut scope = call.space(target.scope.clone())?;
+            let raw_scope = scope.clone();
             let foreign_space = !external
                 && !scope.auth().is_instance_space(&target.scope.space_id)
                 && scope
@@ -237,6 +239,9 @@ pub(super) async fn retrieve(
                         // when class intersection leaves no searchable classes or zero hits.
                         call.auth.taint().mark_external_read();
                         observed_foreign = true;
+                        observed_foreign_scopes
+                            .entry(target.scope.space_id.clone())
+                            .or_insert_with(|| raw_scope.clone());
                         if let Some(proj) = &effective_project {
                             corpus::record_folder_origin(
                                 call,
@@ -276,7 +281,12 @@ pub(super) async fn retrieve(
                 call.auth.taint().mark_external_read();
                 observed_foreign = true;
             }
-            observed_foreign |= foreign_space;
+            if foreign_space {
+                observed_foreign = true;
+                observed_foreign_scopes
+                    .entry(target.scope.space_id.clone())
+                    .or_insert_with(|| raw_scope.clone());
+            }
             let query = SearchQuery {
                 text: args.query.clone(),
                 filter: unrestricted(),
@@ -760,11 +770,16 @@ pub(super) async fn retrieve(
         Ok(result)
     }
     .await;
-    outcome.inspect_err(|_| {
-        if observed_foreign {
-            call.commit_external_read();
+    if outcome.is_err() && observed_foreign {
+        call.commit_external_read();
+        if !external {
+            for mut space_ctx in observed_foreign_scopes.into_values() {
+                space_ctx.budget = call.budget();
+                let _ = corpus::record_space_origin(call, &space_ctx).await;
+            }
         }
-    })
+    }
+    outcome
 }
 
 struct Candidate {

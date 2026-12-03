@@ -135,8 +135,7 @@ async fn authorize_confirmed_link(
             || expected_rev
                 .as_ref()
                 .is_some_and(|rev| found.metadata.revision() != rev)
-            || found.metadata.lifecycle() == Lifecycle::Purged
-            || found.metadata.class() == DocClass::EncryptedNote
+            || super::super::super::note_tools::is_note_metadata_hidden(&found.metadata, true)
         {
             return Err(DomainError::ResourceNotFound.into());
         }

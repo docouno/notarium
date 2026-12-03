@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use notarium_canonical::ProjectionErasures;
 use notarium_core::{
@@ -65,7 +65,6 @@ impl ProjectionEngine {
             store.generation(),
             &CheckpointRange::exact(scope, through),
             self.postgres_cache_owner.as_ref(),
-            true,
             &maintenance,
         )
         .await
@@ -102,16 +101,11 @@ impl ProjectionEngine {
             )
             .await?;
         if !erasures.purged.is_empty() {
-            let slot = self.generation_slot(store.generation(), &erasures.scope.space_id);
-            let sweep = slot
-                .as_ref()
-                .is_some_and(|slot| !slot.ever_published.load(Ordering::Acquire));
             erase_scoped_checkpoints(
                 &self.cache_root,
                 store.generation(),
                 &CheckpointRange::exact(&erasures.scope, erasures.through),
                 self.postgres_cache_owner.as_ref(),
-                sweep,
                 &maintenance,
             )
             .await?;
@@ -125,7 +119,6 @@ async fn erase_scoped_checkpoints(
     generation: ProjectionGeneration,
     range: &CheckpointRange,
     cache_owner: Option<&Arc<PostgresCacheOwner>>,
-    sweep: bool,
     maintenance: &Maintenance,
 ) -> Result<(), PortError> {
     let root = root.clone();
@@ -136,9 +129,7 @@ async fn erase_scoped_checkpoints(
         let _maintenance = maintenance;
         let _cache_owner = cache_owner;
         retire_registered(&root, generation, &range)?;
-        if sweep {
-            sweep_checkpoint_files(&root, generation, &range, Sweep::Purged)?;
-        }
+        sweep_checkpoint_files(&root, generation, &range, Sweep::Purged)?;
         Ok(())
     })
     .await

@@ -51,10 +51,7 @@ pub(super) fn identity(
 ) -> Result<CommandIdentitySpec, PortError> {
     validate_mutation_identity(ctx, &request.identity)?;
     forbid_keeper_chat_mutation(ctx.auth())?;
-    if ctx.auth().kind() != &PrincipalKind::DirectHuman
-        || ctx.auth().in_app_provider().is_some()
-        || ctx.auth().authorize_proposal_read().is_ok()
-    {
+    if !ctx.auth().is_interactive_direct_human() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     if request.body.len() > ChatInputBody::MAX_ENTRY_BYTES || request.body.contains('\0') {

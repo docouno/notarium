@@ -1224,8 +1224,8 @@ pub(super) async fn command_with_folders(
         || force_checkpoint
         || cut.delta.should_checkpoint(std::time::Instant::now())
     {
-        if !purged.is_empty() {
-            engine.reads.invalidate_history(scope);
+        if !purged.is_empty() && store.generation() == engine.generation.load().store.generation() {
+            engine.reads.invalidate_history_before(scope, cutoff);
         }
         cut = checkpoint(engine, &cut, !purged.is_empty(), stop).await?;
     }

@@ -1265,6 +1265,7 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
                             episode: episode_id.clone(),
                             active_role: role_ref.clone(),
                             project_hint: None,
+                            clear_project_hint: false,
                         }),
                     },
                 )
@@ -2766,6 +2767,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_gone.clone(),
                     active_role: research_role,
                     project_hint: None,
+                    clear_project_hint: false,
                 }),
             },
         )
@@ -3050,6 +3052,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_live_proj.clone(),
                     active_role: other_space_role,
                     project_hint: None,
+                    clear_project_hint: false,
                 }),
             },
         )
@@ -3079,6 +3082,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_live_proj.clone(),
                     active_role: same_proj_role.clone(),
                     project_hint: None,
+                    clear_project_hint: false,
                 }),
             },
         )
@@ -3112,6 +3116,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_live_proj.clone(),
                     active_role: same_proj_role.clone(),
                     project_hint: Some(live_proj_ref.clone()),
+                    clear_project_hint: false,
                 }),
             },
         )
@@ -3184,6 +3189,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_live_proj.clone(),
                     active_role: same_proj_role.clone(),
                     project_hint: None,
+                    clear_project_hint: false,
                 }),
             },
         )
@@ -3216,6 +3222,7 @@ async fn episode_project_and_folder_journal_regressions(
                     episode: ep_live_proj.clone(),
                     active_role: same_proj_role,
                     project_hint: Some(live_proj_ref),
+                    clear_project_hint: false,
                 }),
             },
         )

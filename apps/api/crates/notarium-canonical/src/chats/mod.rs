@@ -564,6 +564,15 @@ impl ChatPort for CanonicalStore {
 }
 
 fn authorize_chat_write_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), PortError> {
+    if auth.is_proposal_read()
+        || (auth.in_app_provider().is_some()
+            && !matches!(
+                auth.kind(),
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            ))
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+    }
     if space.lifecycle != SpaceLifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -600,7 +609,10 @@ fn forbid_keeper_chat_mutation(auth: &EngineAuthContext) -> Result<(), PortError
 }
 
 fn forbid_agent_run_chat_mutation(auth: &EngineAuthContext) -> Result<(), PortError> {
-    if matches!(auth.kind(), PrincipalKind::AgentRun(_)) {
+    if matches!(auth.kind(), PrincipalKind::AgentRun(_))
+        || auth.is_proposal_read()
+        || auth.in_app_provider().is_some()
+    {
         return Err(DomainError::SpaceReadOnly.into());
     }
     Ok(())
@@ -1873,10 +1885,8 @@ async fn append_chat_impl(
         ctx.auth().kind(),
         PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
     );
-    if request.input.kind == ChatEntryKind::Human
-        && (ctx.auth().kind() != &PrincipalKind::DirectHuman
-            || ctx.auth().in_app_provider().is_some()
-            || ctx.auth().authorize_proposal_read().is_ok())
+    if ctx.auth().is_proposal_read()
+        || (request.input.kind == ChatEntryKind::Human && !ctx.auth().is_interactive_direct_human())
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
@@ -3187,10 +3197,7 @@ async fn consume_chat_input_impl(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "consume_chat_input");
     validate_mutation_identity(&ctx, &request.identity)?;
     forbid_keeper_chat_mutation(ctx.auth())?;
-    if ctx.auth().kind() != &PrincipalKind::DirectHuman
-        || ctx.auth().in_app_provider().is_some()
-        || ctx.auth().authorize_proposal_read().is_ok()
-    {
+    if !ctx.auth().is_interactive_direct_human() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     crate::domain::common::require_revision_only(&request.preconditions)?;

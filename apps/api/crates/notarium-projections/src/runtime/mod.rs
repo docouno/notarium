@@ -611,7 +611,6 @@ struct SpaceSlot {
     cut: ArcSwapOption<PublishedCut>,
     history_ended: Cancellation,
     lookup_bound: AtomicBool,
-    ever_published: AtomicBool,
     progress: watch::Sender<u64>,
     checkpoint: Notify,
     align_graph: Notify,
@@ -643,9 +642,6 @@ impl SpaceSlot {
     }
 
     fn replace(&self, cut: Option<Arc<PublishedCut>>) {
-        if cut.is_some() {
-            self.ever_published.store(true, Ordering::Release);
-        }
         self.cut.store(cut);
         self.progress
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -724,12 +720,12 @@ pub(crate) struct PublishedCut {
     pub(crate) delta: Arc<L0Delta>,
 }
 
-type BoardDeltaSlot = Mutex<Option<notarium_core::ports::BoardDelta>>;
+type BoardNoticeSlot = Mutex<Option<board_events::BoardNoticeData>>;
 type SpaceEventSlot = Mutex<Option<notarium_core::ports::SpaceEvent>>;
 
 #[derive(Default)]
 struct EventScrubState {
-    board_deltas: Vec<(HistoryIncarnation, SpaceSeq, Weak<BoardDeltaSlot>)>,
+    board_notices: Vec<(HistoryIncarnation, SpaceSeq, Weak<BoardNoticeSlot>)>,
     space_events: Vec<(HistoryIncarnation, SpaceSeq, Weak<SpaceEventSlot>)>,
     scrub_floors: BTreeMap<HistoryIncarnation, SpaceSeq>,
 }
@@ -749,11 +745,11 @@ impl SpaceEventChannel {
         }
     }
 
-    fn track_board_delta(
+    fn track_board_notice(
         scrub: &EventScrubRegistry,
         scope: &HistoryScope,
         seq: SpaceSeq,
-        delta: &board_events::ScrubbableBoardDelta,
+        notice: &board_events::ScrubbableBoardNotice,
     ) {
         let mut state = scrub
             .lock()
@@ -763,14 +759,14 @@ impl SpaceEventChannel {
             .get(&scope.incarnation)
             .is_some_and(|&floor| seq <= floor)
         {
-            delta.clear();
+            notice.clear();
         } else {
             state
-                .board_deltas
+                .board_notices
                 .retain(|(_, _, weak)| weak.strong_count() > 0);
             state
-                .board_deltas
-                .push((scope.incarnation, seq, delta.downgrade()));
+                .board_notices
+                .push((scope.incarnation, seq, notice.downgrade()));
         }
     }
 
@@ -808,7 +804,7 @@ impl SpaceEventChannel {
             .entry(scope.incarnation)
             .and_modify(|floor| *floor = (*floor).max(through))
             .or_insert(through);
-        state.board_deltas.retain(|(inc, seq, weak)| {
+        state.board_notices.retain(|(inc, seq, weak)| {
             let Some(slot) = weak.upgrade() else {
                 return false;
             };
@@ -930,14 +926,12 @@ impl ProjectionEngine {
         if let Some((sender, scrub)) = channel {
             match &event {
                 events::QueuedEvent::Board(notice) => {
-                    if let board_events::BoardNoticePayload::Published(delta) = &notice.payload {
-                        SpaceEventChannel::track_board_delta(
-                            &scrub,
-                            &notice.scope,
-                            notice.seq,
-                            delta,
-                        );
-                    }
+                    SpaceEventChannel::track_board_notice(
+                        &scrub,
+                        &notice.scope,
+                        notice.seq,
+                        &notice.data,
+                    );
                 }
                 events::QueuedEvent::Space {
                     scope,
@@ -1102,20 +1096,6 @@ impl ProjectionEngine {
         } else {
             DomainError::validation(ValidationReason::CursorStale).into()
         }
-    }
-
-    fn generation_slot(
-        &self,
-        generation: ProjectionGeneration,
-        space: &SpaceId,
-    ) -> Option<Arc<SpaceSlot>> {
-        let generation = self
-            .known_generations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&generation)
-            .cloned()?;
-        generation.slot(space)
     }
 
     pub(crate) fn active_generation(&self) -> ProjectionGeneration {
@@ -1511,40 +1491,91 @@ fn read_cache_identity(root: &DataRoot) -> Result<String, PortError> {
 #[cfg(test)]
 mod event_scrub_tests {
     use super::*;
+    use crate::nota::{NotaDescriptor, SourceScope, ViewKind, ViewSource};
     use notarium_core::ports::{BoardDelta, GroupCount, GroupKey, ViewRef};
+    use notarium_core::query::{FieldFilterAstV1, Predicate, SortSpec};
     use notarium_core::value::ScalarValue;
 
+    fn sample_descriptor(tag: &str) -> Arc<NotaDescriptor> {
+        Arc::new(NotaDescriptor {
+            kind: ViewKind::Board,
+            source: ViewSource {
+                scope: SourceScope::Space,
+                folder: None,
+                recursive: true,
+                classes: std::collections::BTreeSet::from([
+                    notarium_core::classes::DocClass::UserDoc,
+                ]),
+                tags: std::collections::BTreeSet::from([tag.to_owned()]),
+            },
+            filter: FieldFilterAstV1 {
+                version: 1,
+                predicate: Predicate::All(Vec::new()),
+            },
+            sort: SortSpec::default(),
+            group_by: Some("status".into()),
+            date_field: None,
+            columns: Vec::new(),
+            presentation: std::collections::BTreeMap::new(),
+        })
+    }
+
     #[test]
-    fn scrub_space_events_clears_queued_and_late_board_deltas_in_ram() {
+    fn scrub_space_events_clears_queued_and_late_board_notices_in_ram() {
         let scope = HistoryScope {
             space_id: SpaceId::from_bytes([7; 16]),
             incarnation: HistoryIncarnation::from_bytes([8; 16]),
         };
         let channel = SpaceEventChannel::new();
-        let make_delta = |seq: u64| {
-            board_events::ScrubbableBoardDelta::new(BoardDelta {
-                scope: scope.clone(),
-                seq: SpaceSeq::new(seq).unwrap(),
-                view: ViewRef {
-                    note: NoteId::from_bytes([1; 16]),
-                    key: ViewKey::from_bytes([2; 16]),
+        let make_published = |seq: u64| {
+            let view = ViewRef {
+                note: NoteId::from_bytes([1; 16]),
+                key: ViewKey::from_bytes([2; 16]),
+            };
+            board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
+                view.clone(),
+                board_events::BoardNoticePayload::Published(BoardDelta {
+                    scope: scope.clone(),
+                    seq: SpaceSeq::new(seq).unwrap(),
+                    view,
+                    groups: vec![GroupCount {
+                        group: GroupKey::Value(ScalarValue::String("todo".into())),
+                        count: 1,
+                    }],
+                    ranks: vec![(NoteId::from_bytes([3; 16]), "000001".into())],
+                }),
+            ))
+        };
+        let make_lazy = || {
+            let view = ViewRef {
+                note: NoteId::from_bytes([4; 16]),
+                key: ViewKey::from_bytes([5; 16]),
+            };
+            board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
+                view,
+                board_events::BoardNoticePayload::Lazy {
+                    descriptor: sample_descriptor("secret-board-tag"),
+                    budget: 64,
                 },
-                groups: vec![GroupCount {
-                    group: GroupKey::Value(ScalarValue::String("todo".into())),
-                    count: 1,
-                }],
-                ranks: vec![(NoteId::from_bytes([3; 16]), "000001".into())],
-            })
+            ))
         };
 
-        let queued_delta = make_delta(5);
-        SpaceEventChannel::track_board_delta(
+        let queued_published = make_published(5);
+        SpaceEventChannel::track_board_notice(
             &channel.scrub,
             &scope,
             SpaceSeq::new(5).unwrap(),
-            &queued_delta,
+            &queued_published,
         );
-        assert!(queued_delta.clone_payload().is_some());
+        let queued_lazy = make_lazy();
+        SpaceEventChannel::track_board_notice(
+            &channel.scrub,
+            &scope,
+            SpaceSeq::new(6).unwrap(),
+            &queued_lazy,
+        );
+        assert!(queued_published.clone_data().is_some());
+        assert!(queued_lazy.clone_data().is_some());
 
         let queued_space = events::ScrubbableSpaceEvent::new(notarium_core::ports::SpaceEvent {
             scope: scope.clone(),
@@ -1567,12 +1598,16 @@ mod event_scrub_tests {
         );
         assert!(queued_space.clone_event().is_some());
 
-        // Purge/redaction at seq 10 must immediately clear queued payloads in RAM
-        // before any subscriber polls, and record scrub_floor = 10 for late notices.
+        // Purge/redaction at seq 10 must immediately clear queued published, lazy,
+        // and space payloads in RAM before any subscriber polls.
         SpaceEventChannel::scrub_through(&channel.scrub, &scope, SpaceSeq::new(10).unwrap());
         assert!(
-            queued_delta.clone_payload().is_none(),
-            "queued BoardDelta payload must be scrubbed in RAM immediately on erasure"
+            queued_published.clone_data().is_none(),
+            "queued Published BoardNotice must be scrubbed in RAM immediately on erasure"
+        );
+        assert!(
+            queued_lazy.clone_data().is_none(),
+            "queued Lazy BoardNotice descriptor and metadata must be scrubbed in RAM immediately"
         );
         assert!(
             queued_space.clone_event().is_none(),
@@ -1580,26 +1615,36 @@ mod event_scrub_tests {
         );
 
         // Late notice at seq 9 <= floor 10 must be cleared on enqueue; newer seq 11 must survive.
-        let late_delta = make_delta(9);
-        SpaceEventChannel::track_board_delta(
+        let late_notice = make_published(9);
+        SpaceEventChannel::track_board_notice(
             &channel.scrub,
             &scope,
             SpaceSeq::new(9).unwrap(),
-            &late_delta,
+            &late_notice,
         );
-        let newer_delta = make_delta(11);
-        SpaceEventChannel::track_board_delta(
+        let late_lazy = make_lazy();
+        SpaceEventChannel::track_board_notice(
+            &channel.scrub,
+            &scope,
+            SpaceSeq::new(10).unwrap(),
+            &late_lazy,
+        );
+        let newer_notice = make_published(11);
+        SpaceEventChannel::track_board_notice(
             &channel.scrub,
             &scope,
             SpaceSeq::new(11).unwrap(),
-            &newer_delta,
+            &newer_notice,
         );
-        assert!(late_delta.clone_payload().is_none());
-        assert!(newer_delta.clone_payload().is_some());
+        assert!(late_notice.clone_data().is_none());
+        assert!(late_lazy.clone_data().is_none());
+        assert!(newer_notice.clone_data().is_some());
     }
 
     #[tokio::test]
-    async fn hydrate_erasure_scrubs_space_events_and_invalidates_pre_purge_retained_reads() {
+    async fn hydrate_erasure_scrubs_events_unlinks_checkpoints_and_preserves_post_purge_reads() {
+        use crate::index::FastIndexBuilder;
+        use crate::mmap::IndexIdentity;
         use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
         use notarium_core::{
             auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
@@ -1607,9 +1652,9 @@ mod event_scrub_tests {
             epoch::DataRoot,
             model::LifecycleMask,
             ports::{
-                CallBudget, Cancellation, CreateNote, DeleteDisposition, DeleteNote,
-                MaintenanceContext, Mutation, NoteQuery, NoteWritePort, PageLimit, Preconditions,
-                ServiceAuthority, ServicePurpose, SpaceContext,
+                CallBudget, Cancellation, CreateNote, MaintenanceContext, Mutation, NoteQuery,
+                NoteWritePort, PageLimit, Preconditions, ServiceAuthority, ServicePurpose,
+                SpaceContext,
             },
             query::{FieldFilterAstV1, Predicate, ReadRequest, SortSpec},
             receipt::{AwaitWatermarks, CausalBasis, CommandIdentity},
@@ -1640,7 +1685,7 @@ mod event_scrub_tests {
                 authority: ServiceAuthority::admit(ServicePurpose::Projection),
                 budget: make_budget(),
             },
-            root,
+            root.clone(),
             ProjectionGeneration::new(1).unwrap(),
             ProjectionConfig::default(),
         )
@@ -1718,99 +1763,207 @@ mod event_scrub_tests {
             receipts.push(committed.receipt);
         }
 
-        // Open a paginated read with `limit = 1` so `engine.reads` retains a pre-purge ReadState.
-        let page1 = engine
+        let make_query = || NoteQuery {
+            folder: None,
+            recursive: true,
+            classes: BTreeSet::from([DocClass::UserDoc]),
+            lifecycle: LifecycleMask::Active,
+            filter: FieldFilterAstV1 {
+                version: 1,
+                predicate: Predicate::All(Vec::new()),
+            },
+            tag: None,
+            sort: SortSpec::default(),
+            limit: PageLimit::new(1).unwrap(),
+        };
+
+        // Open a paginated read at seq 2 so `engine.reads` retains a pre-purge cursor
+        // and the Space slot has already published a live cut.
+        let page_before = engine
             .list_notes(
                 owner.clone(),
                 ReadRequest::Open {
-                    query: NoteQuery {
-                        folder: None,
-                        recursive: true,
-                        classes: BTreeSet::from([DocClass::UserDoc]),
-                        lifecycle: LifecycleMask::Active,
-                        filter: FieldFilterAstV1 {
-                            version: 1,
-                            predicate: Predicate::All(Vec::new()),
-                        },
-                        tag: None,
-                        sort: SortSpec::default(),
-                        limit: PageLimit::new(1).unwrap(),
-                    },
-                    causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts)),
+                    query: make_query(),
+                    causal: CausalBasis::Await(AwaitWatermarks::from_receipts(receipts.clone())),
                 },
             )
             .await
             .unwrap();
-        let pre_purge_cursor = page1.children.next.expect("paginated read retains cursor");
+        let pre_purge_cursor = page_before
+            .children
+            .next
+            .expect("pre-purge paginated read retains cursor");
 
-        // Track a pre-purge BoardDelta on the Space's SpaceEventChannel.
-        let queued_delta = board_events::ScrubbableBoardDelta::new(BoardDelta {
-            scope: scope.clone(),
-            seq: SpaceSeq::new(2).unwrap(),
-            view: ViewRef {
-                note: note_ids[0].clone(),
-                key: ViewKey::from_bytes([2; 16]),
-            },
-            groups: vec![GroupCount {
-                group: GroupKey::Value(ScalarValue::String("todo".into())),
-                count: 1,
-            }],
-            ranks: vec![(note_ids[0].clone(), "000001".into())],
-        });
+        // Create a third note at seq 3 and open a post-purge cursor at seq 3.
+        let note_3 = NoteId::from_bytes([0xE2; 16]);
+        let committed_3 = canonical
+            .create_note(
+                owner.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: scope.clone(),
+                        actor: actor.clone(),
+                        key: CommandKey::from_bytes([0xE2; 16]),
+                        hash: ContentDigest::from_bytes([0xE2; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note_3,
+                        parent: None,
+                        slug: "note-2".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Note 2\nBody.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let through_seq = committed_3.receipt.seq();
+        let cut_at_through = engine
+            .wait_for_cut(&scope, through_seq, &make_budget(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let checkpointed_at_through =
+            apply::checkpoint(&engine, &cut_at_through, false, &Cancellation::default())
+                .await
+                .unwrap();
+        engine
+            .generation
+            .load()
+            .slot(&scope.space_id)
+            .unwrap()
+            .replace(Some(checkpointed_at_through));
+        let page_at_through = engine
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: make_query(),
+                    causal: CausalBasis::Await(AwaitWatermarks::from_receipts(vec![
+                        committed_3.receipt,
+                    ])),
+                },
+            )
+            .await
+            .unwrap();
+        let post_purge_cursor = page_at_through
+            .children
+            .next
+            .expect("at-cutoff paginated read retains cursor");
+
+        // Plant a pre-purge checkpoint `.mmap` at seq 2 (< through_seq) for the active
+        // generation while the Space slot already has a published cut.
+        let active_store = engine.generation.load().store.clone();
+        let stale_checkpoint_path = root.space_fast_index_with_nonce(
+            active_store.generation(),
+            &scope.space_id,
+            SpaceSeq::new(2).unwrap(),
+            "00000000000000000000000000000002",
+        );
+        std::fs::create_dir_all(stale_checkpoint_path.parent().unwrap()).unwrap();
+        let (stale_handle, _) = FastIndexBuilder::default()
+            .publish(
+                &stale_checkpoint_path,
+                IndexIdentity {
+                    generation: active_store.generation(),
+                    scope: scope.clone(),
+                    seq: SpaceSeq::new(2).unwrap(),
+                },
+            )
+            .unwrap();
+        drop(stale_handle);
+        assert!(
+            stale_checkpoint_path.exists(),
+            "pre-purge checkpoint file must exist before hydrate_erasure"
+        );
+
+        // Track both Published and Lazy BoardNotices at seq 2 on the Space's SpaceEventChannel.
+        let view = ViewRef {
+            note: note_ids[0].clone(),
+            key: ViewKey::from_bytes([2; 16]),
+        };
+        let queued_published =
+            board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
+                view.clone(),
+                board_events::BoardNoticePayload::Published(BoardDelta {
+                    scope: scope.clone(),
+                    seq: SpaceSeq::new(2).unwrap(),
+                    view: view.clone(),
+                    groups: vec![GroupCount {
+                        group: GroupKey::Value(ScalarValue::String("todo".into())),
+                        count: 1,
+                    }],
+                    ranks: vec![(note_ids[0].clone(), "000001".into())],
+                }),
+            ));
+        let queued_lazy =
+            board_events::ScrubbableBoardNotice::new(board_events::test_board_notice_data(
+                view,
+                board_events::BoardNoticePayload::Lazy {
+                    descriptor: sample_descriptor("purged-board-tag"),
+                    budget: 64,
+                },
+            ));
         {
             let mut channels = engine.space_events.write().unwrap();
             let channel = channels
                 .entry(scope.space_id.clone())
                 .or_insert_with(SpaceEventChannel::new);
-            SpaceEventChannel::track_board_delta(
+            SpaceEventChannel::track_board_notice(
                 &channel.scrub,
                 &scope,
                 SpaceSeq::new(2).unwrap(),
-                &queued_delta,
+                &queued_published,
+            );
+            SpaceEventChannel::track_board_notice(
+                &channel.scrub,
+                &scope,
+                SpaceSeq::new(2).unwrap(),
+                &queued_lazy,
             );
         }
-        assert!(queued_delta.clone_payload().is_some());
+        assert!(queued_published.clone_data().is_some());
+        assert!(queued_lazy.clone_data().is_some());
 
-        // Purge note 0 and invoke `hydrate_erasure` directly (mirroring PurgeResync / recovery).
-        let purged = canonical
-            .delete_note(
-                owner.clone(),
-                Mutation {
-                    identity: CommandIdentity {
-                        scope: scope.clone(),
-                        actor,
-                        key: CommandKey::from_bytes([0xE9; 16]),
-                        hash: ContentDigest::from_bytes([0xE9; 32]),
-                    },
-                    preconditions: Preconditions::default(),
-                    input: DeleteNote {
-                        note: note_ids[0].clone(),
-                        disposition: DeleteDisposition::Purge,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-        let purge_seq = purged.receipt.seq();
+        assert!(engine.reads.contains(&pre_purge_cursor.effective_read));
+        assert!(engine.reads.contains(&post_purge_cursor.effective_read));
+
+        // Invoke `hydrate_erasure` directly without triggering the background canonical
+        // apply worker so all assertions strictly verify `hydrate_erasure` itself.
         let erasures = notarium_canonical::ProjectionErasures {
             scope: scope.clone(),
-            through: purge_seq,
-            purged: vec![note_ids[0].clone()],
+            through: through_seq,
+            purged: vec![NoteId::from_bytes([0xEF; 16])],
             redacted: Vec::new(),
         };
-        let active_store = engine.generation.load().store.clone();
         engine
             .hydrate_erasure(&active_store, &erasures)
             .await
             .unwrap();
 
         assert!(
-            queued_delta.clone_payload().is_none(),
-            "hydrate_erasure must scrub queued SpaceEventChannel payloads in RAM"
+            queued_published.clone_data().is_none(),
+            "hydrate_erasure must scrub queued Published BoardNotices in RAM"
         );
-        let cont = engine
+        assert!(
+            queued_lazy.clone_data().is_none(),
+            "hydrate_erasure must scrub queued Lazy BoardNotices in RAM"
+        );
+        assert!(
+            !stale_checkpoint_path.exists(),
+            "hydrate_erasure must physically unlink pre-purge checkpoint .mmap files even after a cut was published"
+        );
+        assert!(
+            !engine.reads.contains(&pre_purge_cursor.effective_read),
+            "hydrate_erasure must evict pre-purge RetainedReads entries from RAM"
+        );
+        assert!(
+            engine.reads.contains(&post_purge_cursor.effective_read),
+            "hydrate_erasure must retain RetainedReads entries captured at or after the purge cutoff"
+        );
+        let pre_cont = engine
             .list_notes(
-                owner,
+                owner.clone(),
                 ReadRequest::Continue {
                     cursor: pre_purge_cursor,
                 },
@@ -1818,11 +1971,23 @@ mod event_scrub_tests {
             .await;
         assert!(
             matches!(
-                cont,
+                pre_cont,
                 Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                     if diagnostic.reason == ValidationReason::CursorStale
             ),
-            "hydrate_erasure must evict pre-purge RetainedReads cursors from RAM, got {cont:?}"
+            "hydrate_erasure must evict pre-purge RetainedReads cursors from RAM, got {pre_cont:?}"
+        );
+        let post_cont = engine
+            .list_notes(
+                owner,
+                ReadRequest::Continue {
+                    cursor: post_purge_cursor,
+                },
+            )
+            .await;
+        assert!(
+            post_cont.is_ok(),
+            "hydrate_erasure must preserve RetainedReads cursors captured at or after the purge cutoff, got {post_cont:?}"
         );
 
         runtime.shutdown().await.unwrap();

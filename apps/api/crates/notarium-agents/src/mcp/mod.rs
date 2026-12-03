@@ -374,6 +374,18 @@ impl ToolRegistry {
             .map_err(|failure| failure.error)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn call_tool_with_egress_for_test(
+        &self,
+        ctx: McpInvocationContext,
+        name: &str,
+        args: Value,
+    ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
+        Box::pin(self.call(ctx, name, args, None))
+            .await
+            .map_err(|failure| Box::new((failure.error, failure.egress)))
+    }
+
     pub(crate) async fn call_tool_for_runtime(
         &self,
         ctx: McpInvocationContext,
@@ -802,15 +814,16 @@ pub(crate) struct ToolCallFailure {
 }
 
 fn check_target(auth: &EngineAuthContext, target: &EgressTarget) -> Result<(), PortError> {
-    match (auth.kind(), target) {
-        (
-            PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. },
-            EgressTarget::ExternalMcp,
-        )
-        | (
-            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_),
-            EgressTarget::InAppProvider { .. },
-        ) => Ok(()),
+    match target {
+        EgressTarget::ExternalMcp if auth.is_external_principal() => Ok(()),
+        EgressTarget::InAppProvider { .. }
+            if matches!(
+                auth.kind(),
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            ) && !auth.is_proposal_read() =>
+        {
+            Ok(())
+        }
         _ => Err(DomainError::AccessDenied.into()),
     }
 }
@@ -866,7 +879,7 @@ struct ExternalMcpAudit {
 }
 
 const MAX_SELECTION_CACHE: usize = 4096;
-type SelectionCacheKey = (SpaceId, Option<FolderId>, Option<FolderId>);
+type SelectionCacheKey = (SpaceId, Option<FolderId>);
 type SelectionCache =
     std::sync::Mutex<std::collections::HashMap<SelectionCacheKey, Option<ProviderSelection>>>;
 
@@ -1357,7 +1370,6 @@ impl<'a> ToolCallContext<'a> {
             let instance_key = (
                 source.scope().space_id.clone(),
                 primary_project.as_ref().map(|p| p.folder_id.clone()),
-                None,
             );
             if let Some(cached) = self
                 .selection_cache
@@ -1421,68 +1433,83 @@ impl<'a> ToolCallContext<'a> {
             self.cache_selection(instance_key, Some(selection.clone()));
             return Ok(Some(selection));
         }
+        let Some(source_grant) = source.auth().spaces().get(&source.scope().space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
         let is_primary = self.auth.pinned_write_space() == Some(&source.scope().space_id);
         let project = if is_primary {
             primary_project.clone()
         } else {
             None
         };
-        let grant_project_root = source
-            .auth()
-            .spaces()
-            .get(&source.scope().space_id)
-            .and_then(|grant| grant.project_root.clone());
         let cache_key = (
             source.scope().space_id.clone(),
             project.as_ref().map(|p| p.folder_id.clone()),
-            grant_project_root,
         );
-        if let Some(cached) = self
+        let mut selection = if let Some(cached) = self
             .selection_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&cache_key)
             .cloned()
         {
-            return cached
-                .map(Some)
-                .ok_or_else(|| DomainError::ResourceNotFound.into());
-        }
-        let mut source = source.clone();
-        source.budget = self.budget();
-        let selection = match self
-            .registry
-            .control
-            .select_provider(
-                source,
-                SelectProvider {
-                    kind: PreferenceModelKind::Completion,
-                    resource: Some(provider.clone()),
-                    model: Some(model.clone()),
-                    project: project.clone(),
-                },
-            )
-            .await
-        {
-            Ok(selection) => selection,
-            Err(error) if corpus::hidden(&error) => {
-                self.cache_selection(cache_key, None);
-                return Err(error);
+            cached.ok_or(DomainError::ResourceNotFound)?
+        } else {
+            // Query live provider consent with the tool call's authoritative
+            // session `self.auth` (matching `self.target.primary_project`), not
+            // a locally `restrict_to_project`-filtered `SpaceContext`.
+            let selection_ctx =
+                SpaceContext::new(self.auth.clone(), source.scope().clone(), self.budget())?;
+            let fetched = match self
+                .registry
+                .control
+                .select_provider(
+                    selection_ctx,
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(provider.clone()),
+                        model: Some(model.clone()),
+                        project: project.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(selection) => selection,
+                Err(error) if corpus::hidden(&error) => {
+                    self.cache_selection(cache_key, None);
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            if &fetched.provider != provider
+                || &fetched.policy.provider != provider
+                || &fetched.model != model
+                || fetched.project != project
+            {
+                return Err(invalid(ValidationReason::SourceMismatch));
             }
-            Err(error) => return Err(error),
+            if !is_primary && fetched.project_only.is_some() {
+                self.cache_selection(cache_key, None);
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            self.cache_selection(cache_key, Some(fetched.clone()));
+            fetched
         };
-        if &selection.provider != provider
-            || &selection.policy.provider != provider
-            || &selection.model != model
-            || selection.project != project
+        if let Some(root) = source_grant.project_root.as_ref()
+            && selection
+                .project_only
+                .as_ref()
+                .is_some_and(|confined| &confined.folder_id != root)
         {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        if !is_primary && selection.project_only.is_some() {
-            self.cache_selection(cache_key, None);
             return Err(DomainError::ResourceNotFound.into());
         }
-        self.cache_selection(cache_key, Some(selection.clone()));
+        selection
+            .policy
+            .allowed_classes
+            .retain(|class| source_grant.read_classes.contains(class));
+        if selection.policy.allowed_classes.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         Ok(Some(selection))
     }
 

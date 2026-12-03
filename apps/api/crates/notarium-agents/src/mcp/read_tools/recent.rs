@@ -223,9 +223,11 @@ pub(super) async fn recent(
     let mut visible_limit_truncated = false;
     let mut candidate_cap_truncated = false;
     let mut observed_foreign = false;
+    let mut observed_foreign_scopes: BTreeMap<SpaceId, SpaceContext> = BTreeMap::new();
     let outcome: Result<Value, PortError> = async {
         for (index, target) in targets.iter().enumerate() {
             let mut read_scope = call.space(target.scope.clone())?;
+            let raw_scope = read_scope.clone();
             let foreign_space = !external
                 && !read_scope.auth().is_instance_space(&target.scope.space_id)
                 && read_scope
@@ -264,6 +266,9 @@ pub(super) async fn recent(
                         // when allowed classes leave no readable classes.
                         call.auth.taint().mark_external_read();
                         observed_foreign = true;
+                        observed_foreign_scopes
+                            .entry(target.scope.space_id.clone())
+                            .or_insert_with(|| raw_scope.clone());
                         if let Some(project) = &target.project {
                             let origin_scope = match read_scope.clone().restrict_to_project(project)
                             {
@@ -311,6 +316,9 @@ pub(super) async fn recent(
                 // project_hint) observes that Space even when its recent activity list is empty.
                 call.auth.taint().mark_external_read();
                 observed_foreign = true;
+                observed_foreign_scopes
+                    .entry(target.scope.space_id.clone())
+                    .or_insert_with(|| raw_scope.clone());
                 if !external
                     && !recorded_folder_origin
                     && let Some(project) = &target.project
@@ -417,7 +425,12 @@ pub(super) async fn recent(
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.page_end = Some(target.last_seq);
                 }
-                observed_foreign |= foreign_space;
+                if foreign_space {
+                    observed_foreign = true;
+                    observed_foreign_scopes
+                        .entry(target.scope.space_id.clone())
+                        .or_insert_with(|| raw_scope.clone());
+                }
                 continue;
             }
             if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
@@ -471,7 +484,12 @@ pub(super) async fn recent(
                     if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                         prog.page_end = Some(target.last_seq);
                     }
-                    observed_foreign |= foreign_space;
+                    if foreign_space {
+                        observed_foreign = true;
+                        observed_foreign_scopes
+                            .entry(target.scope.space_id.clone())
+                            .or_insert_with(|| raw_scope.clone());
+                    }
                     continue;
                 }
             }
@@ -480,9 +498,17 @@ pub(super) async fn recent(
                     && !matches!(error, PortError::Domain(DomainError::ResourceNotFound))
                 {
                     observed_foreign = true;
+                    observed_foreign_scopes
+                        .entry(target.scope.space_id.clone())
+                        .or_insert_with(|| raw_scope.clone());
                 }
             })?;
-            observed_foreign |= foreign_space;
+            if foreign_space {
+                observed_foreign = true;
+                observed_foreign_scopes
+                    .entry(target.scope.space_id.clone())
+                    .or_insert_with(|| raw_scope.clone());
+            }
             let ChangeReadResult::Log(page) = page else {
                 return Err(invalid(ValidationReason::InvalidState));
             };
@@ -921,11 +947,16 @@ pub(super) async fn recent(
         Ok(result)
     }
     .await;
-    outcome.inspect_err(|_| {
-        if observed_foreign {
-            call.commit_external_read();
+    if outcome.is_err() && observed_foreign {
+        call.commit_external_read();
+        if !external {
+            for mut space_ctx in observed_foreign_scopes.into_values() {
+                space_ctx.budget = call.budget();
+                let _ = corpus::record_space_origin(call, &space_ctx).await;
+            }
         }
-    })
+    }
+    outcome
 }
 
 struct Candidate {

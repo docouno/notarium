@@ -1667,6 +1667,14 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
     );
 
     // Secondary Shared Spaces must NEVER carry project_root (only Space-wide grants).
+    let run_owner = owner
+        .for_agent_run(
+            AgentRunId::from_bytes([0x66; 16]),
+            s1.clone(),
+            ChatAudience::Personal,
+            owner.spaces().clone(),
+        )
+        .unwrap();
     let bad_secondary_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes([9; 16]),
         model: ModelProfileId::from_bytes([8; 16]),
@@ -1692,6 +1700,13 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
     ]);
     assert_eq!(
         owner
+            .for_in_app_provider(bad_secondary_scope.clone(), bad_secondary_grants.clone())
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority),
+        "DirectHuman must be rejected by for_in_app_provider"
+    );
+    assert_eq!(
+        run_owner
             .for_in_app_provider(bad_secondary_scope.clone(), bad_secondary_grants)
             .unwrap_err(),
         DomainError::validation(ValidationReason::ScopeMismatch),
@@ -1715,7 +1730,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
             },
         ),
     ]);
-    let narrowed = owner
+    let narrowed = run_owner
         .for_in_app_provider(bad_secondary_scope, space_wide_grants)
         .unwrap();
     assert!(narrowed.can_view_resource(&inst_skill).is_ok());
@@ -1754,7 +1769,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
             project_root: Some(proj_a.clone()),
         },
     )]);
-    let owner_via_provider = owner
+    let owner_via_provider = run_owner
         .for_in_app_provider(single_proj_scope.clone(), single_proj_grants.clone())
         .unwrap();
     assert_eq!(
@@ -2199,7 +2214,17 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
             project_root: Some(proj_a.clone()),
         },
     )]);
-    let narrowed = caller.for_in_app_provider(proj_scope, proj_grants).unwrap();
+    let caller_run = caller
+        .for_agent_run(
+            AgentRunId::from_bytes([0x71; 16]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            caller.spaces().clone(),
+        )
+        .unwrap();
+    let narrowed = caller_run
+        .for_in_app_provider(proj_scope, proj_grants)
+        .unwrap();
     assert_eq!(
         narrowed.spaces().get(&space_id).unwrap().project_root,
         Some(proj_a.clone()),
@@ -2247,7 +2272,7 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
         },
     )]);
     assert_eq!(
-        caller
+        caller_run
             .for_in_app_provider(encrypted_only, encrypted_grants)
             .unwrap_err(),
         DomainError::validation(ValidationReason::ProviderConsentRequired)
@@ -2310,6 +2335,13 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
         },
     )]);
     let no_skill_ctx = with_instance
+        .for_agent_run(
+            AgentRunId::from_bytes([0x72; 16]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            with_instance.spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(no_skill_scope, no_skill_grants)
         .unwrap();
     assert!(
@@ -2368,6 +2400,13 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
         .with_instance_space(Some(inst_id.clone())),
     );
     let active_iap = skill_with_instance
+        .for_agent_run(
+            AgentRunId::from_bytes([0x73; 16]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            skill_with_instance.spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -2459,7 +2498,47 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
     )
     .for_pat(multi_spaces.clone())
     .unwrap();
-    let iap_multi = base_pat
+    // PAT cannot derive InAppProvider directly.
+    assert_eq!(
+        base_pat
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([1; 16]),
+                    model: ModelProfileId::from_bytes([2; 16]),
+                    primary_space: space_id.clone(),
+                    primary_project: None,
+                    primary_classes: BTreeSet::from([DocClass::UserDoc]),
+                },
+                BTreeMap::from([(
+                    space_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                )]),
+            )
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+    let base_run_multi = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x7B; 16]),
+            GrantId::from_bytes([0x7C; 16]),
+            multi_spaces.clone(),
+            false,
+        )
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x7E; 16],
+        ))),
+    )
+    .for_agent_run(
+        AgentRunId::from_bytes([0x7F; 16]),
+        space_id.clone(),
+        ChatAudience::Personal,
+        multi_spaces.clone(),
+    )
+    .unwrap();
+    let iap_multi = base_run_multi
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -2495,12 +2574,10 @@ fn in_app_provider_intersects_flat_grants_and_sanitizes_encrypted() {
             multi_spaces.clone(),
             false,
         )
-        .with_credential(AuthenticatedCredential::Pat(
-            CredentialTokenId::parse("0123456789ab").unwrap(),
-        )),
+        .with_credential(AuthenticatedCredential::Session(AuthSessionId::from_bytes(
+            [0x7E; 16],
+        ))),
     )
-    .for_pat(multi_spaces)
-    .unwrap()
     .restrict_to_spaces(&BTreeSet::from([sec_space]));
     assert_eq!(
         sec_only_sub
@@ -2579,34 +2656,56 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     assert!(human.human_management());
     assert!(human.authorize_ability_mutation().is_ok());
 
-    // 1. `for_in_app_provider` strips `human_management` and `ability_write`, and
+    // 1. `for_in_app_provider` rejects DirectHuman/Pat/OAuth by construction, and
+    //    on AgentRun strips `human_management` and `ability_write` while
     //    `for_proposal_human` rejects an `InAppProvider` prior context.
-    let iap = human
-        .for_in_app_provider(
-            InAppProviderScope {
-                provider: ProviderResourceId::from_bytes([1; 16]),
-                model: ModelProfileId::from_bytes([2; 16]),
-                primary_space: primary_id.clone(),
-                primary_project: None,
-                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+    let iap_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([1; 16]),
+        model: ModelProfileId::from_bytes([2; 16]),
+        primary_space: primary_id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+    };
+    let iap_grants = BTreeMap::from([
+        (
+            primary_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
+                project_root: None,
             },
-            BTreeMap::from([
-                (
-                    primary_id.clone(),
-                    ProviderSpaceGrant {
-                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Profile]),
-                        project_root: None,
-                    },
-                ),
-                (
-                    secondary_id.clone(),
-                    ProviderSpaceGrant {
-                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-                        project_root: None,
-                    },
-                ),
-            ]),
+        ),
+        (
+            secondary_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                project_root: None,
+            },
+        ),
+    ]);
+    assert_eq!(
+        human
+            .for_in_app_provider(iap_scope.clone(), iap_grants.clone())
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+    let oauth_ctx = human
+        .for_oauth(GrantId::from_bytes([0x87; 16]), human.spaces().clone())
+        .unwrap();
+    assert_eq!(
+        oauth_ctx
+            .for_in_app_provider(iap_scope.clone(), iap_grants.clone())
+            .unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority)
+    );
+    let iap = human
+        .for_agent_run(
+            AgentRunId::from_bytes([0x86; 16]),
+            primary_id.clone(),
+            ChatAudience::Personal,
+            human.spaces().clone(),
         )
+        .unwrap()
+        .for_in_app_provider(iap_scope, iap_grants)
         .unwrap();
     assert!(!iap.human_management());
     assert_eq!(
@@ -2721,7 +2820,15 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
             [0x8F; 16],
         ))),
     );
-    let profile_only_iap = profile_owner
+    let profile_run = profile_owner
+        .for_agent_run(
+            AgentRunId::from_bytes([0x8E; 16]),
+            primary_id.clone(),
+            ChatAudience::Personal,
+            profile_owner.spaces().clone(),
+        )
+        .unwrap();
+    let profile_only_iap = profile_run
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -2767,7 +2874,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         "intersect_current with Shared audience must strip Profile before reconciling InAppProvider"
     );
     // And when `UserDoc` + `Profile` are both consented, Shared retains `UserDoc` and drops `Profile`.
-    let mixed_iap = profile_owner
+    let mixed_iap = profile_run
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -2883,7 +2990,15 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         .with_human_management(true)
         .with_instance_space(Some(instance_id.clone())),
     );
-    let inst_primary_err = human_with_inst.for_in_app_provider(
+    let run_with_inst = human_with_inst
+        .for_agent_run(
+            AgentRunId::from_bytes([0x96; 16]),
+            primary_id.clone(),
+            ChatAudience::Personal,
+            human_with_inst.spaces().clone(),
+        )
+        .unwrap();
+    let inst_primary_err = run_with_inst.for_in_app_provider(
         InAppProviderScope {
             provider: ProviderResourceId::from_bytes([1; 16]),
             model: ModelProfileId::from_bytes([2; 16]),
@@ -2970,7 +3085,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     );
 
     // Disjoint read_classes (`Skill` requested on a `UserDoc`-only secondary Space) drops that Space.
-    let disjoint_iap = human_with_inst
+    let disjoint_iap = run_with_inst
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -3006,7 +3121,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     // Narrower `scope.primary_classes` must intersect `spaces[primary_space].read_classes`,
     // and `primary_grant.project_root` must backfill `InAppProviderScope.primary_project`.
     let pinned_proj = FolderId::from_bytes([0x99; 16]);
-    let narrowed_primary_iap = human_with_inst
+    let narrowed_primary_iap = run_with_inst
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -3046,7 +3161,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     );
 
     // Calling `restrict_to_project` on an unpinned `InAppProvider` context also backfills `primary_project`.
-    let unpinned_iap = human_with_inst
+    let unpinned_iap = run_with_inst
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -3142,5 +3257,34 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
     assert!(
         intersected.readonly_system_abilities().is_empty(),
         "intersect_current must clear Keeper readonly_system_abilities when Skill is dropped"
+    );
+
+    // `intersect_current` MUST propagate `current.taint()` without mutating `self.taint()`,
+    // and MUST propagate `current.is_proposal_read()` monotonically while rejecting
+    // invalid DirectHuman + InAppProvider combinations.
+    let clean_self = human_with_inst.with_staged_taint();
+    let tainted_current = human_with_inst.with_staged_taint();
+    tainted_current.taint().mark_external_read();
+    let merged_tainted = clean_self.intersect_current(&tainted_current).unwrap();
+    assert!(
+        merged_tainted.taint().is_tainted(),
+        "intersect_current must preserve taint from current"
+    );
+    assert!(
+        !clean_self.taint().is_tainted(),
+        "intersect_current must not mutate self's detached BranchTaint"
+    );
+    let merged_prop = clean_self.intersect_current(&prop_ro).unwrap();
+    assert!(merged_prop.is_proposal_read());
+    assert!(!merged_prop.is_interactive_direct_human());
+    assert!(!merged_prop.is_external_principal());
+    assert!(human_with_inst.is_interactive_direct_human());
+    assert!(human_with_inst.is_external_principal());
+    assert!(!run_with_inst.is_external_principal());
+    assert!(!disjoint_iap.is_external_principal());
+    assert_eq!(
+        clean_self.intersect_current(&disjoint_iap).unwrap_err(),
+        DomainError::validation(ValidationReason::InvalidAuthority),
+        "intersect_current must reject fabricating a DirectHuman + InAppProvider context"
     );
 }

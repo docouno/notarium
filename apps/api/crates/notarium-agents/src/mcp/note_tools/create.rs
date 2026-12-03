@@ -589,7 +589,7 @@ async fn prepare_links_journaled(
                                 notarium_core::receipt::CausalBasis::Await(Default::default()),
                             )
                             .await?;
-                            if created_meta.metadata.lifecycle() == Lifecycle::Purged {
+                            if super::is_note_metadata_hidden(&created_meta.metadata, true) {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                             created_meta.metadata.listing(scope.auth())?;
@@ -711,23 +711,18 @@ async fn execute(
             folder_page: prepared.folder_page,
         },
     };
-    let check_replay = placement.replayed || prepared.draft.idempotency_key.is_some();
-    let checked_before = if check_replay {
-        super::verify_note_replay_write(
-            call,
-            &scope,
-            &prepared.note,
-            true,
-            CausalBasis::Await(Default::default()),
-        )
-        .await?
-    } else {
-        false
-    };
+    let checked_before = super::verify_note_replay_write(
+        call,
+        &scope,
+        &prepared.note,
+        true,
+        CausalBasis::Await(Default::default()),
+    )
+    .await?;
     let writer = call.corpus_writer(scope.clone()).await?;
     let committed = call.registry.engine.create_note_at(writer, write).await?;
     call.mark_committed();
-    if check_replay && !checked_before {
+    if !checked_before {
         super::verify_note_replay_write(
             call,
             &scope,

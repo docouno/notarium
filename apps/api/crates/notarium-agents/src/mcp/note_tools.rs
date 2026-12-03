@@ -130,15 +130,27 @@ pub(in crate::mcp) fn authorize_note_write(
     Ok(())
 }
 
+pub(in crate::mcp) fn is_note_metadata_hidden(
+    metadata: &notarium_core::classes::ClassifiedMetadata,
+    allow_trashed: bool,
+) -> bool {
+    let lifecycle_hidden = if allow_trashed {
+        metadata.lifecycle() == Lifecycle::Purged
+            || metadata.current_lifecycle() == Lifecycle::Purged
+    } else {
+        metadata.lifecycle() != Lifecycle::Active
+            || metadata.current_lifecycle() != Lifecycle::Active
+    };
+    lifecycle_hidden
+        || metadata.class() == DocClass::EncryptedNote
+        || metadata.current_class() == DocClass::EncryptedNote
+}
+
 pub(in crate::mcp) fn authorize_metadata_note_write(
     scope: &SpaceContext,
     metadata: &notarium_core::classes::ClassifiedMetadata,
 ) -> Result<(), PortError> {
-    if metadata.class() == DocClass::EncryptedNote
-        || metadata.current_class() == DocClass::EncryptedNote
-        || metadata.lifecycle() == Lifecycle::Purged
-        || metadata.current_lifecycle() == Lifecycle::Purged
-    {
+    if is_note_metadata_hidden(metadata, true) {
         return Err(DomainError::ResourceNotFound.into());
     }
     if metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill {
@@ -306,12 +318,7 @@ async fn snapshot(
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    let doc_meta = read.document.metadata();
-    if doc_meta.class() == DocClass::EncryptedNote
-        || doc_meta.current_class() == DocClass::EncryptedNote
-        || doc_meta.lifecycle() == Lifecycle::Purged
-        || doc_meta.current_lifecycle() == Lifecycle::Purged
-    {
+    if is_note_metadata_hidden(&read.document.metadata(), true) {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(read)
@@ -347,11 +354,7 @@ async fn metadata_snapshot(
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    if read.metadata.class() == DocClass::EncryptedNote
-        || read.metadata.current_class() == DocClass::EncryptedNote
-        || read.metadata.lifecycle() == Lifecycle::Purged
-        || read.metadata.current_lifecycle() == Lifecycle::Purged
-    {
+    if is_note_metadata_hidden(&read.metadata, true) {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(read)

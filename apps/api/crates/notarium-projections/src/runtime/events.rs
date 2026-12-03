@@ -27,7 +27,8 @@ use tokio::sync::{RwLockReadGuard, broadcast, watch};
 use super::{
     ProjectionEngine, PublishedCut, SpaceSlot, apply,
     board_events::{
-        BoardAudience, BoardNotice, BoardNoticePayload, MAX_BOARD_EVENT_ITEMS, ScrubbableBoardDelta,
+        BoardAudience, BoardNotice, BoardNoticeData, BoardNoticePayload, MAX_BOARD_EVENT_ITEMS,
+        ScrubbableBoardNotice,
     },
 };
 
@@ -854,18 +855,21 @@ async fn publish_board(
         })??,
     };
     if let Some(definition) = definition {
+        let payload = if delta.groups.len() + delta.ranks.len() < MAX_BOARD_EVENT_ITEMS {
+            BoardNoticePayload::Published(delta.clone())
+        } else {
+            BoardNoticePayload::ResyncOnly
+        };
         engine.emit_board(BoardNotice {
-            scope: delta.scope.clone(),
+            scope: delta.scope,
             seq: delta.seq,
             generation: cut.cut.generation,
-            view: delta.view.clone(),
-            source: Arc::new(definition.source),
-            affected: Arc::from([]),
-            payload: if delta.groups.len() + delta.ranks.len() < MAX_BOARD_EVENT_ITEMS {
-                BoardNoticePayload::Published(ScrubbableBoardDelta::new(delta))
-            } else {
-                BoardNoticePayload::ResyncOnly
-            },
+            data: ScrubbableBoardNotice::new(BoardNoticeData {
+                view: delta.view,
+                source: Arc::new(definition.source),
+                affected: Arc::from([]),
+                payload,
+            }),
         });
     }
     Ok(())
@@ -1415,32 +1419,44 @@ async fn board_delivery<'engine>(
     notice: &mut BoardNotice,
 ) -> Result<Option<EventDelivery<'engine>>, PortError> {
     let mut head_retries = 0usize;
+    let mut resync_only = false;
     loop {
         if !wait_event_publication(engine, notice.generation).await? {
             return Ok(None);
         }
         let early_floor = engine.erasure_floor(&notice.scope);
         if notice.seq <= early_floor {
-            notice.payload = BoardNoticePayload::ResyncOnly;
+            resync_only = true;
         }
         let live = engine.live_handle(&notice.scope)?;
-        let (head, lazy_compute) = {
+        let (head, view, source, lazy_compute) = {
             let permit = live.read(&ctx.budget).await?;
             can_view_entry(ctx, &permit)?;
             if notice.seq > permit.head() {
                 return Ok(None);
             }
-            let Some(audience) = board_audience_now(ctx, &permit, notice)? else {
+            let Some(data) = notice.data.clone_data() else {
+                drop(permit);
+                let floor = engine.erasure_floor(&notice.scope);
+                return transport_refresh(
+                    engine,
+                    ctx,
+                    notice.generation,
+                    delivered,
+                    Some(floor.max(notice.seq)),
+                )
+                .await;
+            };
+            let Some(audience) = board_audience_now(ctx, &permit, &data)? else {
                 return Ok(None);
             };
             if audience == BoardAudience::Scoped
-                && !notice.affected_visible(ctx, &permit, &notice.source)?
+                && !data.affected_visible(ctx, &permit, &data.source)?
             {
                 return Ok(None);
             }
             let floor = engine.erasure_floor(&notice.scope);
             if notice.seq <= floor {
-                notice.payload = BoardNoticePayload::ResyncOnly;
                 drop(permit);
                 return transport_refresh(
                     engine,
@@ -1452,26 +1468,20 @@ async fn board_delivery<'engine>(
                 .await;
             }
             if permit.head() == notice.seq {
-                match (
-                    audience,
-                    std::mem::replace(&mut notice.payload, BoardNoticePayload::ResyncOnly),
-                ) {
-                    (BoardAudience::Full, BoardNoticePayload::Lazy { descriptor, budget }) => {
-                        (permit.head(), Some((descriptor, budget)))
-                    }
-                    (BoardAudience::Full, BoardNoticePayload::Published(slot)) => {
-                        let Some(delta) = slot.clone_payload() else {
-                            drop(permit);
-                            let floor = engine.erasure_floor(&notice.scope);
-                            return transport_refresh(
-                                engine,
-                                ctx,
-                                notice.generation,
-                                delivered,
-                                Some(floor.max(notice.seq)),
-                            )
-                            .await;
-                        };
+                let payload = if resync_only {
+                    BoardNoticePayload::ResyncOnly
+                } else {
+                    resync_only = true;
+                    data.payload
+                };
+                match (audience, payload) {
+                    (BoardAudience::Full, BoardNoticePayload::Lazy { descriptor, budget }) => (
+                        permit.head(),
+                        data.view,
+                        data.source,
+                        Some((descriptor, budget)),
+                    ),
+                    (BoardAudience::Full, BoardNoticePayload::Published(delta)) => {
                         let Ok(admission) = engine.current_admission(notice.generation) else {
                             continue;
                         };
@@ -1503,15 +1513,33 @@ async fn board_delivery<'engine>(
                     }
                 }
             } else {
-                (permit.head(), None)
+                (permit.head(), data.view, data.source, None)
             }
         };
 
         if let Some((descriptor, budget)) = lazy_compute {
             let delta = engine
-                .compute_board_delta(notice, &descriptor, budget)
+                .compute_board_delta(
+                    &notice.scope,
+                    notice.generation,
+                    notice.seq,
+                    &view,
+                    source.folder(),
+                    &descriptor,
+                    budget,
+                )
                 .await?;
             let floor = engine.erasure_floor(&notice.scope);
+            let Some(data) = notice.data.clone_data() else {
+                return transport_refresh(
+                    engine,
+                    ctx,
+                    notice.generation,
+                    delivered,
+                    Some(floor.max(notice.seq)),
+                )
+                .await;
+            };
             if notice.seq <= floor {
                 return transport_refresh(
                     engine,
@@ -1526,10 +1554,10 @@ async fn board_delivery<'engine>(
             can_view_entry(ctx, &permit)?;
             if permit.head() != notice.seq {
                 // Canonical head moved while materializing the board payload.
-                // Re-enter the loop with `ResyncOnly` to validate the current source.
+                // Re-enter the loop with `resync_only = true` to validate the current source.
                 continue;
             }
-            let Some(audience) = board_audience_now(ctx, &permit, notice)? else {
+            let Some(audience) = board_audience_now(ctx, &permit, &data)? else {
                 return Ok(None);
             };
             let Ok(admission) = engine.current_admission(notice.generation) else {
@@ -1556,7 +1584,7 @@ async fn board_delivery<'engine>(
 
         // Counts may include now-hidden contributors. Keep only the immutable
         // source facts while the projection catches up to the canonical head.
-        notice.payload = BoardNoticePayload::ResyncOnly;
+        resync_only = true;
 
         let cut = engine
             .wait_for_cut(&notice.scope, head, &ctx.budget, ctx.budget.remaining)
@@ -1565,11 +1593,22 @@ async fn board_delivery<'engine>(
             return Ok(None);
         }
         let definition = engine
-            .board_definition(&cut, cut.cut.projected_seq, &notice.view)
+            .board_definition(&cut, cut.cut.projected_seq, &view)
             .await;
         let permit = live.read(&ctx.budget).await?;
         can_view_entry(ctx, &permit)?;
         let floor = engine.erasure_floor(&notice.scope);
+        let Some(data) = notice.data.clone_data() else {
+            drop(permit);
+            return transport_refresh(
+                engine,
+                ctx,
+                notice.generation,
+                delivered,
+                Some(floor.max(notice.seq)),
+            )
+            .await;
+        };
         if notice.seq <= floor {
             drop(permit);
             return transport_refresh(
@@ -1595,14 +1634,14 @@ async fn board_delivery<'engine>(
             Err(PortError::Domain(ref error)) if error.requires_resync() => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(previous) = board_audience_now(ctx, &permit, notice)? else {
+        let Some(previous) = board_audience_now(ctx, &permit, &data)? else {
             return Ok(None);
         };
         let Some(current) = definition.source.audience(ctx, &permit) else {
             return Ok(None);
         };
         if (previous == BoardAudience::Scoped || current == BoardAudience::Scoped)
-            && !notice.affected_visible(ctx, &permit, &definition.source)?
+            && !data.affected_visible(ctx, &permit, &definition.source)?
         {
             return Ok(None);
         }
@@ -1623,16 +1662,15 @@ async fn board_delivery<'engine>(
 fn board_audience_now(
     ctx: &SpaceContext,
     permit: &LiveReadPermit,
-    notice: &BoardNotice,
+    data: &BoardNoticeData,
 ) -> Result<Option<BoardAudience>, PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, &notice.view.note, true)?
-    else {
+    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, &data.view.note, true)? else {
         return Ok(None);
     };
     if ctx.auth().can_view_resource(&facts).is_err() {
         return Ok(None);
     }
-    Ok(notice.source.audience(ctx, permit))
+    Ok(data.source.audience(ctx, permit))
 }
 
 fn board_ranks_visible(

@@ -246,9 +246,7 @@ pub(super) async fn finish(
     }
     forbid_keeper_chat_mutation(ctx.auth())?;
     let authenticated = if recover {
-        ctx.auth().kind() == &PrincipalKind::DirectHuman
-            && ctx.auth().in_app_provider().is_none()
-            && ctx.auth().authorize_proposal_read().is_err()
+        ctx.auth().is_interactive_direct_human()
     } else {
         ctx.auth().kind() == &PrincipalKind::AgentRun(request.expected_run.clone())
     };
@@ -416,6 +414,11 @@ pub(super) async fn dismiss_pending(
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
     forbid_keeper_chat_mutation(ctx.auth())?;
+    if !matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_))
+        && !ctx.auth().is_interactive_direct_human()
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+    }
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "dismiss_chat_input");
     let budget = ctx.budget.clone();
     let owned = store.clone();
@@ -460,7 +463,7 @@ pub(super) async fn dismiss_pending(
                             active_id == Some(id.as_str())
                                 && use_current_claim(&thread, &owned, &space)
                         }
-                        _ => {
+                        PrincipalKind::DirectHuman if ctx.auth().is_interactive_direct_human() => {
                             author == ctx.auth().principal().as_str()
                                 || thread.owner == *ctx.auth().principal()
                                 || (stale
@@ -473,6 +476,7 @@ pub(super) async fn dismiss_pending(
                                         },
                                     ))
                         }
+                        _ => false,
                     };
                     if !allowed {
                         return Err(DomainError::ResourceNotFound.into());

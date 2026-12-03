@@ -16,8 +16,8 @@ use crate::{
 use notarium_core::{
     DomainError,
     auth::{
-        ChatAudience, EngineAuthContext, InAppProviderScope, ProviderSpaceGrant, Space, SpaceKind,
-        SpaceLifecycle,
+        ChatAudience, EngineAuthContext, InAppProviderScope, PrincipalKind, ProviderSpaceGrant,
+        Space, SpaceKind, SpaceLifecycle,
     },
     classes::{DocClass, ProviderAudience, ProviderPolicy},
     error::{CommitEffect, PortError, ValidationReason},
@@ -941,6 +941,9 @@ impl ProviderService {
         request: SelectProvider,
     ) -> Result<ProviderSelection, PortError> {
         self.control.reject_search_indexing(ctx.auth())?;
+        if ctx.auth().is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
         let budget = OperationBudget::new(ctx.budget.clone());
         // Revalidate caller membership and Space grant before probing live
         // canonical Space/project history.
@@ -951,6 +954,9 @@ impl ProviderService {
         budget
             .run(pre_tx.rollback(), CommitEffect::NotCommitted)
             .await?;
+        if pre_auth.is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
         let Some(pre_grant) = pre_auth.spaces().get(&ctx.scope().space_id) else {
             return Err(unavailable());
         };
@@ -964,6 +970,28 @@ impl ProviderService {
                 .is_some_and(|root| root != &project.folder_id)
             {
                 return Err(DomainError::ResourceNotFound.into());
+            }
+        }
+        if request.kind == PreferenceModelKind::Completion
+            && let Some(iap) = pre_auth.in_app_provider()
+        {
+            if request
+                .resource
+                .as_ref()
+                .is_some_and(|resource| resource != &iap.provider)
+                || request
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model != &iap.model)
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
+            if ctx.scope().space_id == iap.primary_space {
+                if request.project != iap.primary_project {
+                    return Err(DomainError::AccessDenied.into());
+                }
+            } else if request.project.is_some() {
+                return Err(DomainError::AccessDenied.into());
             }
         }
         let pre_ctx = SpaceContext::new(
@@ -980,6 +1008,9 @@ impl ProviderService {
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;
         let selected=budget.run(async {
+            if auth.is_proposal_read() {
+                return Err(DomainError::AccessDenied.into());
+            }
             let now=self.control.clock.now_ms()?;
             let (id,model_id)=if let Some(id)=request.resource { (id,request.model) }
             else if let Some(model)=request.model {
@@ -999,11 +1030,35 @@ impl ProviderService {
             let credential=credential_for_selection(tx.inner_mut(),&resource).await.map_err(|_| unavailable())?;
             let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
             let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
+            if request.kind == PreferenceModelKind::Completion
+                && let Some(iap) = auth.in_app_provider()
+                && (id != iap.provider || model_id != iap.model)
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
             let loaded=model_info(&model_read(tx.inner_mut(),&resource.id,model_id.as_str()).await.map_err(|_| unavailable())?)?;
             if !matches_preference_kind(&loaded.model.kind, request.kind) {
                 return Err(unavailable());
             }
-            let admission=policy(tx.inner_mut(),&auth,&resource,credential_epoch,&space.space,request.project.as_ref(),now,false).await?;
+            let mut admission=policy(tx.inner_mut(),&auth,&resource,credential_epoch,&space.space,request.project.as_ref(),now,false).await?;
+            if request.kind == PreferenceModelKind::Completion
+                && let Some(iap) = auth.in_app_provider()
+            {
+                if space.space.id == iap.primary_space {
+                    if request.project != iap.primary_project {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    admission
+                        .policy
+                        .allowed_classes
+                        .retain(|class| iap.primary_classes.contains(class));
+                    if admission.policy.allowed_classes.is_empty() {
+                        return Err(invalid(ValidationReason::ProviderConsentRequired));
+                    }
+                } else if request.project.is_some() || admission.project_only.is_some() {
+                    return Err(DomainError::AccessDenied.into());
+                }
+            }
             let completion = (loaded.model.kind == ProviderModelKind::Completion).then_some(CompletionModelLimits {
                 max_input_tokens: loaded.model.max_input_tokens,
                 max_output_tokens: loaded.model.max_output_tokens,
@@ -1039,6 +1094,13 @@ impl ProviderService {
         request: NarrowProviderAuth,
     ) -> Result<EngineAuthContext, PortError> {
         self.control.reject_search_indexing(ctx.auth())?;
+        if !matches!(
+            ctx.auth().kind(),
+            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+        ) || ctx.auth().is_proposal_read()
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
         if request
             .primary_project
             .as_ref()
@@ -1054,6 +1116,13 @@ impl ProviderService {
         let narrowed = budget
             .run(
                 async {
+                    if !matches!(
+                        auth.kind(),
+                        PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+                    ) || auth.is_proposal_read()
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
                     if auth.is_instance_space(&request.primary_space) {
                         return Err(unavailable());
                     }

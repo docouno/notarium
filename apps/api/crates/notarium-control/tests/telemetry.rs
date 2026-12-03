@@ -263,6 +263,13 @@ async fn exercise(pg: bool) {
     }
     let iap_auth = ctx
         .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x54; 16]),
+            personal_space.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([0x55; 16]),

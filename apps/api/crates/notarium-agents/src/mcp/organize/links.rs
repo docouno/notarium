@@ -239,18 +239,12 @@ async fn metadata_snapshot(
             },
         )
         .await?;
-    let lifecycle_hidden = if allow_trashed {
-        found.metadata.lifecycle() == Lifecycle::Purged
-    } else {
-        found.metadata.lifecycle() != Lifecycle::Active
-    };
     if found.metadata.reference().space_id != scope.scope().space_id
         || found.metadata.reference().note_id != *note
         || expected
             .as_ref()
             .is_some_and(|rev| found.metadata.revision() != rev)
-        || lifecycle_hidden
-        || found.metadata.class() == DocClass::EncryptedNote
+        || super::super::note_tools::is_note_metadata_hidden(&found.metadata, allow_trashed)
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -495,7 +489,7 @@ async fn authorize_trashed_replay_source(
     if observed.metadata.reference().space_id != scope.scope().space_id
         || observed.metadata.reference().note_id != *note
         || observed.metadata.lifecycle() != Lifecycle::Trashed
-        || observed.metadata.class() == DocClass::EncryptedNote
+        || super::super::note_tools::is_note_metadata_hidden(&observed.metadata, true)
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -547,7 +541,7 @@ async fn authorize(
                 if live.metadata.reference().space_id != scope.scope().space_id
                     || live.metadata.reference().note_id != *note
                     || live.metadata.lifecycle() != Lifecycle::Trashed
-                    || live.metadata.class() == DocClass::EncryptedNote
+                    || super::super::note_tools::is_note_metadata_hidden(&live.metadata, true)
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }

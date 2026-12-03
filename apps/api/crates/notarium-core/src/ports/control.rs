@@ -306,6 +306,8 @@ pub struct BindEpisodeRole {
     pub episode: EpisodeId,
     pub active_role: AbilityRef,
     pub project_hint: Option<FolderRef>,
+    #[serde(default)]
+    pub clear_project_hint: bool,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum EpisodeMutation {

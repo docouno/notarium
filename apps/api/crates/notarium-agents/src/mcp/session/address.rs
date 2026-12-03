@@ -138,7 +138,7 @@ pub(in super::super) async fn readable_space(
     Ok(space)
 }
 
-async fn admit_in_app_address(
+pub(in super::super) async fn admit_in_app_address(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     project: Option<&FolderRef>,
@@ -180,18 +180,25 @@ pub(in super::super) async fn resolve_space(
     resolve_space_for_project(call, value, None).await
 }
 
+pub(in super::super) async fn resolve_space_raw(
+    call: &ToolCallContext<'_>,
+    value: &str,
+) -> Result<SpaceContext, PortError> {
+    if let Ok(id) = SpaceId::parse(value)
+        && call.account().auth().spaces().contains_key(&id)
+    {
+        space(call, &id).await
+    } else {
+        space_by_slug(call, value).await
+    }
+}
+
 pub(in super::super) async fn resolve_space_for_project(
     call: &ToolCallContext<'_>,
     value: &str,
     project: Option<&FolderRef>,
 ) -> Result<SpaceContext, PortError> {
-    let scope = if let Ok(id) = SpaceId::parse(value)
-        && call.account().auth().spaces().contains_key(&id)
-    {
-        space(call, &id).await?
-    } else {
-        space_by_slug(call, value).await?
-    };
+    let scope = resolve_space_raw(call, value).await?;
     let matching_project = project.filter(|proj| proj.space_id == scope.scope().space_id);
     admit_in_app_address(call, &scope, matching_project).await?;
     Ok(scope)

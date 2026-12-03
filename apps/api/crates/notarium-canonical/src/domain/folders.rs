@@ -1469,11 +1469,7 @@ pub(crate) async fn set_folder_write_lock_impl(
                     note: None,
                 };
                 auth.authorize_direct_write(&check_facts, &check_facts)?;
-                if matches!(
-                    auth.kind(),
-                    notarium_core::auth::PrincipalKind::AgentRun(_)
-                        | notarium_core::auth::PrincipalKind::Keeper(_)
-                ) {
+                if !auth.is_external_principal() {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
                 authorize_folder_subtree_tx(tx, &scope.space_id, &folder_cl, &auth, false).await?;

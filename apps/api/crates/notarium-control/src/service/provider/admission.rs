@@ -282,6 +282,19 @@ impl ProviderService {
                 .revalidate_with_keeper(tx, ctx.auth(), keeper)
                 .await?
         };
+        if auth.is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
+        if auth.in_app_provider().is_some()
+            && (primary.is_none()
+                || embedding_inputs.is_empty()
+                || snapshot
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.kind == ProviderModelKind::Completion))
+        {
+            return Err(DomainError::AccessDenied.into());
+        }
         let indexing_project = match (auth.kind(), auth.credential()) {
             (
                 PrincipalKind::SearchIndexing,

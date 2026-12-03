@@ -251,11 +251,7 @@ impl ControlService {
         target: &PrincipalId,
         scope: ManagerScope,
     ) -> Result<(UsersRow, UsersRow), PortError> {
-        if auth.kind() != &PrincipalKind::DirectHuman
-            || auth.in_app_provider().is_some()
-            || auth.authorize_proposal_read().is_ok()
-            || auth.taint().is_tainted()
-        {
+        if !auth.is_interactive_direct_human() || auth.taint().is_tainted() {
             return Err(access_denied());
         }
         match scope {

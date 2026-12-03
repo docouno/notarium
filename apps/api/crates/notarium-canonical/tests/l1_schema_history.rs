@@ -1735,7 +1735,15 @@ async fn purge_change_visibility_respects_project_scoped_in_app_provider_ceiling
         );
         let mut allowed = DocClass::all();
         allowed.remove(&DocClass::EncryptedNote);
-        let ceiling_auth = notarium_core::auth::EngineAuthContext::for_human(verified)
+        let human_auth = notarium_core::auth::EngineAuthContext::for_human(verified);
+        let ceiling_auth = human_auth
+            .for_agent_run(
+                notarium_core::ids::AgentRunId::from_bytes([0xC9; 16]),
+                sid.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                human_auth.spaces().clone(),
+            )
+            .unwrap()
             .for_in_app_provider(
                 InAppProviderScope {
                     provider: ProviderResourceId::from_bytes([0xC6; 16]),

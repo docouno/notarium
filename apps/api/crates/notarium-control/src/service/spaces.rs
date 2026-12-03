@@ -93,9 +93,7 @@ pub(super) async fn require_owner_read(
     auth: &EngineAuthContext,
     space: &SpaceId,
 ) -> Result<(), PortError> {
-    if auth.kind() != &PrincipalKind::DirectHuman
-        || auth.in_app_provider().is_some()
-        || auth.authorize_proposal_read().is_ok()
+    if !auth.is_interactive_direct_human()
         || auth.taint().is_tainted()
         || auth
             .spaces()

@@ -735,11 +735,52 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
         Err(PortError::Domain(DomainError::AccessDenied))
     ));
 
-    // Before consent, narrow_auth_for_provider fails with ProviderConsentRequired.
+    // DirectHuman cannot derive InAppProvider via narrow_auth_for_provider (AccessDenied).
     assert!(matches!(
         provider
             .narrow_auth_for_provider(
                 owner_ctx.clone(),
+                NarrowProviderAuth {
+                    resource: res_id.clone(),
+                    model: model_id.clone(),
+                    primary_space: personal_space.clone(),
+                    primary_project: None,
+                },
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+
+    let run_personal_ctx = AccountContext::new(
+        owner_ctx
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([88; 16]),
+                personal_space.clone(),
+                ChatAudience::Personal,
+                owner_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        budget(),
+    );
+    let run_s1_ctx = AccountContext::new(
+        owner_ctx
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([89; 16]),
+                s1.value.space.id.clone(),
+                ChatAudience::Personal,
+                owner_ctx.auth().spaces().clone(),
+            )
+            .unwrap(),
+        budget(),
+    );
+
+    // Before consent, narrow_auth_for_provider fails with ProviderConsentRequired.
+    assert!(matches!(
+        provider
+            .narrow_auth_for_provider(
+                run_personal_ctx.clone(),
                 NarrowProviderAuth {
                     resource: res_id.clone(),
                     model: model_id.clone(),
@@ -847,7 +888,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     // as secondary Spaces when primary is a different Space.
     let narrowed = provider
         .narrow_auth_for_provider(
-            owner_ctx.clone(),
+            run_personal_ctx.clone(),
             NarrowProviderAuth {
                 resource: res_id.clone(),
                 model: model_id.clone(),
@@ -878,10 +919,10 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     // confined to ProjA and drops Instance Space!
     let narrowed_no_skill = provider
         .narrow_auth_for_provider(
-            owner_ctx,
+            run_s1_ctx,
             NarrowProviderAuth {
-                resource: res_id,
-                model: model_id,
+                resource: res_id.clone(),
+                model: model_id.clone(),
                 primary_space: s1.value.space.id.clone(),
                 primary_project: Some(proj_a.clone()),
             },
@@ -894,6 +935,292 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
     assert!(
         !narrowed_no_skill.spaces().contains_key(&instance_space),
         "Instance Space must be dropped when primary Space lacks DocClass::Skill consent"
+    );
+
+    // Register a second provider with both a Completion model and an Embedding model on Personal Space.
+    let res2_id = ProviderResourceId::from_bytes([82; 16]);
+    let model2_id = ModelProfileId::from_bytes([83; 16]);
+    let embed_model_id = ModelProfileId::from_bytes([84; 16]);
+    let c_res2 = provider
+        .create_resource(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 10, _c_s1_app.revision),
+                input: ProviderResourceSpec {
+                    id: res2_id.clone(),
+                    name: "p2".into(),
+                    wire: ProviderWireKind::OpenaiCompatible,
+                    base_url: "https://provider2.example/v1".into(),
+                    credential: None,
+                    headers: vec![],
+                    limits: ProviderLimits::default(),
+                    timeout_ms: 10_000,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let c_mod2 = provider
+        .put_model(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 11, c_res2.revision),
+                input: PutProviderModel {
+                    resource: res2_id.clone(),
+                    expected: c_res2.value.revision,
+                    model: ProviderModelSpec {
+                        id: model2_id.clone(),
+                        wire_name: "gpt-escape".into(),
+                        kind: ProviderModelKind::Completion,
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 1024,
+                        tools: true,
+                    },
+                    default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let c_emb = provider
+        .put_model(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 12, c_mod2.revision),
+                input: PutProviderModel {
+                    resource: res2_id.clone(),
+                    expected: ControlRevision::new(1).unwrap(),
+                    model: ProviderModelSpec {
+                        id: embed_model_id.clone(),
+                        wire_name: "embed-test".into(),
+                        kind: ProviderModelKind::Embedding { dimension: 384 },
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 0,
+                        tools: false,
+                    },
+                    default: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let consent2_epoch = c_res2.value.consent_epoch + 2;
+    let _c_p2 = provider
+        .request_attachment(
+            owner_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner_id, &owner_id, 13, c_emb.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([94; 16]),
+                    expected: None,
+                    resource: res2_id.clone(),
+                    resource_consent_epoch: consent2_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // `select_provider(Completion)` under InAppProvider must enforce pinned provider/model/project
+    // and intersect `allowed_classes` with `primary_classes`, while `complete()` rejects InAppProvider
+    // and `select_provider(Embedding)` stays allowed across providers.
+    let personal_scope = fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get(&personal_space)
+        .unwrap()
+        .2
+        .history
+        .clone();
+    let narrowed_space_ctx =
+        SpaceContext::new(narrowed.clone(), personal_scope.clone(), budget()).unwrap();
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    narrowed_space_ctx.clone(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res2_id.clone()),
+                        model: Some(model2_id.clone()),
+                        project: None,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "select_provider(Completion) must reject switching away from pinned InAppProvider resource"
+    );
+    assert!(
+        matches!(
+            provider
+                .select_provider(
+                    narrowed_space_ctx.clone(),
+                    SelectProvider {
+                        kind: PreferenceModelKind::Completion,
+                        resource: Some(res_id.clone()),
+                        model: Some(model2_id),
+                        project: None,
+                    },
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "select_provider(Completion) must reject switching away from pinned InAppProvider model"
+    );
+    let userdoc_only_iap = narrowed
+        .restrict_read_classes(&personal_space, &BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    let userdoc_only_sel = provider
+        .select_provider(
+            SpaceContext::new(userdoc_only_iap, personal_scope.clone(), budget()).unwrap(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(res_id.clone()),
+                model: Some(model_id.clone()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        userdoc_only_sel.policy.allowed_classes,
+        BTreeSet::from([DocClass::UserDoc]),
+        "select_provider(Completion) must intersect allowed_classes with InAppProvider primary_classes"
+    );
+    let complete_err = provider
+        .complete(
+            narrowed_space_ctx.clone(),
+            CompletionRequest {
+                intent: CommandKey::from_bytes([0x99; 16]),
+                selection: userdoc_only_sel,
+                messages: vec![],
+                tools: vec![],
+                budget: CompletionBudget {
+                    max_input_tokens: 1024,
+                    max_output_tokens: 128,
+                    max_tool_calls: 0,
+                },
+            },
+        )
+        .await
+        .err()
+        .expect("ProviderService::complete must reject InAppProvider contexts");
+    assert!(
+        matches!(complete_err, PortError::Domain(DomainError::AccessDenied)),
+        "expected AccessDenied for InAppProvider complete(), got {complete_err:?}"
+    );
+    let embed_sel = provider
+        .select_provider(
+            narrowed_space_ctx,
+            SelectProvider {
+                kind: PreferenceModelKind::Embedding,
+                resource: Some(res2_id.clone()),
+                model: Some(embed_model_id.clone()),
+                project: None,
+            },
+        )
+        .await
+        .expect(
+            "select_provider(Embedding) under InAppProvider must remain allowed across providers",
+        );
+    assert_eq!(embed_sel.provider, res2_id);
+    assert_eq!(embed_sel.model, embed_model_id);
+
+    // `query_disclosure` must reject ProposalRead, SearchIndexing, and revoked credentials
+    // BEFORE probing `catalog.folder(...)` for an unknown folder id.
+    let s1_scope = fixture
+        .catalog
+        .entries
+        .lock()
+        .unwrap()
+        .get(&s1.value.space.id)
+        .unwrap()
+        .2
+        .history
+        .clone();
+    let unseeded_folder = FolderId::from_bytes([0xFE; 16]);
+    let proposal_ro = EngineAuthContext::for_proposal_human(
+        owner_ctx.auth(),
+        VerifiedHuman::attest(
+            owner_ctx.auth().principal().clone(),
+            owner_ctx.auth().grant().clone(),
+            owner_ctx.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(owner_ctx.auth().credential().cloned().unwrap()),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            provider
+                .query_disclosure(
+                    SpaceContext::new(proposal_ro, s1_scope.clone(), budget()).unwrap(),
+                    res2_id.clone(),
+                    embed_model_id.clone(),
+                    Some(proj_a.clone()),
+                    Some(unseeded_folder.clone()),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "query_disclosure must reject ProposalRead before probing catalog.folder"
+    );
+    let search_idx = EngineAuthContext::for_search_indexing(
+        owner_id.clone(),
+        owner_ctx.auth().grant().clone(),
+        s1.value.space.id.clone(),
+        res2_id.clone(),
+    );
+    assert!(
+        matches!(
+            provider
+                .query_disclosure(
+                    SpaceContext::new(search_idx, s1_scope.clone(), budget()).unwrap(),
+                    res2_id.clone(),
+                    embed_model_id.clone(),
+                    Some(proj_a.clone()),
+                    Some(unseeded_folder.clone()),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "query_disclosure must reject SearchIndexing before probing catalog.folder"
+    );
+    let stale_owner_s1 = SpaceContext::new(owner_ctx.auth().clone(), s1_scope, budget()).unwrap();
+    service
+        .logout(evidence(AuthEvidenceKind::Session, token.expose()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            provider
+                .query_disclosure(
+                    stale_owner_s1,
+                    res2_id,
+                    embed_model_id,
+                    Some(proj_a),
+                    Some(unseeded_folder),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "query_disclosure must revalidate live credentials before probing catalog.folder"
     );
 
     fixture.close().await;

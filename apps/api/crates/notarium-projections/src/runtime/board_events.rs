@@ -164,7 +164,7 @@ impl BoardSourceFacts {
         )
     }
 
-    fn folder(&self) -> Option<&FolderId> {
+    pub(super) fn folder(&self) -> Option<&FolderId> {
         self.source_folder.as_ref().map(|(id, _, _)| id)
     }
 
@@ -183,36 +183,9 @@ pub(super) struct AffectedCardAtCut {
 }
 
 #[derive(Clone)]
-pub(super) struct ScrubbableBoardDelta(Arc<Mutex<Option<BoardDelta>>>);
-
-impl ScrubbableBoardDelta {
-    pub(super) fn new(delta: BoardDelta) -> Self {
-        Self(Arc::new(Mutex::new(Some(delta))))
-    }
-
-    pub(super) fn downgrade(&self) -> Weak<Mutex<Option<BoardDelta>>> {
-        Arc::downgrade(&self.0)
-    }
-
-    pub(super) fn clear(&self) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    pub(super) fn clone_payload(&self) -> Option<BoardDelta> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-#[derive(Clone)]
 pub(super) enum BoardNoticePayload {
     /// Externally published payload (scrubbed immediately in RAM on erasure).
-    Published(ScrubbableBoardDelta),
+    Published(BoardDelta),
     /// Computed lazily on subscriber delivery only when `Full && permit.head() == seq`,
     /// keeping heavy board window/rank scans off the Space worker hot path.
     Lazy {
@@ -224,17 +197,14 @@ pub(super) enum BoardNoticePayload {
 }
 
 #[derive(Clone)]
-pub(super) struct BoardNotice {
-    pub(super) scope: HistoryScope,
-    pub(super) seq: SpaceSeq,
-    pub(super) generation: ProjectionGeneration,
+pub(super) struct BoardNoticeData {
     pub(super) view: ViewRef,
     pub(super) source: Arc<BoardSourceFacts>,
     pub(super) affected: Arc<[AffectedCardAtCut]>,
     pub(super) payload: BoardNoticePayload,
 }
 
-impl BoardNotice {
+impl BoardNoticeData {
     pub(super) fn affected_visible(
         &self,
         ctx: &SpaceContext,
@@ -254,6 +224,66 @@ impl BoardNotice {
             }
         }
         Ok(false)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ScrubbableBoardNotice(Arc<Mutex<Option<BoardNoticeData>>>);
+
+impl ScrubbableBoardNotice {
+    pub(super) fn new(data: BoardNoticeData) -> Self {
+        Self(Arc::new(Mutex::new(Some(data))))
+    }
+
+    pub(super) fn downgrade(&self) -> Weak<Mutex<Option<BoardNoticeData>>> {
+        Arc::downgrade(&self.0)
+    }
+
+    pub(super) fn clear(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(super) fn clone_data(&self) -> Option<BoardNoticeData> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct BoardNotice {
+    pub(super) scope: HistoryScope,
+    pub(super) seq: SpaceSeq,
+    pub(super) generation: ProjectionGeneration,
+    pub(super) data: ScrubbableBoardNotice,
+}
+
+#[cfg(test)]
+pub(super) fn test_board_notice_data(
+    view: ViewRef,
+    payload: BoardNoticePayload,
+) -> BoardNoticeData {
+    BoardNoticeData {
+        source: Arc::new(BoardSourceFacts {
+            carrier: BoardNoteFacts {
+                note: view.note.clone(),
+                class: DocClass::UserDoc,
+                ancestors: Vec::new(),
+                project: None,
+                write_locked: false,
+            },
+            source_folder: None,
+            source_classes: BTreeSet::from([DocClass::UserDoc]),
+            recursive: true,
+            requires_folder_grant: false,
+        }),
+        view,
+        affected: Arc::from([]),
+        payload,
     }
 }
 
@@ -405,10 +435,12 @@ impl ProjectionEngine {
                 scope: cut.cut.scope.clone(),
                 seq,
                 generation: cut.cut.generation,
-                view: view.clone(),
-                source: Arc::new(definition.source),
-                affected: affected.into(),
-                payload,
+                data: ScrubbableBoardNotice::new(BoardNoticeData {
+                    view: view.clone(),
+                    source: Arc::new(definition.source),
+                    affected: affected.into(),
+                    payload,
+                }),
             });
         }
         BoardAssembly {
@@ -419,16 +451,21 @@ impl ProjectionEngine {
 
     /// Lazily materializes a `BoardDelta` on the subscriber task when the
     /// advertised cut is still current.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn compute_board_delta(
         &self,
-        notice: &BoardNotice,
+        scope: &HistoryScope,
+        generation: ProjectionGeneration,
+        seq: SpaceSeq,
+        view: &ViewRef,
+        source_folder: Option<&FolderId>,
         descriptor: &NotaDescriptor,
         budget: usize,
     ) -> Result<Option<BoardDelta>, PortError> {
-        let Ok(cut) = self.published_cut(&notice.scope) else {
+        let Ok(cut) = self.published_cut(scope) else {
             return Ok(None);
         };
-        if cut.cut.generation != notice.generation || cut.cut.projected_seq != notice.seq {
+        if cut.cut.generation != generation || cut.cut.projected_seq != seq {
             return Ok(None);
         }
         let deadline = Instant::now() + BOARD_EVENT_BUDGET;
@@ -447,8 +484,8 @@ impl ProjectionEngine {
                 &cut,
                 &index,
                 &active,
-                &notice.view,
-                notice.source.folder(),
+                view,
+                source_folder,
                 descriptor,
                 budget,
             ),

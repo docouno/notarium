@@ -16,7 +16,7 @@ use notarium_core::{
         CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote, MAX_ATTACHED_SKILLS,
         Mutation, NoteDestination, Preconditions, RenameNote, SetAbilityMute, SpaceContext,
     },
-    receipt::CausalBasis,
+    receipt::{CausalBasis, ReceiptSet},
     value::YamlValue,
 };
 use notarium_syntax::{
@@ -307,6 +307,7 @@ async fn verify_ability_replay_write(
     space_ctx: &SpaceContext,
     note_id: &NoteId,
     allow_absent: bool,
+    causal: CausalBasis,
 ) -> Result<bool, PortError> {
     let observed = match call
         .registry
@@ -316,7 +317,7 @@ async fn verify_ability_replay_write(
             GetNote {
                 note: note_id.clone(),
                 revision: None,
-                causal: CausalBasis::Await(Default::default()),
+                causal,
             },
         )
         .await
@@ -415,11 +416,14 @@ pub(super) async fn create(
         return Err(DomainError::ResourceNotFound.into());
     }
     let space_ctx = session::space(call, &plan.space_id).await?;
-    let replay_observed_live = if plan_replayed {
-        verify_ability_replay_write(call, &space_ctx, &plan.note_id, true).await?
-    } else {
-        true
-    };
+    let replay_observed_live = verify_ability_replay_write(
+        call,
+        &space_ctx,
+        &plan.note_id,
+        true,
+        CausalBasis::Await(Default::default()),
+    )
+    .await?;
     let carrier = render_ability_markdown(
         kind,
         &name,
@@ -450,10 +454,18 @@ pub(super) async fn create(
             },
         )
         .await?;
-    if plan_replayed && !replay_observed_live {
-        // Distinguish a retry after an interrupted first attempt (the note now exists)
-        // from a replay after the created note was hard-purged (still absent/purged).
-        verify_ability_replay_write(call, &space_ctx, &committed.value.note, false).await?;
+    if !replay_observed_live {
+        // Distinguish a fresh create / retry after an interrupted first attempt
+        // (the note now exists) from a replay after the created note was hard-purged
+        // or reclassified (including after the 7-day mcp_dedup TTL expired).
+        verify_ability_replay_write(
+            call,
+            &space_ctx,
+            &committed.value.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await?;
     }
     call.mark_committed();
 
@@ -1107,7 +1119,14 @@ pub(super) async fn delete(
     require_skill_write(&call.auth, &plan.space_id)?;
     let space_ctx = session::space(call, &plan.space_id).await?;
     if plan_replayed {
-        verify_ability_replay_write(call, &space_ctx, &plan.note_id, false).await?;
+        verify_ability_replay_write(
+            call,
+            &space_ctx,
+            &plan.note_id,
+            false,
+            CausalBasis::Await(Default::default()),
+        )
+        .await?;
     }
     let write_ctx = writer(call, space_ctx.scope()).await?;
     let identity = AbilityIdentity::Note {

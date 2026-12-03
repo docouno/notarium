@@ -600,11 +600,7 @@ fn verify_board_move_request(
     ctx: &SpaceContext,
     request: &Mutation<MoveBoardCard>,
 ) -> Result<crate::writer::CommandIdentitySpec, PortError> {
-    if matches!(
-        ctx.auth().kind(),
-        notarium_core::auth::PrincipalKind::AgentRun(_)
-            | notarium_core::auth::PrincipalKind::Keeper(_)
-    ) {
+    if !ctx.auth().is_external_principal() {
         return Err(DomainError::AccessDenied.into());
     }
     validate_mutation_identity(ctx, &request.identity)?;

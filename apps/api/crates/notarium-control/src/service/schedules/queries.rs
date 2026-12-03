@@ -56,7 +56,7 @@ fn timed_cursor(
 }
 impl ControlService {
     fn reject_restricted_schedule_reader(auth: &EngineAuthContext) -> Result<(), PortError> {
-        if auth.in_app_provider().is_some() || auth.authorize_proposal_read().is_ok() {
+        if auth.in_app_provider().is_some() || auth.is_proposal_read() {
             return Err(access_denied());
         }
         if auth.taint().is_tainted() {

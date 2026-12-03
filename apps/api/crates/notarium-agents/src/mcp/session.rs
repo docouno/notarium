@@ -4,9 +4,9 @@ mod address;
 use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
 use address::visible_projects;
 pub(super) use address::{
-    project_for_folder, project_handle, readable_space, readable_spaces, resolve_project,
-    resolve_project_for_direct_write, resolve_space, resolve_space_for_project, space,
-    space_by_slug,
+    admit_in_app_address, project_for_folder, project_handle, readable_space, readable_spaces,
+    resolve_project, resolve_project_for_direct_write, resolve_space, resolve_space_for_project,
+    resolve_space_raw, space, space_by_slug,
 };
 
 use notarium_core::{

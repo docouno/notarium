@@ -3842,6 +3842,11 @@ async fn trashed_folder_cover_note_stays_visible_in_trash_listing_and_blank_memo
         )
         .await
         .unwrap();
+    assert_eq!(
+        counts.counts.get(&DocClass::AgentMemory),
+        Some(&1),
+        "literal memory- note must still be counted under AgentMemory"
+    );
     assert!(
         !counts.known_categories.iter().any(|c| c.is_empty()),
         "known_categories must omit empty suffix from literal memory- slug: {:?}",

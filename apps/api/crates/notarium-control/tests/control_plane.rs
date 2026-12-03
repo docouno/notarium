@@ -326,18 +326,29 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
             );
         }
     }
+    let iap_scope = InAppProviderScope {
+        provider: ProviderResourceId::from_bytes([0xC1; 16]),
+        model: ModelProfileId::from_bytes([0xC2; 16]),
+        primary_space: personal_space.id.clone(),
+        primary_project: None,
+        primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    };
+    assert!(matches!(
+        ctx.auth()
+            .for_in_app_provider(iap_scope.clone(), consented.clone()),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == notarium_core::error::ValidationReason::InvalidAuthority
+    ));
     let iap_auth = ctx
         .auth()
-        .for_in_app_provider(
-            InAppProviderScope {
-                provider: ProviderResourceId::from_bytes([0xC1; 16]),
-                model: ModelProfileId::from_bytes([0xC2; 16]),
-                primary_space: personal_space.id.clone(),
-                primary_project: None,
-                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
-            },
-            consented,
+        .for_agent_run(
+            AgentRunId::from_bytes([0xC0; 16]),
+            personal_space.id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
         )
+        .unwrap()
+        .for_in_app_provider(iap_scope, consented)
         .unwrap();
     let iap_ctx = AccountContext::new(iap_auth.clone(), budget());
     let proposal_ro_auth = EngineAuthContext::for_proposal_human(
@@ -357,7 +368,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
 
     assert!(matches!(
         plane.revalidate_chat_viewer(iap_ctx).await,
-        Err(PortError::Domain(DomainError::AccessDenied))
+        Err(PortError::Domain(DomainError::AuthenticationFailed))
     ));
     assert!(matches!(
         plane.revalidate_chat_viewer(proposal_ro_ctx).await,

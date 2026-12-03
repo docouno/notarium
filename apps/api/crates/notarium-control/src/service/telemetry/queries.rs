@@ -13,14 +13,7 @@ pub(crate) const LIST_AGENT_CALLS_POSTGRES_SQL: &str = "SELECT * FROM v1_control
 fn reject_restricted_telemetry_reader(
     auth: &notarium_core::auth::EngineAuthContext,
 ) -> Result<(), PortError> {
-    if matches!(
-        auth.kind(),
-        PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-    ) || auth.is_space_narrowed()
-        || auth.in_app_provider().is_some()
-        || auth.authorize_proposal_read().is_ok()
-        || auth.taint().is_tainted()
-    {
+    if !auth.is_external_principal() || auth.is_space_narrowed() || auth.taint().is_tainted() {
         return Err(access_denied());
     }
     require_unpinned_human(auth)

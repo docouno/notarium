@@ -166,6 +166,9 @@ impl ProviderService {
         ctx: SpaceContext,
         request: CompletionRequest,
     ) -> Result<Box<dyn PortStream<CompletionEvent>>, PortError> {
+        if ctx.auth().in_app_provider().is_some() || ctx.auth().is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
         let permit = self.acquire_call_permit()?;
         let job = Job::completion(ctx, request);
         let runtime = Runtime::new(job.ctx.budget.clone());
@@ -225,6 +228,9 @@ impl ProviderService {
         ctx: SpaceContext,
         request: EmbeddingRequest,
     ) -> Result<EmbeddingResult, PortError> {
+        if ctx.auth().is_proposal_read() {
+            return Err(DomainError::AccessDenied.into());
+        }
         if request
             .inputs
             .iter()
@@ -781,8 +787,37 @@ impl EmbeddingProviderPort for ProviderService {
         folder: Option<FolderId>,
     ) -> PortFuture<'_, BTreeSet<DocClass>> {
         Box::pin(async move {
+            self.control.reject_search_indexing(ctx.auth())?;
+            if ctx.auth().is_proposal_read() {
+                return Err(DomainError::AccessDenied.into());
+            }
             ctx.auth()
                 .authorize_remote_embedding_query(&ctx.scope().space_id)?;
+            if let Some(project) = &project
+                && project.space_id != ctx.scope().space_id
+            {
+                return Err(invalid(ValidationReason::ScopeMismatch));
+            }
+            let budget = OperationBudget::new(ctx.budget.clone());
+            let (pre_tx, live_auth) = self
+                .control
+                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .await?;
+            budget
+                .run(pre_tx.finish(), CommitEffect::NotCommitted)
+                .await?;
+            if live_auth.is_proposal_read() {
+                return Err(DomainError::AccessDenied.into());
+            }
+            live_auth.authorize_remote_embedding_query(&ctx.scope().space_id)?;
+            if !live_auth.spaces().contains_key(&ctx.scope().space_id) {
+                return Err(selection::unavailable());
+            }
+            ctx = SpaceContext::new(
+                live_auth,
+                ctx.scope().clone(),
+                budget.context(ctx.budget.request.clone()),
+            )?;
             if let (Some(project), Some(folder_id)) = (&project, folder) {
                 let budget = OperationBudget::new(ctx.budget.clone());
                 let reference = FolderRef {

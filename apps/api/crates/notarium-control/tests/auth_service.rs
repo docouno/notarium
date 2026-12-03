@@ -1861,6 +1861,13 @@ async fn interactive_management_and_account_guards(pg: bool) {
     // `InAppProvider`, `for_proposal_human(ReadOnly)`, and tainted `DirectHuman`.
     let in_app_auth = mgmt_ctx
         .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0x50; 16]),
+            personal_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            mgmt_ctx.auth().spaces().clone(),
+        )
+        .unwrap()
         .for_in_app_provider(
             notarium_core::auth::InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([0x51; 16]),

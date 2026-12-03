@@ -500,10 +500,7 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<StartEpisode>,
     ) -> Result<ControlCommit<EpisodeStartResult>, PortError> {
-        if matches!(
-            ctx.auth().kind(),
-            PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-        ) {
+        if !ctx.auth().is_external_principal() {
             return Err(DomainError::AccessDenied.into());
         }
         if request.input.active_role.is_some()
@@ -563,10 +560,7 @@ impl ControlService {
                     let auth = self
                         .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
                         .await?;
-                    if matches!(
-                        auth.kind(),
-                        PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
-                    ) {
+                    if !auth.is_external_principal() {
                         return Err(DomainError::AccessDenied.into());
                     }
                     if request.input.active_role.is_some()
@@ -794,48 +788,46 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<EpisodeMutation>,
     ) -> Result<ControlCommit<AgentEpisode>, PortError> {
-        let (episode_id, project_hint, active_role, full_name) = match &request.input {
-            EpisodeMutation::Full(update) => {
-                if ctx.auth().bearer_scope() == Some(BearerScope::Read) {
-                    return Err(DomainError::SpaceReadOnly.into());
+        let (episode_id, project_hint, clear_project_hint, active_role, full_name) =
+            match &request.input {
+                EpisodeMutation::Full(update) => {
+                    if ctx.auth().bearer_scope() == Some(BearerScope::Read) {
+                        return Err(DomainError::SpaceReadOnly.into());
+                    }
+                    if !ctx.auth().is_external_principal() {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if ctx.auth().taint().is_tainted() {
+                        return Err(DomainError::CrossSpaceTainted.into());
+                    }
+                    validate_name(update.name.as_deref())?;
+                    (
+                        update.episode.clone(),
+                        update.project_hint.clone(),
+                        false,
+                        update.active_role.clone(),
+                        Some(update.name.clone()),
+                    )
                 }
-                if matches!(
-                    ctx.auth().kind(),
-                    PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                ) {
-                    return Err(DomainError::AccessDenied.into());
+                EpisodeMutation::BindRole(bind) => {
+                    if !ctx.auth().is_external_principal()
+                        || ctx.auth().chat_audience() == Some(ChatAudience::Shared)
+                        || ctx.auth().bearer_scope() == Some(BearerScope::Read)
+                    {
+                        return Err(DomainError::AccessDenied.into());
+                    }
+                    if ctx.auth().taint().is_tainted() {
+                        return Err(DomainError::CrossSpaceTainted.into());
+                    }
+                    (
+                        bind.episode.clone(),
+                        bind.project_hint.clone(),
+                        bind.clear_project_hint,
+                        Some(bind.active_role.clone()),
+                        None,
+                    )
                 }
-                if ctx.auth().taint().is_tainted() {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
-                validate_name(update.name.as_deref())?;
-                (
-                    update.episode.clone(),
-                    update.project_hint.clone(),
-                    update.active_role.clone(),
-                    Some(update.name.clone()),
-                )
-            }
-            EpisodeMutation::BindRole(bind) => {
-                if matches!(
-                    ctx.auth().kind(),
-                    PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                ) || ctx.auth().chat_audience() == Some(ChatAudience::Shared)
-                    || ctx.auth().bearer_scope() == Some(BearerScope::Read)
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                if ctx.auth().taint().is_tainted() {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
-                (
-                    bind.episode.clone(),
-                    bind.project_hint.clone(),
-                    Some(bind.active_role.clone()),
-                    None,
-                )
-            }
-        };
+            };
         let command = match &request.input {
             EpisodeMutation::Full(update) => {
                 Command::new(request.identity, "update-episode", update)?
@@ -859,7 +851,8 @@ impl ControlService {
             } else {
                 Ok(())
             };
-            let preserved = if full_name.is_none() && project_hint.is_none() {
+            let preserved = if full_name.is_none() && project_hint.is_none() && !clear_project_hint
+            {
                 let mut rtx = self.store.read(budget.clone()).await?;
                 let existing = budget
                     .run(
@@ -920,20 +913,15 @@ impl ControlService {
                         if auth.bearer_scope() == Some(BearerScope::Read) {
                             return Err(DomainError::SpaceReadOnly.into());
                         }
-                        if matches!(
-                            auth.kind(),
-                            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                        ) {
+                        if !auth.is_external_principal() {
                             return Err(DomainError::AccessDenied.into());
                         }
                         if auth.taint().is_tainted() {
                             return Err(DomainError::CrossSpaceTainted.into());
                         }
                     } else {
-                        if matches!(
-                            auth.kind(),
-                            PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                        ) || auth.chat_audience() == Some(ChatAudience::Shared)
+                        if !auth.is_external_principal()
+                            || auth.chat_audience() == Some(ChatAudience::Shared)
                             || auth.bearer_scope() == Some(BearerScope::Read)
                         {
                             return Err(DomainError::AccessDenied.into());
@@ -981,7 +969,10 @@ impl ControlService {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     let is_full = full_name.is_some();
-                    let effective_project = if !is_full && project_hint.is_none() {
+                    let effective_project = if !is_full
+                        && project_hint.is_none()
+                        && !clear_project_hint
+                    {
                         match old_project {
                             Some(preserved) => match prechecked_preserved {
                                 Some(Ok(checked)) if checked == preserved => Some(preserved),

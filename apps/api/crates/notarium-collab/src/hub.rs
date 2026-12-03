@@ -13,7 +13,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
-    auth::{AuthenticatedCredential, PrincipalKind},
+    auth::AuthenticatedCredential,
     classes::DocClass,
     error::{CommitEffect, OperationalFailure, PortError, RetryAdvice, ValidationReason},
     ids::{ContentDigest, LineageEpoch, NoteId, RequestId, SpaceId},
@@ -366,12 +366,7 @@ impl CollabHub {
                 CommitEffect::NotCommitted,
             ));
         }
-        if !matches!(
-            ctx.auth().kind(),
-            PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) || ctx.auth().in_app_provider().is_some()
-            || ctx.auth().authorize_proposal_read().is_ok()
-        {
+        if !ctx.auth().is_external_principal() {
             return Err(DomainError::AccessDenied.into());
         }
         let Ok(peer_permit) = self.0.peer_capacity.clone().try_acquire_owned() else {

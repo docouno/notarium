@@ -949,6 +949,40 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         unchanged,
         Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
+    // Bearer PAT and OAuth callers cannot dismiss pending interactive chat inputs.
+    let base_owner = owner_ctx(&scope, owner.clone());
+    let pat_auth = base_owner
+        .auth()
+        .for_pat(base_owner.auth().spaces().clone())
+        .unwrap();
+    let oauth_auth = base_owner
+        .auth()
+        .for_oauth(
+            GrantId::from_bytes([0x5B; 16]),
+            base_owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    for bearer_auth in [pat_auth, oauth_auth] {
+        let bearer_ctx =
+            SpaceContext::new(bearer_auth, scope.clone(), base_owner.budget.clone()).unwrap();
+        let err = store
+            .dismiss_chat_input(
+                bearer_ctx,
+                DismissPending {
+                    thread: thread.clone(),
+                    input: sibling_input.clone(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidAuthority
+            ),
+            "PAT/OAuth must be rejected by dismiss_chat_input with InvalidAuthority, got {err:?}"
+        );
+    }
     assert!(
         store
             .dismiss_chat_input(

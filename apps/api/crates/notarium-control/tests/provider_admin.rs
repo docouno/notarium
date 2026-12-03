@@ -550,6 +550,13 @@ async fn administration(pg: bool) {
     }
     let iap_ctx = AccountContext::new(
         ctx.auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0x65; 16]),
+                personal.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap()
             .for_in_app_provider(
                 InAppProviderScope {
                     provider: ProviderResourceId::from_bytes([0x66; 16]),

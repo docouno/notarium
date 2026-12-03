@@ -815,9 +815,7 @@ impl AgentRunSupervisor {
     }
 
     async fn live_account(&self, account: AccountContext) -> Result<AccountContext, PortError> {
-        if account.auth().in_app_provider().is_some()
-            || account.auth().authorize_proposal_read().is_ok()
-        {
+        if !account.auth().is_external_principal() {
             return Err(DomainError::AccessDenied.into());
         }
         let auth = self
@@ -826,12 +824,7 @@ impl AgentRunSupervisor {
             .control()
             .revalidate_auth(account.clone())
             .await?;
-        if !matches!(
-            auth.kind(),
-            PrincipalKind::DirectHuman | PrincipalKind::Pat | PrincipalKind::OAuth { .. }
-        ) || auth.in_app_provider().is_some()
-            || auth.authorize_proposal_read().is_ok()
-        {
+        if !auth.is_external_principal() {
             return Err(DomainError::AccessDenied.into());
         }
         Ok(AccountContext::new(auth, account.budget))

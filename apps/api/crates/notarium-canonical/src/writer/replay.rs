@@ -482,7 +482,10 @@ async fn authorize_resource(
     };
     if matches!(
         target,
-        ReplayResource::Read(_) | ReplayResource::View(_) | ReplayResource::WriteUnpurged(_)
+        ReplayResource::Read(_)
+            | ReplayResource::View(_)
+            | ReplayResource::WriteUnpurged(_)
+            | ReplayResource::CreateAt(..)
     ) && crate::runtime::is_note_purge_fenced_tx(tx, &srec.space.id, note.as_str()).await?
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -566,7 +569,7 @@ pub(crate) fn authorize_head(
     }
     if matches!(
         target,
-        ReplayResource::Read(_) | ReplayResource::WriteUnpurged(_)
+        ReplayResource::Read(_) | ReplayResource::WriteUnpurged(_) | ReplayResource::CreateAt(..)
     ) && lifecycle == notarium_core::model::Lifecycle::Purged
     {
         return Err(DomainError::ResourceNotFound.into());
