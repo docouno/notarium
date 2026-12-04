@@ -82,14 +82,20 @@ fn grouping_distinguishes_null_bad_empty_and_absent() {
         group_key(Some(&field(FieldValue::Scalar(ScalarValue::Null)))),
         GroupKey::Value(ScalarValue::Null),
     );
+    let float_key = group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+        notarium_core::value::ExactNumber::from_f64(1.0).unwrap(),
+    )))));
+    let int_key = group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+        notarium_core::value::ExactNumber::from(1i64),
+    )))));
     assert_eq!(
-        group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
-            notarium_core::value::ExactNumber::from_f64(1.0).unwrap()
-        ))))),
-        group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
-            notarium_core::value::ExactNumber::from(1i64)
-        ))))),
+        float_key, int_key,
         "numeric group keys must canonicalize 1.0 and 1 identically"
+    );
+    assert_eq!(
+        serde_json::to_string(&float_key).unwrap(),
+        serde_json::to_string(&int_key).unwrap(),
+        "canonicalized numeric group keys must serialize identically across JSON/cursor encoding"
     );
     assert_eq!(
         group_key(Some(&field(FieldValue::List(Vec::new())))),

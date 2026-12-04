@@ -441,12 +441,14 @@ impl AgentRunSupervisor {
 
     pub async fn subscribe(
         &self,
-        account: AccountContext,
+        mut account: AccountContext,
         scope: HistoryScope,
         thread: ChatThreadId,
         cursor: Option<&StreamCursor>,
     ) -> Result<Option<ChatSubscription>, PortError> {
+        let op_deadline = deadline_from(account.budget.remaining);
         let viewer_taint = account.auth().taint().clone();
+        refresh_account(&mut account, op_deadline)?;
         let (auth, expires_at) = self
             .inner
             .registry
@@ -454,13 +456,15 @@ impl AgentRunSupervisor {
             .revalidate_chat_viewer(account.clone())
             .await?;
         let cancellation = Cancellation::default();
+        refresh_account(&mut account, op_deadline)?;
         let revocation = self.inner.revocations.register_viewer(
             maintenance(account.budget.clone()),
             &auth,
             &scope.space_id,
             cancellation.clone(),
         )?;
-        let ctx = SpaceContext::new(auth, scope.clone(), account.budget)?;
+        refresh_account(&mut account, op_deadline)?;
+        let mut ctx = SpaceContext::new(auth, scope.clone(), account.budget)?;
         let branch = self
             .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
             .await?;
@@ -481,6 +485,7 @@ impl AgentRunSupervisor {
                     &branch.thread.revision,
                 );
             }
+            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
             self.refresh_head(&run, Some((ctx, branch.thread.head)), false)
                 .await?;
             revocation.check()?;
@@ -499,23 +504,26 @@ impl AgentRunSupervisor {
 
     pub async fn stop(
         &self,
-        account: AccountContext,
+        mut account: AccountContext,
         scope: HistoryScope,
         thread: ChatThreadId,
         run: AgentRunId,
     ) -> Result<(), PortError> {
+        let op_deadline = deadline_from(account.budget.remaining);
         require_write_bearer(account.auth())?;
+        refresh_account(&mut account, op_deadline)?;
         let ctx = SpaceContext::new(
             account.auth().clone(),
             scope.clone(),
             account.budget.clone(),
         )?;
-        let ctx = self
+        let mut ctx = self
             .inner
             .registry
             .control()
             .fence_canonical_effect(account.auth().clone(), ctx, CanonicalEffect::ChatStop)
             .await?;
+        ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
         let branch = self
             .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
             .await?;
@@ -531,11 +539,12 @@ impl AgentRunSupervisor {
             if branch.thread.kind == ChatThreadKind::SpaceGroup {
                 return Err(DomainError::CrossSpaceTainted.into());
             }
+            let space_budget = refresh_budget(&ctx.budget, op_deadline)?;
             let space_record = self
                 .inner
                 .registry
                 .catalog()
-                .space(ctx.budget.clone(), branch.thread.space.clone())
+                .space(space_budget, branch.thread.space.clone())
                 .await?;
             if space_record.space.kind == notarium_core::auth::SpaceKind::Shared {
                 return Err(DomainError::CrossSpaceTainted.into());
@@ -1627,14 +1636,18 @@ impl AgentRunSupervisor {
         previous: &AgentRunId,
         mut check_live: impl FnMut() -> Result<(), PortError>,
     ) -> Result<FinishChatRunOutcome, PortError> {
+        let op_deadline = deadline_from(account.budget.remaining);
         check_live()?;
         let engine = self.inner.registry.engine();
-        let human = self.detached_input_writer(account, scope).await?;
+        let mut bounded_account = account.clone();
+        refresh_account(&mut bounded_account, op_deadline)?;
+        let mut human = self.detached_input_writer(&bounded_account, scope).await?;
         check_live()?;
         let recovery = ChatRunRequest {
             thread: thread.clone(),
             expected_run: previous.clone(),
         };
+        human.budget = refresh_budget(&human.budget, op_deadline)?;
         let first = engine
             .recover_active_run(human.clone(), recovery.clone())
             .await;
@@ -1645,6 +1658,7 @@ impl AgentRunSupervisor {
                     if let Some(effect) = human.canonical_effect() {
                         effect.check()?;
                     }
+                    human.budget = refresh_budget(&human.budget, op_deadline)?;
                     engine.recover_active_run(human, recovery).await
                 }
                 .await;
@@ -1683,14 +1697,17 @@ impl AgentRunSupervisor {
             .active_tasks
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let worker = self.clone();
+        // Construct guard BEFORE spawning so dropping the unpolled task on
+        // runtime shutdown still releases `active_tasks` and removes `run`.
+        let mut guard = RunTaskGuard {
+            worker: worker.clone(),
+            run,
+            completed: false,
+        };
         tokio::spawn(async move {
-            let mut guard = RunTaskGuard {
-                worker: worker.clone(),
-                run: Arc::clone(&run),
-                completed: false,
-            };
-            worker.run_task(run, start).await;
+            worker.run_task(&mut guard.run, start).await;
             guard.completed = true;
+            drop(guard);
         });
     }
 
@@ -1976,59 +1993,86 @@ mod gate_tests {
     use super::*;
 
     #[tokio::test]
-    async fn thread_gate_wait_enforces_deadline_cancellation_and_subtracts_wait_time() {
+    async fn thread_gate_wait_enforces_deadline_deterministically() {
         let gate = Arc::new(AsyncMutex::new(()));
         let shutdown = Cancellation::default();
-        let held = gate.clone().lock_owned().await;
+        let _held = gate.clone().lock_owned().await;
 
-        // 1. Contended gate times out cleanly at deadline instead of waiting forever.
         let mut short_budget = CallBudget {
             request: RequestId::from_bytes([1; 16]),
             cancellation: Cancellation::default(),
             remaining: Duration::from_millis(40),
         };
-        let started = Instant::now();
         let short_deadline = deadline_from(short_budget.remaining);
-        let err = lock_gate(gate.clone(), &shutdown, &mut short_budget, short_deadline)
-            .await
-            .unwrap_err();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lock_gate(gate, &shutdown, &mut short_budget, short_deadline),
+        )
+        .await
+        .expect("lock_gate deadline branch must fire within bounded timeout")
+        .unwrap_err();
         assert!(matches!(err, PortError::DeadlineExceeded(_)), "{err:?}");
-        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 
-        // 2. Contended gate respects caller cancellation immediately.
+    #[tokio::test]
+    async fn thread_gate_wait_respects_cancellation_immediately() {
+        let gate = Arc::new(AsyncMutex::new(()));
+        let shutdown = Cancellation::default();
+        let _held = gate.clone().lock_owned().await;
+
         let cancel = Cancellation::default();
         let mut cancel_budget = CallBudget {
             request: RequestId::from_bytes([2; 16]),
             cancellation: cancel.clone(),
             remaining: Duration::from_secs(5),
         };
-        let cancel_trigger = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            cancel_trigger.cancel();
-        });
         let cancel_deadline = deadline_from(cancel_budget.remaining);
-        let err = lock_gate(gate.clone(), &shutdown, &mut cancel_budget, cancel_deadline)
-            .await
-            .unwrap_err();
+        let wait_fut = lock_gate(gate, &shutdown, &mut cancel_budget, cancel_deadline);
+        tokio::pin!(wait_fut);
+        // Yield once so `lock_gate` polls and registers its waiter on the contended
+        // mutex, then cancel and assert immediate exit inside an explicit timeout.
+        let cancel_trigger = cancel.clone();
+        let err = tokio::time::timeout(Duration::from_secs(2), async {
+            let task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                cancel_trigger.cancel();
+            });
+            let res = (&mut wait_fut).await;
+            task.await.unwrap();
+            res
+        })
+        .await
+        .expect("lock_gate cancel branch must fire immediately")
+        .unwrap_err();
         assert!(matches!(err, PortError::Cancelled(_)), "{err:?}");
+    }
 
-        // 3. When the gate releases before deadline, remaining budget is reduced by wait time.
+    #[tokio::test]
+    async fn thread_gate_wait_subtracts_elapsed_wait_time_from_budget() {
+        let gate = Arc::new(AsyncMutex::new(()));
+        let shutdown = Cancellation::default();
+        let held = gate.clone().lock_owned().await;
+
         let mut wait_budget = CallBudget {
             request: RequestId::from_bytes([3; 16]),
             cancellation: Cancellation::default(),
-            remaining: Duration::from_millis(500),
+            remaining: Duration::from_secs(5),
         };
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+        let wait_deadline = deadline_from(wait_budget.remaining);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
             drop(held);
         });
-        let wait_deadline = deadline_from(wait_budget.remaining);
-        let _guard = lock_gate(gate, &shutdown, &mut wait_budget, wait_deadline)
-            .await
-            .unwrap();
+        let _guard = tokio::time::timeout(
+            Duration::from_secs(2),
+            lock_gate(gate, &shutdown, &mut wait_budget, wait_deadline),
+        )
+        .await
+        .expect("lock_gate must acquire once holder releases")
+        .unwrap();
+        release.await.unwrap();
         assert!(
-            wait_budget.remaining <= Duration::from_millis(460),
+            wait_budget.remaining <= Duration::from_millis(4_940),
             "remaining budget must subtract mutex wait time: {:?}",
             wait_budget.remaining
         );

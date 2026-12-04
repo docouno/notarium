@@ -137,6 +137,7 @@ impl AgentRunSupervisor {
                     }
                 }
                 refresh_account(&mut account, op_deadline)?;
+                ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
                 let pending = self.inner.revocations.register_pending(
                     maintenance(account.budget.clone()),
                     key.clone(),
@@ -305,11 +306,13 @@ impl AgentRunSupervisor {
 
     async fn publish_input(
         &self,
-        ctx: SpaceContext,
+        mut ctx: SpaceContext,
         input: SubmitUserChatInput,
         route: &mut Option<Box<dyn RevocationLease>>,
     ) -> Result<SubmitUserChatOutcome, PortError> {
-        let writer = self
+        let op_deadline = deadline_from(ctx.budget.remaining);
+        ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
+        let mut writer = self
             .inner
             .registry
             .control()
@@ -318,6 +321,7 @@ impl AgentRunSupervisor {
         if let Some(lease) = route {
             lease.check()?;
         }
+        writer.budget = refresh_budget(&writer.budget, op_deadline)?;
         self.inner
             .registry
             .engine()

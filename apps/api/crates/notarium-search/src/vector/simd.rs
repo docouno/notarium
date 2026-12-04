@@ -14,6 +14,7 @@ pub enum Kernel {
 }
 
 impl Kernel {
+    #[cfg(any(test, feature = "test-support"))]
     pub const ALL: [Self; 4] = [Self::Scalar, Self::Avx2, Self::Avx512Vnni, Self::Neon];
 
     pub fn detect() -> Self {
@@ -88,10 +89,6 @@ impl<'a> Dot<'a> {
         })
     }
 
-    pub fn kernel(self) -> Kernel {
-        self.kernel
-    }
-
     pub fn dot(self, vector: &[i8]) -> Option<i32> {
         if vector.len() != self.query.len() {
             return None;
@@ -147,6 +144,7 @@ impl<'a> Dot<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn dot_i8_scalar(query: &[i8], vector: &[i8]) -> Option<i32> {
     Dot::with_kernel(query, Kernel::Scalar)?.dot(vector)
 }

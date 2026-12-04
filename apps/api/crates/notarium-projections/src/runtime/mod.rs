@@ -406,7 +406,9 @@ impl ProjectorRuntime {
             Err(error) => {
                 candidate_guard.disarm();
                 if let Some(candidate) = &recovery {
-                    let _ = coordinator.cancel_candidate(candidate).await;
+                    let _ =
+                        rotation::cancel_candidate_recovering(&control, &coordinator, candidate)
+                            .await;
                 }
                 return Err(error);
             }

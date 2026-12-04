@@ -454,9 +454,6 @@ impl StagedBlobTicket {
     pub fn raw_size(&self) -> u64 {
         self.raw_size
     }
-    pub fn pending_directory_syncs(&self) -> &PendingDirSyncs {
-        &self.local_pending_dirs
-    }
 
     pub fn publication_id(&self) -> &str {
         &self.publication_id
@@ -642,17 +639,6 @@ impl crate::CanonicalStore {
 
     pub async fn prepare_blob_async(&self, raw: &[u8]) -> Result<PreparedBlobSource, PortError> {
         PreparedBlobSource::prepare_async(raw, self.blob_codec()).await
-    }
-
-    /// Flushes deduplicated local CAS directories (`fsync`) before SQL metadata `COMMIT`.
-    pub fn flush_pending_local_dirs(&self, pending: &PendingDirSyncs) -> Result<(), PortError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        match &self.inner.blobs {
-            BlobBackendDriver::Local(local) => local.flush_dir_syncs(pending),
-            BlobBackendDriver::S3(_) => Ok(()),
-        }
     }
 
     /// Flushes deduplicated local CAS directories (`fsync`) concurrently across cached open directory
@@ -1098,6 +1084,121 @@ impl crate::CanonicalStore {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn blob_publication_physically_removed_for_test(
+        &self,
+        space_id: &SpaceId,
+        publication_id: &str,
+        digest: ContentDigest,
+        raw_size: u64,
+    ) -> Result<bool, PortError> {
+        let space_cl = space_id.clone();
+        let pub_cl = publication_id.to_owned();
+        let (state, part_count, completed, pending, s3_parts) = self
+            .with_read_tx(|tx| {
+                Box::pin(async move {
+                    let pub_row: Option<(String, i64)> = match tx {
+                        BackendConn::Sqlite(conn) => sqlx::query_as(
+                            "SELECT state, part_count FROM blob_publications
+                             WHERE space_id = ?1 AND publication_id = ?2",
+                        )
+                        .bind(space_cl.as_str())
+                        .bind(&pub_cl)
+                        .fetch_optional(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("test_blob_pub_state", err.to_string())
+                        })?,
+                        BackendConn::Postgres(conn) => sqlx::query_as(
+                            "SELECT state, part_count::BIGINT FROM blob_publications
+                             WHERE space_id = $1 AND publication_id = $2",
+                        )
+                        .bind(space_cl.as_str())
+                        .bind(&pub_cl)
+                        .fetch_optional(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("test_blob_pub_state", err.to_string())
+                        })?,
+                    };
+                    let Some((state, part_count)) = pub_row else {
+                        return Ok((None, 0, 0_i64, 0_i64, Vec::new()));
+                    };
+                    let (completed, pending): (i64, i64) = match tx {
+                        BackendConn::Sqlite(conn) => sqlx::query_as(
+                            "SELECT
+                                COALESCE(SUM(CASE WHEN r.status = 'completed' THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN r.status <> 'completed' THEN 1 ELSE 0 END), 0)
+                             FROM blob_retirements r
+                             JOIN blob_retirement_targets t
+                               ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+                             WHERE t.space_id = ?1 AND t.publication_id = ?2",
+                        )
+                        .bind(space_cl.as_str())
+                        .bind(&pub_cl)
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("test_blob_ret_counts", err.to_string())
+                        })?,
+                        BackendConn::Postgres(conn) => sqlx::query_as(
+                            "SELECT
+                                COALESCE(SUM(CASE WHEN r.status = 'completed' THEN 1 ELSE 0 END), 0)::BIGINT,
+                                COALESCE(SUM(CASE WHEN r.status <> 'completed' THEN 1 ELSE 0 END), 0)::BIGINT
+                             FROM blob_retirements r
+                             JOIN blob_retirement_targets t
+                               ON t.space_id = r.space_id AND t.retirement_id = r.retirement_id
+                             WHERE t.space_id = $1 AND t.publication_id = $2",
+                        )
+                        .bind(space_cl.as_str())
+                        .bind(&pub_cl)
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("test_blob_ret_counts", err.to_string())
+                        })?,
+                    };
+                    let parts = if matches!(tx, BackendConn::Postgres(_)) && part_count > 0 {
+                        load_s3_manifest_parts_tx(tx, &space_cl, &pub_cl, part_count as u32)
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((Some(state), part_count, completed, pending, parts))
+                })
+            })
+            .await?;
+        if state.as_deref() != Some("retired") || completed < 1 || pending != 0 {
+            return Ok(false);
+        }
+        match &self.inner.blobs {
+            BlobBackendDriver::Local(local) => {
+                let outcome = FastLocalBlobReadPlan::new(
+                    Arc::clone(local),
+                    space_id.clone(),
+                    publication_id.to_owned(),
+                    digest,
+                    raw_size,
+                )
+                .read_verified_or_not_found_async()
+                .await?;
+                Ok(matches!(outcome, LocalBlobReadOutcome::NotFound(_)))
+            }
+            BlobBackendDriver::S3(s3) => {
+                if part_count == 0 || s3_parts.is_empty() {
+                    return Ok(false);
+                }
+                let outcome = s3
+                    .read_verified_chunked_or_missing(digest, raw_size, &s3_parts)
+                    .await?;
+                Ok(matches!(
+                    outcome,
+                    s3::S3BlobReadOutcome::MissingOrRetired { .. }
+                ))
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     pub async fn active_blob_publication_id_for_test(
         &self,
         space_id: &SpaceId,
@@ -1179,6 +1280,65 @@ impl crate::CanonicalStore {
                     .await?;
                 if still_active {
                     Err(internal_not_committed("local_cas_read_stat", detail))
+                } else {
+                    Err(DomainError::ResourceNotFound.into())
+                }
+            }
+        }
+    }
+
+    /// Resolves an S3 CAS read outcome, symmetrically distinguishing concurrent Purge/GC
+    /// retirement (`ResourceNotFound`) from corruption on an active publication (fail closed).
+    pub(crate) async fn resolve_s3_read_outcome(
+        &self,
+        space_id: &SpaceId,
+        publication_id: &str,
+        outcome: s3::S3BlobReadOutcome,
+        budget: Option<&CallBudget>,
+    ) -> Result<Vec<u8>, PortError> {
+        match outcome {
+            s3::S3BlobReadOutcome::Bytes(bytes) => Ok(bytes),
+            s3::S3BlobReadOutcome::MissingOrRetired { code, detail } => {
+                let space_cl = space_id.clone();
+                let pub_cl = publication_id.to_owned();
+                let still_active: bool = self
+                    .with_read_tx_budget(budget, |tx| {
+                        Box::pin(async move {
+                            let found: Option<i64> = match tx {
+                                BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                                    "SELECT 1 FROM blob_publications
+                                     WHERE space_id = ?1 AND publication_id = ?2 AND state = 'active'
+                                     LIMIT 1",
+                                )
+                                .bind(space_cl.as_str())
+                                .bind(&pub_cl)
+                                .fetch_optional(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    internal_not_committed(
+                                        "sqlite_recheck_s3_blob_pub",
+                                        err.to_string(),
+                                    )
+                                })?,
+                                BackendConn::Postgres(conn) => sqlx::query_scalar(
+                                    "SELECT 1::BIGINT FROM blob_publications
+                                     WHERE space_id = $1 AND publication_id = $2 AND state = 'active'
+                                     LIMIT 1",
+                                )
+                                .bind(space_cl.as_str())
+                                .bind(&pub_cl)
+                                .fetch_optional(&mut **conn)
+                                .await
+                                .map_err(|err| {
+                                    crate::runtime::pg_read_error("pg_recheck_s3_blob_pub", err)
+                                })?,
+                            };
+                            Ok(found.is_some())
+                        })
+                    })
+                    .await?;
+                if still_active {
+                    Err(internal_not_committed(code, detail))
                 } else {
                     Err(DomainError::ResourceNotFound.into())
                 }
@@ -1908,7 +2068,7 @@ impl crate::CanonicalStore {
             }
             BlobBackendDriver::S3(s3) => {
                 let scope_cl = scope.clone();
-                let (meta, parts) = self
+                let meta_and_parts = self
                     .with_read_tx_budget(budget, |tx| {
                         Box::pin(async move {
                             let space_rec = load_space_record(tx, &scope_cl.space_id).await?;
@@ -1934,11 +2094,15 @@ impl crate::CanonicalStore {
                                 meta.part_count,
                             )
                             .await?;
-                            Ok((meta, parts))
+                            Ok((meta, pub_id, parts))
                         })
                     })
                     .await?;
-                s3.read_verified_chunked(digest, meta.raw_size, &parts)
+                let (meta, pub_id, parts) = meta_and_parts;
+                let outcome = s3
+                    .read_verified_chunked_or_missing(digest, meta.raw_size, &parts)
+                    .await?;
+                self.resolve_s3_read_outcome(&scope.space_id, &pub_id, outcome, budget)
                     .await
             }
         }
@@ -1974,7 +2138,10 @@ impl crate::CanonicalStore {
                     .await
             }
             BlobBackendDriver::S3(s3) => {
-                s3.read_verified_chunked(plan.digest, plan.raw_size, &plan.s3_parts)
+                let outcome = s3
+                    .read_verified_chunked_or_missing(plan.digest, plan.raw_size, &plan.s3_parts)
+                    .await?;
+                self.resolve_s3_read_outcome(space_id, &plan.publication_id, outcome, budget)
                     .await
             }
         }

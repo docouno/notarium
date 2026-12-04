@@ -33,6 +33,15 @@ pub struct ViewBlockPatch {
     pub options: Vec<FieldEdit>,
 }
 
+/// Effective view identity shared between pre-commit patching (`edit_note.view`)
+/// and derived view compilation (`compile_views` / `notarium-projections`).
+pub fn effective_view_id(block: &ViewBlock) -> Option<ViewKey> {
+    block
+        .id
+        .clone()
+        .or_else(|| recover_top_level_id(&block.raw_yaml))
+}
+
 /// Edit one ready block and validate the resulting specification against `schema`.
 /// The stable view ID and the bytes outside the target block are preserved,
 /// including when the fence is nested in Markdown.
@@ -47,6 +56,14 @@ pub fn patch_view_block(
     let body = header.carrier.body;
     let markdown = crate::markdown::analyze(source, body)?;
     let parsed = analyze(source, body, &view.note, &markdown, false)?;
+    let matching_ids = parsed
+        .blocks
+        .iter()
+        .filter(|block| effective_view_id(block).as_ref() == Some(&view.key))
+        .count();
+    if matching_ids > 1 {
+        return Err(DomainError::validation(ValidationReason::DuplicateViewId));
+    }
     let (index, target) = parsed
         .blocks
         .iter()
@@ -92,11 +109,7 @@ pub fn patch_view_block(
     let expected_value = YamlValue::Mapping(expected);
     spec::validate_view_config(&expected_value, &view.key, schema)?;
 
-    let eol = if target.span.slice(source)?.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let eol = crate::lines::detect_eol(target.span.slice(source)?);
     let physical = frontmatter::edit_nested_mapping(
         &fence.text,
         &edits.common,
@@ -131,6 +144,7 @@ pub fn patch_view_block(
     {
         return Err(invalid_view());
     }
+    spec::compile_views(&reparsed.blocks, schema).get(&view.key)?;
     Ok(plan)
 }
 
@@ -314,11 +328,7 @@ pub fn analyze(
                 collision += 1;
             };
             let value = YamlValue::String(id.to_string());
-            let eol = if fence.span.slice(source)?.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
+            let eol = crate::lines::detect_eol(fence.span.slice(source)?);
             let changes = frontmatter::edit_mapping(
                 &fence.text,
                 &[FieldEdit::Set {
@@ -404,8 +414,8 @@ pub fn recover_top_level_id(raw: &str) -> Option<ViewKey> {
     let mut open_quote: Option<char> = None;
     let mut flow_depth: usize = 0;
 
-    for raw_line in raw.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for raw_line in crate::lines::with_endings(raw) {
+        let line = crate::lines::strip_ending(raw_line);
         let trimmed_spaces = line.trim_start_matches(' ');
         let indent = line.len() - trimmed_spaces.len();
         let trimmed = trimmed_spaces.trim_end_matches([' ', '\t']);
@@ -908,6 +918,99 @@ mod tests {
                 };
                 assert_eq!(cfg.get("title"), expected_title.as_ref(), "{label}/{op}");
             }
+        }
+    }
+
+    #[test]
+    fn patch_view_block_rejects_duplicate_id_across_malformed_sibling_and_handles_bare_cr() {
+        use crate::{frontmatter::FieldEdit, patch};
+        use notarium_core::{
+            DomainError,
+            classes::DocClass,
+            error::ValidationReason,
+            ids::{NoteId, ViewKey},
+            value::YamlValue,
+        };
+        use std::collections::BTreeMap;
+
+        let key = ViewKey::from_bytes([21; 16]);
+        let note = NoteId::from_bytes([22; 16]);
+        let view_ref = super::ViewRef {
+            note: note.clone(),
+            key: key.clone(),
+        };
+        // Malformed sibling `nota` block carrying the same top-level `id` must
+        // prevent `patch_view_block` from accepting an ambiguous view ID.
+        let dup_doc = format!(
+            "```nota\nid: {}\ntype: table\nsource:\n  scope: space\n```\n\n```nota\nid: {}\n  : broken: [yaml\n```\n",
+            key.as_str(),
+            key.as_str()
+        );
+        let err = super::patch_view_block(
+            &dup_doc,
+            DocClass::UserDoc,
+            &view_ref,
+            &super::ViewBlockPatch {
+                source: Vec::new(),
+                common: vec![FieldEdit::Set {
+                    key: "title".into(),
+                    value: YamlValue::String("Renamed".into()),
+                }],
+                options: Vec::new(),
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DomainError::ValidationFailed { ref diagnostic } if diagnostic.reason == ValidationReason::DuplicateViewId),
+            "expected DuplicateViewId when malformed sibling shares recovered id, got {err:?}"
+        );
+
+        // Bare-`\r` lines in malformed YAML must still recover the top-level `id`.
+        let cr_malformed = format!("id: {}\r  : broken: [yaml\r", key.as_str());
+        assert_eq!(
+            recover_top_level_id(&cr_malformed),
+            Some(key.clone()),
+            "recover_top_level_id must split bare-CR lines cleanly"
+        );
+
+        // Bare-`\r` interior YAML and CRLF `nota` blocks must both parse and patch cleanly.
+        for (label, doc) in [
+            (
+                "bare-CR YAML inside nota block",
+                format!(
+                    "```nota\nid: {}\rtype: table\rsource:\r  scope: space\n```\n",
+                    key.as_str()
+                ),
+            ),
+            (
+                "CRLF nota block",
+                format!(
+                    "```nota\r\nid: {}\r\ntype: table\r\nsource:\r\n  scope: space\r\n```\r\n",
+                    key.as_str()
+                ),
+            ),
+        ] {
+            let plan = super::patch_view_block(
+                &doc,
+                DocClass::UserDoc,
+                &view_ref,
+                &super::ViewBlockPatch {
+                    source: Vec::new(),
+                    common: vec![FieldEdit::Set {
+                        key: "title".into(),
+                        value: YamlValue::String("Patched Title".into()),
+                    }],
+                    options: Vec::new(),
+                },
+                &BTreeMap::new(),
+            )
+            .unwrap_or_else(|err| panic!("{label} must patch cleanly: {err:?}"));
+            let patched = patch::apply(&doc, &plan).unwrap();
+            assert!(
+                patched.contains("Patched Title"),
+                "{label}: patched output missing title: {patched:?}"
+            );
         }
     }
 }

@@ -63,6 +63,7 @@ pub struct ProjectionWatermark {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionSchema {
+    pub note_id: NoteId,
     pub revision: RevisionId,
     pub fingerprint: ContentDigest,
     pub fields_msgpack: Vec<u8>,
@@ -79,6 +80,7 @@ record! {
         projected_seq: SpaceSeq,
         snapshot_seq: SpaceSeq,
         graph_settled_seq: SpaceSeq,
+        schema_note_id: Option<NoteId>,
         schema_rev_id: Option<RevisionId>,
         schema_fingerprint: Option<ContentDigest>,
         schema_msgpack: Option<Vec<u8>>,
@@ -90,16 +92,20 @@ record! {
 impl WatermarkRecord {
     pub(super) fn watermark(self) -> Result<ProjectionWatermark, PortError> {
         let schema = match (
+            self.schema_note_id,
             self.schema_rev_id,
             self.schema_fingerprint,
             self.schema_msgpack,
         ) {
-            (None, None, None) => None,
-            (Some(revision), Some(fingerprint), Some(fields_msgpack)) => Some(ProjectionSchema {
-                revision,
-                fingerprint,
-                fields_msgpack,
-            }),
+            (None, None, None, None) => None,
+            (Some(note_id), Some(revision), Some(fingerprint), Some(fields_msgpack)) => {
+                Some(ProjectionSchema {
+                    note_id,
+                    revision,
+                    fingerprint,
+                    fields_msgpack,
+                })
+            }
             _ => return Err(super::invalid_row()),
         };
         Ok(ProjectionWatermark {
@@ -129,6 +135,7 @@ impl WatermarkRecord {
             projected_seq: row.projected_seq,
             snapshot_seq: row.snapshot_seq,
             graph_settled_seq: row.graph_settled_seq,
+            schema_note_id: row.schema.as_ref().map(|schema| schema.note_id.clone()),
             schema_rev_id: row.schema.as_ref().map(|schema| schema.revision.clone()),
             schema_fingerprint: row.schema.as_ref().map(|schema| schema.fingerprint),
             schema_msgpack: row

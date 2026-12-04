@@ -5347,8 +5347,9 @@ fn append_link_line_to_carrier(
     link_line: &str,
 ) -> Result<String, PortError> {
     let hdr = notarium_syntax::frontmatter::analyze(carrier, class)?;
-    let (prefix, target) = link_line
-        .trim_end_matches('\n')
+    let eol = hdr.carrier.eol;
+    let clean_link_line = notarium_syntax::lines::strip_ending(link_line);
+    let (prefix, target) = clean_link_line
         .strip_suffix("]]")
         .and_then(|line| line.split_once("[["))
         .ok_or_else(|| internal_not_committed("invalid_link_line", "missing link target"))?;
@@ -5357,8 +5358,8 @@ fn append_link_line_to_carrier(
         && let notarium_syntax::extract::ExtractedDocDelta::Plain(parsed) =
             notarium_syntax::extract::extract(carrier, class, source, "", None)?
         && parsed.links.iter().any(|link| {
-            let before = carrier[..link.span.start()].rsplit('\n').next();
-            let after = carrier[link.span.end()..].split('\n').next();
+            let before = carrier[..link.span.start()].rsplit(['\r', '\n']).next();
+            let after = carrier[link.span.end()..].split(['\r', '\n']).next();
             link.raw == target
                 && before == Some(prefix)
                 && after.is_some_and(|line| line.trim().is_empty())
@@ -5366,11 +5367,11 @@ fn append_link_line_to_carrier(
     {
         return Ok(carrier.to_owned());
     }
-    let needs_nl = !carrier.is_empty() && !carrier.ends_with('\n');
+    let needs_nl = !carrier.is_empty() && notarium_syntax::lines::ending(carrier).is_none();
     let insertion = if needs_nl {
-        format!("\n{link_line}")
+        format!("{eol}{clean_link_line}{eol}")
     } else {
-        link_line.to_owned()
+        format!("{clean_link_line}{eol}")
     };
     let end = carrier.len();
     let plan = notarium_syntax::patch::plan(
@@ -5379,7 +5380,7 @@ fn append_link_line_to_carrier(
         vec![(CarrierEditOrigin::Body, ByteSpan::new(end, end)?, insertion)],
     )?;
     let updated = notarium_syntax::patch::apply(carrier, &plan)?;
-    let expected_start = end + usize::from(needs_nl) + prefix.len();
+    let expected_start = end + if needs_nl { eol.len() } else { 0 } + prefix.len();
     let visible = matches!(
         notarium_syntax::extract::extract(&updated, class, source, "", None)?,
         notarium_syntax::extract::ExtractedDocDelta::Plain(parsed)
@@ -7422,7 +7423,7 @@ pub(super) async fn get_note_impl(
                 if live_effective_lc == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                auth.authorize_read(&live_facts)?;
+                auth.can_view_resource(&live_facts)?;
 
                 let historical = req_rev_opt.is_some();
                 let target_rev_id = req_rev_opt.unwrap_or_else(|| live_head.head_rev_id.clone());
@@ -7480,10 +7481,10 @@ pub(super) async fn get_note_impl(
                             false,
                         )
                         .await?;
-                    auth.authorize_read(&facts)?;
+                    auth.can_view_resource(&facts)?;
                     (facts, ancestry)
                 } else {
-                    (live_facts, live_ancestry)
+                    (live_facts.clone(), live_ancestry)
                 };
                 let provenance = ancestry.note_provenance(
                     &req_note, &nm.slug, nm.title, notarium_core::ids::PrincipalId::parse(&actor)?,
@@ -7501,6 +7502,10 @@ pub(super) async fn get_note_impl(
                     }
                     lc
                 };
+                auth.authorize_read(&live_facts)?;
+                if historical {
+                    auth.authorize_read(&facts)?;
+                }
 
                 // Re-evaluate against live Space schema if reading live head!
                 let fields: BTreeMap<String, FieldObservation<FieldValue>> =
@@ -7683,7 +7688,7 @@ pub(super) async fn get_note_metadata_impl(
                 if live_effective_lc == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                auth.authorize_read(&live_facts)?;
+                auth.can_view_resource(&live_facts)?;
 
                 let historical = req_rev_opt.is_some();
                 let target_rev_id = req_rev_opt.unwrap_or_else(|| live_head.head_rev_id.clone());
@@ -7741,7 +7746,7 @@ pub(super) async fn get_note_metadata_impl(
                             false,
                         )
                         .await?;
-                    auth.authorize_read(&facts)?;
+                    auth.can_view_resource(&facts)?;
                     (facts, ancestry)
                 } else {
                     (live_facts.clone(), live_ancestry)
@@ -7766,6 +7771,10 @@ pub(super) async fn get_note_metadata_impl(
                     }
                     lc
                 };
+                auth.authorize_read(&live_facts)?;
+                if historical {
+                    auth.authorize_read(&recorded_facts)?;
+                }
 
                 Ok((
                     target_rev_id,
@@ -7838,30 +7847,15 @@ pub(super) async fn get_note_metadata_batch_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 }
 
-                // Validate every causal cut once across the batch.
-                let mut verified_exact = std::collections::BTreeSet::new();
+                // Validate every causal cut in one batched query across the batch.
+                let mut exact_seqs = std::collections::BTreeSet::new();
                 let mut max_required = SpaceSeq::ZERO;
                 for req in &requests {
                     match &req.causal {
                         CausalBasis::Exact(receipts) => {
                             for r in receipts.for_scope(&scope)? {
-                                if verified_exact.insert(r.seq()) {
-                                    match tx {
-                                        BackendConn::Postgres(_) => {
-                                            crate::runtime::require_command_end_tx(
-                                                tx,
-                                                &scope,
-                                                r.seq(),
-                                            )
-                                            .await?;
-                                        }
-                                        BackendConn::Sqlite(_) => {
-                                            validate_snapshot_cutoff_tx(tx, &scope, Some(r.seq()))
-                                                .await?;
-                                        }
-                                    }
-                                    max_required = max_required.max(r.seq());
-                                }
+                                exact_seqs.insert(r.seq());
+                                max_required = max_required.max(r.seq());
                             }
                         }
                         CausalBasis::Await(wm) => {
@@ -7879,6 +7873,8 @@ pub(super) async fn get_note_metadata_batch_impl(
                 if max_required > space_rec.last_seq {
                     return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
                 }
+                crate::runtime::require_command_ends_batch_tx(tx, &space_rec, &scope, &exact_seqs)
+                    .await?;
 
                 let mut distinct_notes = Vec::new();
                 let mut seen_notes = std::collections::BTreeSet::new();
@@ -7967,7 +7963,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                         out.push(None);
                         continue;
                     }
-                    if auth.authorize_read(&live_facts).is_err() {
+                    if auth.can_view_resource(&live_facts).is_err() {
                         out.push(None);
                         continue;
                     }
@@ -8025,7 +8021,7 @@ pub(super) async fn get_note_metadata_batch_impl(
                             }
                             Err(err) => return Err(err),
                         };
-                        if auth.authorize_read(&facts).is_err() {
+                        if auth.can_view_resource(&facts).is_err() {
                             out.push(None);
                             continue;
                         }
@@ -8046,6 +8042,12 @@ pub(super) async fn get_note_metadata_batch_impl(
                         }
                         lc
                     };
+                    if auth.authorize_read(&live_facts).is_err()
+                        || (historical && auth.authorize_read(&recorded_facts).is_err())
+                    {
+                        out.push(None);
+                        continue;
+                    }
                     let provenance = ancestry.note_provenance(
                         &req.note,
                         &nm.slug,

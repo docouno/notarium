@@ -3117,9 +3117,34 @@ async fn run_single_pool_keeper(fixture: &RuntimeFixture) {
         "tool_calls",
     )
     .await;
-    let (mut wire2, _) = timeout(Duration::from_secs(12), read_request(&listener))
+    let (mut wire2, req2) = timeout(Duration::from_secs(12), read_request(&listener))
         .await
         .expect("PG pool_size=1 Keeper must reach second provider call");
+    let tool_msg = req2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|msg| msg["role"] == "tool")
+        .expect("second provider call must include remember_about_project tool result");
+    let tool_body = tool_msg["content"].as_str().unwrap_or("");
+    let json_slice = tool_body
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .map_or(tool_body, |(inner, _)| inner);
+    let tool_json: serde_json::Value = serde_json::from_str(json_slice).unwrap_or_else(|err| {
+        panic!("remember_about_project tool reply must contain valid JSON ({err}): {tool_body:?}")
+    });
+    assert!(
+        tool_json.get("error").is_none() && tool_json.get("noteId").is_some(),
+        "remember_about_project must succeed (not return tool error), got {tool_json}"
+    );
+    let memory_note_id = NoteId::parse(
+        tool_json["noteId"]
+            .as_str()
+            .expect("remember_about_project noteId string"),
+    )
+    .unwrap();
     send_ollama(
         &mut wire2,
         json!({"role": "assistant", "content": "Done."}),
@@ -3134,7 +3159,7 @@ async fn run_single_pool_keeper(fixture: &RuntimeFixture) {
     let runs = fixture
         .control
         .list_schedule_runs(
-            ScheduleRunContext::Owner(Box::new(owner)),
+            ScheduleRunContext::Owner(Box::new(owner.clone())),
             schedule.id,
             ControlPageRequest::new(10, None).unwrap(),
         )
@@ -3144,6 +3169,31 @@ async fn run_single_pool_keeper(fixture: &RuntimeFixture) {
     assert_eq!(
         runs.items[0].status,
         ScheduleRunStatus::Terminal(ScheduleOutcome::Succeeded)
+    );
+    let shared_ctx =
+        SpaceContext::new(owner.auth().clone(), shared.history.clone(), budget()).unwrap();
+    let stored_mem = fixture
+        .canonical
+        .get_note(
+            shared_ctx.clone(),
+            GetNote {
+                note: memory_note_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .expect("stored project memory note must be readable in Canonical");
+    let stored_body = stored_mem
+        .document
+        .explicit_read(shared_ctx.auth())
+        .unwrap();
+    assert_eq!(
+        stored_body
+            .matches("Single PG pool connection worked.")
+            .count(),
+        1,
+        "remember_about_project observation must be persisted exactly once, got: {stored_body}"
     );
 }
 

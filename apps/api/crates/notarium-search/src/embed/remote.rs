@@ -48,6 +48,7 @@ impl RemoteEmbedder {
         }
     }
 
+    #[cfg(test)]
     pub async fn query(
         &self,
         ctx: SpaceContext,
@@ -139,6 +140,7 @@ impl RemoteEmbedder {
         )])
     }
 
+    #[cfg(test)]
     pub async fn parts(
         &self,
         grant: RemoteIndexingGrant,

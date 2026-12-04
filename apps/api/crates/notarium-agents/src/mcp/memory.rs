@@ -34,15 +34,7 @@ struct MemoryRoute {
 }
 
 pub(super) fn validate_category(category: &str) -> Result<(), PortError> {
-    if category.is_empty()
-        || category.len() > 64
-        || !category.as_bytes()[0].is_ascii_lowercase()
-        || !category
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(invalid(ValidationReason::InvalidQuery));
-    }
+    notarium_core::model::validate_memory_category(category)?;
     Ok(())
 }
 

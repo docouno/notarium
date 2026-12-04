@@ -219,48 +219,27 @@ async fn capture_ancestor_revisions(
     Ok(revs)
 }
 
-async fn ancestors_unchanged(
-    call: &ToolCallContext<'_>,
+fn proof_ancestors_unchanged(
     scope: &SpaceContext,
-    current: &FolderSnapshot,
+    proof: &corpus::FolderMetadataProof,
+    self_id: &FolderId,
     expected: &[(FolderId, RevisionId)],
-) -> Result<bool, PortError> {
-    if let Some(pairs) = visible_ancestor_pairs(
+) -> bool {
+    let Some(pairs) = visible_ancestor_pairs(
         scope,
-        &current.ancestor_folders,
-        &current.ancestor_revisions,
-        &current.reference.folder_id,
-    ) {
-        if pairs.len() != expected.len() {
-            return Ok(false);
-        }
-        let live_map: std::collections::BTreeMap<&FolderId, &RevisionId> =
-            pairs.into_iter().collect();
-        return Ok(expected
-            .iter()
-            .all(|(id, rev)| live_map.get(id) == Some(&rev)));
+        &proof.ancestor_folders,
+        &proof.ancestor_revisions,
+        self_id,
+    ) else {
+        return false;
+    };
+    if pairs.len() != expected.len() {
+        return false;
     }
-    let live_ancestors: std::collections::BTreeSet<&FolderId> = visible_ancestors(
-        scope,
-        &current.ancestor_folders,
-        &current.reference.folder_id,
-    )
-    .into_iter()
-    .collect();
-    if live_ancestors.len() != expected.len() {
-        return Ok(false);
-    }
-    for (ancestor_id, expected_rev) in expected {
-        if !live_ancestors.contains(ancestor_id) {
-            return Ok(false);
-        }
-        match snapshot_by_id(call, scope, ancestor_id).await {
-            Ok(snap) if &snap.revision == expected_rev => (),
-            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(false),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
+    let live_map: std::collections::BTreeMap<&FolderId, &RevisionId> = pairs.into_iter().collect();
+    expected
+        .iter()
+        .all(|(id, rev)| live_map.get(id) == Some(&rev))
 }
 
 struct FolderAddress {
@@ -629,7 +608,10 @@ async fn plan(
                     .project_by_slug(scope.clone(), args.slug.clone())
                     .await
                 {
-                    Ok(existing) if existing.folder != project.folder => {
+                    Ok(existing)
+                        if existing.folder != project.folder
+                            && lookup_key(&existing.project_slug) == lookup_key(&args.slug) =>
+                    {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
                                 space_id: scope.scope().space_id.clone(),
@@ -909,57 +891,37 @@ pub(super) async fn handle(
             "versionToken": exact_rev,
         });
         if let Some(current) = snapshot {
-            let stable_ancestors = if current.revision == exact_rev {
-                match ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await {
-                    Ok(unchanged) => unchanged,
-                    Err(error) if in_app && corpus::hidden(&error) => {
-                        tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
-                        return Ok(json!({"outcome": "applied"}));
-                    }
-                    Err(error) => {
-                        return Err(super::super::note_tools::post_commit_error(LABEL, error));
-                    }
+            let proof = match corpus::folder_metadata_proof(call, &scope, &current).await {
+                Ok(proof) => Some(proof),
+                Err(error) if in_app && corpus::hidden(&error) => {
+                    tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
+                    return Ok(json!({"outcome": "applied"}));
                 }
-            } else {
-                false
+                Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
+                Err(error) => {
+                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                }
             };
-            if current.revision == exact_rev && stable_ancestors {
-                let proof = match corpus::folder_metadata(call, &scope, &current).await {
-                    Ok(proof) => proof,
-                    Err(error) if in_app && corpus::hidden(&error) => {
-                        tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
-                        return Ok(json!({"outcome": "applied"}));
-                    }
-                    Err(error) => {
-                        return Err(super::super::note_tools::post_commit_error(LABEL, error));
-                    }
-                };
-                result["path"] = proof["path"].clone();
+            if let Some(proof) = proof
+                && proof.revision == exact_rev
+                && proof_ancestors_unchanged(&scope, &proof, &folder, &route.ancestor_revisions)
+            {
+                result["path"] = proof.card["path"].clone();
                 if name == ToolName::RenameProject {
-                    let space = proof["spaceSlug"].as_str().ok_or_else(|| {
+                    let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
                         super::super::note_tools::post_commit_error(
                             LABEL,
                             invalid(ValidationReason::InvalidState),
                         )
                     })?;
-                    let slug = proof["projectSlug"].as_str().ok_or_else(|| {
+                    let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
                         super::super::note_tools::post_commit_error(
                             LABEL,
                             invalid(ValidationReason::InvalidState),
                         )
                     })?;
                     result["handle"] = Value::String(format!("{space}/{slug}"));
-                    result["displayName"] = proof["name"].clone();
-                }
-            } else if in_app {
-                // Verify live provider disclosure visibility without returning
-                // a later manual edit's mutated path or display name.
-                if let Err(error) = corpus::folder_metadata(call, &scope, &current).await {
-                    if corpus::hidden(&error) {
-                        tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
-                        return Ok(json!({"outcome": "applied"}));
-                    }
-                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                    result["displayName"] = proof.card["name"].clone();
                 }
             }
         }
@@ -1041,23 +1003,13 @@ pub(super) async fn handle(
     } else {
         call.mark_committed();
     }
-    let stable_ancestors =
-        match ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await {
-            Ok(stable) => stable,
-            Err(error) if in_app && corpus::hidden(&error) => {
-                tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
-                return Ok(json!({"outcome": "unchanged"}));
-            }
-            Err(error) => {
-                return Err(super::super::note_tools::post_commit_error(LABEL, error));
-            }
-        };
-    let proof = match corpus::folder_metadata(call, &scope, &current).await {
-        Ok(proof) => proof,
+    let proof = match corpus::folder_metadata_proof(call, &scope, &current).await {
+        Ok(proof) => Some(proof),
         Err(error) if in_app && corpus::hidden(&error) => {
             tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
             return Ok(json!({"outcome": "unchanged"}));
         }
+        Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
         Err(error) => {
             return Err(super::super::note_tools::post_commit_error(LABEL, error));
         }
@@ -1067,23 +1019,31 @@ pub(super) async fn handle(
         "folderId": current.reference.folder_id,
         "versionToken": current.revision,
     });
-    if stable_ancestors {
-        result["path"] = proof["path"].clone();
+    if let Some(proof) = proof
+        && proof.revision == current.revision
+        && proof_ancestors_unchanged(
+            &scope,
+            &proof,
+            &current.reference.folder_id,
+            &route.ancestor_revisions,
+        )
+    {
+        result["path"] = proof.card["path"].clone();
         if name == ToolName::RenameProject {
-            let space = proof["spaceSlug"].as_str().ok_or_else(|| {
+            let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
                 super::super::note_tools::post_commit_error(
                     LABEL,
                     invalid(ValidationReason::InvalidState),
                 )
             })?;
-            let slug = proof["projectSlug"].as_str().ok_or_else(|| {
+            let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
                 super::super::note_tools::post_commit_error(
                     LABEL,
                     invalid(ValidationReason::InvalidState),
                 )
             })?;
             result["handle"] = Value::String(format!("{space}/{slug}"));
-            result["displayName"] = proof["name"].clone();
+            result["displayName"] = proof.card["name"].clone();
         }
     }
     Ok(result)
@@ -1126,54 +1086,38 @@ async fn replay_folder_unchanged(
             .catalog
             .authorize_folder_subtree_write(fenced, folder.clone(), current.revision.clone())
             .await?;
-        let stable_ancestors = if &current.revision == route_revision {
-            match ancestors_unchanged(call, scope, &current, ancestor_revisions).await {
-                Ok(stable) => stable,
-                Err(error) if in_app && corpus::hidden(&error) => {
-                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                    return Ok(json!({"outcome": "unchanged"}));
-                }
-                Err(error) => {
-                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
-                }
+        let proof = match corpus::folder_metadata_proof(call, scope, &current).await {
+            Ok(proof) => Some(proof),
+            Err(error) if in_app && corpus::hidden(&error) => {
+                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                return Ok(json!({"outcome": "unchanged"}));
             }
-        } else {
-            false
+            Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
+            Err(error) => {
+                return Err(super::super::note_tools::post_commit_error(LABEL, error));
+            }
         };
-        if &current.revision == route_revision && stable_ancestors {
-            let proof = match corpus::folder_metadata(call, scope, &current).await {
-                Ok(proof) => proof,
-                Err(error) if in_app && corpus::hidden(&error) => {
-                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                    return Ok(json!({"outcome": "unchanged"}));
-                }
-                Err(error) => {
-                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
-                }
-            };
-            result["path"] = proof["path"].clone();
+        if let Some(proof) = proof
+            && &proof.revision == route_revision
+            && proof_ancestors_unchanged(scope, &proof, folder, ancestor_revisions)
+        {
+            result["path"] = proof.card["path"].clone();
             if name == ToolName::RenameProject {
-                let space = proof["spaceSlug"].as_str().ok_or_else(|| {
+                let space = proof.card["spaceSlug"].as_str().ok_or_else(|| {
                     super::super::note_tools::post_commit_error(
                         LABEL,
                         invalid(ValidationReason::InvalidState),
                     )
                 })?;
-                let slug = proof["projectSlug"].as_str().ok_or_else(|| {
+                let slug = proof.card["projectSlug"].as_str().ok_or_else(|| {
                     super::super::note_tools::post_commit_error(
                         LABEL,
                         invalid(ValidationReason::InvalidState),
                     )
                 })?;
                 result["handle"] = Value::String(format!("{space}/{slug}"));
-                result["displayName"] = proof["name"].clone();
+                result["displayName"] = proof.card["name"].clone();
             }
-        } else if in_app && let Err(error) = corpus::folder_metadata(call, scope, &current).await {
-            if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                return Ok(json!({"outcome": "unchanged"}));
-            }
-            return Err(super::super::note_tools::post_commit_error(LABEL, error));
         }
     } else {
         let folder_ref = FolderRef {
@@ -1181,12 +1125,15 @@ async fn replay_folder_unchanged(
             folder_id: folder.clone(),
         };
         authorize_settled_unchanged_replay(call, &fenced, route_scope, &folder_ref).await?;
-        if in_app && let Err(error) = admit_trashed_replay_folder(call, scope, folder).await {
-            if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-                return Ok(json!({"outcome": "unchanged"}));
+        if in_app {
+            if let Err(error) = admit_trashed_replay_folder(call, scope, folder).await {
+                if corpus::hidden(&error) {
+                    tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+                    return Ok(json!({"outcome": "unchanged"}));
+                }
+                return Err(error);
             }
-            return Err(error);
+            return Ok(json!({"outcome": "unchanged"}));
         }
     }
     Ok(result)

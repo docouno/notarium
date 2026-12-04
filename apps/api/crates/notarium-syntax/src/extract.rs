@@ -235,18 +235,38 @@ fn links_and_tags(
     ))
 }
 
+fn verify_link_line_round_trip(
+    line: &str,
+    expected_target: &str,
+    expected_label: Option<&str>,
+) -> DomainResult<()> {
+    let span = ByteSpan::new(0, line.len())?;
+    let parsed = markdown::analyze(line, span)?;
+    let (links, _) = links_and_tags(line, &parsed.text_ranges)?;
+    if links.len() != 1
+        || links[0].raw != expected_target
+        || links[0].label.as_deref() != expected_label
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a typed link relation key before serializing `- <relation>: [[...]]`.
 pub fn validate_link_relation(raw: &str) -> DomainResult<&str> {
     let rel = raw.trim();
     if rel.is_empty()
         || rel.chars().any(char::is_control)
-        || rel.contains([':', '[', ']', '|', '\\'])
+        || rel.contains([':', '[', ']', '|', '\\', '`'])
     {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,
         ));
     }
     authorize_field_key(rel)?;
+    verify_link_line_round_trip(&format!("- {rel}: [[n]]\n"), "n", None)?;
     Ok(rel)
 }
 
@@ -255,12 +275,13 @@ pub fn validate_link_label(raw: &str) -> DomainResult<&str> {
     let label = raw.trim();
     if label.is_empty()
         || label.chars().any(char::is_control)
-        || label.contains(['[', ']', '|', '\\'])
+        || label.contains(['[', ']', '|', '\\', '`'])
     {
         return Err(DomainError::validation(
             ValidationReason::InvalidPathComponent,
         ));
     }
+    verify_link_line_round_trip(&format!("- r: [[n|{label}]]\n"), "n", Some(label))?;
     Ok(label)
 }
 
@@ -280,6 +301,7 @@ pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
             ValidationReason::InvalidPathComponent,
         ));
     }
+    verify_link_line_round_trip(&format!("- r: [[{name}]]\n"), name, None)?;
     Ok(name)
 }
 
@@ -296,14 +318,63 @@ pub fn format_link_line(
         LinkTarget::Folder(folder) => (folder.as_str(), false),
         LinkTarget::AuthoredName(name) => (validate_authored_link_name(name)?, false),
     };
-    match label {
-        None => Ok(format!("- {rel}: [[{target_token}]]\n")),
+    let (line, expected_label) = match label {
+        None => (format!("- {rel}: [[{target_token}]]\n"), None),
         Some(raw_label) if accepts_label => {
             let clean = validate_link_label(raw_label)?;
-            Ok(format!("- {rel}: [[{target_token}|{clean}]]\n"))
+            (
+                format!("- {rel}: [[{target_token}|{clean}]]\n"),
+                Some(clean),
+            )
         }
-        Some(_) => Err(DomainError::validation(
-            ValidationReason::InvalidPathComponent,
-        )),
+        Some(_) => {
+            return Err(DomainError::validation(
+                ValidationReason::InvalidPathComponent,
+            ));
+        }
+    };
+    verify_link_line_round_trip(&line, target_token, expected_label)?;
+    Ok(line)
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+
+    #[test]
+    fn format_link_line_rejects_markdown_syntax_breakers_and_preserves_valid_links() {
+        let note = NoteId::from_bytes([7; 16]);
+        for bad_rel in ["~~~", "```", "a`b", "<!--", "<script>", "rel:sub"] {
+            assert!(
+                validate_link_relation(bad_rel).is_err(),
+                "relation {bad_rel:?} must fail round-trip/syntax validation"
+            );
+            assert!(
+                format_link_line(bad_rel, &LinkTarget::Note(note.clone()), None).is_err(),
+                "format_link_line must reject relation {bad_rel:?}"
+            );
+        }
+        // Combined relation + label Markdown emphasis/strikethrough spanning `[[...]]`
+        // must be caught by full-line round-trip verification.
+        assert!(
+            format_link_line("*rel", &LinkTarget::Note(note.clone()), Some("lbl*")).is_err(),
+            "combined *rel + lbl* emphasis across wikilink must be rejected"
+        );
+        assert!(
+            format_link_line("~~rel", &LinkTarget::Note(note.clone()), Some("lbl~~")).is_err(),
+            "combined ~~rel + lbl~~ strikethrough across wikilink must be rejected"
+        );
+        for bad_label in ["foo`bar", "a]b", "x|y", "a*b*c", "a~~b~~c"] {
+            assert!(
+                validate_link_label(bad_label).is_err(),
+                "label {bad_label:?} must fail round-trip/syntax validation"
+            );
+        }
+        assert!(
+            validate_authored_link_name("code`title").is_err(),
+            "authored link name with backtick must fail round-trip validation"
+        );
+        let ok = format_link_line("links-to", &LinkTarget::Note(note), Some("Design Doc")).unwrap();
+        assert!(ok.starts_with("- links-to: [[") && ok.ends_with("|Design Doc]]\n"));
     }
 }

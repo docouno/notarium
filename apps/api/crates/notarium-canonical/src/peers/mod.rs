@@ -1056,6 +1056,7 @@ async fn authorize_export_notes_tx(
         return Err(DomainError::ResourceNotFound.into());
     }
     let mut folders = FolderAncestryCache::default();
+    let mut verified_facts = Vec::with_capacity(heads.len());
     for head in heads.into_values() {
         if head.lifecycle != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
@@ -1070,7 +1071,11 @@ async fn authorize_export_notes_tx(
                 true,
             )
             .await?;
-        auth.authorize_read(&facts)?;
+        auth.can_view_resource(&facts)?;
+        verified_facts.push(facts);
+    }
+    for facts in &verified_facts {
+        auth.authorize_read(facts)?;
     }
     Ok(())
 }

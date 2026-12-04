@@ -118,14 +118,6 @@ impl DeferredLocalStaging {
         }
         Ok(entries)
     }
-
-    /// Opens and writes `.staging/*.tmp` files for all unique `(SpaceId, publication_id)` entries
-    /// in the batch on a blocking thread right before Wave A1 (`sync_data_only`).
-    pub fn open_and_write_entries(
-        items: Vec<Self>,
-    ) -> Result<Vec<PreparedLocalStagingEntry>, PortError> {
-        Self::open_and_write_chunk(Self::dedup_unique(items))
-    }
 }
 
 pub struct PreparedLocalStagingEntry {

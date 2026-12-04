@@ -450,11 +450,8 @@ fn draft_title(draft: &NoteDraft) -> Result<String, PortError> {
     if let Some(heading) = analysis.leading_h1(&draft.body, header.carrier.body) {
         return validated_title(&heading.title);
     }
-    let first = header
-        .carrier
-        .body
-        .slice(&draft.body)?
-        .lines()
+    let first = notarium_syntax::lines::with_endings(header.carrier.body.slice(&draft.body)?)
+        .map(notarium_syntax::lines::strip_ending)
         .find(|line| !line.trim().is_empty())
         .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
     validated_title(first)

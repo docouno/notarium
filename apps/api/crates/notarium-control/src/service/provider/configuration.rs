@@ -122,9 +122,17 @@ impl ProviderService {
         };
         ctx.budget = budget.context(ctx.budget.request.clone());
         self.mutate(ctx,command,move |tx,owner,now| Box::pin(async move {
+            // Preserve users -> provider_resources -> credentials lock order before locking credentials.
+            let referencing=rows!(tx,ProviderResourcesRow,fetch_all,"SELECT * FROM provider_resources WHERE credential_id=$1 ORDER BY id","SELECT * FROM v1_control.provider_resources WHERE credential_id=$1 ORDER BY id FOR SHARE";input.id.as_str())?;
             let mut row=credential(tx,input.id.as_str()).await?;
             owned(&owner.user_id,&row.owner_id)?;revision(row.revision,input.expected)?;
-            let old:CredentialInjection=parse(&row.injection)?;
+            for resource_row in &referencing {
+                let headers: BTreeMap<String, String> = parse_closed(&resource_row.headers)?;
+                if headers.contains_key(&input.injection.header) {
+                    return Err(invalid(ValidationReason::InvalidQuery));
+                }
+            }
+            let old:CredentialInjection=parse_closed(&row.injection)?;
             if old!=input.injection || input.disabled!=row.disabled_at.is_some() { row.consent_epoch=next(row.consent_epoch)?; }
             row.runtime_epoch=next(row.runtime_epoch)?;row.revision=next(row.revision)?;
             row.name=input.name;row.injection=json(&input.injection)?;row.disabled_at=input.disabled.then_some(now);row.updated_at=now;
@@ -173,13 +181,11 @@ impl ProviderService {
         }
         // Validate the original base before URL normalization can hide userinfo,
         // ambiguous numeric addresses, escapes or a forbidden query/fragment.
+        crate::outbound::validate_provider_base_url(&spec.base_url, spec.wire)?;
         let url = self
             .outbound
             .check_endpoint(scope(spec.id.clone(), spec.wire, 1, None), &spec.base_url)?;
-        let parsed = url::Url::parse(&url).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(invalid(ValidationReason::InvalidQuery));
-        }
+        crate::outbound::validate_provider_base_url(&url, spec.wire)?;
         let mut bytes = 0usize;
         let mut unique = std::collections::BTreeSet::new();
         for value in &mut spec.headers {

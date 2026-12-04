@@ -665,6 +665,17 @@ pub fn spawn_pg_revocation_listener(
     registry: CancellationRegistry,
     shutdown: Cancellation,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_pg_revocation_listener_with_fallback(pool, registry, shutdown, PG_POLL_FALLBACK_INTERVAL)
+}
+
+/// Variant allowing callers (and tests) to configure the fallback poll interval
+/// independently of live PostgreSQL `LISTEN/NOTIFY` delivery.
+pub fn spawn_pg_revocation_listener_with_fallback(
+    pool: sqlx::PgPool,
+    registry: CancellationRegistry,
+    shutdown: Cancellation,
+    fallback_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
     // Fail closed immediately on startup until LISTEN is attached and the
     // initial revocation catch-up drain succeeds.
     registry.mark_authority_lost();
@@ -747,7 +758,8 @@ pub fn spawn_pg_revocation_listener(
                 break;
             }
             registry.mark_authority_healthy();
-            let mut fallback = tokio::time::interval(PG_POLL_FALLBACK_INTERVAL);
+            let start = tokio::time::Instant::now() + fallback_interval;
+            let mut fallback = tokio::time::interval_at(start, fallback_interval);
             fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {

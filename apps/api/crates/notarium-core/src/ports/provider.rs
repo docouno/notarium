@@ -360,6 +360,216 @@ impl fmt::Debug for ProviderToolCall {
             .finish_non_exhaustive()
     }
 }
+/// Closed conditional object-level rules shared across MCP JSON Schema,
+/// provider wire schemas, and runtime argument validation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProviderObjectRule {
+    OneOfRequired(Vec<String>),
+    AnyOfRequiredGroups(Vec<Vec<String>>),
+    NotAllPresent(Vec<String>),
+    DependentRequired(BTreeMap<String, Vec<String>>),
+    IfPresentForbidAny {
+        trigger: String,
+        forbidden: Vec<String>,
+    },
+    IfConstRequireElseForbid {
+        key: String,
+        value: String,
+        target: String,
+    },
+    NotConstWithNonEmptyArray {
+        key: String,
+        value: String,
+        non_empty_array: String,
+    },
+    XorKeyWithAny {
+        key: String,
+        any_other: Vec<String>,
+    },
+}
+impl ProviderObjectRule {
+    pub fn referenced_keys(&self) -> Vec<&str> {
+        match self {
+            Self::OneOfRequired(keys) | Self::NotAllPresent(keys) => {
+                keys.iter().map(String::as_str).collect()
+            }
+            Self::AnyOfRequiredGroups(groups) => groups
+                .iter()
+                .flat_map(|group| group.iter().map(String::as_str))
+                .collect(),
+            Self::DependentRequired(deps) => deps
+                .iter()
+                .flat_map(|(k, reqs)| {
+                    std::iter::once(k.as_str()).chain(reqs.iter().map(String::as_str))
+                })
+                .collect(),
+            Self::IfPresentForbidAny { trigger, forbidden } => std::iter::once(trigger.as_str())
+                .chain(forbidden.iter().map(String::as_str))
+                .collect(),
+            Self::IfConstRequireElseForbid { key, target, .. } => {
+                vec![key.as_str(), target.as_str()]
+            }
+            Self::NotConstWithNonEmptyArray {
+                key,
+                non_empty_array,
+                ..
+            } => vec![key.as_str(), non_empty_array.as_str()],
+            Self::XorKeyWithAny { key, any_other } => std::iter::once(key.as_str())
+                .chain(any_other.iter().map(String::as_str))
+                .collect(),
+        }
+    }
+
+    pub fn satisfies(&self, object: &serde_json::Map<String, serde_json::Value>) -> bool {
+        match self {
+            Self::OneOfRequired(keys) => {
+                keys.iter().filter(|key| object.contains_key(*key)).count() == 1
+            }
+            Self::AnyOfRequiredGroups(groups) => groups
+                .iter()
+                .any(|group| group.iter().all(|key| object.contains_key(key))),
+            Self::NotAllPresent(keys) => !keys.iter().all(|key| object.contains_key(key)),
+            Self::DependentRequired(deps) => deps.iter().all(|(trigger, required)| {
+                !object.contains_key(trigger) || required.iter().all(|key| object.contains_key(key))
+            }),
+            Self::IfPresentForbidAny { trigger, forbidden } => {
+                !object.contains_key(trigger)
+                    || !forbidden.iter().any(|key| object.contains_key(key))
+            }
+            Self::IfConstRequireElseForbid { key, value, target } => {
+                let matches_const = object
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|actual| actual == value);
+                matches_const == object.contains_key(target)
+            }
+            Self::NotConstWithNonEmptyArray {
+                key,
+                value,
+                non_empty_array,
+            } => {
+                let matches_const = object
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|actual| actual == value);
+                let has_items = object
+                    .get(non_empty_array)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
+                !(matches_const && has_items)
+            }
+            Self::XorKeyWithAny { key, any_other } => {
+                object.contains_key(key) != any_other.iter().any(|other| object.contains_key(other))
+            }
+        }
+    }
+
+    pub fn apply_to_schema(
+        rules: &[Self],
+        schema: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        use serde_json::{Value, json};
+        let mut all_of: Vec<Value> = Vec::new();
+        for rule in rules {
+            match rule {
+                Self::OneOfRequired(keys) => {
+                    let branches: Vec<Value> = keys
+                        .iter()
+                        .map(|key| json!({ "required": [key] }))
+                        .collect();
+                    if schema.contains_key("oneOf") {
+                        all_of.push(json!({ "oneOf": branches }));
+                    } else {
+                        schema.insert("oneOf".to_owned(), Value::Array(branches));
+                    }
+                }
+                Self::AnyOfRequiredGroups(groups) => {
+                    let branches: Vec<Value> = groups
+                        .iter()
+                        .map(|group| json!({ "required": group }))
+                        .collect();
+                    if schema.contains_key("anyOf") {
+                        all_of.push(json!({ "anyOf": branches }));
+                    } else {
+                        schema.insert("anyOf".to_owned(), Value::Array(branches));
+                    }
+                }
+                Self::NotAllPresent(keys) => {
+                    let clause = json!({ "required": keys });
+                    if schema.contains_key("not") {
+                        all_of.push(json!({ "not": clause }));
+                    } else {
+                        schema.insert("not".to_owned(), clause);
+                    }
+                }
+                Self::DependentRequired(deps) => {
+                    let mut map = serde_json::Map::new();
+                    for (k, reqs) in deps {
+                        map.insert(k.clone(), json!(reqs));
+                    }
+                    if schema.contains_key("dependentRequired") {
+                        all_of.push(json!({ "dependentRequired": Value::Object(map) }));
+                    } else {
+                        schema.insert("dependentRequired".to_owned(), Value::Object(map));
+                    }
+                }
+                Self::IfPresentForbidAny { trigger, forbidden } => {
+                    let branches: Vec<Value> = forbidden
+                        .iter()
+                        .map(|key| json!({ "required": [key] }))
+                        .collect();
+                    all_of.push(json!({
+                        "if": { "required": [trigger] },
+                        "then": { "not": { "anyOf": branches } }
+                    }));
+                }
+                Self::IfConstRequireElseForbid { key, value, target } => {
+                    all_of.push(json!({
+                        "if": {
+                            "properties": { key: { "const": value } },
+                            "required": [key]
+                        },
+                        "then": { "required": [target] },
+                        "else": { "not": { "required": [target] } }
+                    }));
+                }
+                Self::NotConstWithNonEmptyArray {
+                    key,
+                    value,
+                    non_empty_array,
+                } => {
+                    let clause = json!({
+                        "properties": {
+                            key: { "const": value },
+                            non_empty_array: { "minItems": 1 }
+                        },
+                        "required": [key, non_empty_array]
+                    });
+                    if schema.contains_key("not") {
+                        all_of.push(json!({ "not": clause }));
+                    } else {
+                        schema.insert("not".to_owned(), clause);
+                    }
+                }
+                Self::XorKeyWithAny { key, any_other } => {
+                    let others: Vec<Value> = any_other
+                        .iter()
+                        .map(|other| json!({ "required": [other] }))
+                        .collect();
+                    let branches = vec![json!({ "required": [key] }), json!({ "anyOf": others })];
+                    if schema.contains_key("oneOf") {
+                        all_of.push(json!({ "oneOf": branches }));
+                    } else {
+                        schema.insert("oneOf".to_owned(), Value::Array(branches));
+                    }
+                }
+            }
+        }
+        if !all_of.is_empty() {
+            schema.insert("allOf".to_owned(), Value::Array(all_of));
+        }
+    }
+}
 /// A closed schema subset: no remote refs, regex programs or executable values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProviderToolSchema {
@@ -383,9 +593,13 @@ pub enum ProviderToolSchema {
     Object {
         properties: BTreeMap<String, ProviderToolSchema>,
         required: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<ProviderObjectRule>,
     },
     Map {
         values: Box<ProviderToolSchema>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_properties: Option<u32>,
     },
     JsonValue,
     AnyOf(Vec<ProviderToolSchema>),

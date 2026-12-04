@@ -647,8 +647,30 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
     );
 
     // Space-scoped Keeper (`project: None`) must succeed on project-filtered corpus reads
-    // (`list_notes`, `search`, `recall`, `recent_activity`) without `AuthenticationFailed`.
-    let mut keeper_projected_notes = vec![inbox.clone()];
+    // (`list_notes`, `search`, `recall`, `recent_activity`) without `AuthenticationFailed`,
+    // returning exact matches inside the project while excluding matches outside it.
+    let outside_note = NoteId::from_bytes([232; 16]);
+    let outside_text = "Outside project Inbox observation that must be excluded.";
+    fixture
+        .canonical
+        .create_note(
+            scope.clone(),
+            Mutation {
+                identity: command(232),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: outside_note.clone(),
+                    parent: None,
+                    class: DocClass::UserDoc,
+                    slug: "inbox-outside".into(),
+                    carrier: outside_text.into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut keeper_projected_notes = vec![outside_note.clone(), inbox.clone()];
     keeper_projected_notes.extend(original_memories.iter().map(|(id, _)| id.clone()));
     fixture
         .projections
@@ -765,7 +787,7 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         json!({"function":{"index":0,"name":"list_notes","arguments":{"project":project_name}}}),
         json!({"function":{"index":1,"name":"search","arguments":{"query":"Inbox","project":project_name}}}),
         json!({"function":{"index":2,"name":"recall","arguments":{"query":"observation","project":project_name}}}),
-        json!({"function":{"index":3,"name":"recent_activity","arguments":{"project":project_name}}}),
+        json!({"function":{"index":3,"name":"recent_activity","arguments":{"project":project_name,"limit":50}}}),
     ];
     send_ollama(
         &mut wire,
@@ -799,9 +821,31 @@ async fn keeper_turn_reconsent(fixture: &mut RuntimeFixture) {
         );
     }
     assert!(
-        tool_outputs[0].contains("Inbox") || tool_outputs[0].contains("inbox"),
-        "list_notes must return project note metadata, got {}",
+        tool_outputs[0].contains(inbox.as_str())
+            && !tool_outputs[0].contains(outside_note.as_str()),
+        "list_notes must return in-project inbox note and exclude out-of-project note, got {}",
         tool_outputs[0]
+    );
+    assert!(
+        tool_outputs[1].contains(inbox.as_str())
+            && !tool_outputs[1].contains(outside_note.as_str())
+            && !tool_outputs[1].contains("Outside project"),
+        "search(\"Inbox\", project) must return in-project match and exclude out-of-project match, got {}",
+        tool_outputs[1]
+    );
+    assert!(
+        tool_outputs[2].contains(inbox.as_str())
+            && tool_outputs[2].contains("One queued observation")
+            && !tool_outputs[2].contains(outside_note.as_str())
+            && !tool_outputs[2].contains("Outside project"),
+        "recall(\"observation\", project) must return in-project match and exclude out-of-project match, got {}",
+        tool_outputs[2]
+    );
+    assert!(
+        tool_outputs[3].contains(inbox.as_str())
+            && !tool_outputs[3].contains(outside_note.as_str()),
+        "recent_activity(project) must return in-project activity and exclude out-of-project activity, got {}",
+        tool_outputs[3]
     );
     send_ollama(
         &mut wire,

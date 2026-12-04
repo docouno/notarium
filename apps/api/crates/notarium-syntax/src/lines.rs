@@ -1,6 +1,6 @@
 //! Source-preserving line boundaries shared by readers and edit builders.
 
-pub(crate) fn ending(source: &str) -> Option<&'static str> {
+pub fn ending(source: &str) -> Option<&'static str> {
     if source.ends_with("\r\n") {
         Some("\r\n")
     } else if source.ends_with('\r') {
@@ -12,7 +12,15 @@ pub(crate) fn ending(source: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn with_endings(source: &str) -> impl Iterator<Item = &str> {
+pub fn strip_ending(line: &str) -> &str {
+    ending(line).map_or(line, |eol| &line[..line.len() - eol.len()])
+}
+
+pub fn detect_eol(source: &str) -> &'static str {
+    with_endings(source).next().and_then(ending).unwrap_or("\n")
+}
+
+pub fn with_endings(source: &str) -> impl Iterator<Item = &str> {
     let mut rest = source;
     std::iter::from_fn(move || {
         if rest.is_empty() {

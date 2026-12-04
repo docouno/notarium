@@ -2599,6 +2599,9 @@ impl EngineAuthContext {
     /// `DocClass::EncryptedNote` read access or operate under an `InAppProvider`.
     pub fn authorize_job_write(&self, space: &Space, encrypted_export: bool) -> DomainResult<()> {
         self.authorize_space_write(space)?;
+        if space.kind == SpaceKind::Instance {
+            return Err(DomainError::AccessDenied);
+        }
         let grant = self
             .spaces
             .get(&space.id)

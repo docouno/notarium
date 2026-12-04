@@ -761,8 +761,25 @@ impl Database {
     {
         match &self.0 {
             Backend::Postgres { pool, schema } => {
-                let mut connection = pool.acquire().await.map_err(postgres_error)?;
-                let (res, _) = write_postgres_on(&mut connection, schema, operation).await;
+                struct CloseOnDirtyPg(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+                impl Drop for CloseOnDirtyPg {
+                    fn drop(&mut self) {
+                        if let Some(mut conn) = self.0.take() {
+                            conn.close_on_drop();
+                        }
+                    }
+                }
+                let mut guarded =
+                    CloseOnDirtyPg(Some(pool.acquire().await.map_err(postgres_error)?));
+                let (res, clean) = write_postgres_on(
+                    guarded.0.as_mut().expect("active pg connection"),
+                    schema,
+                    operation,
+                )
+                .await;
+                if clean {
+                    drop(guarded.0.take());
+                }
                 let (result, _) = res?;
                 Ok(result)
             }
@@ -1121,6 +1138,7 @@ pub(super) async fn write_postgres_on_bounded<T>(
     connection: &mut PgConnection,
     schema: &str,
     timeout: Duration,
+    commit_started: &std::sync::atomic::AtomicBool,
     operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T>,
 ) -> (Result<T, PortError>, bool) {
     let timeout_ms = timeout.as_millis().clamp(10, 30_000) as u64;
@@ -1151,6 +1169,7 @@ pub(super) async fn write_postgres_on_bounded<T>(
             return (Err(error), clean);
         }
     };
+    commit_started.store(true, std::sync::atomic::Ordering::Release);
     match tx.commit().await {
         Ok(()) => (Ok(result), true),
         Err(error) => (Err(commit_error(error)), false),

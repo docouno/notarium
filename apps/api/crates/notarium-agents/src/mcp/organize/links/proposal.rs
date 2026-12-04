@@ -248,7 +248,6 @@ pub(super) async fn exact_link_revisions_batch(
         return Ok(BTreeMap::new());
     }
     const PAGE_SIZE: u16 = 200;
-    const MAX_CLUSTER_GAP: u64 = 200;
     let mut expected: BTreeMap<SpaceSeq, NoteId> = BTreeMap::new();
     for (source, receipt) in items {
         scope.scope().check(receipt.scope())?;
@@ -267,7 +266,7 @@ pub(super) async fn exact_link_revisions_batch(
     let mut spans: Vec<(SpaceSeq, SpaceSeq)> = Vec::new();
     for &seq in expected.keys() {
         if let Some(last) = spans.last_mut()
-            && seq.get().saturating_sub(last.1.get()) <= MAX_CLUSTER_GAP
+            && seq.get() == last.1.get().saturating_add(1)
         {
             last.1 = seq;
         } else {
@@ -287,7 +286,7 @@ pub(super) async fn exact_link_revisions_batch(
                 .registry
                 .engine
                 .read_changes(
-                    call.refresh_space(scope)?,
+                    call.refresh_space(scope)?.with_preflight_taint(),
                     ChangeRead::Log {
                         after,
                         through: span_end,
@@ -347,7 +346,7 @@ pub(super) async fn exact_link_revision(
         .registry
         .engine
         .read_changes(
-            call.refresh_space(scope)?,
+            call.refresh_space(scope)?.with_preflight_taint(),
             ChangeRead::Log {
                 after,
                 through: seq,

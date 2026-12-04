@@ -13,7 +13,7 @@ use super::{
     sql::{Kind, SqlColumn, SqlRecord, SqlTransaction, SqlValue, value},
 };
 
-pub(super) const SCHEMA_VERSION: i64 = 4;
+pub(super) const SCHEMA_VERSION: i64 = 5;
 const MMAP_VERSION: i64 = crate::mmap::FORMAT_VERSION as i64;
 
 pub(super) async fn initialize(

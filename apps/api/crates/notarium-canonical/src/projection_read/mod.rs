@@ -651,10 +651,16 @@ pub(crate) async fn schema_at(
     const QUERY: &str = "SELECT s.schema_rev_id, s.schema_note_id,
             s.descriptor_fingerprint, s.descriptor_msgpack
         FROM space_field_schemas s
-        JOIN spaces sp ON sp.space_id = s.space_id
         WHERE s.space_id = $1
           AND s.visibility_seq <= $2
-          AND (sp.schema_cleared_seq = 0 OR $2 < sp.schema_cleared_seq OR s.visibility_seq > sp.schema_cleared_seq)
+          AND s.visibility_seq > COALESCE(
+              (SELECT MAX(c.clear_seq)
+               FROM space_schema_clears c
+               WHERE c.space_id = $1
+                 AND c.history_incarnation = $3
+                 AND c.clear_seq <= $2),
+              0
+          )
         ORDER BY s.visibility_seq DESC, s.schema_rev_id DESC LIMIT 1";
     read_rows!(
         tx,
@@ -664,6 +670,7 @@ pub(crate) async fn schema_at(
         QUERY,
         scope.space_id.as_str(),
         cut.get() as i64,
+        scope.incarnation.as_bytes().as_slice(),
     )?
     .map(|(rev, note, fingerprint, descriptor)| {
         Ok(ProjectedSchemaSnapshot {

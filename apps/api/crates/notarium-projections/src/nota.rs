@@ -6,7 +6,7 @@ use notarium_core::{
     query::FieldSchema,
     value::YamlValue,
 };
-use notarium_syntax::nota::recover_top_level_id;
+use notarium_syntax::nota::effective_view_id;
 pub use notarium_syntax::nota::spec::{
     CompiledViews, DescriptorState, NotaDescriptor, SourceFolder, SourceScope, ViewCompileInput,
     ViewKind, ViewSource, compile_inputs,
@@ -48,8 +48,9 @@ pub(crate) fn first_view_type(
 impl From<ViewBlock> for ViewInput {
     fn from(block: ViewBlock) -> Self {
         let parsed_id = block.id.is_some();
+        let id = effective_view_id(&block);
         Self {
-            id: block.id.or_else(|| recover_top_level_id(&block.raw_yaml)),
+            id,
             parsed_id,
             config: if block.state == ViewState::Ready {
                 block.config

@@ -605,6 +605,8 @@ struct EditAbilityPlan {
     resolved_skills: Option<Vec<AbilityIdentity>>,
     #[serde(default)]
     rename_file: bool,
+    #[serde(default)]
+    missing_unmute: bool,
 }
 
 async fn load_saved_edit_source(
@@ -744,7 +746,11 @@ async fn load_mute_only_metadata(
                         .map(super::format_skill_link_json)
                         .collect(),
                 )),
-                None => Ok((fallback_slug.to_owned(), None, Vec::new())),
+                None => Ok((
+                    notarium_syntax::unicode::lookup_key(fallback_slug),
+                    None,
+                    Vec::new(),
+                )),
             }
         }
     }
@@ -791,7 +797,35 @@ async fn edit_mute(
                 .await?
                 .ok_or(DomainError::ResourceNotFound)?;
             authorize_ability_mute(&call.auth, &identity)?;
-            let summary = call.ability_summary(identity.clone()).await?;
+            let summary = match call.ability_summary(identity.clone()).await {
+                Ok(summary) => Some(summary),
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+                    if !muted_flag && args.version_token.is_none() =>
+                {
+                    let mutes = call
+                        .registry
+                        .control
+                        .list_ability_mutes(call.account())
+                        .await?;
+                    if !mutes.contains(&identity) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(summary) = summary else {
+                return Ok(EditAbilityPlan {
+                    identity,
+                    history: None,
+                    kind: AbilityKind::Skill,
+                    scope: AbilityScope::System,
+                    base_revision: RevisionId::from_bytes([0; 16]),
+                    resolved_skills: None,
+                    rename_file: false,
+                    missing_unmute: true,
+                });
+            };
             if let Some(expected) = &args.version_token
                 && expected != &summary.reference.revision
             {
@@ -822,10 +856,39 @@ async fn edit_mute(
                 base_revision: summary.reference.revision,
                 resolved_skills: None,
                 rename_file: false,
+                missing_unmute: false,
             })
         })
         .await?;
     authorize_ability_mute(&call.auth, &plan.identity)?;
+    if plan.missing_unmute {
+        let res = call
+            .registry
+            .control
+            .set_ability_mute(
+                call.account(),
+                AccountMutation {
+                    identity: call.account_identity(ControlRevision::ZERO, "set-ability-mute", 0),
+                    input: SetAbilityMute {
+                        ability: plan.identity.clone(),
+                        muted: muted_flag,
+                        expected_revision: None,
+                    },
+                },
+            )
+            .await?;
+        call.mark_committed();
+        let mut payload = json!({
+            "outcome": "updated",
+            "ref": plan.identity.mute_key(),
+            "muted": res.value.muted,
+        });
+        if let AbilityIdentity::Note { note } = &plan.identity {
+            payload["noteId"] = json!(note.note_id);
+            payload["spaceId"] = json!(note.space_id);
+        }
+        return Ok(payload);
+    }
     if let AbilityIdentity::Note { note } = &plan.identity {
         let history = plan
             .history
@@ -1054,6 +1117,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 base_revision: current_rev,
                 resolved_skills: new_skills,
                 rename_file,
+                missing_unmute: false,
             })
         })
         .await?;

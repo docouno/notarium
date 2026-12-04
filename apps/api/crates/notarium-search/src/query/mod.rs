@@ -282,6 +282,11 @@ impl SearchEngine {
         } else {
             top_k
         };
+        let pass1_vectors = if can_widen && pass1_overflow {
+            vectors.hits.clone()
+        } else {
+            Vec::new()
+        };
         let mut candidates = ranking::fuse(notes.hits, vectors.hits, browse);
         let mut selected = if graph_depth == 0 {
             Some(
@@ -373,7 +378,15 @@ impl SearchEngine {
             if wide_vec.degraded.is_some() {
                 degraded = wide_vec.degraded;
             }
-            candidates = ranking::fuse(notes.hits, wide_vec.hits, browse);
+            // Never discard already-accepted pass-1 vector hits when widening degrades
+            // (for example, vector budget exhaustion during pass-1 recipient checks).
+            let effective_vectors =
+                if wide_vec.degraded.is_some() && wide_vec.hits.len() < pass1_vectors.len() {
+                    pass1_vectors
+                } else {
+                    wide_vec.hits
+                };
+            candidates = ranking::fuse(notes.hits, effective_vectors, browse);
             selected = None;
         }
 

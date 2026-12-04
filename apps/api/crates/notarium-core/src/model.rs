@@ -1,6 +1,24 @@
 use crate::{DomainError, DomainResult, error::ValidationReason, ids::*};
 use serde::{Deserialize, Serialize};
 
+/// Maximum folder nesting depth below a Space root shared across canonical
+/// storage, projections, and path traversal.
+pub const MAX_FOLDER_DEPTH: usize = 256;
+
+/// Validates an agent-memory category slug (`[a-z][a-z0-9-]*`, max 64 bytes).
+pub fn validate_memory_category(category: &str) -> DomainResult<()> {
+    if category.is_empty()
+        || category.len() > 64
+        || !category.as_bytes()[0].is_ascii_lowercase()
+        || !category
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct HistoryScope {
     pub space_id: SpaceId,

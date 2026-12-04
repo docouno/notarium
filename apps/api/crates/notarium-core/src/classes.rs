@@ -349,11 +349,6 @@ impl ClassifiedDocument {
             digest,
         })
     }
-    /// Bind current canonical placement and class to a historical document.
-    /// This additional restriction follows the carrier and any derived metadata.
-    pub fn bind_current_facts(&mut self, current: ResourceFacts) -> DomainResult<()> {
-        self.bind_current(current, self.lifecycle)
-    }
     pub fn bind_current(&mut self, facts: ResourceFacts, lifecycle: Lifecycle) -> DomainResult<()> {
         self.facts.bind_current(self.lifecycle, facts, lifecycle)
     }
@@ -462,16 +457,6 @@ impl SearchContent {
     /// releasing the document body before publication.
     pub fn into_recorded_ancestor_folders(self) -> Vec<FolderId> {
         self.0.facts.recorded.ancestor_folders
-    }
-
-    /// Match a subtree at the canonical cut captured by the indexed carrier.
-    pub fn was_under_any_folder(&self, folders: &BTreeSet<FolderId>) -> bool {
-        self.0
-            .facts
-            .recorded
-            .ancestor_folders
-            .iter()
-            .any(|id| folders.contains(id))
     }
 }
 
@@ -786,6 +771,7 @@ pub enum ProviderCurrentContent {
         lifecycle: Lifecycle,
         project: Option<FolderId>,
         ancestor_folders: Vec<FolderId>,
+        ancestor_revisions: Vec<RevisionId>,
     },
     Space {
         history: HistoryScope,
@@ -1197,13 +1183,6 @@ impl ClassEgressFence {
     ) -> DomainResult<&'a str> {
         Self::authorize_metadata(&content.current, auth)?;
         Ok(&content.text)
-    }
-
-    pub fn authorize_mcp_metadata(
-        current: &ProviderCurrentContent,
-        auth: &EngineAuthContext,
-    ) -> DomainResult<()> {
-        Self::authorize_metadata(current, auth)
     }
 
     pub fn provider_metadata(

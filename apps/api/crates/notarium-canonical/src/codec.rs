@@ -10,8 +10,8 @@ use notarium_core::{
         CommitEffect, Diagnostic, OperationalFailure, PortError, RetryAdvice, ValidationReason,
     },
     ids::{
-        AgentRunId, ArtifactId, ChatThreadId, ContentDigest, FolderId, NoteId, PrincipalId,
-        RevisionId, SpaceSeq, ThreadEntrySeq, ViewKey,
+        AgentRunId, ChatThreadId, ContentDigest, FolderId, NoteId, PrincipalId, RevisionId,
+        SpaceSeq, ThreadEntrySeq, ViewKey,
     },
     model::Lifecycle,
     ports::{ChatThreadKind, GroupKey},
@@ -153,33 +153,6 @@ pub fn ordered_id_16() -> Result<[u8; 16], PortError> {
     Ok(bytes)
 }
 
-/// Generates `count` monotonic 128-bit IDs using a single CSPRNG syscall.
-pub fn ordered_ids_batch(count: usize) -> Result<Vec<[u8; 16]>, PortError> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut rand_buf = vec![0u8; count * 8];
-    getrandom::fill(&mut rand_buf)
-        .map_err(|err| internal_not_committed("ordered_ids_batch_csprng", err.to_string()))?;
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let ms_be = ms.to_be_bytes();
-    let count_u16 = u16::try_from(count).unwrap_or(u16::MAX);
-    let base_seq = MONO_ID_SEQ.fetch_add(count_u16, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&ms_be[2..8]);
-        let seq = base_seq.wrapping_add(i as u16);
-        bytes[6..8].copy_from_slice(&seq.to_be_bytes());
-        bytes[8..16].copy_from_slice(&rand_buf[i * 8..(i + 1) * 8]);
-        out.push(bytes);
-    }
-    Ok(out)
-}
-
 pub fn csprng_32() -> Result<[u8; 32], PortError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
@@ -189,10 +162,6 @@ pub fn csprng_32() -> Result<[u8; 32], PortError> {
 
 pub fn new_revision_id() -> Result<RevisionId, PortError> {
     Ok(RevisionId::from_bytes(ordered_id_16()?))
-}
-
-pub fn new_artifact_id() -> Result<ArtifactId, PortError> {
-    Ok(ArtifactId::from_bytes(ordered_id_16()?))
 }
 
 pub fn new_prefixed_hex_id(prefix: &str) -> Result<String, PortError> {
@@ -271,10 +240,6 @@ pub fn group_key_hex(group: &GroupKey) -> Result<(Vec<u8>, String), PortError> {
     hasher.update(&encoded);
     let digest = ContentDigest::from_bytes(*hasher.finalize().as_bytes());
     Ok((encoded, digest.to_hex()))
-}
-
-pub fn checked_seq_to_i64(seq: SpaceSeq) -> i64 {
-    seq.get() as i64
 }
 
 pub fn i64_to_space_seq(raw: i64) -> DomainResult<SpaceSeq> {

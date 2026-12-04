@@ -138,7 +138,7 @@ pub(super) async fn select(
             let store = match open_candidate.await {
                 Ok(store) => store,
                 Err(error) => {
-                    control.cancel_candidate(&candidate).await?;
+                    let _ = control.cancel_candidate(&candidate).await;
                     return Err(error);
                 }
             };

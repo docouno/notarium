@@ -631,16 +631,16 @@ fn separator_after(text: &str, eol: &str) -> &'static str {
         return "";
     }
     let start = text.trim_end_matches(['\r', '\n']).len();
-    let endings = text[start..]
-        .bytes()
-        .filter(|&byte| byte == b'\n')
+    let endings = notarium_syntax::lines::with_endings(&text[start..])
         .take(2)
         .count();
-    match endings {
-        2 => "",
-        1 if eol == "\r\n" => "\r\n",
-        1 => "\n",
-        0 if eol == "\r\n" => "\r\n\r\n",
+    match (endings, eol) {
+        (2.., _) => "",
+        (1, "\r\n") => "\r\n",
+        (1, "\r") => "\r",
+        (1, _) => "\n",
+        (0, "\r\n") => "\r\n\r\n",
+        (0, "\r") => "\r\r",
         _ => "\n\n",
     }
 }

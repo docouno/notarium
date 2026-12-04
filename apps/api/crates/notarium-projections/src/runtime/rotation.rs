@@ -401,7 +401,14 @@ async fn prepare_local(
     {
         Ok(store) => store,
         Err(error) => {
-            coordinator.cancel_candidate(&reservation).await?;
+            if let Err(cancel_err) =
+                cancel_candidate_recovering(&engine.control, coordinator, &reservation).await
+            {
+                tracing::warn!(
+                    error = cancel_err.code(),
+                    "projection reservation cleanup after open failure deferred"
+                );
+            }
             return Err(error);
         }
     };
@@ -730,19 +737,47 @@ pub(super) async fn cancel_candidate_recovering(
     coordinator: &GenerationControl,
     reservation: &GenerationDescriptor,
 ) -> Result<bool, PortError> {
-    match coordinator.cancel_candidate(reservation).await {
+    let cancel_budget = Duration::from_secs(5);
+    let no_cancel = Cancellation::default();
+    match coordinator
+        .cancel_candidate_bounded(reservation, cancel_budget, &no_cancel, &no_cancel)
+        .await
+    {
         Ok(cancelled) => Ok(cancelled),
         Err(error) if control.is_postgres() => {
-            // If an interrupted write dropped the previous coordinator session
-            // (releasing its advisory lock), acquire a fresh bounded coordinator
-            // session to CAS-cancel this exact candidate reservation instead of
-            // leaking the aborted generation/schema until process restart.
-            let fresh = tokio::time::timeout(Duration::from_secs(5), control.acquire_coordinator())
+            // Explicitly close the previous coordinator session so its advisory lock is
+            // released before attempting to acquire a fresh bounded coordinator session.
+            coordinator.close_coordinator().await;
+            let deadline = Instant::now() + cancel_budget;
+            let mut backoff = Duration::from_millis(25);
+            let fresh = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                match tokio::time::timeout(left, control.acquire_coordinator()).await {
+                    Ok(Ok(fresh)) => break fresh,
+                    Ok(Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })))
+                        if diagnostic.reason == ValidationReason::NotReady =>
+                    {
+                        let step = backoff.min(deadline.saturating_duration_since(Instant::now()));
+                        if step.is_zero() {
+                            return Err(error);
+                        }
+                        tokio::time::sleep(step).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(100));
+                    }
+                    Ok(Err(acquire_err)) => return Err(acquire_err),
+                    Err(_) => return Err(error),
+                }
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(error);
+            }
+            fresh
+                .cancel_candidate_bounded(reservation, left, &no_cancel, &no_cancel)
                 .await
-                .map_err(|_| error.clone())??;
-            tokio::time::timeout(Duration::from_secs(5), fresh.cancel_candidate(reservation))
-                .await
-                .map_err(|_| error)?
         }
         Err(error) => Err(error),
     }

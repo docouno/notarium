@@ -25,7 +25,6 @@ CREATE TABLE IF NOT EXISTS spaces (
     lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'closing', 'archived')),
     active_epoch BIGINT NOT NULL CHECK (active_epoch >= 0),
     last_seq BIGINT NOT NULL CHECK (last_seq >= 0),
-    schema_cleared_seq BIGINT NOT NULL DEFAULT 0 CHECK (schema_cleared_seq >= 0),
     settings_json TEXT NOT NULL,
     created_at_sec BIGINT NOT NULL,
     created_at_nsec INTEGER NOT NULL CHECK (created_at_nsec >= 0 AND created_at_nsec < 1000000000)
@@ -216,6 +215,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_space_field_schemas_current
 CREATE INDEX IF NOT EXISTS idx_space_field_schemas_vis
     ON space_field_schemas (space_id, visibility_seq DESC);
 
+CREATE TABLE IF NOT EXISTS space_schema_clears (
+    space_id TEXT NOT NULL,
+    history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
+    clear_seq BIGINT NOT NULL CHECK (clear_seq >= 1),
+    PRIMARY KEY (space_id, history_incarnation, clear_seq),
+    FOREIGN KEY (space_id) REFERENCES spaces (space_id)
+);
+
 CREATE TABLE IF NOT EXISTS revisions (
     space_id TEXT NOT NULL,
     history_incarnation BYTEA NOT NULL CHECK (octet_length(history_incarnation) = 16),
@@ -241,6 +248,10 @@ CREATE TABLE IF NOT EXISTS revisions (
 
 CREATE INDEX IF NOT EXISTS idx_revisions_entity_vis_seq
     ON revisions (space_id, entity_type, entity_key, visibility_seq DESC, space_seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_revisions_note_entity_space_seq
+    ON revisions (space_id, history_incarnation, entity_key, space_seq DESC, rev_id, visibility_seq)
+    WHERE entity_type = 'note';
 
 CREATE INDEX IF NOT EXISTS idx_revisions_agent_run
     ON revisions (space_id, agent_run_id, entity_type, entity_key, space_seq)
@@ -509,6 +520,10 @@ CREATE INDEX IF NOT EXISTS idx_change_log_egress_fence
     ON change_log (space_id, space_seq)
     WHERE (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
        OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'));
+
+CREATE INDEX IF NOT EXISTS idx_change_log_folder_cuts
+    ON change_log (space_id, history_incarnation, space_seq, command_last_seq)
+    WHERE entity_type = 'folder';
 
 CREATE TABLE IF NOT EXISTS change_payloads (
     space_id TEXT NOT NULL,

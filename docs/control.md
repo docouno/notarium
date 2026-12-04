@@ -680,9 +680,9 @@ precedence is project, Space, Instance, then System. A muted or wrong-kind
 candidate yields to visible candidates per scope rules. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
 arbitrary tie-breaking; under stateless external MCP, runtime discovery
-(`list_abilities` and `start_session`) returns all distinct-identity
+(`list_abilities` with stable `cursor`/`nextCursor` pagination, and `start_session`) returns all distinct-identity
 equal-precedence winners across accessible Spaces so callers can address them
-by exact `ref`. Under in-app provider execution, unscoped `list_abilities` and
+by exact `ref`, and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
 `note:<space>:<id>` targets require Space-wide `Skill` consent and commit taint

@@ -464,6 +464,68 @@ pub(super) async fn search_part_with_selection(
     }
 }
 
+pub(super) struct FolderMetadataProof {
+    pub(super) card: Value,
+    pub(super) revision: notarium_core::ids::RevisionId,
+    pub(super) ancestor_folders: Vec<FolderId>,
+    pub(super) ancestor_revisions: Vec<notarium_core::ids::RevisionId>,
+}
+
+pub(super) async fn folder_metadata_proof(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+) -> Result<FolderMetadataProof, PortError> {
+    scope.scope().check(&folder.history)?;
+    admit_folder_boundary(
+        call,
+        scope,
+        &folder.reference,
+        &folder.ancestor_folders,
+        None,
+    )
+    .await?;
+    let proof = call
+        .registry
+        .catalog
+        .disclosure(
+            call.account().with_preflight_taint(),
+            CatalogDisclosure::Folder(folder.reference.clone()),
+        )
+        .await?;
+    let ProviderCurrentContent::Folder {
+        reference,
+        history,
+        revision,
+        ancestor_folders,
+        ancestor_revisions,
+        ..
+    } = proof.current()
+    else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if reference != &folder.reference || history != scope.scope() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let revision = revision.clone();
+    let ancestor_folders = ancestor_folders.clone();
+    let ancestor_revisions = ancestor_revisions.clone();
+    if let Some(selection) =
+        source_policy(call, scope, |project| proof.current().in_project(project)).await?
+    {
+        ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)?;
+        call.record_current(proof.current())?;
+    }
+    let text = ClassEgressFence::mcp_metadata(&proof, scope.auth())?.to_owned();
+    let card = serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    Ok(FolderMetadataProof {
+        card,
+        revision,
+        ancestor_folders,
+        ancestor_revisions,
+    })
+}
+
 pub(super) async fn folder_metadata(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -784,9 +846,15 @@ pub(super) async fn resolve_nearest_live_folder(
     path: &str,
 ) -> Result<(FolderSnapshot, String), PortError> {
     let resolve = |rel: String| {
-        call.registry
-            .engine
-            .resolve_folder_path(scope.clone(), base.clone(), rel)
+        let refreshed = call.refresh_space(scope);
+        let base = base.clone();
+        async move {
+            let refreshed = refreshed?;
+            call.registry
+                .engine
+                .resolve_folder_path(refreshed, base, rel)
+                .await
+        }
     };
     let base_snap = resolve(String::new())
         .await?

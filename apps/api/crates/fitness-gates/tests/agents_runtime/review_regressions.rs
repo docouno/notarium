@@ -12066,16 +12066,26 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
     fixture.close().await;
 }
 
+#[inline(never)]
+fn box_step<'a, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>
+where
+    F: std::future::Future<Output = ()> + 'a,
+{
+    Box::pin(make())
+}
+
 #[tokio::test]
 async fn sqlite_replay_purge_primary_project_and_explicit_space_seams() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    Box::pin(exercise_replay_purge_primary_project_and_explicit_space_seams(false)).await;
+    box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(false)).await;
 }
 
 #[tokio::test]
 async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    Box::pin(exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
+    box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
 }
 
 async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
@@ -13459,7 +13469,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     //     - If a `UserDoc` note targeted by a prepared proposal is later reclassified to
     //       `DocClass::Profile`, both `preview_proposed_diff` and `apply_proposed_diff` reject
     //       with `SpaceReadOnly`.
-    Box::pin(async {
+    box_step(|| async {
         let profile_note_id =
             NoteId::from_bytes([0xEA, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     fixture
@@ -14817,7 +14827,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // (b) Write-locked descendant folder under `parent-f/locked-child`: `rename_folder` on
     //     `parent-f`, `create_note` targeting `parent-f/locked-child`, and `move_note` targeting
     //     `team-proj/parent-f/locked-child` all fail with `SpaceReadOnly` without journaling plans.
-    Box::pin(async {
+    box_step(|| async {
         let shared_owner_ctx =
             SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
     let shared_abilities_dir = fixture
@@ -15852,7 +15862,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // without revocation, `delete_ability(ref: "<bare_note_id>")` by a Viewer of `shared_s` returns
     // `SpaceReadOnly`; when `shared_s` access is revoked before `revalidate_external_reads`,
     // `external_audit.resource_facts` must collapse the error to `ResourceNotFound`.
-    Box::pin(async {
+    box_step(|| async {
     let personal_only_grants = BTreeMap::from([(
         personal_scope.scope().space_id.clone(),
         notarium_core::auth::SpaceGrant {
@@ -16286,7 +16296,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // Pre-journal `move_folder` cycle / self-move / project-to-non-root guard,
     // case-variant `.Abilities` & live scope check in `edit_ability`,
     // `resolve_role_skill_refs` slug-pool caching, and live `Skill` link proposal parity.
-    Box::pin(async {
+    box_step(|| async {
         let shared_owner_ctx =
             SpaceContext::new(human.auth().clone(), shared_s.history.clone(), budget()).unwrap();
         // 1. `move_folder` cycle / self-move / project-to-non-root pre-journal guard.
@@ -16846,7 +16856,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // (4) pre-journal `PathConflict` / invalid target checks in `move_folder`, `rename_folder`,
     //     `rename_project`, `create_note` (`folderPage` & `links.to`) without `mcp_dedup` poisoning;
     // (5) `edit_ability(muted: true)` replay narrowing & `proposals::preview` for `Memory`.
-    Box::pin(async {
+    box_step(|| async {
         let make_revoking_registry = |seq: Vec<EngineAuthContext>| {
             ToolRegistry::new(
                 Arc::new(StaleEpisodeControl {
@@ -20449,6 +20459,320 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     assert!(
         !whoami_disabled.has_completion_provider,
         "pg={pg}: whoami.has_completion_provider must become false after disabling provider credential"
+    );
+
+    // 13. MCP regressions:
+    // (a) `rename_project` reuses a historical alias slug (`proj-a-isolated -> proj-a-gamma`,
+    //     then `proj-b-noisy -> proj-a-isolated`);
+    // (b) `create_note` infers title cleanly from bare-`\r` body lines;
+    // (c) `link` rejects `.md`-suffixed self-links (`toTitle: "proj-a-lone-note.md"`);
+    // (d) `list_abilities` paginates with `cursor`/`nextCursor`;
+    // (e) `edit_ability(muted: false)` clears an existing mute on a trashed ability note;
+    // (f) `get_note` fails closed when caller PAT is revoked during `finish_agent_call` telemetry.
+    let space_slug = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .slug;
+    let renamed_a = local
+        .registry
+        .call_tool(
+            ext_call(94),
+            "rename_project",
+            json!({
+                "project": format!("{space_slug}/proj-a-isolated"),
+                "slug": "proj-a-gamma",
+            }),
+        )
+        .await
+        .expect("pg rename_project alpha -> gamma must succeed");
+    assert_eq!(
+        renamed_a.structured_content["handle"],
+        json!(format!("{space_slug}/proj-a-gamma"))
+    );
+    let renamed_b = local
+        .registry
+        .call_tool(
+            ext_call(95),
+            "rename_project",
+            json!({
+                "project": format!("{space_slug}/proj-b-noisy"),
+                "slug": "proj-a-isolated",
+            }),
+        )
+        .await
+        .expect("pg rename_project beta -> historical alias alpha must succeed");
+    assert_eq!(
+        renamed_b.structured_content["handle"],
+        json!(format!("{space_slug}/proj-a-isolated"))
+    );
+
+    let cr_note = local
+        .registry
+        .call_tool(
+            ext_call(96),
+            "create_note",
+            json!({
+                "project": format!("{space_slug}/proj-a-gamma"),
+                "body": "Bare CR Title\rSecond line\r",
+            }),
+        )
+        .await
+        .expect("create_note with bare-CR body must infer title without InvalidQuery");
+    let cr_note_id = cr_note.structured_content["noteId"]
+        .as_str()
+        .expect("cr_note noteId")
+        .to_owned();
+    let cr_got = local
+        .registry
+        .call_tool(ext_call(104), "get_note", json!({ "ref": cr_note_id }))
+        .await
+        .expect("get_note on bare-CR note must succeed");
+    let cr_note_path = cr_got.structured_content["path"]
+        .as_str()
+        .expect("cr_got path");
+    assert!(
+        cr_note_path.ends_with("bare-cr-title.md"),
+        "pg={pg}: bare-CR title must derive slug bare-cr-title.md, got {cr_note_path}"
+    );
+    assert_eq!(cr_got.structured_content["title"], json!("Bare CR Title"));
+
+    let self_link_md = local
+        .registry
+        .call_tool(
+            ext_call(97),
+            "link",
+            json!({
+                "from": note_a_id,
+                "relation": "links-to",
+                "toTitle": "proj-a-lone-note.md",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            self_link_md,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: link with .md self-link must fail InvalidQuery, got {:?}",
+        self_link_md.err()
+    );
+
+    let page1 = local
+        .registry
+        .call_tool(
+            ext_call(98),
+            "list_abilities",
+            json!({ "view": "runtime", "limit": 1 }),
+        )
+        .await
+        .unwrap()
+        .structured_content;
+    let next_cursor = page1["nextCursor"]
+        .as_str()
+        .expect("list_abilities(limit=1) with >1 visible ability must emit nextCursor")
+        .to_owned();
+    let page2 = local
+        .registry
+        .call_tool(
+            ext_call(99),
+            "list_abilities",
+            json!({ "view": "runtime", "limit": 1, "cursor": next_cursor }),
+        )
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        page1["items"][0]["ref"], page2["items"][0]["ref"],
+        "pg={pg}: list_abilities cursor page 2 must advance past page 1"
+    );
+
+    let trash_ab = local
+        .registry
+        .call_tool(
+            ext_call(100),
+            "create_ability",
+            json!({
+                "kind": "skill",
+                "name": "trash-unmute-skill",
+                "description": "Skill to mute then trash then unmute",
+                "instructions": "Temporary skill instructions.",
+                "scope": { "kind": "space" },
+            }),
+        )
+        .await
+        .unwrap()
+        .structured_content;
+    let trash_ab_ref = trash_ab["ref"].as_str().unwrap().to_owned();
+    local
+        .registry
+        .call_tool(
+            ext_call(101),
+            "edit_ability",
+            json!({ "ref": trash_ab_ref, "muted": true }),
+        )
+        .await
+        .unwrap();
+    local
+        .registry
+        .call_tool(
+            ext_call(102),
+            "delete_ability",
+            json!({ "ref": trash_ab_ref }),
+        )
+        .await
+        .unwrap();
+    let unmuted_deleted = local
+        .registry
+        .call_tool(
+            ext_call(103),
+            "edit_ability",
+            json!({ "ref": trash_ab_ref, "muted": false }),
+        )
+        .await
+        .expect("edit_ability(muted: false) must clear mute on trashed ability by exact ref")
+        .structured_content;
+    assert_eq!(unmuted_deleted["muted"], json!(false));
+
+    struct RevokeDuringTelemetryFinish {
+        inner: Arc<dyn notarium_core::ports::AgentTelemetryPort>,
+        control: Arc<ControlService>,
+        owner: AccountContext,
+        pat_id: notarium_core::ids::CredentialTokenId,
+        identity: notarium_core::receipt::AccountCommandIdentity,
+        revoked: std::sync::atomic::AtomicBool,
+    }
+    impl notarium_core::ports::AgentTelemetryPort for RevokeDuringTelemetryFinish {
+        fn telemetry_settings(
+            &self,
+            ctx: AccountContext,
+        ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::TelemetrySettings> {
+            self.inner.telemetry_settings(ctx)
+        }
+        fn update_telemetry_settings(
+            &self,
+            ctx: AccountContext,
+            request: AccountMutation<notarium_core::ports::TelemetrySettings>,
+        ) -> notarium_core::ports::PortFuture<
+            '_,
+            ControlCommit<notarium_core::ports::TelemetrySettings>,
+        > {
+            self.inner.update_telemetry_settings(ctx, request)
+        }
+        fn begin_agent_call(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::BeginAgentCall,
+        ) -> notarium_core::ports::PortFuture<'_, ()> {
+            self.inner.begin_agent_call(ctx, request)
+        }
+        fn finish_agent_call(
+            &self,
+            ctx: MaintenanceContext,
+            request: notarium_core::ports::FinishAgentCall,
+        ) -> notarium_core::ports::PortFuture<'_, ()> {
+            let inner = Arc::clone(&self.inner);
+            let control = Arc::clone(&self.control);
+            let owner = self.owner.clone();
+            let pat_id = self.pat_id.clone();
+            let identity = self.identity.clone();
+            let should_revoke = !self.revoked.swap(true, std::sync::atomic::Ordering::AcqRel);
+            Box::pin(async move {
+                if should_revoke {
+                    control
+                        .revoke_pat(
+                            owner.clone(),
+                            AccountMutation {
+                                identity,
+                                input: notarium_core::ports::RevokePat {
+                                    account: owner.auth().principal().clone(),
+                                    token: pat_id,
+                                },
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                inner.finish_agent_call(ctx, request).await
+            })
+        }
+        fn record_agent_retrieval(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::AgentRetrieval,
+        ) -> notarium_core::ports::PortFuture<'_, ()> {
+            self.inner.record_agent_retrieval(ctx, request)
+        }
+        fn get_agent_call(
+            &self,
+            ctx: AccountContext,
+            call: RequestId,
+        ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::AgentCallInfo> {
+            self.inner.get_agent_call(ctx, call)
+        }
+        fn list_agent_calls(
+            &self,
+            ctx: AccountContext,
+            page: ControlPageRequest,
+        ) -> notarium_core::ports::PortFuture<'_, ControlPage<notarium_core::ports::AgentCallInfo>>
+        {
+            self.inner.list_agent_calls(ctx, page)
+        }
+        fn cleanup_telemetry(
+            &self,
+            ctx: MaintenanceContext,
+            limit: u16,
+        ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::TelemetryCleanup> {
+            self.inner.cleanup_telemetry(ctx, limit)
+        }
+    }
+    let read_pat = fixture.pat(BearerScope::Read, false).await;
+    let read_pat_id = match read_pat.auth().credential() {
+        Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+        other => panic!("expected PAT credential, got {other:?}"),
+    };
+    let revoke_identity = identity(&fixture, &human, 0xEF).await;
+    let revoking_telemetry = Arc::new(RevokeDuringTelemetryFinish {
+        inner: fixture.control.clone(),
+        control: fixture.control.clone(),
+        owner: human.clone(),
+        pat_id: read_pat_id,
+        identity: revoke_identity,
+        revoked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let revoking_registry = notarium_agents::mcp::ToolRegistry::new(
+        fixture.control_plane.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        revoking_telemetry,
+    );
+    let revoked_read = revoking_registry
+        .call_tool(
+            McpInvocationContext {
+                account: read_pat,
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([0xE0; 16]),
+            },
+            "get_note",
+            json!({ "ref": note_a_id }),
+        )
+        .await;
+    let revoked_read_err = revoked_read.err();
+    assert!(
+        matches!(
+            revoked_read_err,
+            Some(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "pg={pg}: get_note must fail closed with AuthenticationFailed when PAT is revoked during finish_agent_call telemetry, got {:?}",
+        revoked_read_err
     );
 
     search.shutdown().await;

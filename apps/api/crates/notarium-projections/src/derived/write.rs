@@ -2229,19 +2229,43 @@ async fn erase_guarded(
             return Err(mismatch());
         }
         if !sorted_purged.is_empty() {
-            tx.execute(
-                "UPDATE space_projection_watermarks SET
-                    snapshot_seq = CASE WHEN snapshot_seq < ? THEN 0 ELSE snapshot_seq END,
-                    graph_settled_seq = CASE WHEN graph_settled_seq < ? THEN 0 ELSE graph_settled_seq END
-                 WHERE space_id = ? AND history_incarnation = ?",
-                vec![
-                    value(&through),
-                    value(&through),
-                    value(&scope.space_id),
-                    value(&scope.incarnation),
-                ],
-            )
-            .await?;
+            let clear_schema = current
+                .schema_note_id
+                .as_ref()
+                .is_some_and(|id| sorted_purged.binary_search(id).is_ok());
+            if clear_schema {
+                tx.execute(
+                    "UPDATE space_projection_watermarks SET
+                        snapshot_seq = CASE WHEN snapshot_seq < ? THEN 0 ELSE snapshot_seq END,
+                        graph_settled_seq = CASE WHEN graph_settled_seq < ? THEN 0 ELSE graph_settled_seq END,
+                        schema_note_id = NULL,
+                        schema_rev_id = NULL,
+                        schema_fingerprint = NULL,
+                        schema_msgpack = NULL
+                     WHERE space_id = ? AND history_incarnation = ?",
+                    vec![
+                        value(&through),
+                        value(&through),
+                        value(&scope.space_id),
+                        value(&scope.incarnation),
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "UPDATE space_projection_watermarks SET
+                        snapshot_seq = CASE WHEN snapshot_seq < ? THEN 0 ELSE snapshot_seq END,
+                        graph_settled_seq = CASE WHEN graph_settled_seq < ? THEN 0 ELSE graph_settled_seq END
+                     WHERE space_id = ? AND history_incarnation = ?",
+                    vec![
+                        value(&through),
+                        value(&through),
+                        value(&scope.space_id),
+                        value(&scope.incarnation),
+                    ],
+                )
+                .await?;
+            }
         }
     }
     Ok(())

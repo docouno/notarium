@@ -3024,10 +3024,30 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         scope: AbilityScope::Project(proj_ref.clone()),
         revision: RevisionId::from_bytes([0x6D; 16]),
     };
+    let proj_skill_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: NoteId::from_bytes([0x6E; 16]),
+            },
+        },
+        scope: AbilityScope::Project(proj_ref.clone()),
+        revision: RevisionId::from_bytes([0x6F; 16]),
+    };
+    let proj_local_role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: NoteId::from_bytes([0x70; 16]),
+            },
+        },
+        scope: AbilityScope::Project(proj_ref.clone()),
+        revision: RevisionId::from_bytes([0x71; 16]),
+    };
     {
         let mut entries = fixture.catalog.ability_entries.lock().unwrap();
         entries.push(AbilitySummary {
-            reference: sys_skill_ref,
+            reference: sys_skill_ref.clone(),
             kind: AbilityKind::Skill,
             name: "lower-tier-slug-skill".into(),
             description: None,
@@ -3046,6 +3066,26 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
             skill_links: vec![AbilitySkillLink::Slug("lower-tier-slug-skill".into())],
             metadata: None,
         });
+        entries.push(AbilitySummary {
+            reference: proj_skill_ref.clone(),
+            kind: AbilityKind::Skill,
+            name: "proj-local-slug-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+        entries.push(AbilitySummary {
+            reference: proj_local_role_ref.clone(),
+            kind: AbilityKind::Role,
+            name: "proj-local-slug-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![AbilitySkillLink::Slug("proj-local-slug-skill".into())],
+            metadata: None,
+        });
     }
     // Positive control: Space-wide caller resolves the Project role + System skill cleanly.
     let space_wide_cand = service
@@ -3062,36 +3102,81 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
         space_wide_cand.is_ok(),
         "pg={pg}: Space-wide caller must resolve Project role with Slug -> System skill, got {space_wide_cand:?}"
     );
-    // Project-pinned Keeper (created via `restrict_to_project` -> `readonly_abilities_in_project_only`)
-    // must fail closed rather than approving a Slug resolving below Project precedence.
-    let proj_pinned_keeper = auth
-        .for_keeper_with_abilities(
-            AgentRunId::from_bytes([0x6E; 16]),
-            personal.space.id.clone(),
-            Some(proj_folder),
-            BTreeSet::from([NoteRef {
-                space_id: personal.space.id.clone(),
-                note_id: NoteId::from_bytes([0x6C; 16]),
-            }]),
-            BTreeSet::from(["lower-tier-slug-skill".to_owned()]),
-        )
-        .unwrap()
-        .restrict_to_project(&proj_ref)
-        .unwrap();
-    assert!(proj_pinned_keeper.readonly_abilities_in_project_only());
+    // Project-pinned DirectHuman (retaining `human_management = true` while setting
+    // `grant.project_root = Some(proj_folder)`) must fail closed rather than approving
+    // a Slug resolving below Project precedence.
+    let proj_pinned_human = auth.restrict_to_project(&proj_ref).unwrap();
+    assert!(proj_pinned_human.human_management());
+    assert_eq!(
+        proj_pinned_human
+            .spaces()
+            .get(&personal.space.id)
+            .and_then(|grant| grant.project_root.as_ref()),
+        Some(&proj_folder)
+    );
+    let pinned_ctx = AccountContext::new(proj_pinned_human, budget());
     let pinned_cand = service
         .schedule_ability_candidate(
-            AccountContext::new(proj_pinned_keeper, budget()),
+            pinned_ctx.clone(),
             ScheduleAbilitySelection {
                 space: personal.space.id.clone(),
-                project: Some(proj_ref),
-                role: proj_role_ref.identity,
+                project: Some(proj_ref.clone()),
+                role: proj_role_ref.identity.clone(),
             },
         )
         .await;
     assert!(
-        pinned_cand.is_err(),
-        "pg={pg}: project-pinned caller must not approve Project role with Slug resolving below Project precedence"
+        matches!(
+            pinned_cand,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project-pinned DirectHuman must fail ResourceNotFound on Project role with Slug -> System skill, got {pinned_cand:?}"
+    );
+    // Positive control: the same project-pinned DirectHuman approves a Project role
+    // whose Slug resolves to a Project-scoped skill.
+    let pinned_local_cand = service
+        .schedule_ability_candidate(
+            pinned_ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref.clone()),
+                role: proj_local_role_ref.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        pinned_local_cand.is_ok(),
+        "pg={pg}: project-pinned DirectHuman must resolve Project role with Project-scoped Slug skill, got {pinned_local_cand:?}"
+    );
+    // Directly exercise `ApprovalRefs::matches` via `create_schedule` with the
+    // Project role + System skill under the project-pinned DirectHuman.
+    let mut pinned_def = base_def.clone();
+    pinned_def.title = "Pinned Slug Reject".into();
+    pinned_def.project = Some(proj_ref.clone());
+    pinned_def.approved_role = proj_role_ref.clone();
+    let pinned_create = service
+        .create_schedule(
+            pinned_ctx,
+            AccountMutation {
+                identity: identity(&service, &ctx, 248).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x72; 16]),
+                    definition: pinned_def,
+                    approved_skills: vec![sys_skill_ref],
+                    next_slot: tick(t0 + 600_000),
+                    paused: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            pinned_create,
+            Err(PortError::Domain(DomainError::ValidationFailed {
+                ref diagnostic
+            })) if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "pg={pg}: project-pinned create_schedule must reject System skill for Project role Slug with InvalidState, got {pinned_create:?}"
     );
 
     drop(service);

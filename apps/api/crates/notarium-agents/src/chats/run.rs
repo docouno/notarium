@@ -7,12 +7,13 @@ use notarium_core::receipt::AccountCommandIdentity;
 use serde_json::{Value, json};
 
 impl AgentRunSupervisor {
-    pub(super) fn run_task(
-        &self,
-        mut run: Arc<ActiveRun>,
+    pub(super) fn run_task<'a>(
+        &'a self,
+        tracked_run: &'a mut Arc<ActiveRun>,
         start: RunTaskStart,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
+            let mut run = Arc::clone(tracked_run);
             let (mut result, mut fallback_predecessor) = match start {
                 RunTaskStart::Admitted(leaf) => (self.run_turn(&run, leaf).await, None),
                 RunTaskStart::DrainOnly { error, predecessor } => (Err(error), predecessor),
@@ -88,27 +89,57 @@ impl AgentRunSupervisor {
                                     let _ = self.dismiss(&run, &key).await;
                                 }
                             }
-                            if !self.inner.shutdown.is_cancelled()
-                                && matches!(
-                                    self.settle_unpublished_claim(
-                                        &run,
-                                        deadline_from(MAINTENANCE_BUDGET),
-                                    )
-                                    .await,
-                                    ClaimSettlement::Pending | ClaimSettlement::Uncertain
-                                )
-                                && pending_stalls < 6
-                                && run.owner.check().is_ok()
-                            {
-                                pending_stalls += 1;
-                                drop(admission);
+                            let settled = if self.inner.shutdown.is_cancelled() {
+                                ClaimSettlement::Cleared
                             } else {
-                                if !self.inner.shutdown.is_cancelled() {
-                                    let _ = self.refresh_head(&run, None, true).await;
+                                self.settle_unpublished_claim(
+                                    &run,
+                                    deadline_from(MAINTENANCE_BUDGET),
+                                )
+                                .await
+                            };
+                            match settled {
+                                ClaimSettlement::Pending | ClaimSettlement::Uncertain
+                                    if pending_stalls < 6 && run.owner.check().is_ok() =>
+                                {
+                                    pending_stalls += 1;
+                                    drop(admission);
                                 }
-                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
-                                drop(admission);
-                                return;
+                                ClaimSettlement::Changed => {
+                                    if let Some(prev) = fallback_predecessor.take() {
+                                        self.finish_and_remove_run(
+                                            &run,
+                                            result.as_ref().err().cloned().or(Some(error)),
+                                        );
+                                        self.restore_predecessor(
+                                            (prev.scope.space_id.clone(), prev.thread.clone()),
+                                            Some(Arc::clone(&prev)),
+                                        );
+                                        *tracked_run = Arc::clone(&prev);
+                                        run = prev;
+                                        result = Ok(());
+                                        unsettled = None;
+                                        pending_stalls = 0;
+                                        internal_retries = 0;
+                                        delay = Duration::from_millis(25);
+                                        drop(admission);
+                                        continue;
+                                    }
+                                    if !self.inner.shutdown.is_cancelled() {
+                                        let _ = self.refresh_head(&run, None, true).await;
+                                    }
+                                    self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                    drop(admission);
+                                    return;
+                                }
+                                _ => {
+                                    if !self.inner.shutdown.is_cancelled() {
+                                        let _ = self.refresh_head(&run, None, true).await;
+                                    }
+                                    self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                    drop(admission);
+                                    return;
+                                }
                             }
                         }
                         ClaimSettlement::Changed => {
@@ -121,6 +152,7 @@ impl AgentRunSupervisor {
                                     (prev.scope.space_id.clone(), prev.thread.clone()),
                                     Some(Arc::clone(&prev)),
                                 );
+                                *tracked_run = Arc::clone(&prev);
                                 run = prev;
                                 result = Ok(());
                                 unsettled = None;
@@ -156,6 +188,7 @@ impl AgentRunSupervisor {
                                 (prev.scope.space_id.clone(), prev.thread.clone()),
                                 Some(Arc::clone(&prev)),
                             );
+                            *tracked_run = Arc::clone(&prev);
                             run = prev;
                             result = Ok(());
                             unsettled = None;

@@ -530,7 +530,7 @@ async fn redaction_observed_under_state_lock_blocks_stale_ephemeral_deltas() {
     });
     locked_rx.recv().unwrap();
 
-    sub.set_before_state_lock_hook(entered_tx);
+    sub.set_on_contended_state_lock_hook(entered_tx);
     let next_task = tokio::spawn(async move { sub.next().await });
     entered_rx.recv().unwrap();
     assert!(!next_task.is_finished());

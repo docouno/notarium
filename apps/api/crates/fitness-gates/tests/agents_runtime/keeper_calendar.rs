@@ -655,17 +655,39 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         // Confirm `claim_schedule` itself has started and is blocked on our SQL lock
         // before exhausting the original 600 ms monotonic budget and releasing the lock.
         if is_sqlite {
-            // `list_due_schedules` performs 1 clock read; `claim_schedule` entry performs
-            // the 2nd before blocking on SQLite `BEGIN IMMEDIATE`.
+            // Confirm `claim_schedule` finished `observe_schedule` + `precheck_schedule_claim`
+            // and actually acquired `control.sqlite.write.lock` (shared OS flock held across
+            // `BEGIN IMMEDIATE`) before starting the 750 ms hold timer.
+            let mut lock_name = notarium_core::epoch::DataRoot::new(
+                fixture.storage.root.clone().expect("sqlite root"),
+            )
+            .control()
+            .into_os_string();
+            lock_name.push(".write.lock");
+            let lock_path = std::path::PathBuf::from(lock_name);
             timeout(Duration::from_secs(5), async {
-                while clock.1.load(Ordering::SeqCst) < clock_reads_before + 2 {
+                loop {
+                    if clock.1.load(Ordering::SeqCst) >= clock_reads_before + 2
+                        && let Ok(probe) = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&lock_path)
+                    {
+                        match probe.try_lock() {
+                            Ok(()) => {
+                                let _ = probe.unlock();
+                            }
+                            Err(std::fs::TryLockError::WouldBlock) => break,
+                            Err(err) => panic!("unexpected flock probe error: {err}"),
+                        }
+                    }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .expect("claim_schedule did not enter before lock release");
-            // Give `observe_schedule` + `precheck_schedule_claim` time to hit `BEGIN IMMEDIATE`,
-            // then hold longer than `timeout_ms` (600 ms) to exhaust any pre-lock monotonic budget.
+            .expect("claim_schedule did not enter SQLite BEGIN IMMEDIATE lock wait");
+            // Hold the SQLite write lock longer than `timeout_ms` (600 ms) so a pre-lock
+            // monotonic budget would be completely exhausted before `claim_schedule` commits.
             tokio::time::sleep(Duration::from_millis(750)).await;
         } else {
             timeout(Duration::from_secs(5), async {

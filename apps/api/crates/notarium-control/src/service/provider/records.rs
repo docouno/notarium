@@ -31,6 +31,14 @@ pub(super) fn runtime_epochs(
 pub(super) fn json(value: &impl Serialize) -> Result<String, PortError> {
     serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
 }
+pub(super) fn parse_closed<T: DeserializeOwned + Serialize>(value: &str) -> Result<T, PortError> {
+    crate::store::values::closed_json(value).map_err(|_| invalid(ValidationReason::InvalidState))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyObject {}
+
 pub(super) fn parse<T: DeserializeOwned>(value: &str) -> Result<T, PortError> {
     serde_json::from_str(value).map_err(|_| invalid(ValidationReason::InvalidState))
 }
@@ -171,7 +179,7 @@ pub(crate) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredential
     Ok(ProviderCredentialInfo {
         id: CredentialId::parse(&row.id)?,
         name: row.name.clone(),
-        injection: parse(&row.injection)?,
+        injection: parse_closed(&row.injection)?,
         has_secret: !row.secret.is_empty(),
         limits: stored_limits(row.rpm, row.tpm)?,
         disabled: row.disabled_at.is_some(),
@@ -186,7 +194,7 @@ pub(super) struct Timeouts {
     pub total_ms: u32,
 }
 pub(super) fn timeout(row: &ProviderResourcesRow) -> Result<u32, PortError> {
-    let value: Timeouts = parse(&row.timeouts)?;
+    let value: Timeouts = parse_closed(&row.timeouts)?;
     if value.version != 1 || !(1..=120_000).contains(&value.total_ms) {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -222,7 +230,7 @@ pub(super) fn scope(
     }
 }
 pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
-    let headers: BTreeMap<String, String> = parse(&row.headers)?;
+    let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
     Ok(ProviderResourceInfo {
         id: ProviderResourceId::parse(&row.id)?,
         owner: PrincipalId::parse(&row.owner_id)?,
@@ -254,7 +262,7 @@ pub(super) struct Capabilities {
     pub tools: bool,
 }
 pub(crate) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, PortError> {
-    let capabilities: Capabilities = parse(&row.capabilities)?;
+    let capabilities: Capabilities = parse_closed(&row.capabilities)?;
     if capabilities.version != 1 || row.tokenizer_profile != "conservative-model-cap-v1" {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -363,7 +371,7 @@ pub(crate) fn attachment_info(
         id: RequestId::parse(&row.id)?,
         resource: ProviderResourceId::parse(&row.resource_id)?,
         target: attachment_target(row)?,
-        disclosure: parse(&row.disclosure)?,
+        disclosure: parse_closed(&row.disclosure)?,
         state: match row.state.as_str() {
             "pending" => ProviderAttachmentState::Pending,
             "approved" => ProviderAttachmentState::Approved,
@@ -381,21 +389,22 @@ pub(crate) fn validate_stored_credential(row: &CredentialsRow) -> Result<(), Por
     CredentialId::parse(&row.id)?;
     PrincipalId::parse(&row.owner_id)?;
     name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if row.secret.is_empty() || row.consent_epoch <= 0 || row.runtime_epoch <= 0 || row.revision < 0
+    if row.secret.is_empty()
+        || row.secret.len() > 65_536
+        || row.consent_epoch <= 0
+        || row.runtime_epoch <= 0
+        || row.revision < 0
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
     stored_limits(row.rpm, row.tpm).map_err(|_| invalid(ValidationReason::InvalidState))?;
     match row.kind.as_str() {
         "oidc-client-secret" => {
-            let injection_val: serde_json::Value = parse(&row.injection)?;
-            if !injection_val.is_object() {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
+            let _: EmptyObject = parse_closed(&row.injection)?;
             Ok(())
         }
         "provider-header-v1" => {
-            let mut inj: CredentialInjection = parse(&row.injection)?;
+            let mut inj: CredentialInjection = parse_closed(&row.injection)?;
             let raw_header = inj.header.clone();
             injection(&mut inj).map_err(|_| invalid(ValidationReason::InvalidState))?;
             if inj.header != raw_header {
@@ -413,18 +422,13 @@ pub(crate) fn validate_stored_resource(row: &ProviderResourcesRow) -> Result<(),
     if row.consent_epoch <= 0 || row.runtime_epoch <= 0 || row.revision < 0 {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let parsed =
-        url::Url::parse(&row.base_url).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
+    let wire_kind = wire(&row.wire)?;
+    crate::outbound::validate_provider_base_url(&row.base_url, wire_kind)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
     if row.headers.len() > 65536 {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let headers: BTreeMap<String, String> = parse(&row.headers)?;
+    let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
     if headers.len() > 16 {
         return Err(invalid(ValidationReason::InvalidState));
     }

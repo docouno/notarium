@@ -148,10 +148,17 @@ impl ProjectionEngine {
     ) -> Result<ChatBacklinkPage, PortError> {
         let started = Instant::now();
         let scope = ctx.scope();
+        if !ctx.auth().spaces().contains_key(&scope.space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         {
-            let permit = self.live_handle(scope)?.try_read()?;
-            authorize_entry(&ctx, &permit)?;
+            let permit = match self.canonical.live_visibility_fence().space(scope) {
+                Ok(live) => live.read(&ctx.budget).await?,
+                Err(_) => self.live_handle(scope)?.read(&ctx.budget).await?,
+            };
+            super::read::can_view_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
             super::read::ensure_active(&permit, &ctx, note)?;
+            authorize_entry(&ctx, &permit)?;
         }
 
         let target_cut = tokio::select! {

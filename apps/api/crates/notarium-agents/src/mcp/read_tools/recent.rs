@@ -222,6 +222,7 @@ pub(super) async fn recent(
     let mut visible_limit_truncated = false;
     let mut candidate_cap_truncated = false;
     let mut scan_cap_truncated = false;
+    let mut space_wide_window_truncated = false;
     let mut observed_foreign = false;
     let mut observed_foreign_scopes: BTreeMap<SpaceId, SpaceContext> = BTreeMap::new();
     let outcome: Result<Value, PortError> = async {
@@ -615,7 +616,10 @@ pub(super) async fn recent(
                     }
                     if pages_scanned >= MAX_SCAN_PAGES_PER_SPACE {
                         if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                            prog.stopped_early = true;
+                            // Do NOT mark `stopped_early` on a scan-cap stop when no
+                            // unemitted candidates were left behind; `page_end` is
+                            // already set to the last scanned page boundary so the
+                            // cursor advances past scanned pre-`since` prefixes.
                             prog.truncated = true;
                         }
                         scan_cap_truncated = true;
@@ -626,8 +630,12 @@ pub(super) async fn recent(
                     }
                     effective_after = page.next.after;
                 } else {
+                    let window_truncated = effective_after > SpaceSeq::ZERO || !page.complete;
                     if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
-                        prog.truncated |= effective_after > SpaceSeq::ZERO || !page.complete;
+                        prog.truncated |= window_truncated;
+                    }
+                    if !space_project_confined {
+                        space_wide_window_truncated |= window_truncated;
                     }
                     break;
                 }
@@ -1007,10 +1015,16 @@ pub(super) async fn recent(
                 result["cursor"] = json!(encoded);
                 result["resyncRequired"] = json!(effective_resync);
             } else {
-                // Under project-confined reads, report only project-local truncation
-                // (never Space-wide sequence volume from unconsented projects or hidden Spaces).
-                result["truncated"] =
-                    json!(visible_limit_truncated || scan_cap_truncated || candidate_cap_truncated);
+                // Under project-confined or mixed reads, report project-local
+                // truncation plus any space-wide window truncation from spaces
+                // where the caller holds full space-wide access (never leaking
+                // Space-wide volume from unconsented projects or hidden Spaces).
+                result["truncated"] = json!(
+                    visible_limit_truncated
+                        || scan_cap_truncated
+                        || candidate_cap_truncated
+                        || space_wide_window_truncated
+                );
             }
         }
         Ok(result)

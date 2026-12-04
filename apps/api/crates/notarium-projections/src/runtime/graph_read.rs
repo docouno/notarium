@@ -87,10 +87,12 @@ impl ProjectionEngine {
         if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        if requires_full_plain_graph(&query.tier) && !has_full_plain_graph_access(ctx) {
+            return Err(DomainError::AccessDenied.into());
+        }
         let scope = ctx.scope();
-        if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
-            && let Ok(permit) = live.try_read()
-        {
+        if let Ok(live) = self.canonical.live_visibility_fence().space(scope) {
+            let permit = live.read(&ctx.budget).await?;
             can_view_graph_query(&permit, ctx, permit.root_folder_id(), &query.tier)?;
         }
         let cut = if let Some(causal) = &query.causal {
@@ -448,6 +450,12 @@ fn can_view_graph_query(
             .ok_or(DomainError::ResourceNotFound)?;
         ctx.auth()
             .can_view_folder(&facts.space, project, &facts.ancestor_folders)?;
+    }
+    if let GraphTier::Neighborhood { note, .. } = tier {
+        let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        ctx.auth().can_view_resource(&facts)?;
     }
     Ok(())
 }

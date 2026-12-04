@@ -429,7 +429,16 @@ impl EventStream {
                 };
                 let seq = verified.seq;
                 let kind = verified.kind;
-                self.delivered = self.delivered.max(seq);
+                // Only sequential Change / Resync events certify that all changes up to `seq`
+                // were delivered. Out-of-band Job / Lifecycle / GraphSettled / Board notices
+                // can carry a canonical head ahead of the projector and must never skip
+                // intervening `Changed` events.
+                if matches!(
+                    kind,
+                    SpaceEventKind::Changed(_) | SpaceEventKind::ResyncRequired
+                ) {
+                    self.delivered = self.delivered.max(seq);
+                }
                 if matches!(kind, SpaceEventKind::ResyncRequired) {
                     self.floor = self.floor.max(verified.floor);
                 }

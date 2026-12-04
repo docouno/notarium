@@ -335,7 +335,7 @@ fn unified_preview_from_plan(
     }
 
     let mut window: std::collections::VecDeque<(usize, (usize, usize))> =
-        std::collections::VecDeque::with_capacity(CONTEXT_LINES + 2);
+        std::collections::VecDeque::with_capacity(CONTEXT_LINES + 3);
     let mut saved_lines: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut mapped_opt: Vec<Option<EditSpan>> = (0..active_edits.len()).map(|_| None).collect();
     let mut edit_cursor = 0usize;
@@ -388,7 +388,7 @@ fn unified_preview_from_plan(
                     first_line,
                     last_line_excl,
                 });
-                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES);
+                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES + 2);
             } else {
                 open_edits.push((edit_cursor, start, end, first_line, replacement));
             }
@@ -425,7 +425,7 @@ fn unified_preview_from_plan(
                     first_line,
                     last_line_excl,
                 });
-                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES);
+                collect_until = collect_until.max(last_line_excl + CONTEXT_LINES + 2);
             } else {
                 remaining_open.push((idx, start, end, first_line, replacement));
             }
@@ -435,7 +435,7 @@ fn unified_preview_from_plan(
         if line_idx < collect_until {
             saved_lines.insert(line_idx, (ls, le));
         }
-        if window.len() == CONTEXT_LINES + 2 {
+        if window.len() == CONTEXT_LINES + 3 {
             window.pop_front();
         }
         window.push_back((line_idx, (ls, le)));
@@ -491,6 +491,8 @@ fn unified_preview_from_plan(
         if let Some(prev) = hunks.last_mut()
             && ctx_start <= prev.ctx_end
         {
+            prev.edit_start = prev.edit_start.min(edit.first_line);
+            prev.ctx_start = prev.ctx_start.min(ctx_start);
             prev.edit_end = prev.edit_end.max(edit.last_line_excl);
             prev.ctx_end = prev.ctx_end.max(ctx_end);
             prev.edits.push(idx);
@@ -502,6 +504,113 @@ fn unified_preview_from_plan(
                 ctx_end,
                 edits: vec![idx],
             });
+        }
+    }
+
+    // Post-mapping hunk-boundary closure: verify effective first/last post-edit
+    // bytes across touching multi-edit boundaries so LF line-joins and CR+LF
+    // coalescing across adjacent edits always include every affected line.
+    loop {
+        let mut changed = false;
+        let mut missing_lines = false;
+        for hunk in &mut hunks {
+            let Some(region_start) = (if hunk.edit_start < total_lines {
+                saved_lines.get(&hunk.edit_start).map(|&(ls, _)| ls)
+            } else {
+                Some(before.len())
+            }) else {
+                missing_lines = true;
+                continue;
+            };
+            let Some(region_end) = (if hunk.edit_end == hunk.edit_start {
+                Some(region_start)
+            } else {
+                saved_lines.get(&(hunk.edit_end - 1)).map(|&(_, le)| le)
+            }) else {
+                missing_lines = true;
+                continue;
+            };
+            let mut first_byte: Option<u8> = None;
+            let mut last_byte: Option<u8> = None;
+            let mut cursor = region_start;
+            for &edit_idx in &hunk.edits {
+                let edit = &mapped[edit_idx];
+                let gap = &before.as_bytes()[cursor..edit.start];
+                if !gap.is_empty() {
+                    first_byte.get_or_insert(gap[0]);
+                    last_byte = Some(gap[gap.len() - 1]);
+                }
+                let repl = active_edits[edit.replacement].2.as_bytes();
+                if !repl.is_empty() {
+                    first_byte.get_or_insert(repl[0]);
+                    last_byte = Some(repl[repl.len() - 1]);
+                }
+                cursor = edit.end;
+            }
+            let tail = &before.as_bytes()[cursor..region_end];
+            if !tail.is_empty() {
+                first_byte.get_or_insert(tail[0]);
+                last_byte = Some(tail[tail.len() - 1]);
+            }
+
+            let effective_first = first_byte.or_else(|| before.as_bytes().get(region_end).copied());
+            if hunk.edit_start > 0
+                && before.as_bytes()[region_start - 1] == b'\r'
+                && effective_first == Some(b'\n')
+            {
+                hunk.edit_start -= 1;
+                hunk.ctx_start = hunk.edit_start.saturating_sub(CONTEXT_LINES);
+                changed = true;
+            }
+            if hunk.edit_end < total_lines {
+                let joins_next_line = last_byte.is_some_and(|byte| byte != b'\n' && byte != b'\r');
+                let right_crlf = before.as_bytes()[region_end] == b'\n'
+                    && (last_byte == Some(b'\r')
+                        || (last_byte.is_none()
+                            && region_start > 0
+                            && before.as_bytes()[region_start - 1] == b'\r'));
+                if joins_next_line || right_crlf {
+                    hunk.edit_end += 1;
+                    hunk.ctx_end = (hunk.edit_end + CONTEXT_LINES).min(total_lines);
+                    changed = true;
+                }
+            }
+        }
+        let mut merged: Vec<HunkGroup> = Vec::with_capacity(hunks.len());
+        for hunk in hunks {
+            if let Some(prev) = merged.last_mut()
+                && hunk.ctx_start <= prev.ctx_end
+            {
+                prev.edit_start = prev.edit_start.min(hunk.edit_start);
+                prev.ctx_start = prev.ctx_start.min(hunk.ctx_start);
+                prev.edit_end = prev.edit_end.max(hunk.edit_end);
+                prev.ctx_end = prev.ctx_end.max(hunk.ctx_end);
+                prev.edits.extend(hunk.edits);
+                changed = true;
+            } else {
+                merged.push(hunk);
+            }
+        }
+        hunks = merged;
+        if missing_lines
+            || hunks
+                .iter()
+                .any(|hunk| (hunk.ctx_start..hunk.ctx_end).any(|i| !saved_lines.contains_key(&i)))
+        {
+            for (idx, span) in LineSpans::new(before).enumerate() {
+                if hunks
+                    .iter()
+                    .any(|hunk| (hunk.ctx_start..hunk.ctx_end).contains(&idx))
+                {
+                    saved_lines.insert(idx, span);
+                }
+            }
+            if missing_lines {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -938,81 +1047,154 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
 
     // Bare `\r`, `\r\n`, and all CRLF-coalescing boundary edits must produce unified diffs
     // whose hunk line counts and content match `notarium_syntax::patch::apply` exactly.
+    let plan_with_origins =
+        |before: &str,
+         body_start: usize,
+         edits: Vec<(notarium_core::patch::CarrierEditOrigin, usize, usize, &str)>| {
+            let body = notarium_core::span::ByteSpan::new(body_start, before.len()).unwrap();
+            let ops = edits
+                .into_iter()
+                .map(|(origin, s, e, r)| {
+                    (
+                        origin,
+                        notarium_core::span::ByteSpan::new(s, e).unwrap(),
+                        r.to_owned(),
+                    )
+                })
+                .collect();
+            notarium_syntax::patch::plan(before, body, ops).unwrap()
+        };
+    let assert_hunk_parity_plan =
+        |label: &str, before: &str, plan: notarium_core::patch::CarrierPatchPlan| {
+            let after = notarium_syntax::patch::apply(before, &plan).unwrap();
+            let preview = unified_preview_from_plan(before, &plan)
+                .unwrap_or_else(|| panic!("{label}: expected non-empty unified preview"));
+            assert!(!preview.truncated, "{label}: unexpected truncation");
+            let before_lines: Vec<&str> = LineSpans::new(before)
+                .map(|(s, e)| trim_line_break(&before[s..e]))
+                .collect();
+            let after_lines: Vec<&str> = LineSpans::new(&after)
+                .map(|(s, e)| trim_line_break(&after[s..e]))
+                .collect();
+            // Reconstruct `after_lines` by applying every hunk from `preview.diff` to `before_lines`,
+            // strictly verifying both `-old_start,old_count` and `+new_start,new_count` headers.
+            let mut reconstructed: Vec<String> = Vec::new();
+            let mut cursor = 0usize;
+            let mut lines_iter = preview.diff.lines();
+            assert_eq!(lines_iter.next(), Some("--- current"), "{label}");
+            assert_eq!(lines_iter.next(), Some("+++ proposed"), "{label}");
+            struct ActiveHunk {
+                expected_old: usize,
+                expected_new: usize,
+                seen_old: usize,
+                seen_new: usize,
+            }
+            let mut active_hunk: Option<ActiveHunk> = None;
+            let finish_hunk = |hunk: Option<ActiveHunk>| {
+                if let Some(h) = hunk {
+                    assert_eq!(
+                        h.seen_old, h.expected_old,
+                        "{label}: hunk old_count mismatch in diff:\n{}",
+                        preview.diff
+                    );
+                    assert_eq!(
+                        h.seen_new, h.expected_new,
+                        "{label}: hunk new_count mismatch in diff:\n{}",
+                        preview.diff
+                    );
+                }
+            };
+            for line in lines_iter {
+                if line == "\\ No newline at end of file" {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("@@ -") {
+                    finish_hunk(active_hunk.take());
+                    let mut parts = rest.split(' ');
+                    let old_part = parts.next().unwrap();
+                    let new_part = parts.next().unwrap().strip_prefix('+').unwrap();
+                    assert_eq!(parts.next(), Some("@@"), "{label}: malformed hunk header");
+                    let (old_start_s, old_count_s) =
+                        old_part.split_once(',').unwrap_or((old_part, "1"));
+                    let (new_start_s, new_count_s) =
+                        new_part.split_once(',').unwrap_or((new_part, "1"));
+                    let old_start: usize = old_start_s.parse().unwrap();
+                    let old_count: usize = old_count_s.parse().unwrap();
+                    let new_start: usize = new_start_s.parse().unwrap();
+                    let new_count: usize = new_count_s.parse().unwrap();
+                    let target_idx = if old_count == 0 {
+                        old_start
+                    } else {
+                        old_start.saturating_sub(1)
+                    };
+                    while cursor < target_idx {
+                        reconstructed.push(before_lines[cursor].to_owned());
+                        cursor += 1;
+                    }
+                    let expected_new_start = if new_count == 0 {
+                        reconstructed.len()
+                    } else {
+                        reconstructed.len() + 1
+                    };
+                    assert_eq!(
+                        new_start, expected_new_start,
+                        "{label}: hunk +new_start mismatch in diff:\n{}",
+                        preview.diff
+                    );
+                    active_hunk = Some(ActiveHunk {
+                        expected_old: old_count,
+                        expected_new: new_count,
+                        seen_old: 0,
+                        seen_new: 0,
+                    });
+                    continue;
+                }
+                let hunk = active_hunk
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("{label}: unexpected line before hunk: {line:?}"));
+                if let Some(ctx) = line.strip_prefix(' ') {
+                    assert_eq!(
+                        before_lines[cursor], ctx,
+                        "{label}: context mismatch at line {cursor} in diff:\n{}",
+                        preview.diff
+                    );
+                    reconstructed.push(ctx.to_owned());
+                    cursor += 1;
+                    hunk.seen_old += 1;
+                    hunk.seen_new += 1;
+                } else if let Some(del) = line.strip_prefix('-') {
+                    assert_eq!(
+                        before_lines[cursor], del,
+                        "{label}: deleted-line mismatch at line {cursor} in diff:\n{}",
+                        preview.diff
+                    );
+                    cursor += 1;
+                    hunk.seen_old += 1;
+                } else if let Some(add) = line.strip_prefix('+') {
+                    reconstructed.push(add.to_owned());
+                    hunk.seen_new += 1;
+                } else {
+                    panic!("{label}: unexpected diff prefix in {line:?}");
+                }
+            }
+            finish_hunk(active_hunk.take());
+            while cursor < before_lines.len() {
+                reconstructed.push(before_lines[cursor].to_owned());
+                cursor += 1;
+            }
+            assert_eq!(
+                reconstructed,
+                after_lines
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>(),
+                "{label}: unified diff does not reconstruct exact patched lines!\ndiff:\n{}",
+                preview.diff
+            );
+        };
     let assert_hunk_parity = |label: &str, before: &str, edits: Vec<(usize, usize, &str)>| {
         let plan = plan_for(before, edits);
-        let after = notarium_syntax::patch::apply(before, &plan).unwrap();
-        let preview = unified_preview_from_plan(before, &plan)
-            .unwrap_or_else(|| panic!("{label}: expected non-empty unified preview"));
-        assert!(!preview.truncated, "{label}: unexpected truncation");
-        let before_lines: Vec<&str> = LineSpans::new(before)
-            .map(|(s, e)| trim_line_break(&before[s..e]))
-            .collect();
-        let after_lines: Vec<&str> = LineSpans::new(&after)
-            .map(|(s, e)| trim_line_break(&after[s..e]))
-            .collect();
-        // Reconstruct `after_lines` by applying every hunk from `preview.diff` to `before_lines`.
-        let mut reconstructed: Vec<String> = Vec::new();
-        let mut cursor = 0usize;
-        let mut lines_iter = preview.diff.lines();
-        assert_eq!(lines_iter.next(), Some("--- current"), "{label}");
-        assert_eq!(lines_iter.next(), Some("+++ proposed"), "{label}");
-        let mut cur_hunk = false;
-        for line in lines_iter {
-            if line == "\\ No newline at end of file" {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("@@ -") {
-                cur_hunk = true;
-                let old_part = rest.split(' ').next().unwrap();
-                let (start_s, count_s) = old_part.split_once(',').unwrap_or((old_part, "1"));
-                let start: usize = start_s.parse().unwrap();
-                let count: usize = count_s.parse().unwrap();
-                let target_idx = if count == 0 {
-                    start
-                } else {
-                    start.saturating_sub(1)
-                };
-                while cursor < target_idx {
-                    reconstructed.push(before_lines[cursor].to_owned());
-                    cursor += 1;
-                }
-                continue;
-            }
-            assert!(cur_hunk, "{label}: unexpected line before hunk: {line:?}");
-            if let Some(ctx) = line.strip_prefix(' ') {
-                assert_eq!(
-                    before_lines[cursor], ctx,
-                    "{label}: context mismatch at line {cursor} in diff:\n{}",
-                    preview.diff
-                );
-                reconstructed.push(ctx.to_owned());
-                cursor += 1;
-            } else if let Some(del) = line.strip_prefix('-') {
-                assert_eq!(
-                    before_lines[cursor], del,
-                    "{label}: deleted-line mismatch at line {cursor} in diff:\n{}",
-                    preview.diff
-                );
-                cursor += 1;
-            } else if let Some(add) = line.strip_prefix('+') {
-                reconstructed.push(add.to_owned());
-            } else {
-                panic!("{label}: unexpected diff prefix in {line:?}");
-            }
-        }
-        while cursor < before_lines.len() {
-            reconstructed.push(before_lines[cursor].to_owned());
-            cursor += 1;
-        }
-        assert_eq!(
-            reconstructed,
-            after_lines
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<Vec<_>>(),
-            "{label}: unified diff does not reconstruct exact patched lines!\ndiff:\n{}",
-            preview.diff
-        );
+        assert_hunk_parity_plan(label, before, plan);
     };
     // 1. Bare CR document edit.
     assert_hunk_parity("bare_cr_replace", "a\rb\rc\r", vec![(2, 3, "B")]);
@@ -1033,6 +1215,44 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
         "crlf_mid_edit",
         "one\r\ntwo\r\nthree\r\n",
         vec![(5, 8, "TWO")],
+    );
+    // 7. Touching Header+Body boundary edits: header insert `"x"` at 0..0 + body delete `"a\n"` at 0..2 joins onto line 1 (`"xb\n"`).
+    assert_hunk_parity_plan(
+        "touching_insert_plus_line_delete_joins_next_line",
+        "a\nb\nc\n",
+        plan_with_origins(
+            "a\nb\nc\n",
+            0,
+            vec![
+                (notarium_core::patch::CarrierEditOrigin::Header, 0, 0, "x"),
+                (notarium_core::patch::CarrierEditOrigin::Body, 0, 2, ""),
+            ],
+        ),
+    );
+    // 8. Touching multi-edits: two adjacent deletes bridging bare `\r` and `\n` coalesce into CRLF.
+    assert_hunk_parity(
+        "touching_deletes_bridge_cr_lf",
+        "a\rXY\nb\n",
+        vec![(2, 3, ""), (3, 4, "")],
+    );
+    // 9. Touching multi-edits: first edit ends with `\r`, second edit deletes text before `\n`.
+    assert_hunk_parity(
+        "touching_cr_plus_delete_before_lf",
+        "a\nX\nb\n",
+        vec![(0, 2, "a\r"), (2, 3, "")],
+    );
+    // 10. Hunk merge where Header insert at `body_start` + Body `\n` splice has an earlier `first_line` via left CRLF coalescing.
+    assert_hunk_parity_plan(
+        "hunk_merge_earlier_first_line_on_left_coalesce",
+        "a\rb\rc\n",
+        plan_with_origins(
+            "a\rb\rc\n",
+            2,
+            vec![
+                (notarium_core::patch::CarrierEditOrigin::Header, 2, 2, "x"),
+                (notarium_core::patch::CarrierEditOrigin::Body, 2, 3, "\n"),
+            ],
+        ),
     );
 }
 

@@ -1488,10 +1488,16 @@ async fn run_background_wal_loop(
     coord: Arc<SqliteWalCoordinator>,
 ) {
     let interval = coord.passive_checkpoint_interval;
-    while !coord.bg_stop.load(Ordering::SeqCst) {
+    loop {
+        let wake = coord.bg_wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if coord.bg_stop.load(Ordering::SeqCst) {
+            break;
+        }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = coord.bg_wake.notified() => {}
+            _ = wake => {}
         }
         if coord.bg_stop.load(Ordering::SeqCst) {
             break;

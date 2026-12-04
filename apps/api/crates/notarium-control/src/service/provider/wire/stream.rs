@@ -121,7 +121,17 @@ impl CompletionDecoder {
             if self.done {
                 return Err(protocol());
             }
-            return self.ollama(serde_json::from_str(line).map_err(|_| protocol())?, events);
+            let parsed = bounded_json::parse_with_limits(
+                line.as_bytes(),
+                bounded_json::JsonLimits {
+                    max_nodes: 16_384,
+                    max_depth: 24,
+                    max_string_bytes: MAX_FRAME,
+                    max_key_bytes: 4096,
+                },
+            )
+            .map_err(|_| protocol())?;
+            return self.ollama(parsed, events);
         }
         if line.is_empty() {
             if self.event.is_empty() {
@@ -135,10 +145,17 @@ impl CompletionDecoder {
             if data == b"[DONE]" {
                 return self.finish(events);
             }
-            return self.openai(
-                serde_json::from_slice(&data).map_err(|_| protocol())?,
-                events,
-            );
+            let parsed = bounded_json::parse_with_limits(
+                &data,
+                bounded_json::JsonLimits {
+                    max_nodes: 16_384,
+                    max_depth: 24,
+                    max_string_bytes: MAX_FRAME,
+                    max_key_bytes: 4096,
+                },
+            )
+            .map_err(|_| protocol())?;
+            return self.openai(parsed, events);
         }
         if line.starts_with(':') {
             return Ok(());
@@ -426,8 +443,16 @@ impl CompletionDecoder {
                     if !ids.insert(id.clone()) {
                         return Err(protocol());
                     }
-                    let arguments: Value =
-                        serde_json::from_str(&tool.arguments).map_err(|_| protocol())?;
+                    let arguments: Value = bounded_json::parse_with_limits(
+                        tool.arguments.as_bytes(),
+                        bounded_json::JsonLimits {
+                            max_nodes: 16_384,
+                            max_depth: 16,
+                            max_string_bytes: MAX_TOOL_BYTES,
+                            max_key_bytes: 4096,
+                        },
+                    )
+                    .map_err(|_| protocol())?;
                     json_bound(&arguments, 0, &mut 0, &mut 0).map_err(|_| protocol())?;
                     let arguments = arguments
                         .as_object()

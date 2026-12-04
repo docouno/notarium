@@ -307,6 +307,7 @@ pub(super) fn persisted_schema(
     snapshot: &ProjectedSchemaSnapshot,
 ) -> Result<ProjectionSchema, PortError> {
     Ok(ProjectionSchema {
+        note_id: snapshot.schema_note_id.clone(),
         revision: snapshot.schema_rev_id.clone(),
         fingerprint: snapshot.descriptor_fingerprint,
         fields_msgpack: encode_msgpack(&snapshot.fields)?,

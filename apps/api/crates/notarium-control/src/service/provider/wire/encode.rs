@@ -230,9 +230,43 @@ fn schema(
         ProviderToolSchema::Object {
             properties,
             required,
+            rules,
         } => {
-            if properties.len() > 128 || !required.iter().all(|key| properties.contains_key(key)) {
+            if properties.len() > 128
+                || rules.len() > 16
+                || !required.iter().all(|key| properties.contains_key(key))
+            {
                 return Err(invalid());
+            }
+            for rule in rules {
+                *nodes = nodes.checked_add(1).ok_or_else(limited)?;
+                if *nodes > 4096 {
+                    return Err(limited());
+                }
+                let keys = rule.referenced_keys();
+                if keys.is_empty() || keys.len() > 32 {
+                    return Err(invalid());
+                }
+                for key in keys {
+                    if !properties.contains_key(key) {
+                        return Err(invalid());
+                    }
+                    *bytes = bytes.checked_add(key.len()).ok_or_else(limited)?;
+                    if *bytes > MAX_TOOL_BYTES {
+                        return Err(limited());
+                    }
+                }
+                if let ProviderObjectRule::IfConstRequireElseForbid { value, .. }
+                | ProviderObjectRule::NotConstWithNonEmptyArray { value, .. } = rule
+                {
+                    if value.is_empty() || value.len() > 4096 || value.contains('\0') {
+                        return Err(invalid());
+                    }
+                    *bytes = bytes.checked_add(value.len()).ok_or_else(limited)?;
+                    if *bytes > MAX_TOOL_BYTES {
+                        return Err(limited());
+                    }
+                }
             }
             let mut fields = serde_json::Map::new();
             for (key, value) in properties {
@@ -245,10 +279,28 @@ fn schema(
                 }
                 fields.insert(key.clone(), schema(value, depth + 1, nodes, bytes)?);
             }
-            json!({"type":"object", "properties":fields, "required":required, "additionalProperties":false})
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("object"));
+            obj.insert("properties".into(), Value::Object(fields));
+            obj.insert("required".into(), json!(required));
+            obj.insert("additionalProperties".into(), json!(false));
+            ProviderObjectRule::apply_to_schema(rules, &mut obj);
+            Value::Object(obj)
         }
-        ProviderToolSchema::Map { values } => {
-            json!({"type":"object","additionalProperties":schema(values, depth + 1, nodes, bytes)?})
+        ProviderToolSchema::Map {
+            values,
+            min_properties,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("object"));
+            obj.insert(
+                "additionalProperties".into(),
+                schema(values, depth + 1, nodes, bytes)?,
+            );
+            if let Some(min) = min_properties {
+                obj.insert("minProperties".into(), json!(min));
+            }
+            Value::Object(obj)
         }
         ProviderToolSchema::JsonValue => {
             json!({"type":["string","number","boolean","null","array","object"]})

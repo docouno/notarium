@@ -2241,6 +2241,7 @@ impl CanonicalStore {
     }
 
     /// Returns the SQL query plan for the immutable `visibility_seq <= cutoff` query to certify index selection.
+    #[cfg(feature = "test-support")]
     pub async fn explain_immutable_revision_query_plan(
         &self,
         space_id: &SpaceId,
@@ -3406,6 +3407,74 @@ pub(crate) async fn require_command_end_tx(
     };
     if found_end.is_none() {
         return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+    }
+    Ok(())
+}
+
+/// Validates a set of nonzero `change_commands.last_seq` boundaries in one batched query
+/// (chunked on SQLite, single `ANY($3)` on PostgreSQL).
+pub(crate) async fn require_command_ends_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_rec: &SpaceRecord,
+    scope: &HistoryScope,
+    seqs: &std::collections::BTreeSet<SpaceSeq>,
+) -> Result<(), PortError> {
+    let mut nonzero: Vec<i64> = Vec::with_capacity(seqs.len());
+    for &seq in seqs {
+        if seq == SpaceSeq::ZERO {
+            continue;
+        }
+        if seq > space_rec.last_seq {
+            return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+        }
+        nonzero.push(seq.get() as i64);
+    }
+    if nonzero.is_empty() {
+        return Ok(());
+    }
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            const CHUNK: usize = 500;
+            for chunk in nonzero.chunks(CHUNK) {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "SELECT COUNT(*) FROM change_commands WHERE space_id = ",
+                );
+                qb.push_bind(scope.space_id.as_str());
+                qb.push(" AND history_incarnation = ");
+                qb.push_bind(scope.incarnation.as_bytes().as_slice());
+                qb.push(" AND last_seq IN (");
+                let mut sep = qb.separated(", ");
+                for &seq in chunk {
+                    sep.push_bind(seq);
+                }
+                qb.push(")");
+                let count: i64 = qb
+                    .build_query_scalar()
+                    .fetch_one(&mut **conn)
+                    .await
+                    .map_err(|err| {
+                        internal_not_committed("sqlite_check_cutoffs_batch", err.to_string())
+                    })?;
+                if count as usize != chunk.len() {
+                    return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+                }
+            }
+        }
+        BackendConn::Postgres(conn) => {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM change_commands
+                 WHERE space_id = $1 AND history_incarnation = $2 AND last_seq = ANY($3)",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(&nonzero)
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|err| pg_read_error("pg_check_cutoffs_batch", err))?;
+            if count as usize != nonzero.len() {
+                return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+            }
+        }
     }
     Ok(())
 }

@@ -226,6 +226,7 @@ impl WriterPool {
         result
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_leases(&self) -> Result<usize, LexicalError> {
         let slots = self
             .slots
@@ -412,10 +413,12 @@ impl ReaderAdmission<'_> {
 }
 
 impl ReaderCache {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(&self, path: &Path) -> Result<Arc<LexicalIndex>, LexicalError> {
         self.open_or_create(path, None, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create(&self, path: &Path) -> Result<Arc<LexicalIndex>, LexicalError> {
         self.open_or_create(path, None, true)
     }

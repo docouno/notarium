@@ -158,8 +158,9 @@ mod tests {
                 notarium_core::DomainError::ValidationFailed { diagnostic }
             )) if diagnostic.reason == ValidationReason::CursorStale
         ));
-        for _ in 0..(MAX_CURSORS_PER_PRINCIPAL * 2) {
-            let _ = cursors
+        let mut noisy_tokens = Vec::with_capacity(MAX_CURSORS + 16);
+        for _ in 0..(MAX_CURSORS + 16) {
+            let t = cursors
                 .insert(
                     noisy.clone(),
                     NoteContinuation {
@@ -173,7 +174,24 @@ mod tests {
                     },
                 )
                 .unwrap();
+            noisy_tokens.push(t);
         }
-        assert!(cursors.open(&principal, &token).is_ok());
+        // Per-principal quota evicts `noisy`'s oldest cursor once it exceeds
+        // `MAX_CURSORS_PER_PRINCIPAL`, while even exceeding the global cap
+        // (`MAX_CURSORS = 512`) never evicts another principal's cursor.
+        assert!(matches!(
+            cursors.open(&noisy, &noisy_tokens[0]),
+            Err(PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { diagnostic }
+            )) if diagnostic.reason == ValidationReason::CursorStale
+        ));
+        assert!(
+            cursors.open(&noisy, noisy_tokens.last().unwrap()).is_ok(),
+            "newest cursor for noisy principal must stay live"
+        );
+        assert!(
+            cursors.open(&principal, &token).is_ok(),
+            "other principal's cursor must survive noisy inserts past global cap {MAX_CURSORS}"
+        );
     }
 }

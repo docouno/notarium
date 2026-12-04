@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use notarium_core::{
     ids::EpisodeId,
     ports::{
-        AgentOperation, ConfirmedEffectKind, ProviderToolDefinition, ProviderToolSchema,
-        RecallQuery,
+        AgentOperation, ConfirmedEffectKind, ProviderObjectRule, ProviderToolDefinition,
+        ProviderToolSchema, RecallQuery,
     },
 };
 use serde::Serialize;
@@ -200,6 +200,7 @@ impl ToolName {
                 opt("project", key()),
                 opt("includeMuted", Input::Boolean),
                 opt("q", string(1, 256)),
+                opt("cursor", cursor()),
                 opt("limit", integer(1, 50)),
             ],
             UseRole | UseSkill => vec![
@@ -308,7 +309,7 @@ impl ToolName {
                 opt("find", string(1, 65_536)),
                 opt(
                     "fields",
-                    map(any_of(vec![
+                    non_empty_map(any_of(vec![
                         content(),
                         array(content(), 0, 256),
                         Input::Null,
@@ -405,120 +406,98 @@ enum ObjectRule {
 }
 
 impl ObjectRule {
-    fn satisfies(&self, object: &Map<String, Value>) -> bool {
+    fn to_provider_rules(&self) -> Vec<ProviderObjectRule> {
         match self {
-            Self::OneOfRequired(keys) => {
-                keys.iter().filter(|k| object.contains_key(**k)).count() == 1
-            }
-            Self::AnyOfRequired(keys) => keys.iter().any(|k| object.contains_key(*k)),
-            Self::CreateNote => {
-                !(object.contains_key("folderPage") && object.contains_key("fileName"))
-            }
+            Self::OneOfRequired(keys) => vec![ProviderObjectRule::OneOfRequired(
+                keys.iter().map(|key| (*key).to_owned()).collect(),
+            )],
+            Self::AnyOfRequired(keys) => vec![ProviderObjectRule::AnyOfRequiredGroups(
+                keys.iter().map(|key| vec![(*key).to_owned()]).collect(),
+            )],
+            Self::CreateNote => vec![ProviderObjectRule::NotAllPresent(vec![
+                "folderPage".to_owned(),
+                "fileName".to_owned(),
+            ])],
+            Self::EditNote => vec![
+                ProviderObjectRule::AnyOfRequiredGroups(vec![
+                    vec!["view".to_owned()],
+                    vec!["operation".to_owned(), "content".to_owned()],
+                    vec!["fields".to_owned()],
+                ]),
+                ProviderObjectRule::DependentRequired(std::collections::BTreeMap::from([
+                    ("operation".to_owned(), vec!["content".to_owned()]),
+                    ("content".to_owned(), vec!["operation".to_owned()]),
+                ])),
+                ProviderObjectRule::IfPresentForbidAny {
+                    trigger: "view".to_owned(),
+                    forbidden: vec![
+                        "operation".to_owned(),
+                        "content".to_owned(),
+                        "fields".to_owned(),
+                    ],
+                },
+                ProviderObjectRule::IfConstRequireElseForbid {
+                    key: "operation".to_owned(),
+                    value: "replaceSection".to_owned(),
+                    target: "section".to_owned(),
+                },
+                ProviderObjectRule::IfConstRequireElseForbid {
+                    key: "operation".to_owned(),
+                    value: "findReplace".to_owned(),
+                    target: "find".to_owned(),
+                },
+            ],
+            Self::CreateAbility => vec![ProviderObjectRule::NotConstWithNonEmptyArray {
+                key: "kind".to_owned(),
+                value: "skill".to_owned(),
+                non_empty_array: "skills".to_owned(),
+            }],
+            Self::EditAbility => vec![ProviderObjectRule::XorKeyWithAny {
+                key: "muted".to_owned(),
+                any_other: vec![
+                    "name".to_owned(),
+                    "description".to_owned(),
+                    "instructions".to_owned(),
+                    "skills".to_owned(),
+                ],
+            }],
+        }
+    }
+
+    fn satisfies(&self, object: &Map<String, Value>) -> bool {
+        if !self
+            .to_provider_rules()
+            .iter()
+            .all(|rule| rule.satisfies(object))
+        {
+            return false;
+        }
+        match self {
+            Self::OneOfRequired(_) | Self::AnyOfRequired(_) | Self::CreateNote => true,
             Self::EditNote => {
-                let operation = object.get("operation").and_then(Value::as_str);
-                let has_op = operation.is_some();
-                let has_content = object.contains_key("content");
-                let has_view = object.contains_key("view");
-                let has_fields = object
-                    .get("fields")
-                    .and_then(Value::as_object)
-                    .is_some_and(|map| !map.is_empty());
                 let section = object.get("section").and_then(Value::as_str);
                 let find = object.get("find").and_then(Value::as_str);
-                has_op == has_content
-                    && !(has_view && (has_op || has_fields))
-                    && (has_view || has_op || has_fields)
-                    && ((operation == Some("replaceSection")) == section.is_some())
-                    && ((operation == Some("findReplace")) == find.is_some())
+                let fields_ok = object
+                    .get("fields")
+                    .and_then(Value::as_object)
+                    .is_none_or(|map| !map.is_empty());
+                fields_ok
                     && section.is_none_or(|s| !s.trim().is_empty())
                     && find.is_none_or(|f| !f.is_empty())
             }
-            Self::CreateAbility => {
-                let kind = object.get("kind").and_then(Value::as_str);
-                let instructions_ok = object
-                    .get("instructions")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let skill_has_links = kind == Some("skill")
-                    && object
-                        .get("skills")
-                        .and_then(Value::as_array)
-                        .is_some_and(|arr| !arr.is_empty());
-                instructions_ok && !skill_has_links
-            }
-            Self::EditAbility => {
-                let has_muted = object.contains_key("muted");
-                let has_content = ["name", "description", "instructions", "skills"]
-                    .iter()
-                    .any(|key| object.contains_key(*key));
-                let instructions_ok = object
-                    .get("instructions")
-                    .and_then(Value::as_str)
-                    .is_none_or(|s| !s.trim().is_empty());
-                has_muted != has_content && instructions_ok
-            }
+            Self::CreateAbility => object
+                .get("instructions")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()),
+            Self::EditAbility => object
+                .get("instructions")
+                .and_then(Value::as_str)
+                .is_none_or(|s| !s.trim().is_empty()),
         }
     }
 
     fn apply_schema(&self, schema: &mut Map<String, Value>) {
-        match self {
-            Self::OneOfRequired(keys) | Self::AnyOfRequired(keys) => {
-                let keyword = match self {
-                    Self::OneOfRequired(_) => "oneOf",
-                    Self::AnyOfRequired(_) => "anyOf",
-                    _ => unreachable!(),
-                };
-                let branches: Vec<Value> = keys
-                    .iter()
-                    .map(|key| json!({ "required": [key] }))
-                    .collect();
-                schema.insert(keyword.to_owned(), Value::Array(branches));
-            }
-            Self::CreateNote => {
-                schema.insert(
-                    "not".to_owned(),
-                    json!({ "required": ["folderPage", "fileName"] }),
-                );
-            }
-            Self::EditNote => {
-                schema.insert(
-                    "anyOf".to_owned(),
-                    json!([
-                        { "required": ["view"] },
-                        { "required": ["operation", "content"] },
-                        { "required": ["fields"] }
-                    ]),
-                );
-            }
-            Self::CreateAbility => {
-                schema.insert(
-                    "not".to_owned(),
-                    json!({
-                        "properties": {
-                            "kind": { "const": "skill" },
-                            "skills": { "minItems": 1 }
-                        },
-                        "required": ["kind", "skills"]
-                    }),
-                );
-            }
-            Self::EditAbility => {
-                schema.insert(
-                    "oneOf".to_owned(),
-                    json!([
-                        { "required": ["muted"] },
-                        {
-                            "anyOf": [
-                                { "required": ["name"] },
-                                { "required": ["description"] },
-                                { "required": ["instructions"] },
-                                { "required": ["skills"] }
-                            ]
-                        }
-                    ]),
-                );
-            }
-        }
+        ProviderObjectRule::apply_to_schema(&self.to_provider_rules(), schema);
     }
 }
 
@@ -547,7 +526,10 @@ enum Input {
         fields: Vec<Field>,
         rule: ObjectRule,
     },
-    Map(Box<Input>),
+    Map {
+        value: Box<Input>,
+        min_properties: usize,
+    },
     AnyOf(Vec<Input>),
     OneOf(Vec<Input>),
     YamlValue {
@@ -637,8 +619,12 @@ impl Input {
                     None => !field.required,
                 })
             }),
-            Self::Map(rule) => value.as_object().is_some_and(|object| {
-                object.len() <= 128 && object.values().all(|value| rule.matches(value))
+            Self::Map {
+                value: rule,
+                min_properties,
+            } => value.as_object().is_some_and(|object| {
+                (*min_properties..=128).contains(&object.len())
+                    && object.values().all(|value| rule.matches(value))
             }),
             Self::AnyOf(choices) => choices.iter().any(|input| input.matches(value)),
             Self::OneOf(choices) => {
@@ -714,8 +700,12 @@ impl Input {
                     })
                 })
             }
-            Self::Map(rule) => value.as_object_mut().is_some_and(|object| {
-                object.len() <= 128 && object.values_mut().all(|value| rule.validate(value))
+            Self::Map {
+                value: rule,
+                min_properties,
+            } => value.as_object_mut().is_some_and(|object| {
+                (*min_properties..=128).contains(&object.len())
+                    && object.values_mut().all(|value| rule.validate(value))
             }),
             Self::AnyOf(choices) => choices
                 .iter()
@@ -800,8 +790,18 @@ impl Input {
                 rule.apply_schema(&mut schema);
                 Value::Object(schema)
             }
-            Self::Map(rule) => {
-                json!({"type":"object","additionalProperties":rule.json_schema(),"maxProperties":128})
+            Self::Map {
+                value: rule,
+                min_properties,
+            } => {
+                let mut schema = Map::new();
+                schema.insert("type".to_owned(), json!("object"));
+                schema.insert("additionalProperties".to_owned(), rule.json_schema());
+                if *min_properties > 0 {
+                    schema.insert("minProperties".to_owned(), json!(min_properties));
+                }
+                schema.insert("maxProperties".to_owned(), json!(128));
+                Value::Object(schema)
             }
             Self::AnyOf(choices) => {
                 json!({"anyOf":choices.iter().map(Self::json_schema).collect::<Vec<_>>()})
@@ -833,21 +833,36 @@ impl Input {
                 minimum: (*min > 0).then_some(*min as u32),
                 maximum: *max as u32,
             },
-            Self::Object(fields) | Self::ConstrainedObject { fields, .. } => {
-                ProviderToolSchema::Object {
-                    properties: fields
-                        .iter()
-                        .map(|field| (field.name.to_owned(), field.input.provider_schema()))
-                        .collect(),
-                    required: fields
-                        .iter()
-                        .filter(|field| field.required)
-                        .map(|field| field.name.to_owned())
-                        .collect(),
-                }
-            }
-            Self::Map(rule) => ProviderToolSchema::Map {
+            Self::Object(fields) => ProviderToolSchema::Object {
+                properties: fields
+                    .iter()
+                    .map(|field| (field.name.to_owned(), field.input.provider_schema()))
+                    .collect(),
+                required: fields
+                    .iter()
+                    .filter(|field| field.required)
+                    .map(|field| field.name.to_owned())
+                    .collect(),
+                rules: Vec::new(),
+            },
+            Self::ConstrainedObject { fields, rule } => ProviderToolSchema::Object {
+                properties: fields
+                    .iter()
+                    .map(|field| (field.name.to_owned(), field.input.provider_schema()))
+                    .collect(),
+                required: fields
+                    .iter()
+                    .filter(|field| field.required)
+                    .map(|field| field.name.to_owned())
+                    .collect(),
+                rules: rule.to_provider_rules(),
+            },
+            Self::Map {
+                value: rule,
+                min_properties,
+            } => ProviderToolSchema::Map {
                 values: Box::new(rule.provider_schema()),
+                min_properties: (*min_properties > 0).then_some(*min_properties as u32),
             },
             Self::AnyOf(choices) | Self::OneOf(choices) => {
                 ProviderToolSchema::AnyOf(choices.iter().map(Self::provider_schema).collect())
@@ -875,7 +890,16 @@ fn object(fields: Vec<Field>) -> Input {
     Input::Object(fields)
 }
 fn map(rule: Input) -> Input {
-    Input::Map(Box::new(rule))
+    Input::Map {
+        value: Box::new(rule),
+        min_properties: 0,
+    }
+}
+fn non_empty_map(rule: Input) -> Input {
+    Input::Map {
+        value: Box::new(rule),
+        min_properties: 1,
+    }
 }
 fn any_of(choices: Vec<Input>) -> Input {
     Input::AnyOf(choices)
@@ -1096,5 +1120,64 @@ mod tests {
         ToolName::Search
             .validate(&mut json!({"query": ascii_exact}))
             .unwrap();
+
+        // Published MCP JSON Schema and ProviderToolSchema must both enforce
+        // conditional `ObjectRule`s and `minProperties: 1` on `edit_note.fields`.
+        let edit_mcp = ToolName::EditNote.descriptor().input_schema;
+        assert_eq!(edit_mcp["properties"]["fields"]["minProperties"], 1);
+        assert_eq!(
+            edit_mcp["dependentRequired"]["operation"],
+            json!(["content"])
+        );
+        assert_eq!(
+            edit_mcp["dependentRequired"]["content"],
+            json!(["operation"])
+        );
+        let edit_all_of = edit_mcp["allOf"].as_array().expect("edit_note allOf rules");
+        assert!(
+            edit_all_of.len() >= 3,
+            "edit_note must publish view exclusion + replaceSection/findReplace conditionals"
+        );
+        let ProviderToolSchema::Object {
+            properties: edit_props,
+            rules: edit_rules,
+            ..
+        } = ToolName::EditNote.provider_definition().parameters
+        else {
+            panic!("edit_note provider schema must be Object");
+        };
+        assert!(
+            matches!(
+                edit_props.get("fields"),
+                Some(ProviderToolSchema::Map {
+                    min_properties: Some(1),
+                    ..
+                })
+            ),
+            "edit_note provider schema fields must require min_properties=1"
+        );
+        assert_eq!(edit_rules.len(), 5);
+        assert!(edit_rules.iter().any(|rule| matches!(
+            rule,
+            ProviderObjectRule::IfConstRequireElseForbid { key, value, target }
+                if key == "operation" && value == "replaceSection" && target == "section"
+        )));
+        let ProviderToolSchema::Object {
+            rules: use_role_rules,
+            ..
+        } = ToolName::UseRole.provider_definition().parameters
+        else {
+            panic!("use_role provider schema must be Object");
+        };
+        assert_eq!(
+            use_role_rules,
+            vec![ProviderObjectRule::AnyOfRequiredGroups(vec![
+                vec!["role".to_owned()],
+                vec!["name".to_owned()],
+                vec!["ref".to_owned()],
+            ])]
+        );
+        let list_ab = ToolName::ListAbilities.descriptor().input_schema;
+        assert!(list_ab["properties"].get("cursor").is_some());
     }
 }

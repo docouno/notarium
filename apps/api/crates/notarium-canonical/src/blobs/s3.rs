@@ -314,6 +314,11 @@ pub struct S3ObjectVersionEntry {
 }
 
 #[derive(Debug)]
+pub(crate) enum S3BlobReadOutcome {
+    Bytes(Vec<u8>),
+    MissingOrRetired { code: &'static str, detail: String },
+}
+
 pub struct S3BlobStore {
     config: S3Config,
     normalized_prefix: String,
@@ -618,13 +623,14 @@ impl S3BlobStore {
         Ok(version_id)
     }
 
-    /// Reads all ordered `S3ManifestPart`s, verifies each chunk + total raw length + total `BLAKE3`.
-    pub async fn read_verified_chunked(
+    /// Reads all ordered `S3ManifestPart`s, returning `MissingOrRetired` on 404 or
+    /// terminal marker so the caller can distinguish concurrent retirement from corruption.
+    pub(crate) async fn read_verified_chunked_or_missing(
         &self,
         expected_total_digest: ContentDigest,
         expected_total_raw_size: u64,
         parts: &[S3ManifestPart],
-    ) -> Result<Vec<u8>, PortError> {
+    ) -> Result<S3BlobReadOutcome, PortError> {
         if parts.is_empty() {
             return Err(internal_not_committed(
                 "corrupt_s3_empty_manifest",
@@ -688,10 +694,10 @@ impl S3BlobStore {
                 .await?;
 
             if resp.status == 404 {
-                return Err(internal_not_committed(
-                    "corrupt_s3_missing_object",
-                    format!("referenced S3 part missing at '{}'", part.physical_key),
-                ));
+                return Ok(S3BlobReadOutcome::MissingOrRetired {
+                    code: "corrupt_s3_missing_object",
+                    detail: format!("referenced S3 part missing at '{}'", part.physical_key),
+                });
             }
             if resp.status != 200 {
                 return Err(unavailable_retryable(
@@ -701,13 +707,13 @@ impl S3BlobStore {
                 ));
             }
             if TerminalMarkerMeta::is_terminal_marker(&resp.body) {
-                return Err(internal_not_committed(
-                    "corrupt_s3_retired_marker_on_active_read",
-                    format!(
+                return Ok(S3BlobReadOutcome::MissingOrRetired {
+                    code: "corrupt_s3_retired_marker_on_active_read",
+                    detail: format!(
                         "active S3 manifest key '{}' contains terminal retirement marker",
                         part.physical_key
                     ),
-                ));
+                });
             }
 
             const ASYNC_DECODE_THRESHOLD_BYTES: u64 = 64 * 1024;
@@ -755,7 +761,25 @@ impl S3BlobStore {
             ));
         }
 
-        Ok(assembled)
+        Ok(S3BlobReadOutcome::Bytes(assembled))
+    }
+
+    /// Reads all ordered `S3ManifestPart`s, verifies each chunk + total raw length + total `BLAKE3`.
+    pub async fn read_verified_chunked(
+        &self,
+        expected_total_digest: ContentDigest,
+        expected_total_raw_size: u64,
+        parts: &[S3ManifestPart],
+    ) -> Result<Vec<u8>, PortError> {
+        match self
+            .read_verified_chunked_or_missing(expected_total_digest, expected_total_raw_size, parts)
+            .await?
+        {
+            S3BlobReadOutcome::Bytes(bytes) => Ok(bytes),
+            S3BlobReadOutcome::MissingOrRetired { code, detail } => {
+                Err(internal_not_committed(code, detail))
+            }
+        }
     }
 
     /// Executes durable retirement & fencing on a single registered `S3ChunkedV1` part key.

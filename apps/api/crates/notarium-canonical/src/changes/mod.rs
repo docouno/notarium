@@ -1014,9 +1014,11 @@ impl CanonicalStore {
         limit: PageLimit,
     ) -> Result<ChangePage, PortError> {
         let budget = caller.budget();
-        let with_provenance = matches!(caller, ChangeCaller::Activity(_));
         let auth = match caller {
-            ChangeCaller::Space(ctx) | ChangeCaller::Activity(ctx) => ctx.auth().clone(),
+            ChangeCaller::Activity(ctx) => ctx.auth().clone(),
+            ChangeCaller::Space(_) => {
+                return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+            }
             ChangeCaller::Maintenance(_) => {
                 return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
             }
@@ -1027,9 +1029,14 @@ impl CanonicalStore {
             .filter(|class| *class != DocClass::EncryptedNote)
             .map(crate::codec::doc_class_to_db)
             .collect();
+        let budget_owned = budget.clone();
 
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
+                let deadline = crate::domain::common::CommandDeadline::start(
+                    &budget_owned,
+                    "read_project_recent_page",
+                );
                 let space_rec = load_space_record(tx, &scope.space_id).await?;
                 space_rec.scope.check(&scope)?;
                 if space_rec.space.lifecycle != SpaceLifecycle::Active {
@@ -1082,369 +1089,98 @@ impl CanonicalStore {
 
                 let page_cap = usize::from(limit.get());
                 let batch_cap = (page_cap + 1).clamp(64, 256) as i64;
-                let descending = after_timestamp.is_none();
-                let through_i64 = validated_through.get() as i64;
-                let mut cursor_seq: i64 = if descending {
-                    through_i64.saturating_add(1)
-                } else {
-                    0
-                };
+                let mut upper_seq: i64 = validated_through.get() as i64;
                 let mut changes = Vec::with_capacity(page_cap);
                 let mut has_more = false;
                 let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
-                const MAX_PROJECT_RECENT_BATCHES: usize = 32;
+                let mut hist_cache = crate::domain::common::HistoricalFolderCache::default();
+                let mut live_note_allowed: HashMap<NoteId, bool> = HashMap::new();
+                let mut note_seq_caps: BTreeMap<String, i64> = BTreeMap::new();
 
-                for _batch in 0..MAX_PROJECT_RECENT_BATCHES {
-                    let raw_rows: Vec<RawChangeLogRow> = match tx {
-                        BackendConn::Sqlite(conn) => {
-                            let mut qb = sqlx::QueryBuilder::new(
-                                "WITH RECURSIVE proj_folders(folder_id, depth) AS ( \
-                                     SELECT folder_id, 0 FROM folder_heads \
-                                     WHERE space_id = ",
-                            );
-                            qb.push_bind(scope.space_id.as_str());
-                            qb.push(" AND folder_id = ");
-                            qb.push_bind(project.as_str());
-                            qb.push(
-                                " AND lifecycle_state = 'active' \
-                                  UNION ALL \
-                                  SELECT fh.folder_id, pf.depth + 1 FROM folder_heads fh \
-                                  JOIN proj_folders pf ON fh.parent_folder_id = pf.folder_id \
-                                  WHERE fh.space_id = ",
-                            );
-                            qb.push_bind(scope.space_id.as_str());
-                            qb.push(
-                                " AND fh.lifecycle_state = 'active' AND pf.depth < 6 \
-                                 ) \
-                                 SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq, \
-                                        cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id, \
-                                        cl.lifecycle_state, cl.doc_class, cl.payload_id, \
-                                        cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased, \
-                                        cp.effect_msgpack AS cp_msgpack, \
-                                        r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq, \
-                                        r.visibility_seq AS rev_vis_seq, \
-                                        r.content_blake3 AS rev_blake3, \
-                                        r.metadata_msgpack AS rev_meta, \
-                                        r.actor_id AS rev_actor, \
-                                        r.agent_run_id AS rev_run_id, \
-                                        r.restored_from_rev_id AS rev_restored, \
-                                        r.created_at_sec AS rev_sec, \
-                                        r.created_at_nsec AS rev_nsec \
-                                 FROM note_heads nh \
-                                 JOIN proj_folders pf ON pf.folder_id = nh.parent_folder_id \
-                                 JOIN revisions r \
-                                   ON r.space_id = nh.space_id \
-                                  AND r.history_incarnation = ",
-                            );
-                            qb.push_bind(scope.incarnation.as_bytes().as_slice());
-                            qb.push(
-                                " AND r.entity_type = 'note' AND r.entity_key = nh.note_id \
-                                 JOIN change_log cl \
-                                   ON cl.space_id = nh.space_id \
-                                  AND cl.history_incarnation = r.history_incarnation \
-                                  AND cl.space_seq = r.space_seq \
-                                  AND cl.entity_type = 'note' \
-                                  AND cl.entity_id = nh.note_id \
-                                  AND cl.rev_id = r.rev_id \
-                                  AND cl.command_last_seq = r.visibility_seq \
-                                 LEFT JOIN change_payloads cp \
-                                   ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id \
-                                 WHERE nh.space_id = ",
-                            );
-                            qb.push_bind(scope.space_id.as_str());
-                            qb.push(" AND nh.lifecycle_state = 'active' AND nh.doc_class IN (");
-                            let mut sep = qb.separated(", ");
-                            for cls in &allowed_classes {
-                                sep.push_bind(*cls);
-                            }
-                            qb.push(
-                                ") AND NOT EXISTS ( \
-                                     SELECT 1 FROM revision_purge_fences rf \
-                                     WHERE rf.space_id = nh.space_id AND rf.note_id = nh.note_id \
-                                   ) ",
-                            );
-                            if descending {
-                                qb.push("AND r.space_seq < ");
-                                qb.push_bind(cursor_seq);
-                                qb.push(" AND cl.space_seq < ");
-                                qb.push_bind(cursor_seq);
-                                qb.push(" ORDER BY cl.space_seq DESC LIMIT ");
-                            } else {
-                                qb.push("AND r.space_seq > ");
-                                qb.push_bind(cursor_seq);
-                                qb.push(" AND r.space_seq <= ");
-                                qb.push_bind(through_i64);
-                                qb.push(" AND cl.space_seq > ");
-                                qb.push_bind(cursor_seq);
-                                qb.push(" AND cl.space_seq <= ");
-                                qb.push_bind(through_i64);
-                                qb.push(" ORDER BY cl.space_seq ASC LIMIT ");
-                            }
-                            qb.push_bind(batch_cap);
-                            let rows = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
-                                internal_not_committed(
-                                    "sqlite_read_project_recent",
-                                    err.to_string(),
-                                )
-                            })?;
-                            rows.into_iter()
-                                .map(|r| {
-                                    let payload =
-                                        r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                            RawChangePayload {
-                                                codec,
-                                                erased_by_purge: r
-                                                    .get::<Option<i64>, _>("cp_erased")
-                                                    .unwrap_or(0)
-                                                    as i32,
-                                                effect_msgpack: r.get("cp_msgpack"),
-                                            }
-                                        });
-                                    let preloaded_rev = r
-                                        .get::<Option<String>, _>("rev_hit_id")
-                                        .map(|rev_id| RawRevisionHit {
-                                            rev_id,
-                                            space_seq: r.get("rev_space_seq"),
-                                            visibility_seq: r.get("rev_vis_seq"),
-                                            content_blake3: r.get("rev_blake3"),
-                                            metadata_msgpack: r.get("rev_meta"),
-                                            actor_id: r.get("rev_actor"),
-                                            agent_run_id: r.get("rev_run_id"),
-                                            restored_from_rev_id: r.get("rev_restored"),
-                                            created_at_sec: r.get("rev_sec"),
-                                            created_at_nsec: r.get::<i64, _>("rev_nsec") as i32,
-                                        });
-                                    RawChangeLogRow {
-                                        space_seq: r.get("space_seq"),
-                                        command_first_seq: r.get("command_first_seq"),
-                                        command_last_seq: r.get("command_last_seq"),
-                                        entity_type: r.get("entity_type"),
-                                        entity_id: r.get("entity_id"),
-                                        op_kind: r.get("op_kind"),
-                                        rev_id: r.get("rev_id"),
-                                        lifecycle_state: r.get("lifecycle_state"),
-                                        doc_class: r.get("doc_class"),
-                                        payload_id: r.get("payload_id"),
-                                        payload,
-                                        preloaded_rev,
-                                    }
-                                })
-                                .collect()
-                        }
-                        BackendConn::Postgres(conn) => {
-                            let sql = if descending {
-                                "WITH proj_notes AS MATERIALIZED ( \
-                                     SELECT nh.note_id \
-                                     FROM note_heads nh \
-                                     WHERE nh.space_id = $1 \
-                                       AND nh.parent_folder_id = ANY($2) \
-                                       AND nh.lifecycle_state = 'active' \
-                                       AND nh.doc_class = ANY($3) \
-                                       AND NOT EXISTS ( \
-                                         SELECT 1 FROM revision_purge_fences rf \
-                                         WHERE rf.space_id = $1 AND rf.note_id = nh.note_id \
-                                       ) \
-                                 ), \
-                                 proj_revs AS MATERIALIZED ( \
-                                     SELECT r.rev_id, r.entity_key AS note_id, \
-                                            r.space_seq, r.visibility_seq, \
-                                            r.content_blake3, r.metadata_msgpack, \
-                                            r.actor_id, r.agent_run_id, \
-                                            r.restored_from_rev_id, \
-                                            r.created_at_sec, r.created_at_nsec \
-                                     FROM proj_notes pn \
-                                     JOIN revisions r \
-                                       ON r.space_id = $1 \
-                                      AND r.entity_type = 'note' \
-                                      AND r.entity_key = pn.note_id \
-                                     WHERE r.history_incarnation = $4 \
-                                       AND r.space_seq < $5 \
-                                 ) \
-                                 SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq, \
-                                        cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id, \
-                                        cl.lifecycle_state, cl.doc_class, cl.payload_id, \
-                                        cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased, \
-                                        cp.effect_msgpack AS cp_msgpack, \
-                                        r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq, \
-                                        r.visibility_seq AS rev_vis_seq, \
-                                        r.content_blake3 AS rev_blake3, \
-                                        r.metadata_msgpack AS rev_meta, \
-                                        r.actor_id AS rev_actor, \
-                                        r.agent_run_id AS rev_run_id, \
-                                        r.restored_from_rev_id AS rev_restored, \
-                                        r.created_at_sec AS rev_sec, \
-                                        r.created_at_nsec AS rev_nsec \
-                                 FROM proj_revs r \
-                                 JOIN change_log cl \
-                                   ON cl.space_id = $1 \
-                                  AND cl.space_seq = r.space_seq \
-                                  AND cl.history_incarnation = $4 \
-                                  AND cl.entity_type = 'note' \
-                                  AND cl.entity_id = r.note_id \
-                                  AND cl.rev_id = r.rev_id \
-                                  AND cl.command_last_seq = r.visibility_seq \
-                                 LEFT JOIN change_payloads cp \
-                                   ON cp.space_id = $1 AND cp.payload_id = cl.payload_id \
-                                 ORDER BY cl.space_seq DESC LIMIT $6"
-                            } else {
-                                "WITH proj_notes AS MATERIALIZED ( \
-                                     SELECT nh.note_id \
-                                     FROM note_heads nh \
-                                     WHERE nh.space_id = $1 \
-                                       AND nh.parent_folder_id = ANY($2) \
-                                       AND nh.lifecycle_state = 'active' \
-                                       AND nh.doc_class = ANY($3) \
-                                       AND NOT EXISTS ( \
-                                         SELECT 1 FROM revision_purge_fences rf \
-                                         WHERE rf.space_id = $1 AND rf.note_id = nh.note_id \
-                                       ) \
-                                 ), \
-                                 proj_revs AS MATERIALIZED ( \
-                                     SELECT r.rev_id, r.entity_key AS note_id, \
-                                            r.space_seq, r.visibility_seq, \
-                                            r.content_blake3, r.metadata_msgpack, \
-                                            r.actor_id, r.agent_run_id, \
-                                            r.restored_from_rev_id, \
-                                            r.created_at_sec, r.created_at_nsec \
-                                     FROM proj_notes pn \
-                                     JOIN revisions r \
-                                       ON r.space_id = $1 \
-                                      AND r.entity_type = 'note' \
-                                      AND r.entity_key = pn.note_id \
-                                     WHERE r.history_incarnation = $4 \
-                                       AND r.space_seq > $5 AND r.space_seq <= $6 \
-                                 ) \
-                                 SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq, \
-                                        cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id, \
-                                        cl.lifecycle_state, cl.doc_class, cl.payload_id, \
-                                        cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased, \
-                                        cp.effect_msgpack AS cp_msgpack, \
-                                        r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq, \
-                                        r.visibility_seq AS rev_vis_seq, \
-                                        r.content_blake3 AS rev_blake3, \
-                                        r.metadata_msgpack AS rev_meta, \
-                                        r.actor_id AS rev_actor, \
-                                        r.agent_run_id AS rev_run_id, \
-                                        r.restored_from_rev_id AS rev_restored, \
-                                        r.created_at_sec AS rev_sec, \
-                                        r.created_at_nsec AS rev_nsec \
-                                 FROM proj_revs r \
-                                 JOIN change_log cl \
-                                   ON cl.space_id = $1 \
-                                  AND cl.space_seq = r.space_seq \
-                                  AND cl.history_incarnation = $4 \
-                                  AND cl.entity_type = 'note' \
-                                  AND cl.entity_id = r.note_id \
-                                  AND cl.rev_id = r.rev_id \
-                                  AND cl.command_last_seq = r.visibility_seq \
-                                 LEFT JOIN change_payloads cp \
-                                   ON cp.space_id = $1 AND cp.payload_id = cl.payload_id \
-                                 ORDER BY cl.space_seq ASC LIMIT $7"
-                            };
-                            let mut q = sqlx::query(sql)
-                                .bind(scope.space_id.as_str())
-                                .bind(&pg_folder_ids)
-                                .bind(&allowed_classes)
-                                .bind(scope.incarnation.as_bytes().as_slice())
-                                .bind(cursor_seq);
-                            if descending {
-                                q = q.bind(batch_cap);
-                            } else {
-                                q = q.bind(through_i64).bind(batch_cap);
-                            }
-                            let rows = q.fetch_all(&mut **conn).await.map_err(|err| {
-                                crate::runtime::pg_read_error("pg_read_project_recent", err)
-                            })?;
-                            rows.into_iter()
-                                .map(|r| {
-                                    let payload =
-                                        r.get::<Option<String>, _>("cp_codec").map(|codec| {
-                                            RawChangePayload {
-                                                codec,
-                                                erased_by_purge: r
-                                                    .get::<Option<i32>, _>("cp_erased")
-                                                    .unwrap_or(0),
-                                                effect_msgpack: r.get("cp_msgpack"),
-                                            }
-                                        });
-                                    let preloaded_rev = r
-                                        .get::<Option<String>, _>("rev_hit_id")
-                                        .map(|rev_id| RawRevisionHit {
-                                            rev_id,
-                                            space_seq: r.get("rev_space_seq"),
-                                            visibility_seq: r.get("rev_vis_seq"),
-                                            content_blake3: r.get("rev_blake3"),
-                                            metadata_msgpack: r.get("rev_meta"),
-                                            actor_id: r.get("rev_actor"),
-                                            agent_run_id: r.get("rev_run_id"),
-                                            restored_from_rev_id: r.get("rev_restored"),
-                                            created_at_sec: r.get("rev_sec"),
-                                            created_at_nsec: r.get("rev_nsec"),
-                                        });
-                                    RawChangeLogRow {
-                                        space_seq: r.get("space_seq"),
-                                        command_first_seq: r.get("command_first_seq"),
-                                        command_last_seq: r.get("command_last_seq"),
-                                        entity_type: r.get("entity_type"),
-                                        entity_id: r.get("entity_id"),
-                                        op_kind: r.get("op_kind"),
-                                        rev_id: r.get("rev_id"),
-                                        lifecycle_state: r.get("lifecycle_state"),
-                                        doc_class: r.get("doc_class"),
-                                        payload_id: r.get("payload_id"),
-                                        payload,
-                                        preloaded_rev,
-                                    }
-                                })
-                                .collect()
-                        }
-                    };
-
-                    let batch_len = raw_rows.len();
-                    if batch_len == 0 {
-                        break;
-                    }
-                    let mut preloaded_notes = std::collections::HashSet::new();
-                    let mut note_id_list = Vec::new();
-                    for row in &raw_rows {
-                        if let Ok(nid) = NoteId::parse(&row.entity_id)
-                            && preloaded_notes.insert(nid.clone())
-                        {
-                            note_id_list.push(nid);
-                        }
-                    }
-                    let note_heads = crate::domain::common::load_note_heads_batch_tx(
+                while upper_seq >= 1 {
+                    deadline.remaining(&budget_owned)?;
+                    let keys = select_project_recent_keys_tx(
                         tx,
-                        &scope.space_id,
-                        &note_id_list,
+                        &scope,
+                        &project,
+                        &pg_folder_ids,
+                        &allowed_classes,
+                        upper_seq,
+                        batch_cap,
+                        &note_seq_caps,
                     )
                     .await?;
-                    let (min_cut, max_cut) =
-                        raw_rows.iter().fold((i64::MAX, i64::MIN), |(lo, hi), r| {
-                            (lo.min(r.command_last_seq), hi.max(r.command_last_seq))
-                        });
-                    let folder_cuts = if min_cut < max_cut {
-                        load_folder_cuts_tx(tx, &scope, min_cut, max_cut).await?
-                    } else {
-                        Vec::new()
-                    };
-                    let vis =
-                        crate::domain::change_visibility::ChangeVisibility::new(&space_rec, &auth);
-                    let mut access =
-                        vis.with_preload(crate::domain::change_visibility::ChangePagePreload {
-                            folder_cuts,
-                            preloaded_notes,
-                            fenced_notes: std::collections::HashSet::new(),
-                            note_heads: Some(note_heads),
-                        });
+                    let keys_len = keys.len();
+                    if keys_len == 0 {
+                        break;
+                    }
+                    let batch_min_seq = keys.last().map(|k| k.0).unwrap_or(1);
+                    let raw_rows = hydrate_project_recent_rows_tx(tx, &scope, &keys).await?;
+
+                    let mut missing_live = Vec::new();
+                    let mut seen_missing = std::collections::HashSet::new();
+                    for row in &raw_rows {
+                        if let Ok(nid) = NoteId::parse(&row.entity_id)
+                            && !live_note_allowed.contains_key(&nid)
+                            && seen_missing.insert(nid.clone())
+                        {
+                            missing_live.push(nid);
+                        }
+                    }
+                    if !missing_live.is_empty() {
+                        let heads = crate::domain::common::load_note_heads_batch_tx(
+                            tx,
+                            &scope.space_id,
+                            &missing_live,
+                        )
+                        .await?;
+                        for nid in missing_live {
+                            let allowed = if let Some(head) = heads.get(&nid) {
+                                if head.lifecycle == Lifecycle::Purged {
+                                    false
+                                } else {
+                                    let (facts, anc) = live_ancestry
+                                        .build_resource_facts_tx(
+                                            tx,
+                                            &space_rec.space,
+                                            &head.parent_folder_id,
+                                            head.doc_class,
+                                            Some(head.note_id.clone()),
+                                            false,
+                                        )
+                                        .await?;
+                                    let eff = crate::domain::common::combine_lifecycle(
+                                        head.lifecycle,
+                                        anc.folder_lifecycle,
+                                    );
+                                    eff != Lifecycle::Purged
+                                        && auth.can_view_resource(&facts).is_ok()
+                                }
+                            } else {
+                                false
+                            };
+                            live_note_allowed.insert(nid, allowed);
+                        }
+                    }
 
                     for row in raw_rows {
-                        cursor_seq = row.space_seq;
+                        if let Some(&cap) = note_seq_caps.get(&row.entity_id)
+                            && (cap == 0 || row.space_seq > cap)
+                        {
+                            continue;
+                        }
                         let seq = i64_to_space_seq(row.space_seq)?;
                         let first_seq = i64_to_space_seq(row.command_first_seq)?;
                         let last_seq = i64_to_space_seq(row.command_last_seq)?;
                         let command_range = CommandSeqRange::new(first_seq, last_seq)?;
                         let entity = parse_change_entity(&row.entity_type, &row.entity_id)?;
+                        let EntityId::Note(ref note_id) = entity else {
+                            continue;
+                        };
+                        if !live_note_allowed.get(note_id).copied().unwrap_or(false) {
+                            note_seq_caps.insert(row.entity_id.clone(), 0);
+                            continue;
+                        }
                         let kind = parse_change_kind(&row.op_kind)?;
                         let revision = RevisionId::parse(&row.rev_id).map_err(|_| {
                             internal_not_committed(
@@ -1457,6 +1193,111 @@ impl CanonicalStore {
                             Some(s) => Some(doc_class_from_db(s)?),
                             None => None,
                         };
+                        if lifecycle == Lifecycle::Purged || class == Some(DocClass::EncryptedNote)
+                        {
+                            continue;
+                        }
+                        let Some(hit) = row.preloaded_rev.as_ref() else {
+                            continue;
+                        };
+                        let stored_rev = crate::runtime::decode_stored_revision_row(
+                            &hit.rev_id,
+                            hit.space_seq,
+                            hit.visibility_seq,
+                            hit.content_blake3.clone(),
+                            &hit.metadata_msgpack,
+                            &hit.actor_id,
+                            hit.agent_run_id.as_deref(),
+                            hit.restored_from_rev_id.as_deref(),
+                            hit.created_at_sec,
+                            hit.created_at_nsec,
+                        )?;
+                        let RevisionMetadataPayload::Note(meta) = &stored_rev.metadata.payload
+                        else {
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidState).into()
+                            );
+                        };
+                        if meta.doc_class == DocClass::EncryptedNote
+                            || meta.lifecycle == Lifecycle::Purged
+                        {
+                            continue;
+                        }
+                        let hist_result = hist_cache
+                            .build_resource_facts_at_cut_tx(
+                                tx,
+                                &scope,
+                                &space_rec.space,
+                                last_seq,
+                                &live_ancestry,
+                                &meta.parent_folder_id,
+                                meta.doc_class,
+                                Some(note_id.clone()),
+                                false,
+                            )
+                            .await;
+                        let (hist_facts, hist_anc) = match hist_result {
+                            Ok(found) => found,
+                            Err(PortError::Domain(
+                                DomainError::ResourceNotFound
+                                | DomainError::AccessDenied
+                                | DomainError::ValidationFailed {
+                                    diagnostic:
+                                        notarium_core::error::Diagnostic {
+                                            reason: ValidationReason::CursorStale,
+                                            ..
+                                        },
+                                },
+                            )) => {
+                                record_hidden_note_fence_jump_tx(
+                                    tx,
+                                    &scope.space_id,
+                                    &row.entity_id,
+                                    &row.op_kind,
+                                    row.command_first_seq,
+                                    &mut note_seq_caps,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if hist_facts.project.as_ref() != Some(&project)
+                            || crate::domain::common::combine_lifecycle(
+                                meta.lifecycle,
+                                hist_anc.folder_lifecycle,
+                            ) == Lifecycle::Purged
+                            || auth.can_view_resource(&hist_facts).is_err()
+                        {
+                            record_hidden_note_fence_jump_tx(
+                                tx,
+                                &scope.space_id,
+                                &row.entity_id,
+                                &row.op_kind,
+                                row.command_first_seq,
+                                &mut note_seq_caps,
+                            )
+                            .await?;
+                            continue;
+                        }
+
+                        let provenance = hist_anc.note_provenance(
+                            note_id,
+                            &meta.slug,
+                            meta.title.clone(),
+                            stored_rev.actor_id.clone(),
+                            meta.logical_updated_at.unwrap_or(stored_rev.created_at),
+                        );
+                        if let Some(since_ts) = after_timestamp
+                            && provenance.modified_at < since_ts
+                        {
+                            continue;
+                        }
+                        if changes.len() == page_cap {
+                            has_more = true;
+                            break;
+                        }
+                        auth.authorize_read(&hist_facts)?;
                         let effect = match &row.payload_id {
                             None => default_effect_for_op(&row.entity_type, &row.op_kind),
                             Some(pid) => {
@@ -1478,9 +1319,8 @@ impl CanonicalStore {
                                     ) {
                                         Err(PortError::Domain(DomainError::ValidationFailed {
                                             diagnostic,
-                                        })) if with_provenance
-                                            && diagnostic.reason
-                                                == ValidationReason::PurgeResync =>
+                                        })) if diagnostic.reason
+                                            == ValidationReason::PurgeResync =>
                                         {
                                             MutationEffect::AwaitProjection {
                                                 reason: AwaitReason::UnavailableVersion,
@@ -1493,7 +1333,7 @@ impl CanonicalStore {
                                 }
                             }
                         };
-                        let mut change = Change {
+                        changes.push(Change {
                             cursor: ChangeCursor {
                                 scope: scope.clone(),
                                 after: seq,
@@ -1505,69 +1345,29 @@ impl CanonicalStore {
                             lifecycle,
                             class,
                             effect,
-                            provenance: None,
-                        };
-                        let preloaded_rev = row
-                            .preloaded_rev
-                            .as_ref()
-                            .map(|hit| {
-                                crate::runtime::decode_stored_revision_row(
-                                    &hit.rev_id,
-                                    hit.space_seq,
-                                    hit.visibility_seq,
-                                    hit.content_blake3.clone(),
-                                    &hit.metadata_msgpack,
-                                    &hit.actor_id,
-                                    hit.agent_run_id.as_deref(),
-                                    hit.restored_from_rev_id.as_deref(),
-                                    hit.created_at_sec,
-                                    hit.created_at_nsec,
-                                )
-                            })
-                            .transpose()?;
-                        if !access
-                            .filter_page_change(
-                                tx,
-                                &mut change,
-                                preloaded_rev.as_ref(),
-                                with_provenance,
-                            )
-                            .await?
-                        {
-                            continue;
-                        }
-                        let Some(prov) = &change.provenance else {
-                            continue;
-                        };
-                        if prov.project.as_ref() != Some(&project) {
-                            continue;
-                        }
-                        if let Some(since_ts) = after_timestamp
-                            && prov.modified_at < since_ts
-                        {
-                            continue;
-                        }
-                        if changes.len() == page_cap {
-                            has_more = true;
-                            break;
-                        }
-                        changes.push(change);
+                            provenance: Some(provenance),
+                        });
                     }
-                    if has_more || batch_len < batch_cap as usize {
+                    if has_more || keys_len < batch_cap as usize {
                         break;
                     }
-                    if _batch + 1 == MAX_PROJECT_RECENT_BATCHES {
-                        has_more = true;
-                    }
+                    upper_seq = batch_min_seq.saturating_sub(1);
                 }
 
+                let next_after = if has_more {
+                    changes
+                        .last()
+                        .map_or(SpaceSeq::ZERO, |change| change.cursor.after)
+                } else {
+                    validated_through
+                };
                 Ok(ChangePage {
                     changes,
                     next: ChangeCursor {
                         scope,
-                        after: validated_through,
+                        after: next_after,
                     },
-                    safe_ack_end: validated_through,
+                    safe_ack_end: next_after,
                     cutoff: validated_through,
                     complete: !has_more,
                 })
@@ -2552,15 +2352,439 @@ async fn load_active_project_folders_pg_tx(
              UNION ALL
              SELECT fh.folder_id, pf.depth + 1 FROM folder_heads fh
              JOIN proj_folders pf ON fh.parent_folder_id = pf.folder_id
-             WHERE fh.space_id = $1 AND fh.lifecycle_state = 'active' AND pf.depth < 6
+             WHERE fh.space_id = $1 AND fh.lifecycle_state = 'active' AND pf.depth < $3
          )
          SELECT folder_id FROM proj_folders",
     )
     .bind(space_id.as_str())
     .bind(project.as_str())
+    .bind(notarium_core::model::MAX_FOLDER_DEPTH as i64)
     .fetch_all(&mut **conn)
     .await
     .map_err(|err| crate::runtime::pg_read_error("pg_read_project_folders", err))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_project_recent_keys_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    project: &FolderId,
+    pg_folder_ids: &[String],
+    allowed_classes: &[&'static str],
+    upper_seq: i64,
+    batch_cap: i64,
+    note_seq_caps: &BTreeMap<String, i64>,
+) -> Result<Vec<(i64, String)>, PortError> {
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            const MAX_SQLITE_CAPPED_NOTES: usize = 512;
+            let capped: Vec<(&str, i64)> = note_seq_caps
+                .iter()
+                .take(MAX_SQLITE_CAPPED_NOTES)
+                .map(|(k, v)| (k.as_str(), *v))
+                .collect();
+            let mut qb = sqlx::QueryBuilder::new(
+                "WITH RECURSIVE proj_folders(folder_id, depth) AS ( \
+                     SELECT folder_id, 0 FROM folder_heads \
+                     WHERE space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND folder_id = ");
+            qb.push_bind(project.as_str());
+            qb.push(
+                " AND lifecycle_state = 'active' \
+                  UNION ALL \
+                  SELECT fh.folder_id, pf.depth + 1 FROM folder_heads fh \
+                  JOIN proj_folders pf ON fh.parent_folder_id = pf.folder_id \
+                  WHERE fh.space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND fh.lifecycle_state = 'active' AND pf.depth < ");
+            qb.push_bind(notarium_core::model::MAX_FOLDER_DEPTH as i64);
+            qb.push(")");
+            if !capped.is_empty() {
+                qb.push(", capped(note_id, max_seq) AS (VALUES ");
+                let mut sep = qb.separated(", ");
+                for (nid, cap) in &capped {
+                    sep.push("(");
+                    sep.push_bind_unseparated(*nid);
+                    sep.push_unseparated(", ");
+                    sep.push_bind_unseparated(*cap);
+                    sep.push_unseparated(")");
+                }
+                qb.push(")");
+            }
+            qb.push(", proj_notes(note_id, upper_seq) AS MATERIALIZED (SELECT nh.note_id, ");
+            if !capped.is_empty() {
+                qb.push("min(");
+                qb.push_bind(upper_seq);
+                qb.push(", coalesce(c.max_seq, ");
+                qb.push_bind(upper_seq);
+                qb.push("))");
+            } else {
+                qb.push_bind(upper_seq);
+            }
+            qb.push(
+                " FROM proj_folders pf \
+                  JOIN note_heads nh \
+                    ON nh.space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND nh.parent_folder_id = pf.folder_id AND nh.lifecycle_state = 'active'");
+            if !capped.is_empty() {
+                qb.push(" LEFT JOIN capped c ON c.note_id = nh.note_id");
+            }
+            qb.push(" WHERE nh.doc_class IN (");
+            let mut sep = qb.separated(", ");
+            for cls in allowed_classes {
+                sep.push_bind(*cls);
+            }
+            qb.push(")");
+            if !capped.is_empty() {
+                qb.push(" AND (c.max_seq IS NULL OR c.max_seq > 0)");
+            }
+            qb.push(
+                " AND NOT EXISTS ( \
+                      SELECT 1 FROM revision_purge_fences rf \
+                      WHERE rf.space_id = nh.space_id AND rf.note_id = nh.note_id \
+                  )) \
+                 SELECT r.space_seq, r.rev_id \
+                 FROM proj_notes pn \
+                 CROSS JOIN revisions r \
+                 WHERE r.space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND r.history_incarnation = ");
+            qb.push_bind(scope.incarnation.as_bytes().as_slice());
+            qb.push(
+                " AND r.entity_type = 'note' \
+                  AND r.entity_key = pn.note_id \
+                  AND r.space_seq <= pn.upper_seq \
+                 ORDER BY r.space_seq DESC \
+                 LIMIT ",
+            );
+            qb.push_bind(batch_cap);
+            let rows = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
+                internal_not_committed("sqlite_select_project_recent_keys", err.to_string())
+            })?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get("space_seq"), r.get("rev_id")))
+                .collect())
+        }
+        BackendConn::Postgres(conn) => {
+            let cap_ids: Vec<&str> = note_seq_caps.keys().map(String::as_str).collect();
+            let cap_seqs: Vec<i64> = note_seq_caps.values().copied().collect();
+            let rows = sqlx::query(
+                "WITH capped(note_id, max_seq) AS (
+                     SELECT note_id, max_seq
+                     FROM unnest($7::text[], $8::bigint[]) AS t(note_id, max_seq)
+                 ),
+                 proj_notes AS MATERIALIZED (
+                     SELECT nh.note_id,
+                            LEAST($5, COALESCE(c.max_seq, $5)) AS upper_seq
+                     FROM note_heads nh
+                     LEFT JOIN capped c ON c.note_id = nh.note_id
+                     WHERE nh.space_id = $1
+                       AND nh.parent_folder_id = ANY($2)
+                       AND nh.lifecycle_state = 'active'
+                       AND nh.doc_class = ANY($3)
+                       AND (c.max_seq IS NULL OR c.max_seq > 0)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM revision_purge_fences rf
+                           WHERE rf.space_id = $1 AND rf.note_id = nh.note_id
+                       )
+                 )
+                 SELECT top_r.space_seq, top_r.rev_id
+                 FROM proj_notes pn
+                 CROSS JOIN LATERAL (
+                     SELECT r.space_seq, r.rev_id
+                     FROM revisions r
+                     WHERE r.space_id = $1
+                       AND r.history_incarnation = $4
+                       AND r.entity_type = 'note'
+                       AND r.entity_key = pn.note_id
+                       AND r.space_seq <= pn.upper_seq
+                     ORDER BY r.space_seq DESC
+                     LIMIT $6
+                 ) top_r
+                 ORDER BY top_r.space_seq DESC
+                 LIMIT $6",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(pg_folder_ids)
+            .bind(allowed_classes)
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(upper_seq)
+            .bind(batch_cap)
+            .bind(&cap_ids)
+            .bind(&cap_seqs)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_select_project_recent_keys", err))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get("space_seq"), r.get("rev_id")))
+                .collect())
+        }
+    }
+}
+
+async fn hydrate_project_recent_rows_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    keys: &[(i64, String)],
+) -> Result<Vec<RawChangeLogRow>, PortError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    match tx {
+        BackendConn::Sqlite(conn) => {
+            let mut qb = sqlx::QueryBuilder::new("WITH keys(space_seq, rev_id) AS (VALUES ");
+            let mut sep = qb.separated(", ");
+            for (seq, rev_id) in keys {
+                sep.push("(");
+                sep.push_bind_unseparated(*seq);
+                sep.push_unseparated(", ");
+                sep.push_bind_unseparated(rev_id.as_str());
+                sep.push_unseparated(")");
+            }
+            qb.push(
+                ") SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq, \
+                         cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id, \
+                         cl.lifecycle_state, cl.doc_class, cl.payload_id, \
+                         cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased, \
+                         cp.effect_msgpack AS cp_msgpack, \
+                         r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq, \
+                         r.visibility_seq AS rev_vis_seq, \
+                         r.content_blake3 AS rev_blake3, \
+                         r.metadata_msgpack AS rev_meta, \
+                         r.actor_id AS rev_actor, \
+                         r.agent_run_id AS rev_run_id, \
+                         r.restored_from_rev_id AS rev_restored, \
+                         r.created_at_sec AS rev_sec, \
+                         r.created_at_nsec AS rev_nsec \
+                  FROM keys k \
+                  JOIN revisions r \
+                    ON r.space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND r.rev_id = k.rev_id AND r.history_incarnation = ");
+            qb.push_bind(scope.incarnation.as_bytes().as_slice());
+            qb.push(
+                " AND r.entity_type = 'note' AND r.space_seq = k.space_seq \
+                  JOIN change_log cl \
+                    ON cl.space_id = ",
+            );
+            qb.push_bind(scope.space_id.as_str());
+            qb.push(" AND cl.space_seq = k.space_seq AND cl.history_incarnation = ");
+            qb.push_bind(scope.incarnation.as_bytes().as_slice());
+            qb.push(
+                " AND cl.entity_type = 'note' \
+                  AND cl.entity_id = r.entity_key \
+                  AND cl.rev_id = k.rev_id \
+                  AND cl.command_last_seq = r.visibility_seq \
+                  LEFT JOIN change_payloads cp \
+                    ON cp.space_id = cl.space_id AND cp.payload_id = cl.payload_id \
+                  ORDER BY cl.space_seq DESC",
+            );
+            let rows = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
+                internal_not_committed("sqlite_hydrate_project_recent", err.to_string())
+            })?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    let payload =
+                        r.get::<Option<String>, _>("cp_codec")
+                            .map(|codec| RawChangePayload {
+                                codec,
+                                erased_by_purge: r.get::<Option<i64>, _>("cp_erased").unwrap_or(0)
+                                    as i32,
+                                effect_msgpack: r.get("cp_msgpack"),
+                            });
+                    let preloaded_rev =
+                        r.get::<Option<String>, _>("rev_hit_id")
+                            .map(|rev_id| RawRevisionHit {
+                                rev_id,
+                                space_seq: r.get("rev_space_seq"),
+                                visibility_seq: r.get("rev_vis_seq"),
+                                content_blake3: r.get("rev_blake3"),
+                                metadata_msgpack: r.get("rev_meta"),
+                                actor_id: r.get("rev_actor"),
+                                agent_run_id: r.get("rev_run_id"),
+                                restored_from_rev_id: r.get("rev_restored"),
+                                created_at_sec: r.get("rev_sec"),
+                                created_at_nsec: r.get::<i64, _>("rev_nsec") as i32,
+                            });
+                    RawChangeLogRow {
+                        space_seq: r.get("space_seq"),
+                        command_first_seq: r.get("command_first_seq"),
+                        command_last_seq: r.get("command_last_seq"),
+                        entity_type: r.get("entity_type"),
+                        entity_id: r.get("entity_id"),
+                        op_kind: r.get("op_kind"),
+                        rev_id: r.get("rev_id"),
+                        lifecycle_state: r.get("lifecycle_state"),
+                        doc_class: r.get("doc_class"),
+                        payload_id: r.get("payload_id"),
+                        payload,
+                        preloaded_rev,
+                    }
+                })
+                .collect())
+        }
+        BackendConn::Postgres(conn) => {
+            let seqs: Vec<i64> = keys.iter().map(|(seq, _)| *seq).collect();
+            let revs: Vec<&str> = keys.iter().map(|(_, rev)| rev.as_str()).collect();
+            let rows = sqlx::query(
+                "SELECT cl.space_seq, cl.command_first_seq, cl.command_last_seq,
+                        cl.entity_type, cl.entity_id, cl.op_kind, cl.rev_id,
+                        cl.lifecycle_state, cl.doc_class, cl.payload_id,
+                        cp.codec AS cp_codec, cp.erased_by_purge AS cp_erased,
+                        cp.effect_msgpack AS cp_msgpack,
+                        r.rev_id AS rev_hit_id, r.space_seq AS rev_space_seq,
+                        r.visibility_seq AS rev_vis_seq,
+                        r.content_blake3 AS rev_blake3,
+                        r.metadata_msgpack AS rev_meta,
+                        r.actor_id AS rev_actor,
+                        r.agent_run_id AS rev_run_id,
+                        r.restored_from_rev_id AS rev_restored,
+                        r.created_at_sec AS rev_sec,
+                        r.created_at_nsec AS rev_nsec
+                 FROM unnest($2::bigint[], $3::text[]) AS k(space_seq, rev_id)
+                 JOIN revisions r
+                   ON r.space_id = $1
+                  AND r.rev_id = k.rev_id
+                  AND r.history_incarnation = $4
+                  AND r.entity_type = 'note'
+                  AND r.space_seq = k.space_seq
+                 JOIN change_log cl
+                   ON cl.space_id = $1
+                  AND cl.space_seq = k.space_seq
+                  AND cl.history_incarnation = $4
+                  AND cl.entity_type = 'note'
+                  AND cl.entity_id = r.entity_key
+                  AND cl.rev_id = k.rev_id
+                  AND cl.command_last_seq = r.visibility_seq
+                 LEFT JOIN change_payloads cp
+                   ON cp.space_id = $1 AND cp.payload_id = cl.payload_id
+                 ORDER BY cl.space_seq DESC",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(&seqs)
+            .bind(&revs)
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_hydrate_project_recent", err))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    let payload =
+                        r.get::<Option<String>, _>("cp_codec")
+                            .map(|codec| RawChangePayload {
+                                codec,
+                                erased_by_purge: r.get::<Option<i32>, _>("cp_erased").unwrap_or(0),
+                                effect_msgpack: r.get("cp_msgpack"),
+                            });
+                    let preloaded_rev =
+                        r.get::<Option<String>, _>("rev_hit_id")
+                            .map(|rev_id| RawRevisionHit {
+                                rev_id,
+                                space_seq: r.get("rev_space_seq"),
+                                visibility_seq: r.get("rev_vis_seq"),
+                                content_blake3: r.get("rev_blake3"),
+                                metadata_msgpack: r.get("rev_meta"),
+                                actor_id: r.get("rev_actor"),
+                                agent_run_id: r.get("rev_run_id"),
+                                restored_from_rev_id: r.get("rev_restored"),
+                                created_at_sec: r.get("rev_sec"),
+                                created_at_nsec: r.get("rev_nsec"),
+                            });
+                    RawChangeLogRow {
+                        space_seq: r.get("space_seq"),
+                        command_first_seq: r.get("command_first_seq"),
+                        command_last_seq: r.get("command_last_seq"),
+                        entity_type: r.get("entity_type"),
+                        entity_id: r.get("entity_id"),
+                        op_kind: r.get("op_kind"),
+                        rev_id: r.get("rev_id"),
+                        lifecycle_state: r.get("lifecycle_state"),
+                        doc_class: r.get("doc_class"),
+                        payload_id: r.get("payload_id"),
+                        payload,
+                        preloaded_rev,
+                    }
+                })
+                .collect())
+        }
+    }
+}
+
+/// Skips contiguous hidden pre-move revisions of a note in O(1) using `idx_change_log_egress_fence`.
+/// A non-move/non-restore revision shares the exact parent folder and folder ancestry of every
+/// earlier revision back to the previous note move/restore or folder structural mutation.
+async fn record_hidden_note_fence_jump_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &str,
+    op_kind: &str,
+    command_first_seq: i64,
+    note_seq_caps: &mut BTreeMap<String, i64>,
+) -> Result<(), PortError> {
+    if matches!(op_kind, "move" | "restore") {
+        return Ok(());
+    }
+    if op_kind == "create" {
+        note_seq_caps.insert(note_id.to_owned(), 0);
+        return Ok(());
+    }
+    let prev_fence_first_seq: Option<i64> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT command_first_seq FROM change_log
+             WHERE space_id = ?
+               AND space_seq < ?
+               AND (
+                   (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+                   OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'))
+               )
+               AND (entity_type = 'folder' OR (entity_id = ? AND op_kind IN ('move', 'restore')))
+             ORDER BY space_seq DESC
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(command_first_seq)
+        .bind(note_id)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_prev_structural_fence", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT command_first_seq FROM change_log
+             WHERE space_id = $1
+               AND space_seq < $2
+               AND (
+                   (entity_type = 'note' AND op_kind IN ('move', 'trash', 'restore', 'purge'))
+                   OR (entity_type = 'folder' AND op_kind IN ('edit', 'move', 'rename', 'trash', 'restore', 'purge'))
+               )
+               AND (entity_type = 'folder' OR (entity_id = $3 AND op_kind IN ('move', 'restore')))
+             ORDER BY space_seq DESC
+             LIMIT 1",
+        )
+        .bind(space_id.as_str())
+        .bind(command_first_seq)
+        .bind(note_id)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_prev_structural_fence", err))?,
+    };
+    let next_possible = prev_fence_first_seq
+        .map(|seq| seq.saturating_sub(1))
+        .unwrap_or(0);
+    note_seq_caps
+        .entry(note_id.to_owned())
+        .and_modify(|cap| *cap = (*cap).min(next_possible))
+        .or_insert(next_possible);
+    Ok(())
 }
 
 async fn load_folder_cuts_tx(

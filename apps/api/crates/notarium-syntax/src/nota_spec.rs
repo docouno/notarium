@@ -3,7 +3,7 @@
 //! Shared between pre-commit view-block patching (`notarium-syntax`) and
 //! derived view compilation (`notarium-projections`) with zero storage dependencies.
 
-use crate::{nota::recover_top_level_id, unicode::lookup_key};
+use crate::{nota::effective_view_id, unicode::lookup_key};
 use notarium_core::{
     DomainError, DomainResult,
     classes::DocClass,
@@ -144,10 +144,7 @@ pub fn compile_views(
 ) -> CompiledViews {
     compile_inputs(
         blocks.iter().map(|block| ViewCompileInput {
-            id: block
-                .id
-                .clone()
-                .or_else(|| recover_top_level_id(&block.raw_yaml)),
+            id: effective_view_id(block),
             parsed_id: block.id.is_some(),
             state: &block.state,
             config: block.config.as_ref(),

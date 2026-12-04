@@ -2783,12 +2783,20 @@ impl CanonicalBackupSnapshot {
                             DomainError::validation(ValidationReason::BudgetExceeded).into()
                         );
                     }
+                    let abort_flag_cl = Arc::clone(&abort_flag);
                     let abort_notify_cl = abort_notify;
                     let caller_cancel_cl = cancellation.clone();
 
                     let watcher = tokio::spawn(async move {
                         loop {
+                            let abort_notified = abort_notify_cl.notified();
+                            tokio::pin!(abort_notified);
+                            abort_notified.as_mut().enable();
                             if cancel_bridge_stop_cl.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if abort_flag_cl.load(Ordering::Acquire) {
+                                interrupt_cl.interrupt();
                                 break;
                             }
                             if caller_cancel_cl.is_cancelled() {
@@ -2797,7 +2805,7 @@ impl CanonicalBackupSnapshot {
                                 break;
                             }
                             tokio::select! {
-                                _ = abort_notify_cl.notified() => {
+                                _ = abort_notified => {
                                     interrupt_cl.interrupt();
                                     break;
                                 }

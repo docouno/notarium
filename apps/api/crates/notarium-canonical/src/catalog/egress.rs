@@ -1890,6 +1890,7 @@ async fn folder_content_with_row(
         lifecycle: row.lifecycle,
         project: ancestry.project,
         ancestor_folders: ancestry.ancestors,
+        ancestor_revisions: ancestry.ancestor_revisions,
     };
     Ok(CanonicalMetadataContent::from_canonical(current, text)?)
 }

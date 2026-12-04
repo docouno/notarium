@@ -124,7 +124,16 @@ pub fn analyze(source: &str, body: ByteSpan) -> DomainResult<MarkdownAnalysis> {
                     fence.content_end = span.end();
                     // CommonMark can synthesize spaces for a partially consumed
                     // tab. Keep them readable but never invent a writable offset.
-                    if value.as_ref() == span.slice(source)? {
+                    // CommonMark also normalizes single-byte bare CR line endings
+                    // to LF inside fenced code blocks, preserving exact byte offsets.
+                    let raw_slice = span.slice(source)?;
+                    let writable = value.len() == raw_slice.len()
+                        && value
+                            .as_bytes()
+                            .iter()
+                            .zip(raw_slice.as_bytes())
+                            .all(|(&v, &r)| v == r || (v == b'\n' && r == b'\r'));
+                    if writable {
                         fence
                             .lines
                             .push((ByteSpan::new(start, fence.text.len())?, span));
@@ -236,13 +245,14 @@ fn finish_fence(source: &str, fence: &mut FencedBlock) -> DomainResult<()> {
     let raw = fence.span.slice(source)?;
     let marker = raw.as_bytes()[0];
     let count = raw.bytes().take_while(|b| *b == marker).count();
-    let last_start = line_start(source, fence.span.end());
+    let trimmed_end = fence.span.start() + crate::lines::strip_ending(raw).len();
+    let last_start = line_start(source, trimmed_end);
     if last_start <= fence.span.start() {
         return Ok(());
     }
     // A real closing marker has no Text event. For an unclosed fence the parser
     // includes the candidate marker in its logical content, including EOF lines.
-    let candidate = source[last_start..fence.span.end()].trim_start_matches([' ', '\t', '>']);
+    let candidate = source[last_start..trimmed_end].trim_start_matches([' ', '\t', '>']);
     let candidate = candidate.trim_end_matches([' ', '\t']);
     if fence.content_end <= last_start
         && candidate.len() >= count

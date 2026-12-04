@@ -580,53 +580,12 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 return Err(error);
             }
         };
-        if !external && let Some(mut peek_after) = next_folders.clone() {
+        if !external && let Some(peek_after) = next_folders.clone() {
             const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
-            let one = PageLimit::new(1)?;
-            let mut admitted_after = None;
-            let mut reached_end = false;
-            for _ in 0..MAX_OVERFLOW_PEEK_FOLDERS {
-                let refreshed_scope = match call.refresh_space(&preflight_scope) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        commit_post_target_err(
-                            call,
-                            foreign_space,
-                            targeted_project,
-                            has_previous,
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                };
-                let peek = match call
-                    .registry
-                    .engine
-                    .list_child_folders(
-                        refreshed_scope,
-                        Some(folder.reference.folder_id.clone()),
-                        Some(peek_after.clone()),
-                        folders_cut,
-                        one,
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        commit_post_target_err(
-                            call,
-                            foreign_space,
-                            targeted_project,
-                            has_previous,
-                            &error,
-                        );
-                        return Err(error);
-                    }
-                };
-                if peek.items.len() > 1
-                    || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
-                {
-                    let error = invalid(ValidationReason::InvalidState);
+            let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
+            let refreshed_scope = match call.refresh_space(&preflight_scope) {
+                Ok(s) => s,
+                Err(error) => {
                     commit_post_target_err(
                         call,
                         foreign_space,
@@ -636,12 +595,44 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     );
                     return Err(error);
                 }
-                let Some(child) = peek.items.first() else {
-                    reached_end = true;
-                    break;
-                };
+            };
+            let peek = match call
+                .registry
+                .engine
+                .list_child_folders(
+                    refreshed_scope,
+                    Some(folder.reference.folder_id.clone()),
+                    Some(peek_after.clone()),
+                    folders_cut,
+                    peek_limit,
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    commit_post_target_err(
+                        call,
+                        foreign_space,
+                        targeted_project,
+                        has_previous,
+                        &error,
+                    );
+                    return Err(error);
+                }
+            };
+            if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
+                || peek.next.as_ref().is_some_and(|next| next <= &peek_after)
+            {
+                let error = invalid(ValidationReason::InvalidState);
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+            let mut admitted_after = None;
+            let mut prev_cursor = peek_after;
+            for child in &peek.items {
                 if child.history != folder.history
                     || child.parent.as_ref() != Some(&folder.reference.folder_id)
+                    || child.reference.folder_id <= prev_cursor
                 {
                     let error = invalid(ValidationReason::InvalidState);
                     commit_post_target_err(
@@ -655,16 +646,12 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
                 match corpus::folder_metadata(call, &scope, child).await {
                     Ok(_) => {
-                        admitted_after = Some(peek_after);
+                        admitted_after = Some(prev_cursor);
                         break;
                     }
-                    Err(error) if corpus::hidden(&error) => match peek.next {
-                        Some(next) => peek_after = next,
-                        None => {
-                            reached_end = true;
-                            break;
-                        }
-                    },
+                    Err(error) if corpus::hidden(&error) => {
+                        prev_cursor = child.reference.folder_id.clone();
+                    }
                     Err(error) => {
                         commit_post_target_err(
                             call,
@@ -677,7 +664,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     }
                 }
             }
-            if admitted_after.is_none() && !reached_end {
+            if admitted_after.is_none() && peek.next.is_some() {
                 let error = invalid(ValidationReason::BudgetExceeded);
                 commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
                 return Err(error);

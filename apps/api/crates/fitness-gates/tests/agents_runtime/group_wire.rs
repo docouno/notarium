@@ -600,6 +600,11 @@ async fn catch_up_long_group(
         };
         leaf = entry.value.seq;
     }
+    let mut sub = supervisor
+        .subscribe(human.clone(), ctx.scope().clone(), thread.clone(), None)
+        .await
+        .unwrap()
+        .expect("active SpaceGroup run must be subscribable");
     let (mut summary, request) = timeout(WIRE_DEADLINE, read_request(listener))
         .await
         .unwrap();
@@ -690,6 +695,24 @@ async fn catch_up_long_group(
     )
     .await;
     drop(final_answer);
+    // Verify terminal `Finished` arrives over the subscription (not a failed/error finish).
+    timeout(WIRE_DEADLINE, async {
+        loop {
+            match sub.next().await {
+                StreamRead::Delta(_) => (),
+                StreamRead::Snapshot(snapshot) => match snapshot.terminal {
+                    Some(RunTerminal::Finished) => return,
+                    Some(other) => {
+                        panic!("SpaceGroup run ended with non-Finished terminal: {other:?}")
+                    }
+                    None => (),
+                },
+                StreamRead::Closed => panic!("SpaceGroup stream closed before terminal Finished"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for SpaceGroup terminal Finished");
     timeout(WIRE_DEADLINE, async {
         loop {
             let page = fixture
@@ -700,13 +723,49 @@ async fn catch_up_long_group(
                         thread: thread.clone(),
                         leaf: ThreadEntrySeq::ZERO,
                         before: None,
-                        max_entries: PageLimit::new(1).unwrap(),
+                        max_entries: PageLimit::new(10).unwrap(),
                     },
                 )
                 .await
                 .unwrap();
             if page.thread.active_run.is_none() {
                 assert!(page.thread.head > leaf);
+                let branch = fixture
+                    .canonical
+                    .read_chat(
+                        ctx.clone(),
+                        ChatRead {
+                            thread: thread.clone(),
+                            leaf: page.thread.head,
+                            before: None,
+                            max_entries: PageLimit::new(10).unwrap(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let final_entry = branch
+                    .entries
+                    .last()
+                    .expect("final Model entry must be stored");
+                assert_eq!(final_entry.kind, ChatEntryKind::Model);
+                assert_eq!(
+                    final_entry.body,
+                    ChatBody::Inline("Done.".to_owned()),
+                    "final stored Model entry must preserve exact assistant text"
+                );
+                let parent_seq = final_entry
+                    .parent
+                    .expect("final Model entry must have direct Tool parent");
+                let parent_entry = branch
+                    .entries
+                    .iter()
+                    .find(|entry| entry.seq == parent_seq)
+                    .expect("direct parent entry must be present in branch tail");
+                assert!(
+                    matches!(parent_entry.kind, ChatEntryKind::Tool { .. }),
+                    "final Model entry's direct parent must be the Tool entry, got {:?}",
+                    parent_entry.kind
+                );
                 return;
             }
             sleep(Duration::from_millis(10)).await;

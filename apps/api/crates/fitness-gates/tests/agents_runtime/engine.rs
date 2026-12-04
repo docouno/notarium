@@ -1235,44 +1235,55 @@ impl TestEngine {
         let fixture = self.1.current(ctx).ok_or(DomainError::ResourceNotFound)?;
         let mut hits = Vec::new();
         let recipient = recipient.filter(|recipient| recipient.filters_notes());
-        if request.text == "runtime fixture" {
-            for note in fixture.notes {
-                let (card, snapshot) = self.card(ctx, note).await?;
-                if request.folder.as_ref().is_some_and(|folder| {
-                    !snapshot.document.in_project(&FolderRef {
-                        space_id: ctx.scope().space_id.clone(),
-                        folder_id: folder.clone(),
-                    })
-                }) {
-                    continue;
-                }
-                if let Some(recipient) = recipient
-                    && !recipient.admit(card.document.provenance()).await?
-                {
-                    continue;
-                }
-                let carrier = snapshot.document.explicit_read(ctx.auth())?.to_owned();
-                let digest = snapshot.document.digest();
-                let part = ContentPart::from_chunk(
-                    Arc::new(snapshot.document),
-                    ChunkDescriptor {
-                        source: digest,
-                        key: digest,
-                        model: ModelProfileId::from_bytes([9; 16]),
-                        context: vec![],
-                        spans: vec![ByteSpan::new(0, carrier.len())?],
-                        text: carrier,
-                        tokens: 16,
-                    },
-                )?;
-                hits.push(SearchHit {
-                    card,
-                    score: 1.0,
-                    chunks: vec![ClassEgressFence::search_part(part, ctx.auth())?],
-                });
-                if hits.len() == usize::from(request.top_k.get()) {
-                    break;
-                }
+        let query_lower = request.text.to_lowercase();
+        let match_all = request.text == "runtime fixture";
+        for note in fixture.notes {
+            let (card, snapshot) = match self.card(ctx, note).await {
+                Ok(pair) => pair,
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
+                Err(error) => return Err(error),
+            };
+            if request.folder.as_ref().is_some_and(|folder| {
+                !snapshot.document.in_project(&FolderRef {
+                    space_id: ctx.scope().space_id.clone(),
+                    folder_id: folder.clone(),
+                })
+            }) {
+                continue;
+            }
+            if let Some(recipient) = recipient
+                && !recipient.admit(card.document.provenance()).await?
+            {
+                continue;
+            }
+            let carrier = snapshot.document.explicit_read(ctx.auth())?.to_owned();
+            if !match_all
+                && !card.title.to_lowercase().contains(&query_lower)
+                && !card.path.to_lowercase().contains(&query_lower)
+                && !carrier.to_lowercase().contains(&query_lower)
+            {
+                continue;
+            }
+            let digest = snapshot.document.digest();
+            let part = ContentPart::from_chunk(
+                Arc::new(snapshot.document),
+                ChunkDescriptor {
+                    source: digest,
+                    key: digest,
+                    model: ModelProfileId::from_bytes([9; 16]),
+                    context: vec![],
+                    spans: vec![ByteSpan::new(0, carrier.len())?],
+                    text: carrier,
+                    tokens: 16,
+                },
+            )?;
+            hits.push(SearchHit {
+                card,
+                score: 1.0,
+                chunks: vec![ClassEgressFence::search_part(part, ctx.auth())?],
+            });
+            if hits.len() == usize::from(request.top_k.get()) {
+                break;
             }
         }
         Ok(SearchResult {

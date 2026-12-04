@@ -1434,7 +1434,8 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
     else {
         panic!("expected source object schema");
     };
-    let ProviderToolSchema::Map { values } = source_props.get("set").expect("set schema") else {
+    let ProviderToolSchema::Map { values, .. } = source_props.get("set").expect("set schema")
+    else {
         panic!("expected map schema for view.source.set");
     };
     assert!(

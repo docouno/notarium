@@ -42,7 +42,7 @@ use tantivy::{
     directory::RamDirectory,
     indexer::NoMergePolicy,
     query::Bm25StatisticsProvider,
-    schema::{Field, IndexRecordOption, Schema},
+    schema::{Field, IndexRecordOption},
     tokenizer::TokenizerManager,
 };
 
@@ -204,6 +204,7 @@ impl LexicalIndex {
         Self::from_index(path.to_owned(), index, fields)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(path: &Path) -> Result<Self, LexicalError> {
         let (index, fields) = Self::open_index(path)?;
         Self::from_index(path.to_owned(), index, fields)
@@ -233,7 +234,8 @@ impl LexicalIndex {
         })
     }
 
-    pub fn schema(&self) -> &Schema {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn schema(&self) -> &tantivy::schema::Schema {
         &self.fields.schema
     }
 
@@ -249,6 +251,7 @@ impl LexicalIndex {
         Ok(self.index.load_metas()?.opstamp)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply(&self, pool: &WriterPool, updates: &[Update<'_>]) -> Result<usize, LexicalError> {
         self.commit_updates(pool, updates, None)
     }
@@ -402,6 +405,7 @@ impl LexicalIndex {
         Ok(result)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search(
         &self,
         text: &str,
@@ -420,6 +424,7 @@ impl LexicalIndex {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_pinned(
         &self,
         searcher: &Searcher,

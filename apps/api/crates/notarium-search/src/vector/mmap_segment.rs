@@ -78,6 +78,7 @@ pub struct MmapSegment {
 #[derive(Debug)]
 pub struct SegmentSearch {
     pub neighbors: Vec<Neighbor>,
+    #[cfg(any(test, feature = "test-support"))]
     pub hnsw_hops: usize,
 }
 
@@ -437,6 +438,7 @@ impl MmapSegment {
         self.dimension
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.nodes == 0
     }
@@ -574,6 +576,7 @@ impl MmapSegment {
         None
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn layer0_neighbors(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
         let row = self
             .row(BASE, slot as usize, BASE_ROW_BYTES)
@@ -665,6 +668,7 @@ impl MmapSegment {
         QuantizedVector::from_parts(scale, values.to_vec(), self.dimension).ok()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search(
         &self,
         query: &QuantizedVector,
@@ -700,6 +704,7 @@ impl MmapSegment {
         if top_k == 0 || eligible.is_empty() {
             return Ok(SegmentSearch {
                 neighbors: Vec::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 hnsw_hops: 0,
             });
         }
@@ -730,13 +735,17 @@ impl MmapSegment {
                     Ok(visited_notes.insert(ord))
                 },
             )?;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let _ = explored;
             return Ok(SegmentSearch {
                 neighbors: ranked.finish(),
+                #[cfg(any(test, feature = "test-support"))]
                 hnsw_hops: explored.evaluations,
             });
         }
         Ok(SegmentSearch {
             neighbors: self.exact_neighbors(query, eligible, top_k, budget, visible)?,
+            #[cfg(any(test, feature = "test-support"))]
             hnsw_hops: 0,
         })
     }

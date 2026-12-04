@@ -550,7 +550,11 @@ impl ToolRegistry {
         let request = ctx.account.budget.request;
         let episode = args
             .get("session")
-            .and_then(Value::as_str)
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .or_else(|| value.get("id").and_then(Value::as_str))
+            })
             .map(EpisodeId::parse)
             .transpose()
             .map_err(|e| pre(e.into()))?;
@@ -590,6 +594,7 @@ impl ToolRegistry {
             check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: false,
         };
+        let has_episode = episode.is_some();
         self.telemetry
             .begin_agent_call(
                 call.account(),
@@ -599,7 +604,10 @@ impl ToolRegistry {
                     episode,
                     operation: tool.operation(),
                     transport,
-                    effect: if tool.writes() {
+                    effect: if tool.writes()
+                        || tool == ToolName::StartSession
+                        || (tool == ToolName::UseRole && has_episode)
+                    {
                         AgentEffect::Write
                     } else {
                         AgentEffect::Read
@@ -666,7 +674,7 @@ impl ToolRegistry {
             Box::pin(make())
         }
 
-        let result = async {
+        let mut result = async {
             if let Some(binding) = &personal
                 && Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
             {
@@ -787,9 +795,6 @@ impl ToolRegistry {
         {
             call.abort_tentative_plans().await;
         }
-        if result.is_ok() && call.auth.taint().is_tainted() {
-            caller_taint.mark_external_read();
-        }
 
         let (outcome, failure) = match &result {
             Ok(_) => (AgentOutcome::Succeeded, None),
@@ -821,6 +826,23 @@ impl ToolRegistry {
         drop_guard.armed = false;
         if let Err(error) = telemetry {
             tracing::warn!(code = error.code(), "agent telemetry completion failed");
+        }
+        // Final release gate for ExternalMcp: re-check live credential and grant
+        // validity AFTER telemetry completion so a PAT/grant revoked during
+        // `finish_agent_call` can never receive already-built payload bytes.
+        if matches!(call.target, EgressTarget::ExternalMcp)
+            && result.is_ok()
+            && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
+        {
+            let mapped = if !tool.read_only_hint() && call.has_committed() {
+                note_tools::batch_operational_error(tool.name(), error, true)
+            } else {
+                error
+            };
+            result = Err(mapped);
+        }
+        if result.is_ok() && call.auth.taint().is_tainted() {
+            caller_taint.mark_external_read();
         }
         result.map_err(|error| {
             Box::new(ToolCallFailure {

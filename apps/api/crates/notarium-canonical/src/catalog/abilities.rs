@@ -242,7 +242,13 @@ async fn summary_from_note_tx(
                 parsed.skills,
                 true,
             ),
-            Err(_) => (AbilityKind::Skill, slug.to_owned(), None, Vec::new(), false),
+            Err(_) => (
+                AbilityKind::Skill,
+                notarium_syntax::unicode::lookup_key(slug),
+                None,
+                Vec::new(),
+                false,
+            ),
         };
     Ok(Some(AbilitySummary {
         reference: AbilityRef {

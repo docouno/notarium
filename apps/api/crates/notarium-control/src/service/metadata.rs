@@ -162,15 +162,7 @@ impl ControlService {
         target: &MemoryTarget,
         category: &str,
     ) -> Result<(AccountContext, CatalogSpace), PortError> {
-        if category.is_empty()
-            || category.len() > 64
-            || !category.as_bytes()[0].is_ascii_lowercase()
-            || !category
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(invalid(ValidationReason::InvalidQuery));
-        }
+        notarium_core::model::validate_memory_category(category)?;
         let (mut rtx, auth) = self
             .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;

@@ -128,25 +128,64 @@ async fn rollback_deadline_spans_room_reservations_and_writer_ack_on_both_backen
 
         let mut short = ctx.clone();
         short.budget.remaining = Duration::from_millis(600);
-        // Synchronize phase 1 and phase 2 deterministically so host scheduling jitter
-        // can never expire the total budget before phase 2 begins:
-        // phase 1 waits 250 ms after entering, completes cleanly, then phase 2 stays
-        // parked until the shared 600 ms total deadline fires.
-        let driver = {
-            let rooms = Arc::clone(&rooms);
-            async move {
-                rooms.step1_entered.notified().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                rooms.step1_release.notify_one();
-                rooms.step2_entered.notified().await;
+        // Coordinate phase 1 and phase 2 with explicit bounds and a release drop
+        // guard so neither an early exit (before phase 2) nor a missed deadline
+        // (regression hanging in phase 2) can ever deadlock the test shard.
+        struct ReleaseRooms(Arc<DelayedReservations>);
+        impl Drop for ReleaseRooms {
+            fn drop(&mut self) {
+                self.0.delay.store(false, Ordering::SeqCst);
+                self.0.step1_release.notify_waiters();
+                self.0.step2_release.notify_waiters();
             }
-        };
-        let (failure, ()) = tokio::join!(
-            store.rollback_agent_run_by_id(short.clone(), command.clone()),
-            driver,
-        );
-        let failure = failure.unwrap_err();
-        rooms.step2_release.notify_waiters();
+        }
+        let _release_guard = ReleaseRooms(Arc::clone(&rooms));
+        let rollback_fut = store.rollback_agent_run_by_id(short.clone(), command.clone());
+        tokio::pin!(rollback_fut);
+        let step1_entered = rooms.step1_entered.notified();
+        tokio::pin!(step1_entered);
+        step1_entered.as_mut().enable();
+        let step2_entered = rooms.step2_entered.notified();
+        tokio::pin!(step2_entered);
+        step2_entered.as_mut().enable();
+        let failure = tokio::time::timeout(Duration::from_secs(5), async {
+            // Phase 1: wait for room reservation 1 to enter (failing immediately if
+            // rollback terminates before entering phase 1).
+            tokio::select! {
+                biased;
+                early = &mut rollback_fut => {
+                    panic!("rollback finished before entering reservation phase 1: {early:?}");
+                }
+                () = &mut step1_entered => {}
+            }
+            // Hold phase 1 for 250 ms while still polling rollback so an early
+            // deadline error fails explicitly instead of hanging in phase 2.
+            let hold = tokio::time::sleep(Duration::from_millis(250));
+            tokio::pin!(hold);
+            tokio::select! {
+                biased;
+                early = &mut rollback_fut => {
+                    panic!("rollback finished during phase 1 hold before reaching phase 2: {early:?}");
+                }
+                () = &mut hold => {}
+            }
+            rooms.step1_release.notify_one();
+            // Phase 2: wait for room reservation 2 to enter (failing explicitly if
+            // rollback finishes before entering phase 2).
+            tokio::select! {
+                biased;
+                early = &mut rollback_fut => {
+                    panic!("rollback finished before entering reservation phase 2: {early:?}");
+                }
+                () = &mut step2_entered => {}
+            }
+            // Phase 2 stays parked until the shared 600 ms total deadline fires.
+            (&mut rollback_fut).await
+        })
+        .await
+        .expect("rollback deadline test must complete within bounded 5s timeout")
+        .unwrap_err();
+        drop(_release_guard);
         assert!(
             matches!(failure, PortError::DeadlineExceeded(ref f) if f.effect()==CommitEffect::NotCommitted),
             "{failure:?}"

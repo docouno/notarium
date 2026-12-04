@@ -551,7 +551,7 @@ impl RunStream {
             tool_call_pos: 0,
             delivered_terminal: false,
             #[cfg(test)]
-            before_state_lock: None,
+            on_contended_state_lock: None,
         }
     }
 }
@@ -568,13 +568,13 @@ pub struct StepSubscription {
     tool_call_pos: usize,
     delivered_terminal: bool,
     #[cfg(test)]
-    before_state_lock: Option<std::sync::mpsc::SyncSender<()>>,
+    on_contended_state_lock: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl StepSubscription {
     #[cfg(test)]
-    pub(crate) fn set_before_state_lock_hook(&mut self, tx: std::sync::mpsc::SyncSender<()>) {
-        self.before_state_lock = Some(tx);
+    pub(crate) fn set_on_contended_state_lock_hook(&mut self, tx: std::sync::mpsc::SyncSender<()>) {
+        self.on_contended_state_lock = Some(tx);
     }
 
     pub(crate) fn is_tainted(&self) -> bool {
@@ -588,11 +588,30 @@ impl StepSubscription {
         loop {
             let mut paused = false;
             {
-                #[cfg(test)]
-                if let Some(tx) = self.before_state_lock.take() {
-                    let _ = tx.send(());
-                }
-                let mut state = lock(&self.state);
+                let mut state = {
+                    #[cfg(test)]
+                    {
+                        if let Some(tx) = self.on_contended_state_lock.take() {
+                            match self.state.try_lock() {
+                                Ok(guard) => guard,
+                                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    // Signal strictly inside mutex acquisition once contention is observed,
+                                    // guaranteeing any pre-lock read would have already executed before the
+                                    // test applies redaction.
+                                    let _ = tx.send(());
+                                    lock(&self.state)
+                                }
+                            }
+                        } else {
+                            lock(&self.state)
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        lock(&self.state)
+                    }
+                };
                 let redaction = *self.redaction_rx.borrow_and_update();
                 if redaction.pending > 0 {
                     paused = true;

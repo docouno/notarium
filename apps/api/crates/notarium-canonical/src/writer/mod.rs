@@ -366,6 +366,7 @@ enum QueuedWriteEntry {
 /// Deterministic fault hooks for storage tests.
 #[derive(Default)]
 pub struct WriterFaultState {
+    #[cfg(feature = "test-support")]
     pub drop_commit_response_once: AtomicBool,
     #[cfg(feature = "test-support")]
     pub rollback_commit_response_once: AtomicBool,
@@ -383,6 +384,7 @@ pub struct WriterFaultState {
     pub safe_point_blocked_waiters: AtomicUsize,
     #[cfg(feature = "test-support")]
     pub safe_point_blocked_notify: Notify,
+    #[cfg(feature = "test-support")]
     pub pre_commit_space_delays: Mutex<HashMap<SpaceId, Duration>>,
 }
 
@@ -424,12 +426,14 @@ pub type PlannedObservationPause = TestPauseGate;
 pub type RoomWalAdmission<'a> = dyn Fn(&mut dyn FnMut()) -> Result<(), PortError> + Sync + 'a;
 
 /// Opt-in Phase-2 batch commit latency recorder (`(duration_ns, logical_items)`).
+#[cfg(feature = "test-support")]
 #[derive(Default)]
 pub struct BatchCommitTelemetry {
     enabled: AtomicBool,
     samples: std::sync::Mutex<Vec<(u64, u32)>>,
 }
 
+#[cfg(feature = "test-support")]
 impl BatchCommitTelemetry {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
@@ -451,6 +455,10 @@ impl BatchCommitTelemetry {
         }
     }
 }
+
+#[cfg(not(feature = "test-support"))]
+#[derive(Default)]
+pub(crate) struct BatchCommitTelemetry {}
 
 struct StagedByteLimiter {
     max_bytes: u64,
@@ -740,6 +748,7 @@ impl WriteCoordinator {
         }
     }
 
+    #[cfg(feature = "test-support")]
     pub fn faults(&self) -> &Arc<WriterFaultState> {
         &self.faults
     }
@@ -779,6 +788,7 @@ impl WriteCoordinator {
         let _ = tokio::time::timeout(cap, notified).await;
     }
 
+    #[cfg(feature = "test-support")]
     pub fn batch_telemetry(&self) -> &Arc<BatchCommitTelemetry> {
         &self.batch_telemetry
     }
@@ -1532,12 +1542,14 @@ impl crate::CanonicalStore {
     }
 
     /// Enables or resets opt-in Phase-2 batch commit latency collection (`(duration_ns, logical_items)`).
+    #[cfg(feature = "test-support")]
     pub fn set_writer_batch_telemetry(&self, enabled: bool) -> Result<(), PortError> {
         self.inner.writer()?.batch_telemetry().set_enabled(enabled);
         Ok(())
     }
 
     /// Drains collected Phase-2 batch commit samples (`(duration_ns, logical_items)`).
+    #[cfg(feature = "test-support")]
     pub fn take_writer_batch_samples(&self) -> Result<Vec<(u64, u32)>, PortError> {
         Ok(self.inner.writer()?.batch_telemetry().take_samples())
     }
@@ -1549,6 +1561,8 @@ impl crate::CanonicalStore {
         let faults = Arc::clone(&self.inner.writer()?.faults);
         loop {
             let notified = faults.safe_point_blocked_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if faults.safe_point_blocked_waiters.load(Ordering::Acquire) > 0 {
                 return Ok(());
             }
@@ -1591,7 +1605,9 @@ async fn run_batch_worker_loop(
     cfg: WriterConfig,
     commit_gate: Arc<RwLock<()>>,
     faults: Arc<WriterFaultState>,
-    batch_telemetry: Arc<BatchCommitTelemetry>,
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] batch_telemetry: Arc<
+        BatchCommitTelemetry,
+    >,
     tracker: Arc<ActiveWriteOpTracker>,
     pg_space: Option<(SpaceId, std::sync::Weak<PgSpaces>)>,
 ) {
@@ -1828,13 +1844,18 @@ async fn run_batch_worker_loop(
                 commit_gate.read().await
             }
         };
-        let record_telem = batch_telemetry.enabled.load(Ordering::Relaxed);
-        let phase2_start = record_telem.then(std::time::Instant::now);
+        #[cfg(feature = "test-support")]
+        let phase2_start = batch_telemetry
+            .enabled
+            .load(Ordering::Relaxed)
+            .then(std::time::Instant::now);
+        #[cfg(feature = "test-support")]
         let logical_items_u32 = u32::try_from(item_count).unwrap_or(u32::MAX);
         tracker.in_phase2_items.store(item_count, Ordering::Release);
         tracker.phase1_drained_notify.notify_waiters();
         flush_single_batch(&inner, batch, cfg, &faults).await;
         tracker.in_phase2_items.store(0, Ordering::Release);
+        #[cfg(feature = "test-support")]
         if let Some(t0) = phase2_start {
             let dur_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             batch_telemetry.record(dur_ns, logical_items_u32);
@@ -2880,6 +2901,7 @@ async fn execute_batch_on_conn(
     }
     // Optional test-only per-Space pre-commit delay (proves Space B progresses while Space A is slow,
     // and allows deterministic epoch takeover right before Space A's coalesced `spaces.last_seq` bump).
+    #[cfg(feature = "test-support")]
     for space_id in space_states.keys() {
         let delay_opt = {
             let map = faults.pre_commit_space_delays.lock().await;
@@ -3070,6 +3092,7 @@ async fn execute_batch_on_conn(
                     }
                 }
             }
+            #[cfg(feature = "test-support")]
             if faults
                 .drop_commit_response_once
                 .swap(false, Ordering::SeqCst)

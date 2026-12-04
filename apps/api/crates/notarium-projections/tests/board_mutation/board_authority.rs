@@ -3151,18 +3151,23 @@ async fn hard_purge_of_current_schema_clears_without_resurrecting_superseded(
         .acquire_snapshot(owner.clone(), CausalBasis::Await(Default::default()))
         .await
         .unwrap();
+    let bad_before_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "priority".into(),
+            value: ScalarValue::String("not-a-number".into()),
+        },
+    };
+    let bad_before = snap_before.filter_notes(&bad_before_filter).await;
+    let bad_before_err = bad_before.err();
     assert!(
-        snap_before
-            .filter_notes(&FieldFilterAstV1 {
-                version: 1,
-                predicate: Predicate::Eq {
-                    key: "priority".into(),
-                    value: ScalarValue::String("not-a-number".into()),
-                },
-            })
-            .await
-            .is_err(),
-        "projected schema before purge must enforce v2 priority:Number"
+        matches!(
+            bad_before_err,
+            Some(PortError::Domain(DomainError::ValidationFailed {
+                ref diagnostic
+            })) if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "projected schema before purge must reject non-numeric priority with InvalidQuery, got {bad_before_err:?}"
     );
 
     // Trash and hard-purge the active schema v2 note.

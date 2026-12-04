@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const ABILITIES_FOLDER_SLUG: &str = ".abilities";
 pub const MAX_ABILITY_NAME_BYTES: usize = 128;
+const MAX_ABILITY_NAME_PREFOLD_BYTES: usize = MAX_ABILITY_NAME_BYTES * 4;
 pub const MAX_ABILITY_DESCRIPTION_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,7 +25,7 @@ pub struct ParsedAbilityFrontmatter {
 pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed.len() > MAX_ABILITY_NAME_BYTES
+        || trimmed.len() > MAX_ABILITY_NAME_PREFOLD_BYTES
         || trimmed
             .chars()
             .any(|c| c.is_control() || c == '/' || c == '\\')
@@ -40,7 +41,10 @@ pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
 
 pub fn parse_skill_link(raw: &str) -> DomainResult<AbilitySkillLink> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ABILITY_NAME_PREFOLD_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
     if let Some(sys) = trimmed.strip_prefix("system:") {
@@ -97,7 +101,7 @@ pub fn parse_ability_frontmatter(
             if trimmed.is_empty() {
                 None
             } else if trimmed.len() > MAX_ABILITY_DESCRIPTION_BYTES
-                || trimmed.chars().any(|c| c == '\0')
+                || crate::unicode::validate_content(trimmed).is_err()
             {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit));
             } else {
@@ -150,6 +154,15 @@ fn yaml_double_quoted(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write;
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{code:04X}");
+                } else {
+                    let _ = write!(out, "\\U{code:08X}");
+                }
+            }
             c => out.push(c),
         }
     }

@@ -199,8 +199,8 @@ pub(crate) async fn structural_overlay_supported(
             SELECT 1 FROM space_field_schemas
             WHERE space_id = $1 AND visibility_seq > $2 AND visibility_seq <= $3
         ) OR EXISTS(
-            SELECT 1 FROM spaces
-            WHERE space_id = $1 AND schema_cleared_seq > $2 AND schema_cleared_seq <= $3
+            SELECT 1 FROM space_schema_clears
+            WHERE space_id = $1 AND history_incarnation = $4 AND clear_seq > $2
         ) OR EXISTS(
             SELECT 1 FROM change_log
             WHERE space_id = $1 AND space_seq > $2 AND space_seq <= $3
@@ -215,6 +215,7 @@ pub(crate) async fn structural_overlay_supported(
         scope.space_id.as_str(),
         after.get() as i64,
         through.get() as i64,
+        scope.incarnation.as_bytes().as_slice(),
     )?;
     Ok(changed == 0)
 }

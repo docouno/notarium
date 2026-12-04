@@ -2,7 +2,8 @@
 mod support;
 
 use notarium_control::{
-    CancellationRegistry, revocation::spawn_pg_revocation_listener, service::AuthenticationMode,
+    CancellationRegistry, revocation::spawn_pg_revocation_listener_with_fallback,
+    service::AuthenticationMode,
 };
 use notarium_core::{
     auth::SecretString,
@@ -95,8 +96,14 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     let listener_pool = connect_listener_pool("auth_pg_revocation_listener").await;
     let secondary = CancellationRegistry::new();
     let shutdown = Cancellation::default();
-    let handle =
-        spawn_pg_revocation_listener(listener_pool.clone(), secondary.clone(), shutdown.clone());
+    // Use a 1-hour fallback interval so step 2 proves live PostgreSQL `LISTEN/NOTIFY`
+    // propagation independently of periodic outbox polling (which cannot fire within 5s).
+    let handle = spawn_pg_revocation_listener_with_fallback(
+        listener_pool.clone(),
+        secondary.clone(),
+        shutdown.clone(),
+        Duration::from_secs(3600),
+    );
 
     // 1. Startup fails closed synchronously before LISTEN attaches and initial
     //    catch-up completes: authority is lost and register_sync rejects admissions.

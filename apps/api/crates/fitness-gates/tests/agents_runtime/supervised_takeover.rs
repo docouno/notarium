@@ -656,6 +656,13 @@ async fn fenced_ownership_recovers_pending_inputs(
             body.as_bytes()
         );
     }
+    let queued_pub_id = fixture
+        .canonical
+        .active_blob_publication_id_for_test(&scope.space_id, digest)
+        .await
+        .unwrap()
+        .expect("queued input blob must have an active publication before takeover");
+    let queued_raw_size = body.len() as u64;
 
     let next = successor
         .start(fixture.human.clone(), request(live.head, options.clone()))
@@ -709,17 +716,32 @@ async fn fenced_ownership_recovers_pending_inputs(
             .is_empty()
     );
     timeout(Duration::from_secs(10), async {
-        while fixture
-            .canonical
-            .read_verified_blob(&scope, digest)
-            .await
-            .is_ok()
-        {
+        loop {
+            let read_res = fixture.canonical.read_verified_blob(&scope, digest).await;
+            let removed = fixture
+                .canonical
+                .blob_publication_physically_removed_for_test(
+                    &scope.space_id,
+                    &queued_pub_id,
+                    digest,
+                    queued_raw_size,
+                )
+                .await
+                .unwrap();
+            if matches!(
+                read_res,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ) && removed
+            {
+                break;
+            }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect(
+        "abandoned input blob must return ResourceNotFound AND complete physical CAS/S3 deletion",
+    );
 
     let messages = ["First after recovery", "Second after recovery"];
     for (index, message) in [21, 22].into_iter().zip(messages) {

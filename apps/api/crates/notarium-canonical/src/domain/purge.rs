@@ -1513,39 +1513,34 @@ async fn execute_sql_erasure_for_old_note_tx(
                 internal_not_committed("sqlite_purge_check_space_schemas", err.to_string())
             })?;
 
+            sqlx::query(
+                "DELETE FROM space_field_schemas WHERE space_id = ? AND schema_note_id = ?",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(old_id_str)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| {
+                internal_not_committed("sqlite_purge_del_space_schemas", err.to_string())
+            })?;
+
             if purged_current_schema != 0 {
-                // Hard-purging the active Space schema clears the Space schema and erases
-                // superseded schema rows so historical cuts after `purge_seq` never resurrect
-                // an earlier schema; `spaces.schema_cleared_seq` durably marks the transition
-                // for projection deltas and exact-overlay checks.
-                sqlx::query("DELETE FROM space_field_schemas WHERE space_id = ?")
-                    .bind(scope.space_id.as_str())
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("sqlite_purge_del_space_schemas", err.to_string())
-                    })?;
+                // Hard-purging the active Space schema removes only the purged note's
+                // rows (preserving living historical schema notes) and appends an
+                // explicit clear transition at `purge_seq` so cuts at or after the
+                // purge never resurrect an earlier schema.
                 sqlx::query(
-                    "UPDATE spaces SET schema_cleared_seq = max(schema_cleared_seq, ?)
-                     WHERE space_id = ?",
+                    "INSERT INTO space_schema_clears (space_id, history_incarnation, clear_seq)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT DO NOTHING",
                 )
-                .bind(pseq_i64)
                 .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(pseq_i64)
                 .execute(&mut **conn)
                 .await
                 .map_err(|err| {
                     internal_not_committed("sqlite_purge_mark_schema_cleared", err.to_string())
-                })?;
-            } else {
-                sqlx::query(
-                    "DELETE FROM space_field_schemas WHERE space_id = ? AND schema_note_id = ?",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(old_id_str)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("sqlite_purge_del_space_schemas", err.to_string())
                 })?;
             }
 
@@ -1646,35 +1641,28 @@ async fn execute_sql_erasure_for_old_note_tx(
                 internal_not_committed("pg_purge_check_space_schemas", err.to_string())
             })?;
 
+            sqlx::query(
+                "DELETE FROM space_field_schemas WHERE space_id = $1 AND schema_note_id = $2",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(old_id_str)
+            .execute(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_purge_del_space_schemas", err.to_string()))?;
+
             if purged_current_schema {
-                sqlx::query("DELETE FROM space_field_schemas WHERE space_id = $1")
-                    .bind(scope.space_id.as_str())
-                    .execute(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        internal_not_committed("pg_purge_del_space_schemas", err.to_string())
-                    })?;
                 sqlx::query(
-                    "UPDATE spaces SET schema_cleared_seq = GREATEST(schema_cleared_seq, $1)
-                     WHERE space_id = $2",
+                    "INSERT INTO space_schema_clears (space_id, history_incarnation, clear_seq)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT DO NOTHING",
                 )
-                .bind(pseq_i64)
                 .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(pseq_i64)
                 .execute(&mut **conn)
                 .await
                 .map_err(|err| {
                     internal_not_committed("pg_purge_mark_schema_cleared", err.to_string())
-                })?;
-            } else {
-                sqlx::query(
-                    "DELETE FROM space_field_schemas WHERE space_id = $1 AND schema_note_id = $2",
-                )
-                .bind(scope.space_id.as_str())
-                .bind(old_id_str)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| {
-                    internal_not_committed("pg_purge_del_space_schemas", err.to_string())
                 })?;
             }
 

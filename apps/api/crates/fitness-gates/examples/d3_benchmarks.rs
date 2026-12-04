@@ -3520,6 +3520,9 @@ mod rollback_budget_tests {
         assert_eq!(windows.len(), 3);
         let mut distinct_leaves = std::collections::BTreeSet::new();
         let mut roots = std::collections::BTreeSet::new();
+        let mut branch_sets: Vec<(ThreadEntrySeq, std::collections::BTreeSet<ThreadEntrySeq>)> =
+            Vec::new();
+        let mut union_seqs = std::collections::BTreeSet::new();
         let full_limit = PageLimit::new(200).unwrap();
         for window in &windows {
             assert_eq!(window.len(), CHAT_WINDOW);
@@ -3577,12 +3580,41 @@ mod rollback_budget_tests {
                     .any(|e| matches!(e.kind, ChatEntryKind::Model)),
                 "seeded branch must contain Model entries"
             );
+            let seqs: std::collections::BTreeSet<_> =
+                full_branch.entries.iter().map(|e| e.seq).collect();
+            union_seqs.extend(seqs.iter().copied());
+            branch_sets.push((leaf, seqs));
         }
         assert_eq!(
             roots.len(),
             1,
             "all seeded branches must share a single common root ancestor"
         );
+        // Verify true tree branching (not sliding windows over a single linear chain):
+        // no branch leaf may appear inside any other branch, and the union covers all 100 entries.
+        for (i, (leaf, _)) in branch_sets.iter().enumerate() {
+            for (j, (_, other_seqs)) in branch_sets.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        !other_seqs.contains(leaf),
+                        "branch {i} leaf {leaf:?} must not be an ancestor inside branch {j}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            union_seqs.len(),
+            100,
+            "union across all 3 seeded branches must cover all 100 entries"
+        );
+        for (i, (_, seqs)) in branch_sets.iter().enumerate() {
+            assert!(
+                seqs.len() < union_seqs.len(),
+                "branch {i} length ({}) must be strictly smaller than total seeded entries ({})",
+                seqs.len(),
+                union_seqs.len()
+            );
+        }
         runtime.shutdown().await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

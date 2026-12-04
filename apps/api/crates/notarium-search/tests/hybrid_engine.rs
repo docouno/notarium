@@ -3313,8 +3313,10 @@ async fn recall_widening_preserves_authorized_graph_neighbors() {
     // 16 * 61 = 976 denied neighbors (16..992) with lower node indices than the
     // 16 * 4 = 64 authorized neighbors (992..1056) so expanding all 16 seeds
     // consumes exactly 16 * 65 = 1,040 == MAX_GRAPH_PAGES visits, plus 385
-    // lower-ranked denied lexical matches (1056..1441) that overflow pass 1
-    // (16 + 385 = 401 > 400) and trigger recipient widening with top_k = 100.
+    // denied lexical matches (1056..1441) that fill pass 1 (16 + 384 = 400),
+    // plus 1 lower-ranked authorized lexical match (1441) placed strictly BEYOND
+    // the pass-1 400-candidate window with zero graph links so the test can ONLY
+    // pass if recipient widening executes and admits it.
     const SEEDS: u32 = 16;
     const DENIED_PER_SEED: u32 = 61;
     const ALLOWED_PER_SEED: u32 = 4;
@@ -3322,7 +3324,8 @@ async fn recall_widening_preserves_authorized_graph_neighbors() {
     const ALLOWED_NEIGHBORS_START: u32 = DENIED_NEIGHBORS_START + SEEDS * DENIED_PER_SEED;
     const DENIED_LEXICAL_START: u32 = ALLOWED_NEIGHBORS_START + SEEDS * ALLOWED_PER_SEED;
     const DENIED_LEXICAL_COUNT: u32 = 385;
-    let total = DENIED_LEXICAL_START + DENIED_LEXICAL_COUNT;
+    const ALLOWED_TAIL_LEXICAL: u32 = DENIED_LEXICAL_START + DENIED_LEXICAL_COUNT;
+    let total = ALLOWED_TAIL_LEXICAL + 1;
     for i in 0..total {
         let note_id = id(i);
         view.index(note_id.clone(), folder.clone());
@@ -3343,11 +3346,22 @@ async fn recall_widening_preserves_authorized_graph_neighbors() {
                 format!("Authorized Neighbor {i}"),
                 "linked evidence note without lexical match".to_owned(),
             )
-        } else {
+        } else if i < ALLOWED_TAIL_LEXICAL {
             denied.insert(note_id.clone());
             (
                 format!("Denied Match {i}"),
-                "widenmarker blocked lexical match padding tail".to_owned(),
+                "widenmarker widenmarker blocked lexical match".to_owned(),
+            )
+        } else {
+            (
+                "Authorized Tail Lexical".to_owned(),
+                format!(
+                    "widenmarker {}",
+                    (0..40)
+                        .map(|n| format!("fillerword{n}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
             )
         };
         batch.push(note(&note_id, &folder, &title, &body));
@@ -3417,8 +3431,12 @@ async fn recall_widening_preserves_authorized_graph_neighbors() {
         .collect();
     assert_eq!(
         hit_ids.len(),
-        80,
-        "recipient widening must preserve all 16 seeds and 64 authorized graph neighbors"
+        81,
+        "recipient widening must preserve all 16 seeds, 64 authorized graph neighbors, and 1 unlinked tail lexical hit beyond pass 1"
+    );
+    assert!(
+        hit_ids.contains(&id(ALLOWED_TAIL_LEXICAL)),
+        "recipient widening must surface authorized lexical hit ranked beyond pass-1 400-candidate window"
     );
     for i in 0..SEEDS {
         assert!(hit_ids.contains(&id(i)), "missing authorized seed {i}");

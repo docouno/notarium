@@ -339,7 +339,7 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
         );
     }
     sqlx::raw_sql(
-        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,0,'{}',0,0);
+        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,'{}',0,0);
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
          VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
          INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
@@ -1242,7 +1242,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     let mut sq = temp.open_raw_sqlite().await;
     let sid_sq = sample_space_id(81);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
@@ -1383,7 +1383,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     .unwrap();
     let sid_pg = sample_space_id(82);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
@@ -2194,4 +2194,551 @@ async fn l1_mismatched_sqlite_cas_pair_does_not_bootstrap_tables_or_clean_stagin
         table_count, 0,
         "failed pairing check must NOT bootstrap schema tables into SQLite"
     );
+}
+
+#[tokio::test]
+async fn schema_clear_timeline_preserves_other_schema_notes_and_project_recent_depth_and_fences() {
+    use notarium_core::{
+        auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
+        classes::DocClass,
+        ids::{CommandKey, ContentDigest, GrantId, NoteId, PrincipalId, RequestId},
+        patch::CarrierEditOrigin,
+        ports::{
+            CallBudget, Cancellation, ChangeRead, ChangeReadResult, CreateNote, DeleteDisposition,
+            DeleteNote, EditNote, EntityId, MoveNote, Mutation, NoteWritePort, PageLimit,
+            Preconditions, SpaceContext,
+        },
+        query::{FieldSchema, FieldType, ScalarType},
+        receipt::CommandIdentity,
+        span::ByteSpan,
+    };
+    use std::{collections::BTreeMap, time::Duration};
+
+    let fixtures = StorageTestFixtures::load_required();
+    for postgres in [false, true] {
+        let temp = TempDataRoot::new(if postgres {
+            "schema-clear-and-project-recent-pg"
+        } else {
+            "schema-clear-and-project-recent-sq"
+        });
+        let pg_schema = if postgres {
+            Some(fixtures.fresh_pg_schema())
+        } else {
+            None
+        };
+        let cfg = if let Some(schema) = &pg_schema {
+            fixtures
+                .open_pg_s3_config(sample_installation_id(101), schema)
+                .await
+        } else {
+            CanonicalConfig::local_default(sample_installation_id(101), temp.data_root())
+        };
+        let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+        let owner = sample_principal_id(101);
+        let space_id = sample_space_id(101);
+        let inc = sample_incarnation(101);
+        let root_id = sample_folder_id(101);
+        let scope = HistoryScope {
+            space_id: space_id.clone(),
+            incarnation: inc,
+        };
+        let lease_epoch = LeaseEpoch::new(1).unwrap();
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: space_id.clone(),
+                incarnation: inc,
+                root_folder_id: root_id.clone(),
+                slug: "timeline-space".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: lease_epoch,
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let make_auth = |project_root: Option<notarium_core::ids::FolderId>, grant_byte: u8| {
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([grant_byte; 16]),
+                BTreeMap::from([(
+                    space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root,
+                    },
+                )]),
+                false,
+            ))
+        };
+        let ctx = SpaceContext::new(
+            make_auth(None, 101),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                remaining: Duration::from_secs(10),
+                cancellation: Cancellation::default(),
+            },
+        )
+        .unwrap();
+        let mut key_seq = 1u64;
+        let mut next_id = |actor: &PrincipalId| {
+            key_seq += 1;
+            let mut b = [0u8; 16];
+            b[8..].copy_from_slice(&key_seq.to_be_bytes());
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: actor.clone(),
+                key: CommandKey::from_bytes(b),
+                hash: ContentDigest::from_bytes([key_seq as u8; 32]),
+            }
+        };
+        let field_str = || FieldSchema {
+            kind: FieldType::Scalar(ScalarType::String),
+            nullable: true,
+        };
+        let field_num = || FieldSchema {
+            kind: FieldType::Scalar(ScalarType::Number),
+            nullable: true,
+        };
+
+        // 1. Append-only `space_schema_clears` + per-note purge:
+        //    Create Schema A -> Purge A -> Create Schema B -> Create Schema C -> Purge C.
+        //    Purging C must delete ONLY C's rows (preserving living Schema B's row),
+        //    while append-only `space_schema_clears` keeps BOTH purge-A and purge-C events
+        //    so historical cuts at purge-A (None), B (Some(B)), and purge-C (None) stay exact.
+        let schema_a = sample_note_id(101);
+        let schema_b = sample_note_id(102);
+        let schema_c = sample_note_id(103);
+        let ca = store
+            .update_space_schema(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: notarium_canonical::UpdateSpaceSchema {
+                        schema_note: schema_a.clone(),
+                        parent: None,
+                        slug: "schema-a".into(),
+                        carrier: "---\ntitle: Schema A\n---\n".into(),
+                        schema: BTreeMap::from([("status".into(), field_str())]),
+                        expected_schema_revision: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_a.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let purge_a = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_a.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let cb = store
+            .update_space_schema(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: notarium_canonical::UpdateSpaceSchema {
+                        schema_note: schema_b.clone(),
+                        parent: None,
+                        slug: "schema-b".into(),
+                        carrier: "---\ntitle: Schema B\n---\n".into(),
+                        schema: BTreeMap::from([("priority".into(), field_num())]),
+                        expected_schema_revision: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let _cc = store
+            .update_space_schema(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: notarium_canonical::UpdateSpaceSchema {
+                        schema_note: schema_c.clone(),
+                        parent: None,
+                        slug: "schema-c".into(),
+                        carrier: "---\ntitle: Schema C\n---\n".into(),
+                        schema: BTreeMap::from([("tier".into(), field_str())]),
+                        expected_schema_revision: Some(cb.value.schema_revision.clone()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_c.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let purge_c = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: schema_c.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let _ = ca;
+
+        let b_rows = store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                &format!(
+                    "SELECT count(*) FROM space_field_schemas WHERE schema_note_id = '{}'",
+                    schema_b.as_str()
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            b_rows, 1,
+            "pg={postgres}: purging schema note C must preserve living schema note B's rows"
+        );
+        let ac_rows = store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                &format!(
+                    "SELECT count(*) FROM space_field_schemas WHERE schema_note_id IN ('{}', '{}')",
+                    schema_a.as_str(),
+                    schema_c.as_str()
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ac_rows, 0,
+            "pg={postgres}: purged schema notes A and C must have 0 rows in space_field_schemas"
+        );
+        let clear_events = store
+            .execute_diagnostic_read_sql_for_test(None, "SELECT count(*) FROM space_schema_clears")
+            .await
+            .unwrap();
+        assert_eq!(
+            clear_events, 2,
+            "pg={postgres}: double purge must record 2 append-only clear events"
+        );
+
+        let proj_ctx = maintenance_ctx(ServicePurpose::Projection);
+        let cut_purge_a = store
+            .read_projection_space_header(&proj_ctx, &space_id, Some(purge_a.receipt.seq()))
+            .await
+            .unwrap();
+        assert!(
+            cut_purge_a.schema.is_none(),
+            "pg={postgres}: historical cut at purge A must remain cleared after later purge C"
+        );
+        let cut_b = store
+            .read_projection_space_header(&proj_ctx, &space_id, Some(cb.receipt.seq()))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_b.schema.as_ref().map(|s| s.schema_rev_id.clone()),
+            Some(cb.value.schema_revision.clone()),
+            "pg={postgres}: historical cut at Schema B must preserve living Schema B"
+        );
+        let cut_purge_c = store
+            .read_projection_space_header(&proj_ctx, &space_id, Some(purge_c.receipt.seq()))
+            .await
+            .unwrap();
+        assert!(
+            cut_purge_c.schema.is_none(),
+            "pg={postgres}: historical cut at purge C must be cleared"
+        );
+        let head_after_c = store
+            .space_schema_snapshot(ctx.clone(), None)
+            .await
+            .unwrap();
+        assert!(
+            head_after_c.fields.is_empty(),
+            "pg={postgres}: head schema after purging C must be empty"
+        );
+        let b_snap = store
+            .space_schema_snapshot(ctx.clone(), Some(cb.value.schema_revision))
+            .await
+            .unwrap();
+        assert!(
+            b_snap.fields.contains_key("priority"),
+            "pg={postgres}: explicit lookup of living schema note B revision must still resolve"
+        );
+
+        // 2. `ProjectRecent`: rejects `ChangeCaller::Space`, finds notes nested 8 levels deep,
+        //    and skips hidden pre-move edits via O(1) fence jump without false `truncated`.
+        let proj_a = sample_folder_id(110);
+        let proj_b = sample_folder_id(111);
+        for (fid, slug, name) in [(&proj_a, "proj-a", "Proj A"), (&proj_b, "proj-b", "Proj B")] {
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch: lease_epoch,
+                    folder_id: fid.clone(),
+                    parent: None,
+                    slug: slug.into(),
+                    display_name: name.into(),
+                    is_project: true,
+                    project_slug: Some(slug.into()),
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+        }
+        // Build 8-level nested folder chain inside Project B (> old hardcoded 6-level limit).
+        let mut parent_id = proj_b.clone();
+        for depth in 1..=8u8 {
+            let child = sample_folder_id(120 + depth);
+            store
+                .create_folder(CreateFolderSpec {
+                    scope: scope.clone(),
+                    active_epoch: lease_epoch,
+                    folder_id: child.clone(),
+                    parent: Some(parent_id.clone()),
+                    slug: format!("lvl-{depth}"),
+                    display_name: format!("Level {depth}"),
+                    is_project: false,
+                    project_slug: None,
+                    actor: owner.clone(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            parent_id = child;
+        }
+        let deep_note = sample_note_id(150);
+        store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: deep_note.clone(),
+                        parent: Some(parent_id),
+                        slug: "deep-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Deep Note\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Create a note in Project A, perform 35 edits in Project A, then move it to Project B.
+        let moved_note = sample_note_id(151);
+        let mut current_carrier = "# Moved 0\n".to_owned();
+        let mut rev = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: moved_note.clone(),
+                        parent: Some(proj_a.clone()),
+                        slug: "moved-note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: current_carrier.clone(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .revision;
+        for step in 1..=35u32 {
+            let next_carrier = format!("# Moved {step}\n");
+            let full = ByteSpan::new(0, current_carrier.len()).unwrap();
+            let plan = notarium_syntax::patch::plan(
+                &current_carrier,
+                full,
+                vec![(CarrierEditOrigin::Body, full, next_carrier.clone())],
+            )
+            .unwrap();
+            rev = store
+                .edit_note(
+                    ctx.clone(),
+                    Mutation {
+                        identity: next_id(&owner),
+                        preconditions: Preconditions {
+                            revision: Some(rev),
+                            ..Preconditions::default()
+                        },
+                        input: EditNote {
+                            note: moved_note.clone(),
+                            plan,
+                        },
+                    },
+                )
+                .await
+                .unwrap()
+                .value
+                .revision;
+            current_carrier = next_carrier;
+        }
+        let moved = store
+            .move_note(
+                ctx.clone(),
+                Mutation {
+                    identity: next_id(&owner),
+                    preconditions: Preconditions {
+                        revision: Some(rev),
+                        ..Preconditions::default()
+                    },
+                    input: MoveNote {
+                        note: moved_note.clone(),
+                        parent: Some(proj_b.clone()),
+                        slug: "moved-note".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let through = moved.receipt.seq();
+
+        // Direct `store.read_changes` (ChangeCaller::Space) MUST reject ProjectRecent.
+        let space_caller_err = store
+            .read_changes(
+                ctx.clone(),
+                ChangeRead::ProjectRecent {
+                    scope: scope.clone(),
+                    project: proj_b.clone(),
+                    through,
+                    after_timestamp: None,
+                    limit: PageLimit::new(20).unwrap(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                space_caller_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidQuery
+            ),
+            "pg={postgres}: ChangeCaller::Space must reject ProjectRecent with InvalidQuery, got {space_caller_err:?}"
+        );
+
+        // Project-B-pinned reader via `store.recent_activity` sees BOTH `moved_note` (move only,
+        // NOT the 35 hidden edits from Project A!) AND `deep_note` (8 levels deep) with complete=true!
+        let pinned_b_ctx = SpaceContext::new(
+            make_auth(Some(proj_b.clone()), 102),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([2; 16]),
+                remaining: Duration::from_secs(10),
+                cancellation: Cancellation::default(),
+            },
+        )
+        .unwrap();
+        let ChangeReadResult::Log(recent_page) = store
+            .recent_activity(
+                pinned_b_ctx.clone(),
+                ChangeRead::ProjectRecent {
+                    scope: scope.clone(),
+                    project: proj_b.clone(),
+                    through,
+                    after_timestamp: None,
+                    limit: PageLimit::new(20).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(
+            recent_page.complete,
+            "pg={postgres}: ProjectRecent with visible Project B events must report complete=true despite 35 hidden pre-move edits"
+        );
+        let visible_notes: Vec<NoteId> = recent_page
+            .changes
+            .iter()
+            .filter_map(|c| match &c.entity {
+                EntityId::Note(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visible_notes,
+            vec![moved_note.clone(), deep_note.clone()],
+            "pg={postgres}: ProjectRecent must return [moved_note, deep_note] in DESC order without leaking pre-move Project A edits"
+        );
+
+        // Same check with `after_timestamp: Some(epoch)` returns the exact same DESC page!
+        let ChangeReadResult::Log(ts_page) = store
+            .recent_activity(
+                pinned_b_ctx,
+                ChangeRead::ProjectRecent {
+                    scope: scope.clone(),
+                    project: proj_b.clone(),
+                    through,
+                    after_timestamp: Some(Timestamp::from_unix_parts(0, 0).unwrap()),
+                    limit: PageLimit::new(20).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected ChangeReadResult::Log");
+        };
+        assert!(ts_page.complete);
+        let ts_notes: Vec<NoteId> = ts_page
+            .changes
+            .iter()
+            .filter_map(|c| match &c.entity {
+                EntityId::Note(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ts_notes, vec![moved_note, deep_note]);
+
+        runtime.shutdown().await.unwrap();
+        if let Some(schema) = &pg_schema {
+            fixtures.drop_pg_schema(schema).await;
+        }
+    }
 }

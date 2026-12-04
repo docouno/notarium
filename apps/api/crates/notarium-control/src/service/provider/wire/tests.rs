@@ -344,6 +344,7 @@ fn encoded_requests_keep_base_paths_roles_tools_and_conservative_limits() {
                     ProviderToolSchema::String { choices: vec![] },
                 )]),
                 required: BTreeSet::from(["city".into()]),
+                rules: vec![],
             },
         }],
         budget: CompletionBudget {
@@ -507,6 +508,7 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
                     ("folderPage".into(), ProviderToolSchema::ConstBool(true)),
                 ]),
                 required: BTreeSet::new(),
+                rules: vec![],
             },
         }],
         budget: CompletionBudget {
@@ -538,6 +540,7 @@ fn provider_tool_schema_encodes_integer_bounds_and_const_bool() {
             },
         )]),
         required: BTreeSet::new(),
+        rules: vec![],
     };
     assert!(
         completion(ProviderWireKind::OpenaiCompatible, &model, &request).is_err(),

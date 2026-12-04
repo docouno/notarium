@@ -73,14 +73,7 @@ an RFC-3339 timestamp or, when the caller has unpinned Space-wide visibility
 an opaque multi-Space `ra1:` watermark cursor returned by an earlier
 `recent_activity` call. Wide unpinned calls cap the scanned Space set at 256
 active Spaces (`BudgetExceeded` above 256; pass an explicit `project` to scope
-to one Space). When `since` is omitted, `recent_activity` returns the newest
-visible entries across target Spaces in descending modification-time order. When
-`since` is supplied (either an RFC-3339 timestamp or an `ra1:` cursor),
-`recent_activity` scans forward in bounded change-log pages per Space, returns
-entries in ascending `(space_id, seq)` order without silently dropping older
-matching entries, emits the next `cursor` and `truncated` flag for Space-wide
-callers, and sets `resyncRequired: true` if an `ra1:` cursor observes a Space
-history incarnation shift, sequence rewind, or resync condition. Project-confined
+to one Space). When `since` is omitted, Space-wide `recent_activity` inspects the newest 200 change-log positions per target Space (filtering to visible note revisions) and returns entries in descending modification-time order; if older changes precede that 200-entry window, `truncated: true` is reported and the returned `ra1:` cursor advances to the observed Space head for incremental tail polling (pass an explicit RFC-3339 `since` timestamp to scan historical activity beyond the 200-entry tail window). When `since` is supplied (either an RFC-3339 timestamp or an `ra1:` cursor), `recent_activity` scans forward in bounded change-log pages per Space, returns entries in ascending `(space_id, seq)` order without silently dropping older matching entries, advances the `ra1:` cursor across scanned prefixes even when a scan-page cap is hit before matching entries appear, emits `truncated` for Space-wide callers, and sets `resyncRequired: true` if an `ra1:` cursor observes a Space history incarnation shift, sequence rewind, or resync condition. Project-confined
 callers omit `cursor` and `resyncRequired`, report visible/scan-bound `truncated`
 (both with and without `since`), and receive `InvalidQuery` if they pass an
 `ra1:` cursor. Read-scoped

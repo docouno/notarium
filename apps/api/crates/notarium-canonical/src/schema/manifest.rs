@@ -68,7 +68,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("lifecycle_state", Text, false),
             col("active_epoch", Int, false),
             col("last_seq", Int, false),
-            col("schema_cleared_seq", Int, false),
             col("settings_json", Text, false),
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),
@@ -215,6 +214,16 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "space_schema_clears",
+        primary_key: &["space_id", "history_incarnation", "clear_seq"],
+        columns: &[
+            col("space_id", Text, false),
+            col("history_incarnation", Bytes, false),
+            col("clear_seq", Int, false),
+        ],
+        indexes: &[],
+    },
+    TableSpec {
         name: "revisions",
         primary_key: &["space_id", "rev_id"],
         columns: &[
@@ -240,6 +249,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         ],
         indexes: &[
             "idx_revisions_entity_vis_seq",
+            "idx_revisions_note_entity_space_seq",
             "idx_revisions_agent_run",
             "idx_revisions_parent_rev",
             "idx_revisions_projection_rank_key",
@@ -487,7 +497,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("payload_id", Text, true),
             col("committed_at_ms", Int, false),
         ],
-        indexes: &["idx_change_log_egress_fence"],
+        indexes: &["idx_change_log_egress_fence", "idx_change_log_folder_cuts"],
     },
     TableSpec {
         name: "change_payloads",
@@ -830,8 +840,4 @@ pub fn expected_index_names() -> BTreeSet<&'static str> {
         .iter()
         .flat_map(|t| t.indexes.iter().copied())
         .collect()
-}
-
-pub fn find_table_spec(name: &str) -> Option<&'static TableSpec> {
-    CANONICAL_TABLES.iter().find(|t| t.name == name)
 }

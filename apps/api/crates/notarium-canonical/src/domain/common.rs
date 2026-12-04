@@ -153,7 +153,7 @@ impl CommandDeadline {
 }
 
 /// Maximum parent edges from the Space root. A complete ancestry also includes the root.
-pub const MAX_FOLDER_DEPTH: usize = 256;
+pub use notarium_core::model::MAX_FOLDER_DEPTH;
 
 pub(crate) fn persisted_room_fence(
     note: NoteId,
@@ -911,69 +911,6 @@ impl RoomFenceTable {
             RollbackReservation::SkippedRoomActive => Ok(None),
             RollbackReservation::Closed(res) => Ok(Some((guard, res))),
         }
-    }
-
-    /// Non-blocking batch lock + reservation in ascending `NoteId` order using a single map critical section.
-    /// Returns `Ok(None)` on any per-note mutex contention so the caller can fall back to async locking.
-    #[allow(clippy::type_complexity)]
-    pub fn try_lock_batch_for_rollback_sync(
-        &self,
-        scope: &HistoryScope,
-        sorted_notes: &[&NoteId],
-        identity: &CommandIdentity,
-    ) -> Result<
-        Option<
-            Vec<
-                Option<(
-                    tokio::sync::OwnedMutexGuard<RoomFenceState>,
-                    ClosedRoomReservation,
-                )>,
-            >,
-        >,
-        PortError,
-    > {
-        let mut locks = Vec::with_capacity(sorted_notes.len());
-        {
-            let mut map = self.fences.lock().expect("room fence table mutex");
-            map.prune_idle_closed(&self.recovery);
-            for &note in sorted_notes {
-                let touched = map.next_touch();
-                let key = (scope.space_id.clone(), note.clone());
-                let arc = if let Some(entry) = map.entries.get_mut(&key) {
-                    entry.touched = touched;
-                    Arc::clone(&entry.state)
-                } else {
-                    let pin = Arc::new(map.eviction_gen);
-                    let state = Arc::new(Mutex::new(RoomFenceState::new(
-                        note.clone(),
-                        scope.clone(),
-                        LeaseEpoch::ZERO,
-                    )));
-                    map.entries.insert(
-                        key,
-                        RoomFenceEntry {
-                            state: Arc::clone(&state),
-                            pin,
-                            touched,
-                        },
-                    );
-                    state
-                };
-                locks.push(arc);
-            }
-        }
-
-        let mut out = Vec::with_capacity(locks.len());
-        for lock in locks {
-            let Ok(guard) = lock.try_lock_owned() else {
-                return Ok(None);
-            };
-            match guard.reserve(identity.clone())? {
-                RollbackReservation::SkippedRoomActive => out.push(None),
-                RollbackReservation::Closed(res) => out.push(Some((guard, res))),
-            }
-        }
-        Ok(Some(out))
     }
 
     pub async fn seed_persisted_room(
