@@ -1943,6 +1943,17 @@ async fn run_chat_read_benchmarks_for_store(
                     .eq(window.iter().copied()),
                 "incorrect 50-entry ancestry at {topology} leaf {leaf:?}"
             );
+            assert!(
+                branch
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry.kind, ChatEntryKind::Human))
+                    && branch
+                        .entries
+                        .iter()
+                        .any(|entry| matches!(entry.kind, ChatEntryKind::Model)),
+                "seeded chat branch at {topology} leaf {leaf:?} must contain both Human and Model entries"
+            );
             lat_ns.push(elapsed_ns);
         }
 
@@ -3507,9 +3518,71 @@ mod rollback_budget_tests {
             .unwrap();
         let windows = seed_chat_windows(&store, &space.scope, &owner, &thread, 100, 3).await;
         assert_eq!(windows.len(), 3);
+        let mut distinct_leaves = std::collections::BTreeSet::new();
+        let mut roots = std::collections::BTreeSet::new();
+        let full_limit = PageLimit::new(200).unwrap();
         for window in &windows {
             assert_eq!(window.len(), CHAT_WINDOW);
+            let leaf = *window.back().unwrap();
+            assert!(
+                distinct_leaves.insert(leaf),
+                "each seeded branch must terminate at a distinct leaf"
+            );
+            let full_branch = store
+                .read_chat(
+                    owner_ctx(&space.scope, owner.clone()),
+                    ChatRead {
+                        thread: thread.clone(),
+                        leaf,
+                        before: None,
+                        max_entries: full_limit,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(full_branch.entries.len() >= CHAT_WINDOW);
+            let tail: Vec<_> = full_branch
+                .entries
+                .iter()
+                .rev()
+                .take(CHAT_WINDOW)
+                .rev()
+                .map(|e| e.seq)
+                .collect();
+            assert!(
+                tail.iter().copied().eq(window.iter().copied()),
+                "stored branch tail must match seeded window"
+            );
+            // Verify contiguous parent links and record common root ancestor.
+            assert_eq!(full_branch.entries[0].parent, None);
+            roots.insert(full_branch.entries[0].seq);
+            for pair in full_branch.entries.windows(2) {
+                assert_eq!(
+                    pair[1].parent,
+                    Some(pair[0].seq),
+                    "branch entries must form a valid parent chain"
+                );
+            }
+            assert!(
+                full_branch
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.kind, ChatEntryKind::Human)),
+                "seeded branch must contain Human entries"
+            );
+            assert!(
+                full_branch
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.kind, ChatEntryKind::Model)),
+                "seeded branch must contain Model entries"
+            );
         }
+        assert_eq!(
+            roots.len(),
+            1,
+            "all seeded branches must share a single common root ancestor"
+        );
         runtime.shutdown().await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -3185,8 +3185,9 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         BTreeSet::from([DocClass::UserDoc]),
         "spaces[primary_space].read_classes must be intersected with scope.primary_classes"
     );
-    // Provider egress narrowing must NOT suppress internal ability-shadowing detection
-    // on Space-root skills owned by the underlying principal.
+    // Provider egress narrowing must preserve shadowing detection on Space-root skills
+    // for a project-pinned Keeper under Space-wide provider consent, while a project-only
+    // provider consent (or explicit `restrict_to_project`) closes Space-root skill shadowing.
     let space_skill_facts = ResourceFacts {
         space: Space {
             id: primary_id.clone(),
@@ -3199,7 +3200,16 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         folder_write_locked: false,
         note: None,
     };
-    let iap_with_skill = run_wide_primary
+    let pinned_keeper = human_wide_primary
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x66; 16]),
+            primary_id.clone(),
+            Some(pinned_proj.clone()),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let keeper_space_consent_iap = pinned_keeper
         .for_in_app_provider(
             InAppProviderScope {
                 provider: ProviderResourceId::from_bytes([1; 16]),
@@ -3218,8 +3228,55 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         )
         .unwrap();
     assert!(
-        iap_with_skill.can_view_skill_for_shadowing(&space_skill_facts, true),
-        "can_view_skill_for_shadowing must remain independent of in_app_provider narrowing"
+        !keeper_space_consent_iap.readonly_abilities_in_project_only(),
+        "Space-wide provider consent must keep project-pinned Keeper shadowing access to Space-root skills"
+    );
+    assert!(
+        keeper_space_consent_iap.can_view_skill_for_shadowing(&space_skill_facts, true),
+        "project-pinned Keeper with Space-wide provider consent must see Space-root skills for shadowing"
+    );
+    let keeper_project_consent_iap = pinned_keeper
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: primary_id.clone(),
+                primary_project: Some(FolderRef {
+                    space_id: primary_id.clone(),
+                    folder_id: pinned_proj.clone(),
+                }),
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            },
+            BTreeMap::from([(
+                primary_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    project_root: Some(pinned_proj.clone()),
+                },
+            )]),
+        )
+        .unwrap();
+    assert!(
+        keeper_project_consent_iap.readonly_abilities_in_project_only(),
+        "project-only provider consent must mark Keeper readonly_abilities_in_project_only"
+    );
+    assert!(
+        !keeper_project_consent_iap.can_view_skill_for_shadowing(&space_skill_facts, true),
+        "project-only provider consent must block Space-root skill shadowing"
+    );
+    let restricted_keeper = pinned_keeper
+        .restrict_to_project(&FolderRef {
+            space_id: primary_id.clone(),
+            folder_id: pinned_proj.clone(),
+        })
+        .unwrap();
+    assert!(
+        restricted_keeper.readonly_abilities_in_project_only(),
+        "restrict_to_project must mark Keeper readonly_abilities_in_project_only"
+    );
+    assert!(
+        !restricted_keeper.can_view_skill_for_shadowing(&space_skill_facts, true),
+        "restrict_to_project must block Space-root skill shadowing on Keeper"
     );
     assert_eq!(
         narrowed_primary_iap
@@ -4072,5 +4129,185 @@ fn normalize_invariants_and_external_narrowing_tiers() {
     assert_eq!(
         base.check_external_not_narrowed(&read_and_write_lost, true, true),
         Err(DomainError::ResourceNotFound)
+    );
+}
+
+#[test]
+fn job_kind_and_ability_mute_ssot_guards_fail_closed() {
+    use notarium_core::ports::{AbilityIdentity, ContentJobKind};
+
+    let principal = PrincipalId::from_bytes([0xE1; 16]);
+    let grant_id = GrantId::from_bytes([0xE2; 16]);
+    let space_id = SpaceId::from_bytes([0xE3; 16]);
+    let other_space_id = SpaceId::from_bytes([0xE4; 16]);
+    let space = Space {
+        id: space_id.clone(),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+
+    let grant_with_enc = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill, DocClass::EncryptedNote]),
+        write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::EncryptedNote]),
+        project_root: None,
+    };
+    let grant_without_enc = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        write_classes: BTreeSet::from([DocClass::UserDoc]),
+        project_root: None,
+    };
+
+    let human_with_enc = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(space_id.clone(), grant_with_enc.clone())]),
+        true,
+    ));
+    let human_no_enc = EngineAuthContext::for_human(VerifiedHuman::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BTreeMap::from([(space_id.clone(), grant_without_enc.clone())]),
+        true,
+    ));
+    let iap_run = human_with_enc
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE5; 16]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            BTreeMap::from([(space_id.clone(), grant_with_enc)]),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([1; 16]),
+                model: ModelProfileId::from_bytes([2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+
+    let enc_export = ContentJobKind::Export {
+        notes: vec![],
+        encrypted: true,
+    };
+    let plain_export = ContentJobKind::Export {
+        notes: vec![],
+        encrypted: false,
+    };
+
+    // Encrypted export requires DocClass::EncryptedNote AND no InAppProvider.
+    assert_eq!(
+        human_with_enc.can_view_job_kind(&space, &enc_export),
+        Ok(())
+    );
+    assert_eq!(
+        human_with_enc.authorize_job_read(&space, Some(&enc_export)),
+        Ok(())
+    );
+    assert_eq!(human_with_enc.authorize_job_write(&space, true), Ok(()));
+
+    assert_eq!(
+        human_no_enc.can_view_job_kind(&space, &enc_export),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        human_no_enc.authorize_job_read(&space, Some(&enc_export)),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        human_no_enc.authorize_job_write(&space, true),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human_no_enc.can_view_job_kind(&space, &plain_export),
+        Ok(())
+    );
+
+    assert_eq!(
+        iap_run.can_view_job_kind(&space, &enc_export),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        iap_run.authorize_job_read(&space, Some(&enc_export)),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    // SSOT `authorize_ability_mute`: lacking capability -> AbilityWriteForbidden;
+    // Cap::AbilityWrite without human_management on missing Space -> AccessDenied;
+    // human_management on missing Space -> ResourceNotFound; tainted -> CrossSpaceTainted.
+    let grant_with_skill_write = SpaceGrant {
+        role: SpaceRole::Owner,
+        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        project_root: None,
+    };
+    let pat = human_no_enc
+        .for_pat(BTreeMap::from([(
+            space_id.clone(),
+            grant_without_enc.clone(),
+        )]))
+        .unwrap();
+    let ability_writer = EngineAuthContext::for_bearer(VerifiedBearer::attest(
+        principal.clone(),
+        grant_id.clone(),
+        BearerCredential::Pat(
+            notarium_core::ids::CredentialTokenId::parse("0123456789ab").unwrap(),
+        ),
+        BTreeMap::from([(space_id.clone(), grant_with_skill_write)]),
+        notarium_core::ports::BearerScope::Write,
+        true,
+    ));
+    let human_mgmt = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            principal,
+            grant_id,
+            BTreeMap::from([(space_id.clone(), grant_without_enc)]),
+            true,
+        )
+        .with_human_management(true),
+    );
+    let other_space_ability = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: other_space_id,
+            note_id: NoteId::from_bytes([0xE7; 16]),
+        },
+    };
+    let own_space_ability = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id,
+            note_id: NoteId::from_bytes([0xE8; 16]),
+        },
+    };
+    assert_eq!(
+        pat.authorize_ability_mute(&other_space_ability),
+        Err(DomainError::AbilityWriteForbidden)
+    );
+    assert_eq!(
+        ability_writer.authorize_ability_mute(&other_space_ability),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human_mgmt.authorize_ability_mute(&other_space_ability),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        human_mgmt.authorize_ability_mute(&own_space_ability),
+        Ok(())
+    );
+    human_mgmt.taint().mark_external_read();
+    assert_eq!(
+        human_mgmt.authorize_ability_mute(&own_space_ability),
+        Err(DomainError::CrossSpaceTainted)
     );
 }

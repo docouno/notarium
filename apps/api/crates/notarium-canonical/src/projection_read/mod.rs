@@ -651,7 +651,10 @@ pub(crate) async fn schema_at(
     const QUERY: &str = "SELECT s.schema_rev_id, s.schema_note_id,
             s.descriptor_fingerprint, s.descriptor_msgpack
         FROM space_field_schemas s
-        WHERE s.space_id = $1 AND s.visibility_seq <= $2
+        JOIN spaces sp ON sp.space_id = s.space_id
+        WHERE s.space_id = $1
+          AND s.visibility_seq <= $2
+          AND (sp.schema_cleared_seq = 0 OR $2 < sp.schema_cleared_seq OR s.visibility_seq > sp.schema_cleared_seq)
         ORDER BY s.visibility_seq DESC, s.schema_rev_id DESC LIMIT 1";
     read_rows!(
         tx,

@@ -6,7 +6,10 @@ use crate::{
     error::ValidationReason,
     ids::*,
     model::{FolderRef, NoteRef},
-    ports::{AuthorityVersion, BearerScope, RevocationSelector, VersionedSelector},
+    ports::{
+        AbilityIdentity, AuthorityVersion, BearerScope, ContentJobKind, RevocationSelector,
+        VersionedSelector,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1032,6 +1035,9 @@ impl EngineAuthContext {
             explicit_project_pinned: true,
             ..self.clone()
         };
+        if let Some(keeper) = narrowed.keeper.as_deref_mut() {
+            keeper.readonly_abilities_in_project_only = true;
+        }
         narrowed.reconcile_in_app_provider_infallible();
         narrowed.ability_write = self.ability_write && Self::has_writable_space(&narrowed.spaces);
         narrowed.normalize(true);
@@ -2534,6 +2540,129 @@ impl EngineAuthContext {
             return Err(DomainError::CrossSpaceTainted);
         }
         self.authorize_write_space_pin(space)
+    }
+
+    /// Untainted visibility check for a Space-level content job.
+    ///
+    /// Enforces whole-Space membership (never project-pinned), active Space lifecycle,
+    /// non-search-indexing/non-Instance access, and blocks `Export { encrypted: true, .. }`
+    /// unless the caller holds `DocClass::EncryptedNote` read access and is not operating
+    /// through an `InAppProvider`.
+    pub fn can_view_job_kind(&self, space: &Space, kind: &ContentJobKind) -> DomainResult<()> {
+        let grant = self
+            .spaces
+            .get(&space.id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if space.lifecycle != SpaceLifecycle::Active || grant.project_root.is_some() {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.can_view_chat(space, None, false)?;
+        if matches!(
+            kind,
+            ContentJobKind::Export {
+                encrypted: true,
+                ..
+            }
+        ) && (!grant.read_classes.contains(&DocClass::EncryptedNote)
+            || self.in_app_provider.is_some())
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    }
+
+    /// Authorizes reading Space-level job metadata (recording cross-space taint once admitted).
+    /// When `kind` is `Some`, validates `can_view_job_kind` before recording taint so
+    /// unauthorized encrypted-export jobs fail closed without tainting.
+    pub fn authorize_job_read(
+        &self,
+        space: &Space,
+        kind: Option<&ContentJobKind>,
+    ) -> DomainResult<()> {
+        if let Some(kind) = kind {
+            self.can_view_job_kind(space, kind)?;
+        } else {
+            let grant = self
+                .spaces
+                .get(&space.id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            if space.lifecycle != SpaceLifecycle::Active || grant.project_root.is_some() {
+                return Err(DomainError::ResourceNotFound);
+            }
+        }
+        self.authorize_chat_read(space, None, false)
+    }
+
+    /// Authorizes creating or mutating a Space-level content job.
+    ///
+    /// When `encrypted_export` is `true`, rejects callers that lack
+    /// `DocClass::EncryptedNote` read access or operate under an `InAppProvider`.
+    pub fn authorize_job_write(&self, space: &Space, encrypted_export: bool) -> DomainResult<()> {
+        self.authorize_space_write(space)?;
+        let grant = self
+            .spaces
+            .get(&space.id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if grant.project_root.is_some() {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        if encrypted_export
+            && (!grant.read_classes.contains(&DocClass::EncryptedNote)
+                || self.in_app_provider.is_some())
+        {
+            return Err(DomainError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// Single source of truth for authorizing ability mute/unmute mutations across
+    /// control-plane and MCP adapters.
+    pub fn authorize_ability_mute(&self, ability: &AbilityIdentity) -> DomainResult<()> {
+        if !(self.human_management() || self.has_cap(Cap::AbilityWrite)) {
+            return Err(DomainError::AbilityWriteForbidden);
+        }
+        if self.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted);
+        }
+        match ability {
+            AbilityIdentity::System { .. } => {
+                if self.is_space_narrowed()
+                    || self.is_explicitly_project_pinned()
+                    || self
+                        .spaces
+                        .values()
+                        .any(|grant| grant.project_root.is_some())
+                    || !self
+                        .spaces
+                        .values()
+                        .any(|grant| grant.read_classes.contains(&DocClass::Skill))
+                {
+                    return Err(DomainError::AbilityWriteForbidden);
+                }
+            }
+            AbilityIdentity::Note { note } => {
+                let grant = self.spaces.get(&note.space_id).ok_or_else(|| {
+                    if self.human_management() {
+                        DomainError::ResourceNotFound
+                    } else {
+                        DomainError::AccessDenied
+                    }
+                })?;
+                if !grant.read_classes.contains(&DocClass::Skill)
+                    || grant.project_root.is_some()
+                    || (self.is_instance_space(&note.space_id)
+                        && (self.is_space_narrowed()
+                            || self.is_explicitly_project_pinned()
+                            || self
+                                .spaces
+                                .values()
+                                .any(|other| other.project_root.is_some())))
+                {
+                    return Err(DomainError::AbilityWriteForbidden);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn authorize_direct_write(

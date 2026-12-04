@@ -376,3 +376,98 @@ pub(crate) fn attachment_info(
         revision: ControlRevision::new(row.revision as u64)?,
     })
 }
+
+pub(crate) fn validate_stored_credential(row: &CredentialsRow) -> Result<(), PortError> {
+    CredentialId::parse(&row.id)?;
+    PrincipalId::parse(&row.owner_id)?;
+    name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if row.secret.is_empty() || row.consent_epoch <= 0 || row.runtime_epoch <= 0 || row.revision < 0
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    stored_limits(row.rpm, row.tpm).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    match row.kind.as_str() {
+        "oidc-client-secret" => {
+            let injection_val: serde_json::Value = parse(&row.injection)?;
+            if !injection_val.is_object() {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            Ok(())
+        }
+        "provider-header-v1" => {
+            let mut inj: CredentialInjection = parse(&row.injection)?;
+            let raw_header = inj.header.clone();
+            injection(&mut inj).map_err(|_| invalid(ValidationReason::InvalidState))?;
+            if inj.header != raw_header {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            credential_info(row)?;
+            Ok(())
+        }
+        _ => Err(invalid(ValidationReason::InvalidState)),
+    }
+}
+
+pub(crate) fn validate_stored_resource(row: &ProviderResourcesRow) -> Result<(), PortError> {
+    name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if row.consent_epoch <= 0 || row.runtime_epoch <= 0 || row.revision < 0 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let parsed =
+        url::Url::parse(&row.base_url).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if row.headers.len() > 65536 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let headers: BTreeMap<String, String> = parse(&row.headers)?;
+    if headers.len() > 16 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    for (k, v) in &headers {
+        let canonical = header(k).map_err(|_| invalid(ValidationReason::InvalidState))?;
+        if canonical != *k || v.is_empty() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    }
+    resource_info(row)?;
+    Ok(())
+}
+
+pub(crate) fn validate_stored_model(row: &ProviderModelsRow) -> Result<(), PortError> {
+    if row.revision < 0 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    model_info(row)?;
+    Ok(())
+}
+
+pub(crate) fn validate_stored_attachment(row: &ProviderAttachmentsRow) -> Result<(), PortError> {
+    let columns_valid = match row.target_kind.as_str() {
+        "personal" => row.target_owner.is_some() && row.target_project.is_none(),
+        "space" => row.target_owner.is_none() && row.target_project.is_none(),
+        "project" => row.target_owner.is_none() && row.target_project.is_some(),
+        _ => false,
+    };
+    if !columns_valid
+        || row.resource_epoch <= 0
+        || row.credential_epoch.is_some_and(|e| e <= 0)
+        || row.revision < 0
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let info = attachment_info(row)?;
+    if info.disclosure.classes.is_empty()
+        || info
+            .disclosure
+            .classes
+            .contains(&notarium_core::classes::DocClass::EncryptedNote)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}

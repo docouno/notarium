@@ -630,7 +630,10 @@ async fn collect_candidates_in_scope(
         match call
             .registry
             .catalog
-            .list_space_abilities(ctx.with_preflight_taint(), proj_folder.clone())
+            .list_space_abilities(
+                call.refresh_space(&ctx)?.with_preflight_taint(),
+                proj_folder.clone(),
+            )
             .await
         {
             Ok(items) => {
@@ -653,7 +656,7 @@ async fn collect_candidates_in_scope(
                     .registry
                     .catalog
                     .projects(
-                        ctx.with_preflight_taint(),
+                        call.refresh_space(&ctx)?.with_preflight_taint(),
                         ControlPageRequest::new(128, cursor.clone())?,
                     )
                     .await
@@ -674,7 +677,10 @@ async fn collect_candidates_in_scope(
                     match call
                         .registry
                         .catalog
-                        .list_project_abilities(ctx.with_preflight_taint(), batch_projects)
+                        .list_project_abilities(
+                            call.refresh_space(&ctx)?.with_preflight_taint(),
+                            batch_projects,
+                        )
                         .await
                     {
                         Ok(items) => {
@@ -721,9 +727,8 @@ async fn collect_candidates_in_scope(
             let Some(scope) = cached else {
                 continue;
             };
-            match corpus::note_metadata_visible_preflight(call, &scope.with_preflight_taint(), meta)
-                .await
-            {
+            let refreshed = call.refresh_space(&scope)?.with_preflight_taint();
+            match corpus::note_metadata_visible_preflight(call, &refreshed, meta).await {
                 Ok(()) => admitted.push(item),
                 Err(err) if corpus::hidden(&err) => {}
                 Err(err) => return Err(err),
@@ -1658,6 +1663,14 @@ async fn use_ability(
         .unwrap_or(DEFAULT_ACTIVATION_TOKENS);
     if !(100..=MAX_ACTIVATION_TOKENS).contains(&budget_tokens) {
         return Err(invalid(ValidationReason::InvalidLimit));
+    }
+
+    if kind == AbilityKind::Role
+        && args.session.is_some()
+        && call.auth.is_external_principal()
+        && call.auth.bearer_scope() == Some(notarium_core::ports::BearerScope::Read)
+    {
+        return Err(DomainError::AccessDenied.into());
     }
 
     let can_replay_bind = kind == AbilityKind::Role

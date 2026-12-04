@@ -316,7 +316,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let schema = call
                 .registry
                 .engine
-                .space_schema(preflight_scope.clone())
+                .space_schema(call.refresh_space(&preflight_scope)?)
                 .await?;
             args.fields.compile(&schema)?
         };
@@ -343,10 +343,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         None
     };
     if allow_user_doc && let Some(request) = request {
+        let refreshed_scope = match call.refresh_space(&preflight_scope) {
+            Ok(s) => s,
+            Err(error) => {
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+        };
         let page = match call
             .registry
             .engine
-            .list_notes(preflight_scope.clone(), request)
+            .list_notes(refreshed_scope, request)
             .await
         {
             Ok(page) => page,
@@ -404,11 +411,24 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let mut admitted_next = None;
             let mut reached_end = false;
             for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
+                let refreshed_scope = match call.refresh_space(&preflight_scope) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        commit_post_target_err(
+                            call,
+                            foreign_space,
+                            targeted_project,
+                            has_previous,
+                            &error,
+                        );
+                        return Err(error);
+                    }
+                };
                 let peek = match call
                     .registry
                     .engine
                     .list_notes(
-                        preflight_scope.clone(),
+                        refreshed_scope,
                         ReadRequest::Continue {
                             cursor: peek_cursor.clone(),
                         },
@@ -507,11 +527,18 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Some(cursor) => (cursor.folders, cursor.folders_cut),
             None => (None, None),
         };
+        let refreshed_scope = match call.refresh_space(&preflight_scope) {
+            Ok(s) => s,
+            Err(error) => {
+                commit_post_target_err(call, foreign_space, targeted_project, has_previous, &error);
+                return Err(error);
+            }
+        };
         let page = match call
             .registry
             .engine
             .list_child_folders(
-                preflight_scope.clone(),
+                refreshed_scope,
                 Some(folder.reference.folder_id.clone()),
                 after.clone(),
                 at_seq,
@@ -559,11 +586,24 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let mut admitted_after = None;
             let mut reached_end = false;
             for _ in 0..MAX_OVERFLOW_PEEK_FOLDERS {
+                let refreshed_scope = match call.refresh_space(&preflight_scope) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        commit_post_target_err(
+                            call,
+                            foreign_space,
+                            targeted_project,
+                            has_previous,
+                            &error,
+                        );
+                        return Err(error);
+                    }
+                };
                 let peek = match call
                     .registry
                     .engine
                     .list_child_folders(
-                        preflight_scope.clone(),
+                        refreshed_scope,
                         Some(folder.reference.folder_id.clone()),
                         Some(peek_after.clone()),
                         folders_cut,
@@ -754,12 +794,12 @@ async fn directory(
     let engine = &call.registry.engine;
     let Some(project) = &target.project else {
         return engine
-            .resolve_folder_path(scope.clone(), None, path.to_owned())
+            .resolve_folder_path(call.refresh_space(scope)?, None, path.to_owned())
             .await;
     };
     let base = Some(project.folder_id.clone());
     let Some(home) = engine
-        .resolve_folder_path(scope.clone(), base.clone(), String::new())
+        .resolve_folder_path(call.refresh_space(scope)?, base.clone(), String::new())
         .await?
     else {
         return Ok(None);
@@ -773,7 +813,7 @@ async fn directory(
     }
     if let Some(relative) = corpus::strip_folder_prefix(path, &home.path)
         && let Some(folder) = engine
-            .resolve_folder_path(scope.clone(), base.clone(), relative)
+            .resolve_folder_path(call.refresh_space(scope)?, base.clone(), relative)
             .await?
     {
         return Ok(Some(folder));
@@ -782,7 +822,7 @@ async fn directory(
     // Resolve project-relative paths first so live subfolders inside the
     // selected project are never shadowed by an older Space-relative alias.
     if let Some(folder) = engine
-        .resolve_folder_path(scope.clone(), base, path.to_owned())
+        .resolve_folder_path(call.refresh_space(scope)?, base, path.to_owned())
         .await?
     {
         return Ok(Some(folder));
@@ -797,7 +837,7 @@ async fn directory(
         .get(&project.space_id)
         .is_some_and(|grant| grant.project_root.is_none())
         && let Some(folder) = engine
-            .resolve_folder_path(alias_scope.clone(), None, path.to_owned())
+            .resolve_folder_path(call.refresh_space(alias_scope)?, None, path.to_owned())
             .await?
         && folder.project.as_ref() == Some(&project.folder_id)
     {
@@ -830,7 +870,7 @@ async fn folder_page(
             .registry
             .engine
             .get_note_metadata(
-                preflight_scope.clone(),
+                call.refresh_space(preflight_scope)?,
                 GetNote {
                     note: id.clone(),
                     revision: None,

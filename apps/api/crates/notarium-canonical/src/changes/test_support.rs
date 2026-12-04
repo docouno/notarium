@@ -1117,4 +1117,137 @@ impl CanonicalStore {
         })
         .await
     }
+
+    #[doc(hidden)]
+    pub async fn read_note_head_updated_at_for_test(
+        &self,
+        space: &notarium_core::ids::SpaceId,
+        note: &NoteId,
+    ) -> Result<(i64, i32), PortError> {
+        let space = space.clone();
+        let note = note.clone();
+        self.with_read_tx(|tx| {
+            Box::pin(async move {
+                let row: Option<(i64, i32)> = match tx {
+                    BackendConn::Sqlite(conn) => sqlx::query_as(
+                        "SELECT updated_at_sec, updated_at_nsec FROM note_heads
+                         WHERE space_id = ? AND note_id = ?",
+                    )
+                    .bind(space.as_str())
+                    .bind(note.as_str())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("sqlite_note_ts", err.to_string()))?,
+                    BackendConn::Postgres(conn) => sqlx::query_as(
+                        "SELECT updated_at_sec, updated_at_nsec FROM note_heads
+                         WHERE space_id = $1 AND note_id = $2",
+                    )
+                    .bind(space.as_str())
+                    .bind(note.as_str())
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(|err| internal_not_committed("pg_note_ts", err.to_string()))?,
+                };
+                row.ok_or_else(|| DomainError::ResourceNotFound.into())
+            })
+        })
+        .await
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_diagnostic_chat_proposal_for_test(
+        &self,
+        space: &notarium_core::ids::SpaceId,
+        thread: &ChatThreadId,
+        entry_seq: ThreadEntrySeq,
+        model_entry_seq: ThreadEntrySeq,
+        call_id: &notarium_core::ids::CommandKey,
+        effect_kind: &str,
+        envelope_json: &str,
+        created_space_seq: SpaceSeq,
+    ) -> Result<(), PortError> {
+        let space = space.clone();
+        let thread = thread.clone();
+        let call_id = call_id.clone();
+        let effect_kind = effect_kind.to_owned();
+        let envelope_json = envelope_json.to_owned();
+        let digest = *blake3::hash(envelope_json.as_bytes()).as_bytes();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                match tx {
+                    BackendConn::Sqlite(conn) => {
+                        sqlx::query(
+                            "UPDATE chat_entries SET ext_space_tainted = 1
+                             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_taint_tool_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "INSERT INTO chat_proposals(
+                                 space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                                 effect_kind, envelope_json, envelope_blake3, created_space_seq
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .bind(model_entry_seq.get() as i64)
+                        .bind(call_id.as_str())
+                        .bind(&effect_kind)
+                        .bind(&envelope_json)
+                        .bind(digest.as_slice())
+                        .bind(created_space_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("sqlite_ins_prop_diag", err.to_string())
+                        })?;
+                    }
+                    BackendConn::Postgres(conn) => {
+                        sqlx::query(
+                            "UPDATE chat_entries SET ext_space_tainted = 1
+                             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_taint_tool_diag", err.to_string())
+                        })?;
+                        sqlx::query(
+                            "INSERT INTO chat_proposals(
+                                 space_id, thread_id, entry_seq, model_entry_seq, call_id,
+                                 effect_kind, envelope_json, envelope_blake3, created_space_seq
+                             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        )
+                        .bind(space.as_str())
+                        .bind(thread.as_str())
+                        .bind(entry_seq.get() as i64)
+                        .bind(model_entry_seq.get() as i64)
+                        .bind(call_id.as_str())
+                        .bind(&effect_kind)
+                        .bind(&envelope_json)
+                        .bind(digest.as_slice())
+                        .bind(created_space_seq.get() as i64)
+                        .execute(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("pg_ins_prop_diag", err.to_string())
+                        })?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
 }

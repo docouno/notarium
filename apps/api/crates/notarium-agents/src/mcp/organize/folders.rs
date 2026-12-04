@@ -1042,8 +1042,26 @@ pub(super) async fn handle(
         call.mark_committed();
     }
     let stable_ancestors =
-        ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await?;
-    let proof = corpus::folder_metadata(call, &scope, &current).await?;
+        match ancestors_unchanged(call, &scope, &current, &route.ancestor_revisions).await {
+            Ok(stable) => stable,
+            Err(error) if in_app && corpus::hidden(&error) => {
+                tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
+                return Ok(json!({"outcome": "unchanged"}));
+            }
+            Err(error) => {
+                return Err(super::super::note_tools::post_commit_error(LABEL, error));
+            }
+        };
+    let proof = match corpus::folder_metadata(call, &scope, &current).await {
+        Ok(proof) => proof,
+        Err(error) if in_app && corpus::hidden(&error) => {
+            tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
+            return Ok(json!({"outcome": "unchanged"}));
+        }
+        Err(error) => {
+            return Err(super::super::note_tools::post_commit_error(LABEL, error));
+        }
+    };
     let mut result = json!({
         "outcome": "unchanged",
         "folderId": current.reference.folder_id,
@@ -1052,12 +1070,18 @@ pub(super) async fn handle(
     if stable_ancestors {
         result["path"] = proof["path"].clone();
         if name == ToolName::RenameProject {
-            let space = proof["spaceSlug"]
-                .as_str()
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-            let slug = proof["projectSlug"]
-                .as_str()
-                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let space = proof["spaceSlug"].as_str().ok_or_else(|| {
+                super::super::note_tools::post_commit_error(
+                    LABEL,
+                    invalid(ValidationReason::InvalidState),
+                )
+            })?;
+            let slug = proof["projectSlug"].as_str().ok_or_else(|| {
+                super::super::note_tools::post_commit_error(
+                    LABEL,
+                    invalid(ValidationReason::InvalidState),
+                )
+            })?;
             result["handle"] = Value::String(format!("{space}/{slug}"));
             result["displayName"] = proof["name"].clone();
         }
@@ -1074,6 +1098,7 @@ async fn replay_folder_unchanged(
     folder: &FolderId,
     in_app: bool,
 ) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
     let route_scope = scope.scope();
     let fenced = call.corpus_writer(scope.clone()).await?;
     let snapshot = match snapshot_by_id(call, scope, folder).await {
@@ -1108,7 +1133,9 @@ async fn replay_folder_unchanged(
                     tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
                     return Ok(json!({"outcome": "unchanged"}));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                }
             }
         } else {
             false
@@ -1120,16 +1147,24 @@ async fn replay_folder_unchanged(
                     tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
                     return Ok(json!({"outcome": "unchanged"}));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                }
             };
             result["path"] = proof["path"].clone();
             if name == ToolName::RenameProject {
-                let space = proof["spaceSlug"]
-                    .as_str()
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                let slug = proof["projectSlug"]
-                    .as_str()
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let space = proof["spaceSlug"].as_str().ok_or_else(|| {
+                    super::super::note_tools::post_commit_error(
+                        LABEL,
+                        invalid(ValidationReason::InvalidState),
+                    )
+                })?;
+                let slug = proof["projectSlug"].as_str().ok_or_else(|| {
+                    super::super::note_tools::post_commit_error(
+                        LABEL,
+                        invalid(ValidationReason::InvalidState),
+                    )
+                })?;
                 result["handle"] = Value::String(format!("{space}/{slug}"));
                 result["displayName"] = proof["name"].clone();
             }
@@ -1138,7 +1173,7 @@ async fn replay_folder_unchanged(
                 tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
                 return Ok(json!({"outcome": "unchanged"}));
             }
-            return Err(error);
+            return Err(super::super::note_tools::post_commit_error(LABEL, error));
         }
     } else {
         let folder_ref = FolderRef {

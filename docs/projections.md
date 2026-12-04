@@ -30,8 +30,11 @@ synchronizes the file before publishing its trusted digest and nonce. Opening
 checks the format (`v2`), locked CRoaring ABI, Space and history, section bounds
 and alignment, and single-pass BLAKE3 digest before using aligned bitmap views.
 Resident mappings have a bounded least-recently-used pool with defaults of 64
-Spaces on Desktop and 256 on Server and Cloud. On Unix, purges unlink erased
-checkpoint files immediately while active mappings remain valid until released.
+Spaces on Desktop and 256 on Server and Cloud. On Unix, hard purges immediately
+fence reads of stale cuts across derived and canonical paths; physical unlinking
+of obsolete `.mmap` checkpoint files for the active history happens as the
+projector catches up past the purge, while active mappings remain valid until
+released.
 
 The projector consumes complete canonical commands and advances durable
 watermarks at command boundaries. Ordinary incremental commands apply directly

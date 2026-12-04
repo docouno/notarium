@@ -7,12 +7,13 @@ use crate::{
     unicode::lookup_key,
 };
 use notarium_core::{
-    DomainResult,
-    classes::DocClass,
+    DomainError, DomainResult,
+    classes::{DocClass, authorize_field_key},
     document::*,
-    error::Diagnostic,
+    error::{Diagnostic, ValidationReason},
     ids::*,
     patch::{CarrierEditOrigin, CarrierPatchPlan},
+    ports::LinkTarget,
     span::ByteSpan,
     value::YamlValue,
 };
@@ -232,4 +233,77 @@ fn links_and_tags(
             .map(|(key, source_spans)| TagKey { key, source_spans })
             .collect(),
     ))
+}
+
+/// Validates a typed link relation key before serializing `- <relation>: [[...]]`.
+pub fn validate_link_relation(raw: &str) -> DomainResult<&str> {
+    let rel = raw.trim();
+    if rel.is_empty()
+        || rel.chars().any(char::is_control)
+        || rel.contains([':', '[', ']', '|', '\\'])
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    authorize_field_key(rel)?;
+    Ok(rel)
+}
+
+/// Validates a wikilink display label (`[[target|label]]`).
+pub fn validate_link_label(raw: &str) -> DomainResult<&str> {
+    let label = raw.trim();
+    if label.is_empty()
+        || label.chars().any(char::is_control)
+        || label.contains(['[', ']', '|', '\\'])
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(label)
+}
+
+/// Validates an authored wikilink name (`LinkTarget::AuthoredName`).
+///
+/// Rejects stable `NoteId` / `FolderId` tokens and path/fragment navigation
+/// characters (`/`, `#`, `.`, `..`, `\`, control chars) so authored links can
+/// never forge a `WikiTargetKind::StableNoteId` edge or traverse folders.
+pub fn validate_authored_link_name(raw: &str) -> DomainResult<&str> {
+    let name = validate_link_label(raw)?;
+    if name.contains(['/', '#'])
+        || matches!(name, "." | "..")
+        || NoteId::parse(name).is_ok()
+        || FolderId::parse(name).is_ok()
+    {
+        return Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        ));
+    }
+    Ok(name)
+}
+
+/// Single source of truth for validating and formatting a typed wikilink line
+/// shared by `notarium-canonical` and `notarium-agents`.
+pub fn format_link_line(
+    relation: &str,
+    target: &LinkTarget,
+    label: Option<&str>,
+) -> DomainResult<String> {
+    let rel = validate_link_relation(relation)?;
+    let (target_token, accepts_label) = match target {
+        LinkTarget::Note(note) => (note.as_str(), true),
+        LinkTarget::Folder(folder) => (folder.as_str(), false),
+        LinkTarget::AuthoredName(name) => (validate_authored_link_name(name)?, false),
+    };
+    match label {
+        None => Ok(format!("- {rel}: [[{target_token}]]\n")),
+        Some(raw_label) if accepts_label => {
+            let clean = validate_link_label(raw_label)?;
+            Ok(format!("- {rel}: [[{target_token}|{clean}]]\n"))
+        }
+        Some(_) => Err(DomainError::validation(
+            ValidationReason::InvalidPathComponent,
+        )),
+    }
 }

@@ -351,7 +351,7 @@ pub(super) async fn check(
     );
 
     let mut collision = req.clone();
-    collision.input.target = LinkTarget::AuthoredName(note.as_str().into());
+    collision.input.target = LinkTarget::AuthoredName("Different Target Title".into());
     assert!(matches!(
         store.link(ctx.clone(), collision.clone()).await,
         Err(PortError::Domain(DomainError::IdempotencyKeyReused))

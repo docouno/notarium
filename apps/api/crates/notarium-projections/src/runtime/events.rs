@@ -1156,24 +1156,14 @@ async fn space_delivery<'engine>(
             }
         } else {
             if let SpaceEventKind::Job(job) = &event.kind {
-                let Some(grant) = ctx.auth().spaces().get(&event.scope.space_id) else {
-                    return Ok(None);
-                };
-                if grant.project_root.is_some()
-                    || ctx
-                        .auth()
-                        .can_view_chat(permit.space(), None, false)
-                        .is_err()
+                if ctx
+                    .auth()
+                    .can_view_job_kind(permit.space(), &job.kind)
+                    .is_err()
                 {
                     return Ok(None);
                 }
-                if let ContentJobKind::Export { notes, encrypted } = &job.kind {
-                    if *encrypted
-                        && (!grant.read_classes.contains(&DocClass::EncryptedNote)
-                            || ctx.auth().in_app_provider().is_some())
-                    {
-                        return Ok(None);
-                    }
+                if let ContentJobKind::Export { notes, .. } = &job.kind {
                     for note in notes {
                         if !can_view_note(ctx, &permit, note)? {
                             return Ok(None);

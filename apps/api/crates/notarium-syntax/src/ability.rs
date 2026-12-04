@@ -31,7 +31,7 @@ pub fn normalize_ability_name(raw: &str) -> DomainResult<String> {
     {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
-    let lowered = trimmed.to_lowercase();
+    let lowered = crate::unicode::lookup_key(trimmed);
     if lowered.len() > MAX_ABILITY_NAME_BYTES || lowered == "." || lowered == ".." {
         return Err(DomainError::validation(ValidationReason::InvalidState));
     }
@@ -289,6 +289,21 @@ mod tests {
                 space_id: Some(sp),
                 note_id: NoteId::parse("architecture").unwrap(),
             }
+        );
+    }
+
+    #[test]
+    fn normalize_ability_name_uses_unicode_lookup_key_parity() {
+        // NFC vs NFD and Unicode case-folding (`Straße` == `strasse`) must collapse identically.
+        let nfc = "caf\u{00E9}-skill";
+        let nfd = "cafe\u{0301}-skill";
+        assert_eq!(
+            normalize_ability_name(nfc).unwrap(),
+            normalize_ability_name(nfd).unwrap()
+        );
+        assert_eq!(
+            normalize_ability_name("Stra\u{00DF}e").unwrap(),
+            normalize_ability_name("STRASSE").unwrap()
         );
     }
 }

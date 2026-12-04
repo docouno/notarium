@@ -13919,11 +13919,18 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         "start_session and recent_activity must not taint a clean human caller via discarded chat threads"
     );
 
-    // Second: after a note purge (triggering PurgeResync -> ChangeRead::Seed),
-    // start_session must likewise leave a clean human caller untainted.
+    // Second: after a note purge, verify BOTH `ChangeRead::Log` returning `PurgeResync`
+    // AND an explicit `ChangeRead::Seed` read leave a clean human caller untainted (in
+    // addition to `start_session` + `recent_activity`).
     let purge_owner = fresh_owner(fixture).await;
     let purge_personal =
         SpaceContext::new(purge_owner.auth().clone(), pscope.clone(), budget()).unwrap();
+    let pre_purge_seq = fixture
+        .canonical
+        .read_space(&pscope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
     let purge_note_id = NoteId::from_bytes([0xD5; 16]);
     let purge_created = fixture
         .canonical
@@ -14001,6 +14008,58 @@ async fn delta_log_and_seed_with_tainted_chat_assertions(
         )
         .await
         .unwrap();
+
+    let post_purge_seq = fixture
+        .canonical
+        .read_space(&pscope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let clean_seed_caller = fresh_owner(fixture).await;
+    let log_res = fixture
+        .canonical
+        .read_changes(
+            SpaceContext::new(clean_seed_caller.auth().clone(), pscope.clone(), budget()).unwrap(),
+            notarium_core::ports::ChangeRead::Log {
+                after: notarium_core::receipt::ChangeCursor {
+                    scope: pscope.clone(),
+                    after: pre_purge_seq,
+                },
+                through: post_purge_seq,
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            log_res,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::PurgeResync
+        ),
+        "pre-purge ChangeRead::Log cursor must trigger ValidationReason::PurgeResync, got {log_res:?}"
+    );
+    let seed_res = fixture
+        .canonical
+        .read_changes(
+            SpaceContext::new(clean_seed_caller.auth().clone(), pscope.clone(), budget())
+                .unwrap()
+                .with_preflight_taint(),
+            notarium_core::ports::ChangeRead::Seed {
+                scope: pscope.clone(),
+                cutoff: Some(post_purge_seq),
+                limit: PageLimit::new(50).unwrap(),
+            },
+        )
+        .await
+        .expect("explicit ChangeRead::Seed after PurgeResync must succeed");
+    assert!(
+        matches!(seed_res, notarium_core::ports::ChangeReadResult::Seed(_)),
+        "expected ChangeReadResult::Seed, got {seed_res:?}"
+    );
+    assert!(
+        !clean_seed_caller.auth().taint().is_tainted(),
+        "PurgeResync and explicit preflight ChangeRead::Seed must leave a clean caller untainted"
+    );
 
     let clean_caller = fresh_owner(fixture).await;
     let resp = fixture

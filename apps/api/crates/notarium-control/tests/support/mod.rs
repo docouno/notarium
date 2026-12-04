@@ -72,14 +72,15 @@ pub fn command(
         expected,
     }
 }
-pub struct Clock(pub AtomicI64);
+pub struct Clock(pub AtomicI64, pub AtomicUsize);
 impl Default for Clock {
     fn default() -> Self {
-        Self(AtomicI64::new(1_700_000_000_000))
+        Self(AtomicI64::new(1_700_000_000_000), AtomicUsize::new(0))
     }
 }
 impl ControlClock for Clock {
     fn now_ms(&self) -> Result<i64, PortError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.load(Ordering::SeqCst))
     }
 }

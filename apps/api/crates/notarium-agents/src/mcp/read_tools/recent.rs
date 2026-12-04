@@ -407,6 +407,7 @@ pub(super) async fn recent(
                 continue;
             }
             if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
+                candidate_cap_truncated = true;
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.stopped_early = true;
                     prog.truncated = true;
@@ -414,6 +415,7 @@ pub(super) async fn recent(
                 continue;
             }
             if drain_mode && !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
+                candidate_cap_truncated = true;
                 if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                     prog.stopped_early = true;
                     prog.truncated = true;
@@ -422,22 +424,51 @@ pub(super) async fn recent(
             }
             let space_project_confined = auth_project_pinned
                 || !call.auth.can_access_space_wide(&target.scope.space_id)
-                || prepared.project_only.is_some();
+                || (!external && (target.project.is_some() || prepared.project_only.is_some()));
+            let confined_project_id = prepared
+                .project_only
+                .as_ref()
+                .map(|p| p.folder_id.clone())
+                .or_else(|| {
+                    read_scope
+                        .auth()
+                        .spaces()
+                        .get(&target.scope.space_id)
+                        .and_then(|grant| grant.project_root.clone())
+                });
+            let use_project_recent = confined_project_id.is_some()
+                && !cursor_mode
+                && (space_project_confined || !drain_mode);
             prepared_targets[index] = Some(prepared);
             let mut effective_after = start_after;
             let space_window = PageLimit::new(SPACE_WINDOW)?;
+            let call_ref: &ToolCallContext<'_> = call;
             let read_once = |scope: SpaceContext, after: SpaceSeq| {
-                call.registry.engine.recent_activity(
-                    scope,
-                    ChangeRead::Log {
-                        after: ChangeCursor {
+                let refreshed = call_ref.refresh_space(&scope);
+                let project_id = confined_project_id.clone();
+                let since_ts = since.after_timestamp();
+                async move {
+                    let scope = refreshed?;
+                    let req = if use_project_recent {
+                        ChangeRead::ProjectRecent {
                             scope: target.scope.clone(),
-                            after,
-                        },
-                        through: target.last_seq,
-                        limit: space_window,
-                    },
-                )
+                            project: project_id.expect("project_id checked"),
+                            through: target.last_seq,
+                            after_timestamp: since_ts,
+                            limit: space_window,
+                        }
+                    } else {
+                        ChangeRead::Log {
+                            after: ChangeCursor {
+                                scope: target.scope.clone(),
+                                after,
+                            },
+                            through: target.last_seq,
+                            limit: space_window,
+                        }
+                    };
+                    call_ref.registry.engine.recent_activity(scope, req).await
+                }
             };
             // Change-log discovery scans non-note entries (including chat threads) that
             // `recent_activity` discards before emitting notes; always use preflight taint
@@ -529,6 +560,7 @@ pub(super) async fn recent(
                     }
                     if !external && candidates.len() >= MAX_IN_APP_CANDIDATES {
                         if drain_mode {
+                            candidate_cap_truncated = true;
                             if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                                 prog.stopped_early = true;
                                 prog.truncated = true;
@@ -539,6 +571,7 @@ pub(super) async fn recent(
                         return Err(invalid(ValidationReason::BudgetExceeded));
                     }
                     if drain_mode && external && candidates.len() >= MAX_CANDIDATES {
+                        candidate_cap_truncated = true;
                         if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                             prog.stopped_early = true;
                             prog.truncated = true;
@@ -549,20 +582,35 @@ pub(super) async fn recent(
                     candidates.push(Candidate { index, change });
                     space_candidates += 1;
                 }
+                if use_project_recent {
+                    if !page.complete {
+                        scan_cap_truncated = true;
+                        if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                            prog.truncated = true;
+                        }
+                    }
+                    if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                        prog.page_end = Some(page.next.after);
+                    }
+                    break;
+                }
                 if drain_mode {
                     if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
                         prog.page_end = Some(page.next.after);
-                        if !page.complete {
-                            prog.truncated = true;
-                        }
                     }
                     if page.complete || hit_candidate_cap {
                         if !page.complete {
                             scan_cap_truncated = true;
+                            if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                                prog.truncated = true;
+                            }
                         }
                         break;
                     }
                     if !space_project_confined && space_candidates > 0 {
+                        if let Some(prog) = space_progress.get_mut(&target.scope.space_id) {
+                            prog.truncated = true;
+                        }
                         break;
                     }
                     if pages_scanned >= MAX_SCAN_PAGES_PER_SPACE {
@@ -693,6 +741,7 @@ pub(super) async fn recent(
             metadata_probes += 1;
             if !external && metadata_probes > MAX_METADATA_PROBES {
                 if drain_mode {
+                    candidate_cap_truncated = true;
                     if let Some(prog) = space_progress.get_mut(&change.cursor.scope.space_id) {
                         prog.truncated = true;
                     }
@@ -958,9 +1007,10 @@ pub(super) async fn recent(
                 result["cursor"] = json!(encoded);
                 result["resyncRequired"] = json!(effective_resync);
             } else {
-                // Under project-confined InAppProvider reads, never disclose Space-wide
-                // sequence volume from unconsented projects or hidden Spaces.
-                result["truncated"] = json!(visible_limit_truncated || scan_cap_truncated);
+                // Under project-confined reads, report only project-local truncation
+                // (never Space-wide sequence volume from unconsented projects or hidden Spaces).
+                result["truncated"] =
+                    json!(visible_limit_truncated || scan_cap_truncated || candidate_cap_truncated);
             }
         }
         Ok(result)

@@ -84,16 +84,16 @@ impl ProjectionEngine {
         ctx: &SpaceContext,
         query: &GraphQuery,
     ) -> Result<GraphResult, PortError> {
+        if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let scope = ctx.scope();
+        if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
+            && let Ok(permit) = live.try_read()
+        {
+            can_view_graph_query(&permit, ctx, permit.root_folder_id(), &query.tier)?;
+        }
         let cut = if let Some(causal) = &query.causal {
-            if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let scope = ctx.scope();
-            if let Ok(live) = self.canonical.live_visibility_fence().space(scope)
-                && let Ok(permit) = live.try_read()
-            {
-                can_view_graph_query(&permit, ctx, permit.root_folder_id(), &query.tier)?;
-            }
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
             let base = match self.published_cut(scope) {
                 Ok(cut) => cut,
@@ -298,6 +298,14 @@ impl ProjectionEngine {
         after: Option<&NoteLinkCursor>,
         limit: PageLimit,
     ) -> Result<NoteLinkPage, PortError> {
+        if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if let Ok(live) = self.canonical.live_visibility_fence().space(ctx.scope())
+            && let Ok(permit) = live.try_read()
+        {
+            super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
+        }
         let cut = self.published_cut(ctx.scope())?;
         let index = self.open_index_async(&cut).await?;
         // Authorize Space entry BEFORE looking up dense_id so cross-space

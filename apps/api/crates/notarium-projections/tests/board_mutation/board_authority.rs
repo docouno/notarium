@@ -42,6 +42,8 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     ))
     .await;
     Box::pin(keeper_readonly_abilities_isolation_on_changes_events_and_graph(store, runtime)).await;
+    Box::pin(hard_purge_of_current_schema_clears_without_resurrecting_superseded(store, runtime))
+        .await;
 }
 
 async fn ack_retry_delivers_the_published_change(
@@ -2957,6 +2959,10 @@ async fn rollback_preserves_updated_at_sort_and_pre_run_manual_order(
         .map(|row| row.card.document.provenance().reference().note_id.clone())
         .collect();
     assert_eq!(vd_before_ids, vec![newer.note.clone(), older.note.clone()]);
+    let older_ts_before = store
+        .read_note_head_updated_at_for_test(&scope.space_id, &older.note)
+        .await
+        .unwrap();
 
     tokio::time::sleep(Duration::from_millis(15)).await;
     let run_d = AgentRunId::from_bytes(random_bytes());
@@ -2983,12 +2989,28 @@ async fn rollback_preserves_updated_at_sort_and_pre_run_manual_order(
     );
     edit_older.preconditions.revision = Some(older.revision.clone());
     store.edit_note(agent_d.clone(), edit_older).await.unwrap();
+    let older_ts_after_edit = store
+        .read_note_head_updated_at_for_test(&scope.space_id, &older.note)
+        .await
+        .unwrap();
+    assert!(
+        older_ts_after_edit > older_ts_before,
+        "agent edit must visibly advance note_heads.updated_at_sec/nsec ({older_ts_before:?} -> {older_ts_after_edit:?})"
+    );
     sync(store, runtime, &scope).await;
 
     store
         .rollback_agent_run_by_id(owner.clone(), mutation(&owner, run_d))
         .await
         .unwrap();
+    let older_ts_after_rollback = store
+        .read_note_head_updated_at_for_test(&scope.space_id, &older.note)
+        .await
+        .unwrap();
+    assert_eq!(
+        older_ts_after_rollback, older_ts_before,
+        "rollback must restore exact note_heads.updated_at_sec/nsec"
+    );
     sync(store, runtime, &scope).await;
     let vd_after_ids: Vec<NoteId> = query(&engine, owner.clone(), vd)
         .await
@@ -3044,5 +3066,169 @@ async fn rollback_preserves_updated_at_sort_and_pre_run_manual_order(
     assert_eq!(
         root_after.cover_note, None,
         "rolling back a run-created root cover page must clear folder_heads.cover_note_id"
+    );
+}
+
+async fn hard_purge_of_current_schema_clears_without_resurrecting_superseded(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    use notarium_canonical::UpdateSpaceSchema;
+    use notarium_core::{
+        ports::{DeleteDisposition, DeleteNote, Preconditions},
+        query::{FieldSchema, FieldType, ScalarType},
+    };
+
+    let (scope, owner) = open_space(store).await;
+    sync(store, runtime, &scope).await;
+    let engine = runtime.engine();
+
+    // Publish schema v1 (`status: string`), then supersede it with schema v2 (`priority: number`).
+    let schema_v1_note = NoteId::from_bytes(random_bytes());
+    let mut fields_v1 = BTreeMap::new();
+    fields_v1.insert(
+        "status".to_owned(),
+        FieldSchema {
+            kind: FieldType::Scalar(ScalarType::String),
+            nullable: false,
+        },
+    );
+    let v1_committed = store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_v1_note,
+                    parent: None,
+                    slug: "schema-v1".into(),
+                    carrier: "---\ntitle: Schema V1\n---\n".into(),
+                    schema: fields_v1,
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    let schema_v2_note = NoteId::from_bytes(random_bytes());
+    let mut fields_v2 = BTreeMap::new();
+    fields_v2.insert(
+        "priority".to_owned(),
+        FieldSchema {
+            kind: FieldType::Scalar(ScalarType::Number),
+            nullable: false,
+        },
+    );
+    let v2_committed = store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: schema_v2_note.clone(),
+                    parent: None,
+                    slug: "schema-v2".into(),
+                    carrier: "---\ntitle: Schema V2\n---\n".into(),
+                    schema: fields_v2,
+                    expected_schema_revision: Some(v1_committed.value.schema_revision),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+    let canonical_before = store
+        .space_schema_snapshot(owner.clone(), None)
+        .await
+        .unwrap()
+        .fields;
+    assert!(
+        canonical_before.contains_key("priority") && !canonical_before.contains_key("status"),
+        "active schema before purge must be v2 (priority only), got {canonical_before:?}"
+    );
+    let snap_before = engine
+        .acquire_snapshot(owner.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        snap_before
+            .filter_notes(&FieldFilterAstV1 {
+                version: 1,
+                predicate: Predicate::Eq {
+                    key: "priority".into(),
+                    value: ScalarValue::String("not-a-number".into()),
+                },
+            })
+            .await
+            .is_err(),
+        "projected schema before purge must enforce v2 priority:Number"
+    );
+
+    // Trash and hard-purge the active schema v2 note.
+    let mut trash_mut = mutation(
+        &owner,
+        DeleteNote {
+            note: schema_v2_note.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    trash_mut.preconditions = Preconditions {
+        revision: Some(v2_committed.value.note_revision),
+        ..Preconditions::default()
+    };
+    let trashed = store.delete_note(owner.clone(), trash_mut).await.unwrap();
+    let mut purge_mut = mutation(
+        &owner,
+        DeleteNote {
+            note: schema_v2_note,
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    purge_mut.preconditions = Preconditions {
+        revision: Some(trashed.value.revision),
+        ..Preconditions::default()
+    };
+    store.delete_note(owner.clone(), purge_mut).await.unwrap();
+    sync(store, runtime, &scope).await;
+
+    let canonical_after = store
+        .space_schema_snapshot(owner.clone(), None)
+        .await
+        .unwrap()
+        .fields;
+    assert!(
+        canonical_after.is_empty(),
+        "hard-purging active schema note must leave canonical schema empty (never resurrecting v1): {canonical_after:?}"
+    );
+    let snap_after = engine
+        .acquire_snapshot(owner.clone(), CausalBasis::Await(Default::default()))
+        .await
+        .unwrap();
+    assert!(
+        snap_after
+            .filter_notes(&FieldFilterAstV1 {
+                version: 1,
+                predicate: Predicate::Eq {
+                    key: "priority".into(),
+                    value: ScalarValue::String("now-untyped".into()),
+                },
+            })
+            .await
+            .is_ok(),
+        "projected watermark.schema must clear v2 priority after hard purge"
+    );
+    assert!(
+        snap_after
+            .filter_notes(&FieldFilterAstV1 {
+                version: 1,
+                predicate: Predicate::Eq {
+                    key: "status".into(),
+                    value: ScalarValue::Number(notarium_core::value::ExactNumber::from(1i64)),
+                },
+            })
+            .await
+            .is_ok(),
+        "projected watermark.schema must NOT resurrect superseded v1 status:String after hard purge"
     );
 }

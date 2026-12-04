@@ -20,7 +20,7 @@ use notarium_core::{
         Direction, FieldObservation, FieldSchema, FieldValue, Predicate, SortCell, SortColumn,
         SortSpec, SortTuple,
     },
-    value::{ExactNumber, ScalarValue, Timestamp},
+    value::{ScalarValue, Timestamp},
 };
 
 use notarium_syntax::unicode::lookup_key;
@@ -114,6 +114,7 @@ pub fn plan_notes(
         LifecycleMask::Trashed => 1_u8,
         LifecycleMask::ActiveAndTrashed => 2_u8,
     };
+    let normalized_tag = query.tag.as_deref().map(lookup_key);
     fingerprint(
         b"notarium-note-query-v1",
         &(
@@ -122,7 +123,7 @@ pub fn plan_notes(
             &query.classes,
             lifecycle,
             &query.filter,
-            &query.tag,
+            &normalized_tag,
             &query.sort,
             schema_revision,
         ),
@@ -299,8 +300,9 @@ pub fn note_source_candidates(
 ) -> Result<Bitmap, PortError> {
     universe.and_inplace(&class_union(index, &query.classes)?);
     if let Some(tag) = &query.tag {
+        let normalized = lookup_key(tag);
         universe = index
-            .tag_candidates(tag, &universe)
+            .tag_candidates(&normalized, &universe)
             .map_err(index_failure)?
             .into_possible();
     }
@@ -412,6 +414,9 @@ fn posting(index: &IndexView, key: &PostingKey) -> Result<Bitmap, PortError> {
 pub fn group_key(field: Option<&FieldObservation<FieldValue>>) -> GroupKey {
     match field {
         None | Some(FieldObservation::Absent) => GroupKey::Absent,
+        Some(FieldObservation::Ok(FieldValue::Scalar(ScalarValue::Number(value)))) => {
+            GroupKey::Value(ScalarValue::Number(value.canonicalize()))
+        }
         Some(FieldObservation::Ok(FieldValue::Scalar(value))) => GroupKey::Value(value.clone()),
         Some(FieldObservation::Ok(FieldValue::List(values))) if values.is_empty() => {
             GroupKey::EmptyList
@@ -1459,21 +1464,6 @@ impl<'a> HeaderRow<'a> {
     }
 }
 
-fn exact_number_same_encoding(left: &ExactNumber, right: &ExactNumber) -> bool {
-    let l = left.as_json();
-    let r = right.as_json();
-    if let (Some(a), Some(b)) = (l.as_u64(), r.as_u64()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
-        return a == b;
-    }
-    if l.is_f64() && r.is_f64() {
-        return l.as_f64().map(f64::to_bits) == r.as_f64().map(f64::to_bits);
-    }
-    false
-}
-
 fn admitted_rank<'a>(
     input: &'a WindowInput<'_>,
     dense_id: u32,
@@ -1489,16 +1479,6 @@ fn admitted_rank<'a>(
     else {
         return Ok(None);
     };
-    // The canonical writer binds a ranked placement to the group's encoded
-    // identity. Equal numeric values can still carry different authored kinds.
-    if let (
-        GroupKey::Value(ScalarValue::Number(rank_num)),
-        GroupKey::Value(ScalarValue::Number(group_num)),
-    ) = (&rank.group, group)
-        && !exact_number_same_encoding(rank_num, group_num)
-    {
-        return Ok(None);
-    }
     Ok(Some(&rank.rank))
 }
 

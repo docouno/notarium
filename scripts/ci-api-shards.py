@@ -181,8 +181,9 @@ def select_binaries(events, selected):
 
 RUN_TESTS = r"""
 run_doc_tests=$1
-linked_paths=$2
-shift 2
+run_bench_tests=$2
+linked_paths=$3
+shift 3
 sysroot_libdir=$(rustc --print target-libdir)
 (
     export LD_LIBRARY_PATH="$CARGO_TARGET_DIR/debug/deps:$CARGO_TARGET_DIR/debug:$sysroot_libdir${linked_paths:+:$linked_paths}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -192,6 +193,9 @@ sysroot_libdir=$(rustc --print target-libdir)
         shift 2
     done
 )
+if [ "$run_bench_tests" = true ]; then
+    cargo test --locked --offline --package fitness-gates --example d3_benchmarks --features storage-bench
+fi
 if [ "$run_doc_tests" = true ]; then
     cargo test --locked --offline --workspace --doc
 fi
@@ -232,7 +236,9 @@ def run_shard(data, members, shard_id):
         ["sh", "docker/storage-fixtures/with-storage-fixtures.sh", "exec-custom",
          "sh", "scripts/control-db-fixture.sh", "run",
          *devkit, "sh", "-eu", "-c", RUN_TESTS, "sh",
-         str(shard["runs_doc_tests"]).lower(), ":".join(linked_dirs),
+         str(shard["runs_doc_tests"]).lower(),
+         str("fitness-gates" in shard["crates"]).lower(),
+         ":".join(linked_dirs),
          *(arg for test in tests for arg in test)],
     )
 

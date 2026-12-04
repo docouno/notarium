@@ -158,51 +158,7 @@ fn authorize_ability_mute_target(
     auth: &notarium_core::auth::EngineAuthContext,
     ability: &AbilityIdentity,
 ) -> Result<(), PortError> {
-    if !(auth.human_management() || auth.has_cap(Cap::AbilityWrite)) {
-        return Err(DomainError::AbilityWriteForbidden.into());
-    }
-    if auth.taint().is_tainted() {
-        return Err(DomainError::CrossSpaceTainted.into());
-    }
-    match ability {
-        AbilityIdentity::System { .. } => {
-            if auth.is_space_narrowed()
-                || auth.is_explicitly_project_pinned()
-                || auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.project_root.is_some())
-                || !auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.read_classes.contains(&DocClass::Skill))
-            {
-                return Err(DomainError::AbilityWriteForbidden.into());
-            }
-        }
-        AbilityIdentity::Note { note } => {
-            let grant = auth.spaces().get(&note.space_id).ok_or_else(|| {
-                if auth.human_management() {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    access_denied()
-                }
-            })?;
-            if !grant.read_classes.contains(&DocClass::Skill)
-                || grant.project_root.is_some()
-                || (auth.is_instance_space(&note.space_id)
-                    && (auth.is_space_narrowed()
-                        || auth.is_explicitly_project_pinned()
-                        || auth
-                            .spaces()
-                            .values()
-                            .any(|other| other.project_root.is_some())))
-            {
-                return Err(DomainError::AbilityWriteForbidden.into());
-            }
-        }
-    }
-    Ok(())
+    Ok(auth.authorize_ability_mute(ability)?)
 }
 
 impl ControlService {

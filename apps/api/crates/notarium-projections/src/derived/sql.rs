@@ -762,7 +762,8 @@ impl Database {
         match &self.0 {
             Backend::Postgres { pool, schema } => {
                 let mut connection = pool.acquire().await.map_err(postgres_error)?;
-                let (result, _) = write_postgres_on(&mut connection, schema, operation).await?;
+                let (res, _) = write_postgres_on(&mut connection, schema, operation).await;
+                let (result, _) = res?;
                 Ok(result)
             }
             Backend::Sqlite(_) => {
@@ -1094,18 +1095,26 @@ pub(super) async fn write_postgres_on<T>(
     connection: &mut PgConnection,
     schema: &str,
     operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T>,
-) -> Result<T, PortError> {
-    let mut tx = connection.begin().await.map_err(postgres_error)?;
-    configure_postgres(&mut tx, schema, false).await?;
+) -> (Result<T, PortError>, bool) {
+    let mut tx = match connection.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return (Err(postgres_error(error)), false),
+    };
+    if let Err(error) = configure_postgres(&mut tx, schema, false).await {
+        let clean = tx.rollback().await.is_ok();
+        return (Err(error), clean);
+    }
     let result = match operation(SqlTransaction::Postgres(&mut tx)).await {
         Ok(value) => value,
         Err(error) => {
-            let _ = tx.rollback().await;
-            return Err(error);
+            let clean = tx.rollback().await.is_ok();
+            return (Err(error), clean);
         }
     };
-    tx.commit().await.map_err(commit_error)?;
-    Ok(result)
+    match tx.commit().await {
+        Ok(()) => (Ok(result), true),
+        Err(error) => (Err(commit_error(error)), false),
+    }
 }
 
 pub(super) async fn write_postgres_on_bounded<T>(
@@ -1113,9 +1122,12 @@ pub(super) async fn write_postgres_on_bounded<T>(
     schema: &str,
     timeout: Duration,
     operation: impl for<'a> FnOnce(SqlTransaction<'a>) -> SqlFuture<'a, T>,
-) -> Result<T, PortError> {
+) -> (Result<T, PortError>, bool) {
     let timeout_ms = timeout.as_millis().clamp(10, 30_000) as u64;
-    let mut tx = connection.begin().await.map_err(postgres_error)?;
+    let mut tx = match connection.begin().await {
+        Ok(tx) => tx,
+        Err(error) => return (Err(postgres_error(error)), false),
+    };
     let sql = format!(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
          SET LOCAL synchronous_commit = on; \
@@ -1125,19 +1137,24 @@ pub(super) async fn write_postgres_on_bounded<T>(
          SET LOCAL client_connection_check_interval = '10ms'; \
          SET LOCAL search_path TO \"{schema}\", pg_catalog;"
     );
-    sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
+    if let Err(error) = sqlx::raw_sql(AssertSqlSafe(sql.as_str()))
         .execute(&mut *tx)
         .await
-        .map_err(postgres_error)?;
+    {
+        let clean = tx.rollback().await.is_ok();
+        return (Err(postgres_error(error)), clean);
+    }
     let result = match operation(SqlTransaction::Postgres(&mut tx)).await {
         Ok(value) => value,
         Err(error) => {
-            let _ = tx.rollback().await;
-            return Err(error);
+            let clean = tx.rollback().await.is_ok();
+            return (Err(error), clean);
         }
     };
-    tx.commit().await.map_err(commit_error)?;
-    Ok(result)
+    match tx.commit().await {
+        Ok(()) => (Ok(result), true),
+        Err(error) => (Err(commit_error(error)), false),
+    }
 }
 
 async fn configure_postgres(

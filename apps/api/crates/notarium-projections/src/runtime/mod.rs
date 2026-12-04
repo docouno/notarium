@@ -461,10 +461,16 @@ impl ProjectorRuntime {
                     // reuse the cache root and have its reservation cancelled.
                     let _local_owner_hold = runtime.local_owner.clone();
                     let _pg_guard_hold = runtime.postgres_runtime_guard.clone();
+                    let control_hold = runtime.engine.control.clone();
                     let _ = runtime.shutdown().await;
                     candidate_guard.disarm();
                     if !rotation::commit_unknown(&error) {
-                        let _ = coordinator.cancel_candidate(&candidate).await;
+                        let _ = rotation::cancel_candidate_recovering(
+                            &control_hold,
+                            &coordinator,
+                            &candidate,
+                        )
+                        .await;
                     }
                     return Err(error);
                 }

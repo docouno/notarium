@@ -122,8 +122,17 @@ async fn revoke_while_writer_pinned<T, R>(
             .await
             .expect("the queued operation reached its Canonical admission gate");
         release.send(()).unwrap();
-        // Give the admitted operation time to queue behind the paused SQL writer.
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Wait until the admitted command is demonstrably blocked inside
+        // WriteBatchActor on the held safe-point gate before revoking.
+        timeout(
+            Duration::from_secs(5),
+            fixture
+                .canonical
+                .wait_for_writer_safe_point_block_for_test(),
+        )
+        .await
+        .expect("queued command did not reach writer safe-point barrier in time")
+        .unwrap();
         // The SQL actor cannot obtain the paused writer. A synchronous revoke
         // must still settle while that Canonical lock is held.
         revocation.await.unwrap();

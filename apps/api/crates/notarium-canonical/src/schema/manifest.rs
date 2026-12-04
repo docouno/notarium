@@ -68,6 +68,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("lifecycle_state", Text, false),
             col("active_epoch", Int, false),
             col("last_seq", Int, false),
+            col("schema_cleared_seq", Int, false),
             col("settings_json", Text, false),
             col("created_at_sec", Int, false),
             col("created_at_nsec", Int, false),

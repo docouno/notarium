@@ -47,6 +47,10 @@ struct PrefixWindow {
     payloads: Vec<content::PayloadRow>,
     egress_scopes:
         std::collections::HashMap<i64, std::sync::Arc<notarium_core::ports::BranchEgressScope>>,
+    blob_reads: std::collections::HashMap<
+        notarium_core::ids::ContentDigest,
+        crate::blobs::PreparedBlobRead,
+    >,
     has_tail: bool,
 }
 
@@ -447,6 +451,7 @@ async fn oldest_prefix(
     let tx_budget = budget.clone();
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    let uses_s3 = store.uses_s3_blobs();
     let keeper = match auth.kind() {
         PrincipalKind::Keeper(run) => Some(run.clone()),
         _ => None,
@@ -791,6 +796,14 @@ async fn oldest_prefix(
                         &payloads,
                     )
                     .await?;
+                    let digests = content::collect_payload_digests(&payloads)?;
+                    let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
+                        tx,
+                        &scope.space_id,
+                        &digests,
+                        uses_s3,
+                    )
+                    .await?;
                     Ok(PrefixWindow {
                         space,
                         thread_head: th,
@@ -801,6 +814,7 @@ async fn oldest_prefix(
                         },
                         payloads,
                         egress_scopes,
+                        blob_reads,
                         has_tail,
                     })
                 })
@@ -826,6 +840,7 @@ pub(super) async fn hydrated_prefix(
         &window.thread_head,
         window.payloads,
         &window.egress_scopes,
+        &window.blob_reads,
         &ctx.budget,
         started,
         deadline,

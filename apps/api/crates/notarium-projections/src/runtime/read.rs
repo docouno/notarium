@@ -1169,7 +1169,11 @@ impl ProjectionEngine {
         if let Some(id) = cover_note.as_ref().and_then(|note| index.dense_id(note)) {
             candidates.remove(id);
         }
-        let tags: BTreeSet<_> = query.tag.iter().cloned().collect();
+        let tags: BTreeSet<_> = query
+            .tag
+            .iter()
+            .map(|tag| notarium_syntax::unicode::lookup_key(tag))
+            .collect();
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
             let location = &row.location;

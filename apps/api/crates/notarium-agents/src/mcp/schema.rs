@@ -218,9 +218,9 @@ impl ToolName {
             DeleteAbility | DeleteNote => vec![req("ref", key())],
             CreateAbility => vec![
                 req("kind", ability_kind()),
-                req("name", string(1, 128)),
-                opt("description", string(0, 512)),
-                req("instructions", string(1, 262_144)),
+                req("name", byte_string(1, 128)),
+                opt("description", byte_string(0, 512)),
+                req("instructions", byte_string(1, 262_144)),
                 req(
                     "scope",
                     any_of(vec![
@@ -238,9 +238,12 @@ impl ToolName {
             EditAbility => vec![
                 req("ref", key()),
                 opt("versionToken", cursor()),
-                opt("name", string(1, 128)),
-                opt("description", any_of(vec![string(0, 512), Input::Null])),
-                opt("instructions", string(1, 262_144)),
+                opt("name", byte_string(1, 128)),
+                opt(
+                    "description",
+                    any_of(vec![byte_string(0, 512), Input::Null]),
+                ),
+                opt("instructions", byte_string(1, 262_144)),
                 opt("skills", array(key(), 0, 32)),
                 opt("muted", Input::Boolean),
             ],
@@ -276,7 +279,7 @@ impl ToolName {
                 opt("maxPerSource", integer(1, 32000)),
             ],
             CreateNote => {
-                let mut fields = note_input();
+                let mut fields = note_input(true);
                 fields.extend([
                     req("project", key()),
                     opt("folderPage", Input::True),
@@ -286,7 +289,7 @@ impl ToolName {
             }
             CreateNotes => vec![
                 req("project", key()),
-                req("notes", array(object(note_input()), 1, 50)),
+                req("notes", array(object(note_input(false)), 1, 50)),
             ],
             EditNote => vec![
                 req("ref", key()),
@@ -371,6 +374,22 @@ impl ToolName {
                 fields,
                 rule: ObjectRule::AnyOfRequired(&["skill", "name", "ref"]),
             },
+            CreateNote => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::CreateNote,
+            },
+            EditNote => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::EditNote,
+            },
+            CreateAbility => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::CreateAbility,
+            },
+            EditAbility => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::EditAbility,
+            },
             _ => object(fields),
         }
     }
@@ -379,6 +398,10 @@ impl ToolName {
 enum ObjectRule {
     OneOfRequired(&'static [&'static str]),
     AnyOfRequired(&'static [&'static str]),
+    CreateNote,
+    EditNote,
+    CreateAbility,
+    EditAbility,
 }
 
 impl ObjectRule {
@@ -388,19 +411,114 @@ impl ObjectRule {
                 keys.iter().filter(|k| object.contains_key(**k)).count() == 1
             }
             Self::AnyOfRequired(keys) => keys.iter().any(|k| object.contains_key(*k)),
+            Self::CreateNote => {
+                !(object.contains_key("folderPage") && object.contains_key("fileName"))
+            }
+            Self::EditNote => {
+                let operation = object.get("operation").and_then(Value::as_str);
+                let has_op = operation.is_some();
+                let has_content = object.contains_key("content");
+                let has_view = object.contains_key("view");
+                let has_fields = object
+                    .get("fields")
+                    .and_then(Value::as_object)
+                    .is_some_and(|map| !map.is_empty());
+                let section = object.get("section").and_then(Value::as_str);
+                let find = object.get("find").and_then(Value::as_str);
+                has_op == has_content
+                    && !(has_view && (has_op || has_fields))
+                    && (has_view || has_op || has_fields)
+                    && ((operation == Some("replaceSection")) == section.is_some())
+                    && ((operation == Some("findReplace")) == find.is_some())
+                    && section.is_none_or(|s| !s.trim().is_empty())
+                    && find.is_none_or(|f| !f.is_empty())
+            }
+            Self::CreateAbility => {
+                let kind = object.get("kind").and_then(Value::as_str);
+                let instructions_ok = object
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let skill_has_links = kind == Some("skill")
+                    && object
+                        .get("skills")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                instructions_ok && !skill_has_links
+            }
+            Self::EditAbility => {
+                let has_muted = object.contains_key("muted");
+                let has_content = ["name", "description", "instructions", "skills"]
+                    .iter()
+                    .any(|key| object.contains_key(*key));
+                let instructions_ok = object
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| !s.trim().is_empty());
+                has_muted != has_content && instructions_ok
+            }
         }
     }
 
     fn apply_schema(&self, schema: &mut Map<String, Value>) {
-        let (keyword, keys) = match self {
-            Self::OneOfRequired(keys) => ("oneOf", *keys),
-            Self::AnyOfRequired(keys) => ("anyOf", *keys),
-        };
-        let branches: Vec<Value> = keys
-            .iter()
-            .map(|key| json!({ "required": [key] }))
-            .collect();
-        schema.insert(keyword.to_owned(), Value::Array(branches));
+        match self {
+            Self::OneOfRequired(keys) | Self::AnyOfRequired(keys) => {
+                let keyword = match self {
+                    Self::OneOfRequired(_) => "oneOf",
+                    Self::AnyOfRequired(_) => "anyOf",
+                    _ => unreachable!(),
+                };
+                let branches: Vec<Value> = keys
+                    .iter()
+                    .map(|key| json!({ "required": [key] }))
+                    .collect();
+                schema.insert(keyword.to_owned(), Value::Array(branches));
+            }
+            Self::CreateNote => {
+                schema.insert(
+                    "not".to_owned(),
+                    json!({ "required": ["folderPage", "fileName"] }),
+                );
+            }
+            Self::EditNote => {
+                schema.insert(
+                    "anyOf".to_owned(),
+                    json!([
+                        { "required": ["view"] },
+                        { "required": ["operation", "content"] },
+                        { "required": ["fields"] }
+                    ]),
+                );
+            }
+            Self::CreateAbility => {
+                schema.insert(
+                    "not".to_owned(),
+                    json!({
+                        "properties": {
+                            "kind": { "const": "skill" },
+                            "skills": { "minItems": 1 }
+                        },
+                        "required": ["kind", "skills"]
+                    }),
+                );
+            }
+            Self::EditAbility => {
+                schema.insert(
+                    "oneOf".to_owned(),
+                    json!([
+                        { "required": ["muted"] },
+                        {
+                            "anyOf": [
+                                { "required": ["name"] },
+                                { "required": ["description"] },
+                                { "required": ["instructions"] },
+                                { "required": ["skills"] }
+                            ]
+                        }
+                    ]),
+                );
+            }
+        }
     }
 }
 
@@ -822,14 +940,22 @@ fn link_tool_fields() -> Vec<Field> {
     fields.push(req("from", key()));
     fields
 }
-fn note_input() -> Vec<Field> {
+fn note_input(constrain_links: bool) -> Vec<Field> {
+    let link_item = if constrain_links {
+        Input::ConstrainedObject {
+            fields: link_fields(),
+            rule: ObjectRule::OneOfRequired(&["to", "toTitle"]),
+        }
+    } else {
+        object(link_fields())
+    };
     vec![
         req("body", content()),
         opt("title", key()),
         opt("path", path()),
         opt("type", key()),
         opt("tags", array(key(), 0, 128)),
-        opt("links", array(object(link_fields()), 0, 100)),
+        opt("links", array(link_item, 0, 100)),
         opt("createdAt", any_of(vec![string(1, 128), Input::Null])),
         opt("fileName", key()),
         opt("idempotencyKey", key()),
@@ -886,10 +1012,23 @@ mod tests {
         );
         ToolName::EditNote
             .validate(&mut json!({
-                "ref":"abc", "fields":{"tag":["a", "b"], "owner":null},
+                "ref":"abc", "fields":{"tag":["a", "b"], "owner":null}
+            }))
+            .unwrap();
+        ToolName::EditNote
+            .validate(&mut json!({
+                "ref":"abc",
                 "view":{"viewRef":"v_old","options":{"set":{"enabled":true}}}
             }))
             .unwrap();
+        assert!(
+            ToolName::EditNote
+                .validate(&mut json!({
+                    "ref":"abc", "fields":{"tag":["a", "b"], "owner":null},
+                    "view":{"viewRef":"v_old","options":{"set":{"enabled":true}}}
+                }))
+                .is_err()
+        );
 
         // start_session.session schema uses oneOf and rejects empty or dual-key locators.
         let ss_schema = ToolName::StartSession.descriptor().input_schema;

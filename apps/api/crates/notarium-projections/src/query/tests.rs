@@ -83,6 +83,15 @@ fn grouping_distinguishes_null_bad_empty_and_absent() {
         GroupKey::Value(ScalarValue::Null),
     );
     assert_eq!(
+        group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+            notarium_core::value::ExactNumber::from_f64(1.0).unwrap()
+        ))))),
+        group_key(Some(&field(FieldValue::Scalar(ScalarValue::Number(
+            notarium_core::value::ExactNumber::from(1i64)
+        ))))),
+        "numeric group keys must canonicalize 1.0 and 1 identically"
+    );
+    assert_eq!(
         group_key(Some(&field(FieldValue::List(Vec::new())))),
         GroupKey::EmptyList,
     );

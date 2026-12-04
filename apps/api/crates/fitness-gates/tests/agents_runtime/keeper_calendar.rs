@@ -626,7 +626,7 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
 
     // Waiting behind a Control DB write lock longer than the schedule's timeout_ms
     // must not exhaust the run's execution budget before step 0, because Control
-    // stamps started_at/expires_at after acquiring the lock.
+    // stamps started_at/expires_at and starts the monotonic deadline after acquiring the lock.
     let lock_slot = parse("2026-12-02T12:20:00Z");
     set_clock(lock_slot);
     let mut short_budget_def = new_schedule(
@@ -636,9 +636,11 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
         "UTC",
         lock_slot,
     );
-    short_budget_def.definition.limits.timeout_ms = 1_000;
+    short_budget_def.definition.limits.timeout_ms = 600;
     let lock_schedule = create(fixture, 186, short_budget_def).await;
-    if fixture.storage.root.is_some() {
+    let clock_reads_before = clock.1.load(Ordering::SeqCst);
+    let is_sqlite = fixture.storage.root.is_some();
+    if is_sqlite {
         fixture.storage.observer.execute("BEGIN IMMEDIATE").await;
     } else {
         fixture.storage.observer.execute("BEGIN").await;
@@ -650,9 +652,45 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
     }
     let post_lock_clock = parse("2026-12-02T12:20:02Z");
     let release_lock = async {
-        // Wait for claim_schedule to enter the Control DB write transaction and block on our lock,
-        // then advance Control's clock PAST the 1_000ms TTL before releasing the lock.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Confirm `claim_schedule` itself has started and is blocked on our SQL lock
+        // before exhausting the original 600 ms monotonic budget and releasing the lock.
+        if is_sqlite {
+            // `list_due_schedules` performs 1 clock read; `claim_schedule` entry performs
+            // the 2nd before blocking on SQLite `BEGIN IMMEDIATE`.
+            timeout(Duration::from_secs(5), async {
+                while clock.1.load(Ordering::SeqCst) < clock_reads_before + 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("claim_schedule did not enter before lock release");
+            // Give `observe_schedule` + `precheck_schedule_claim` time to hit `BEGIN IMMEDIATE`,
+            // then hold longer than `timeout_ms` (600 ms) to exhaust any pre-lock monotonic budget.
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        } else {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let blocked = fixture
+                        .storage
+                        .observer
+                        .count(
+                            "SELECT count(*) FROM pg_locks l \
+                             JOIN pg_class c ON c.oid = l.relation \
+                             WHERE c.relname = 'agent_schedules' AND NOT l.granted",
+                        )
+                        .await;
+                    if blocked >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("claim_schedule did not block on PG agent_schedules lock");
+            // Hold the lock longer than `timeout_ms` (600 ms) so a pre-lock monotonic budget
+            // would be completely exhausted before `claim_schedule` commits.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
         set_clock(post_lock_clock);
         fixture.storage.observer.execute("COMMIT").await;
     };
@@ -708,7 +746,7 @@ pub(super) async fn calendar_scope_and_orphan(fixture: &mut RuntimeFixture, spac
     );
     assert_eq!(
         persisted_expires_at,
-        expected_started_ms + 1_000,
+        expected_started_ms + 600,
         "Control must compute expires_at from post-lock started_at + timeout_ms"
     );
     let lock_current = fixture

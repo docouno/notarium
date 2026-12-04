@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use notarium_core::{
     DomainError,
-    auth::{Cap, EngineAuthContext, SpaceRole},
+    auth::{EngineAuthContext, SpaceRole},
     classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
@@ -776,44 +776,7 @@ fn authorize_ability_mute(
     auth: &EngineAuthContext,
     ability: &AbilityIdentity,
 ) -> Result<(), PortError> {
-    if !(auth.human_management() || auth.has_cap(Cap::AbilityWrite)) {
-        return Err(DomainError::AbilityWriteForbidden.into());
-    }
-    match ability {
-        AbilityIdentity::System { .. } => {
-            if auth.is_space_narrowed()
-                || auth.is_explicitly_project_pinned()
-                || auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.project_root.is_some())
-                || !auth
-                    .spaces()
-                    .values()
-                    .any(|grant| grant.read_classes.contains(&DocClass::Skill))
-            {
-                return Err(DomainError::AbilityWriteForbidden.into());
-            }
-        }
-        AbilityIdentity::Note { note } => {
-            let Some(grant) = auth.spaces().get(&note.space_id) else {
-                return Err(DomainError::ResourceNotFound.into());
-            };
-            if !grant.read_classes.contains(&DocClass::Skill)
-                || grant.project_root.is_some()
-                || (auth.is_instance_space(&note.space_id)
-                    && (auth.is_space_narrowed()
-                        || auth.is_explicitly_project_pinned()
-                        || auth
-                            .spaces()
-                            .values()
-                            .any(|other| other.project_root.is_some())))
-            {
-                return Err(DomainError::AbilityWriteForbidden.into());
-            }
-        }
-    }
-    Ok(())
+    Ok(auth.authorize_ability_mute(ability)?)
 }
 
 async fn edit_mute(

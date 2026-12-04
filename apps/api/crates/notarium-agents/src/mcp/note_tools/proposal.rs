@@ -335,7 +335,7 @@ fn unified_preview_from_plan(
     }
 
     let mut window: std::collections::VecDeque<(usize, (usize, usize))> =
-        std::collections::VecDeque::with_capacity(CONTEXT_LINES + 1);
+        std::collections::VecDeque::with_capacity(CONTEXT_LINES + 2);
     let mut saved_lines: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut mapped_opt: Vec<Option<EditSpan>> = (0..active_edits.len()).map(|_| None).collect();
     let mut edit_cursor = 0usize;
@@ -354,12 +354,32 @@ fn unified_preview_from_plan(
                 saved_lines.insert(prev_idx, prev_span);
             }
             saved_lines.insert(line_idx, (ls, le));
+            // Left-boundary CRLF coalescing: if `start` sits immediately after a bare
+            // `\r` line break and the post-edit text at `start` begins with `\n`,
+            // `\r` + `\n` coalesce into one CRLF break so the preceding bare-`\r`
+            // line belongs to the edited region.
+            let left_coalesces = line_idx > 0
+                && start == ls
+                && start > 0
+                && before.as_bytes()[start - 1] == b'\r'
+                && (replacement.starts_with('\n')
+                    || (replacement.is_empty() && before[end..].starts_with('\n')));
+            let first_line = if left_coalesces {
+                line_idx - 1
+            } else {
+                line_idx
+            };
             if start == end {
-                let (first_line, last_line_excl) =
-                    if start == ls && ends_with_line_break(replacement) {
-                        (line_idx, line_idx)
+                // Right-boundary CRLF coalescing on pure insert at `ls`: if the
+                // replacement ends with bare `\r` immediately before a `\n`-starting
+                // line, the following line's leading `\n` coalesces into CRLF.
+                let right_coalesces =
+                    start == ls && replacement.ends_with('\r') && before[start..].starts_with('\n');
+                let last_line_excl =
+                    if start == ls && ends_with_line_break(replacement) && !right_coalesces {
+                        line_idx
                     } else {
-                        (line_idx, line_idx + 1)
+                        line_idx + 1
                     };
                 mapped_opt[edit_cursor] = Some(EditSpan {
                     start,
@@ -370,7 +390,7 @@ fn unified_preview_from_plan(
                 });
                 collect_until = collect_until.max(last_line_excl + CONTEXT_LINES);
             } else {
-                open_edits.push((edit_cursor, start, end, line_idx, replacement));
+                open_edits.push((edit_cursor, start, end, first_line, replacement));
             }
             edit_cursor += 1;
         }
@@ -380,12 +400,22 @@ fn unified_preview_from_plan(
                 saved_lines.insert(line_idx, (ls, le));
                 let mut last_line_excl = line_idx + 1;
                 let first_ls = saved_lines[&first_line].0;
-                if le == end
+                let line_break_removed = le == end
                     && end < before.len()
                     && ends_with_line_break(&before[..end])
                     && !ends_with_line_break(replacement)
-                    && (!replacement.is_empty() || start > first_ls)
-                {
+                    && (!replacement.is_empty() || start > first_ls);
+                // Right-boundary CRLF coalescing: if `end` sits right before a `\n`-starting
+                // line and the post-edit byte immediately before `end` is `\r`, the next
+                // line's leading `\n` is swallowed into CRLF and must be included in the span.
+                let right_coalesces = le == end
+                    && end < before.len()
+                    && before.as_bytes()[end] == b'\n'
+                    && (replacement.ends_with('\r')
+                        || (replacement.is_empty()
+                            && start > 0
+                            && before.as_bytes()[start - 1] == b'\r'));
+                if line_break_removed || right_coalesces {
                     last_line_excl += 1;
                 }
                 mapped_opt[idx] = Some(EditSpan {
@@ -405,18 +435,23 @@ fn unified_preview_from_plan(
         if line_idx < collect_until {
             saved_lines.insert(line_idx, (ls, le));
         }
-        if window.len() == CONTEXT_LINES + 1 {
+        if window.len() == CONTEXT_LINES + 2 {
             window.pop_front();
         }
         window.push_back((line_idx, (ls, le)));
     }
     while edit_cursor < active_edits.len() {
-        let (start, end, _) = active_edits[edit_cursor];
+        let (start, end, replacement) = active_edits[edit_cursor];
         for &(prev_idx, prev_span) in &window {
             saved_lines.insert(prev_idx, prev_span);
         }
+        let eof_left_coalesces = total_lines > 0
+            && before.as_bytes().last() == Some(&b'\r')
+            && replacement.starts_with('\n');
         let (first_line, last_line_excl) = if total_lines == 0 {
             (0, 0)
+        } else if eof_left_coalesces {
+            (total_lines - 1, total_lines)
         } else if ends_with_line_break(before) {
             (total_lines, total_lines)
         } else {
@@ -900,6 +935,105 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
         unified_preview_from_plan("", &plan_for("", vec![(0, 0, &"a".repeat(10_000))])).unwrap();
     assert!(!ins_preview.diff.contains("\n-\n"));
     assert!(ins_preview.diff.contains("\n+aaaa"));
+
+    // Bare `\r`, `\r\n`, and all CRLF-coalescing boundary edits must produce unified diffs
+    // whose hunk line counts and content match `notarium_syntax::patch::apply` exactly.
+    let assert_hunk_parity = |label: &str, before: &str, edits: Vec<(usize, usize, &str)>| {
+        let plan = plan_for(before, edits);
+        let after = notarium_syntax::patch::apply(before, &plan).unwrap();
+        let preview = unified_preview_from_plan(before, &plan)
+            .unwrap_or_else(|| panic!("{label}: expected non-empty unified preview"));
+        assert!(!preview.truncated, "{label}: unexpected truncation");
+        let before_lines: Vec<&str> = LineSpans::new(before)
+            .map(|(s, e)| trim_line_break(&before[s..e]))
+            .collect();
+        let after_lines: Vec<&str> = LineSpans::new(&after)
+            .map(|(s, e)| trim_line_break(&after[s..e]))
+            .collect();
+        // Reconstruct `after_lines` by applying every hunk from `preview.diff` to `before_lines`.
+        let mut reconstructed: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        let mut lines_iter = preview.diff.lines();
+        assert_eq!(lines_iter.next(), Some("--- current"), "{label}");
+        assert_eq!(lines_iter.next(), Some("+++ proposed"), "{label}");
+        let mut cur_hunk = false;
+        for line in lines_iter {
+            if line == "\\ No newline at end of file" {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("@@ -") {
+                cur_hunk = true;
+                let old_part = rest.split(' ').next().unwrap();
+                let (start_s, count_s) = old_part.split_once(',').unwrap_or((old_part, "1"));
+                let start: usize = start_s.parse().unwrap();
+                let count: usize = count_s.parse().unwrap();
+                let target_idx = if count == 0 {
+                    start
+                } else {
+                    start.saturating_sub(1)
+                };
+                while cursor < target_idx {
+                    reconstructed.push(before_lines[cursor].to_owned());
+                    cursor += 1;
+                }
+                continue;
+            }
+            assert!(cur_hunk, "{label}: unexpected line before hunk: {line:?}");
+            if let Some(ctx) = line.strip_prefix(' ') {
+                assert_eq!(
+                    before_lines[cursor], ctx,
+                    "{label}: context mismatch at line {cursor} in diff:\n{}",
+                    preview.diff
+                );
+                reconstructed.push(ctx.to_owned());
+                cursor += 1;
+            } else if let Some(del) = line.strip_prefix('-') {
+                assert_eq!(
+                    before_lines[cursor], del,
+                    "{label}: deleted-line mismatch at line {cursor} in diff:\n{}",
+                    preview.diff
+                );
+                cursor += 1;
+            } else if let Some(add) = line.strip_prefix('+') {
+                reconstructed.push(add.to_owned());
+            } else {
+                panic!("{label}: unexpected diff prefix in {line:?}");
+            }
+        }
+        while cursor < before_lines.len() {
+            reconstructed.push(before_lines[cursor].to_owned());
+            cursor += 1;
+        }
+        assert_eq!(
+            reconstructed,
+            after_lines
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+            "{label}: unified diff does not reconstruct exact patched lines!\ndiff:\n{}",
+            preview.diff
+        );
+    };
+    // 1. Bare CR document edit.
+    assert_hunk_parity("bare_cr_replace", "a\rb\rc\r", vec![(2, 3, "B")]);
+    // 2. Pure insert of `\n` immediately after bare `\r` (left CRLF coalescing).
+    assert_hunk_parity("insert_lf_after_cr", "a\rb\rc", vec![(2, 2, "\n")]);
+    // 3. Pure insert of `\n` at EOF immediately after trailing bare `\r` (EOF CRLF coalescing).
+    assert_hunk_parity("eof_insert_lf_after_cr", "a\rb\r", vec![(4, 4, "\n")]);
+    // 4. Replace ending in `\r` immediately before `\n` (right CRLF coalescing).
+    assert_hunk_parity(
+        "replace_ending_cr_before_lf",
+        "a\nb\nc\n",
+        vec![(0, 1, "A\r")],
+    );
+    // 5. Delete leaving preceding `\r` adjacent to following `\n` (bridged CRLF coalescing).
+    assert_hunk_parity("delete_between_cr_and_lf", "a\rX\nb\n", vec![(2, 3, "")]);
+    // 6. Standard CRLF document edit.
+    assert_hunk_parity(
+        "crlf_mid_edit",
+        "one\r\ntwo\r\nthree\r\n",
+        vec![(5, 8, "TWO")],
+    );
 }
 
 pub(super) async fn resolve_destination(

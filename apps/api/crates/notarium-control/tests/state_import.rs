@@ -122,15 +122,16 @@ async fn state_import(pg: bool) {
         detail_capture_failed: 0,
     };
     let episode_id_str = EpisodeId::from_bytes([22; 16]).to_string();
-    let episode =
-        |session_id: String, active_role_id: Option<String>| TargetRecord::AgentSessions {
+    let episode = |session_id: String, name: &str, active_role_id: Option<String>| {
+        TargetRecord::AgentSessions {
             session_id,
             owner_id: owner.clone(),
-            name: Some("Imported episode".into()),
+            name: Some(name.into()),
             project_id: None,
             active_role_id,
             updated_at: 0,
-        };
+        }
+    };
     let pin = |target_id: String| TargetRecord::ContextScopePins {
         owner_id: owner.clone(),
         target_kind: "project".into(),
@@ -159,6 +160,7 @@ async fn state_import(pg: bool) {
                 ),
                 episode(
                     episode_id_str.clone(),
+                    "Imported episode",
                     Some(serde_json::to_string(&role).unwrap()),
                 ),
                 pin(serde_json::to_string(&project).unwrap()),
@@ -215,6 +217,7 @@ async fn state_import(pg: bool) {
             "episode role",
             episode(
                 EpisodeId::from_bytes([31; 16]).to_string(),
+                "Invalid role episode",
                 Some("{}".into()),
             ),
         ),
@@ -228,6 +231,62 @@ async fn state_import(pg: bool) {
             pin(serde_json::to_string_pretty(&project).unwrap()),
         ),
         ("formatted order key", pretty_order),
+        (
+            "unknown credential kind",
+            TargetRecord::Credentials {
+                id: CredentialId::from_bytes([91; 16]).to_string(),
+                owner_id: owner.clone(),
+                kind: "unknown-kind".into(),
+                name: "Unknown".into(),
+                secret: "enc-secret".into(),
+                injection: "{}".into(),
+                rpm: None,
+                tpm: None,
+                consent_epoch: 1,
+                runtime_epoch: 1,
+                disabled_at: None,
+                revision: 1,
+                created_at: 0,
+                updated_at: 0,
+            },
+        ),
+        (
+            "invalid provider base_url",
+            TargetRecord::ProviderResources {
+                id: ProviderResourceId::from_bytes([92; 16]).to_string(),
+                owner_id: owner.clone(),
+                name: "Bad URL".into(),
+                wire: "openai-compatible".into(),
+                base_url: "ftp://bad.example/v1".into(),
+                headers: "{}".into(),
+                credential_id: None,
+                consent_epoch: 1,
+                runtime_epoch: 1,
+                default_model: None,
+                timeouts: r#"{"version":1,"total_ms":30000}"#.into(),
+                rpm: None,
+                tpm: None,
+                disabled_at: None,
+                revision: 1,
+            },
+        ),
+        (
+            "encrypted disclosure class",
+            TargetRecord::ProviderAttachments {
+                id: RequestId::from_bytes([93; 16]).to_string(),
+                resource_id: ProviderResourceId::from_bytes([88; 16]).to_string(),
+                target_kind: "space".into(),
+                target_owner: None,
+                target_space: space.to_string(),
+                target_project: None,
+                resource_epoch: 1,
+                credential_epoch: None,
+                state: "approved".into(),
+                disclosure: r#"{"classes":["encrypted-note"]}"#.into(),
+                expires_at: None,
+                revision: 1,
+            },
+        ),
     ];
     let mut accepted = Vec::new();
     for (index, (label, invalid)) in candidates.into_iter().enumerate() {
@@ -243,9 +302,22 @@ async fn state_import(pg: bool) {
         };
         let mut import = f.store.begin_target_import(restore()).await.unwrap();
         import.append(&[sentinel]).await.unwrap();
-        if import.append(&[invalid]).await.is_ok() {
-            import.finish().await.unwrap();
-            accepted.push(label);
+        match import.append(&[invalid]).await {
+            Ok(()) => {
+                import.finish().await.unwrap();
+                accepted.push(label);
+            }
+            Err(err) => {
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { .. }
+                        )
+                    ),
+                    "candidate `{label}` must fail with DomainError::ValidationFailed (not a DB constraint error), got {err:?}"
+                );
+            }
         }
     }
     assert!(
@@ -253,6 +325,32 @@ async fn state_import(pg: bool) {
         "unreadable target payloads or keys were committed: {accepted:?}"
     );
     assert_eq!(f.observer.count("SELECT count(*) FROM favorites").await, 0);
+
+    // Positive control: OIDC credential with `revision = 0` must import cleanly.
+    let mut oidc_import = f.store.begin_target_import(restore()).await.unwrap();
+    oidc_import
+        .append(&[TargetRecord::Credentials {
+            id: CredentialId::from_bytes([94; 16]).to_string(),
+            owner_id: owner.clone(),
+            kind: "oidc-client-secret".into(),
+            name: "OIDC Zero Rev".into(),
+            secret: "enc-oidc-secret".into(),
+            injection: "{}".into(),
+            rpm: None,
+            tpm: None,
+            consent_epoch: 1,
+            runtime_epoch: 1,
+            disabled_at: None,
+            revision: 0,
+            created_at: 0,
+            updated_at: 0,
+        }])
+        .await
+        .unwrap();
+    oidc_import
+        .finish()
+        .await
+        .expect("OIDC credential with revision = 0 must import cleanly");
 
     // TargetImport::finish() MUST reject coexisting non-revoked 'space' and 'project'
     // attachments for the same (resource_id, target_space), while allowing a revoked 'space'

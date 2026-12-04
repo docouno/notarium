@@ -1075,22 +1075,33 @@ async fn l2_s3_minio_ce_modes_negative_controls_and_fencing_races() {
 #[test]
 fn decode_zstd_verified_rejects_raw_size_over_64mib_before_decompression() {
     use notarium_canonical::blobs::{MAX_BLOB_DECODE_BYTES, decode_zstd_verified};
+    use notarium_core::error::CommitEffect;
     // Pass garbage compressed bytes: the raw_size cap must trigger BEFORE Zstd header parsing.
+    let raw_size = MAX_BLOB_DECODE_BYTES + 1;
     let err = decode_zstd_verified(
         b"not-valid-zstd-bytes",
         None,
-        MAX_BLOB_DECODE_BYTES + 1,
+        raw_size,
         notarium_core::ids::ContentDigest::from_bytes([0xAB; 32]),
     )
     .expect_err("oversized raw_size must be rejected before decompression");
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("blob_decode_limit_exceeded") || matches!(err, PortError::Internal(_)),
-        "expected blob_decode_limit_exceeded before Zstd decode, got {msg}"
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"notarium-canonical-diag-v1:");
+    hasher.update(b"blob_decode_limit_exceeded");
+    hasher.update(b":");
+    hasher.update(
+        format!("raw_size {raw_size} exceeds decode cap {MAX_BLOB_DECODE_BYTES}").as_bytes(),
     );
-    assert!(
-        !msg.contains("corrupt_blob_zstd"),
-        "must reject before calling Zstd decoder: {msg}"
+    let expected_digest =
+        notarium_core::ids::ContentDigest::from_bytes(*hasher.finalize().as_bytes());
+    let PortError::Internal(failure) = err else {
+        panic!("expected PortError::Internal for oversized raw_size, got {err:?}");
+    };
+    assert_eq!(failure.effect(), CommitEffect::NotCommitted);
+    assert_eq!(
+        failure.diagnostic_ref(),
+        expected_digest,
+        "must fail with exact blob_decode_limit_exceeded diagnostic digest before Zstd decode"
     );
 }
 

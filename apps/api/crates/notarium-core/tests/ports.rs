@@ -55,7 +55,9 @@ impl ReadFixture {
                     cursor.cutoff.check(&scope(1))?;
                     (cursor.cutoff, Some(cursor.after), cursor.limit)
                 }
-                ChangeRead::Log { .. } => return Err(DomainError::ResourceNotFound.into()),
+                ChangeRead::Log { .. } | ChangeRead::ProjectRecent { .. } => {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             };
             let mut positions = Vec::new();
             positions.extend(
@@ -1335,6 +1337,23 @@ impl ChangeBroadcast for BroadcastFixture {
                         next: ChangeCursor {
                             after: through,
                             ..after
+                        },
+                        safe_ack_end: through,
+                        cutoff: through,
+                        complete: true,
+                    }))
+                }
+                ChangeRead::ProjectRecent {
+                    scope: expected,
+                    through,
+                    ..
+                } => {
+                    scope(1).check(&expected)?;
+                    Ok(ChangeReadResult::Log(ChangePage {
+                        changes: vec![],
+                        next: ChangeCursor {
+                            scope: expected,
+                            after: through,
                         },
                         safe_ack_end: through,
                         cutoff: through,

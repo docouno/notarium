@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS spaces (
     lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('active', 'closing', 'archived')),
     active_epoch INTEGER NOT NULL CHECK (active_epoch >= 0),
     last_seq INTEGER NOT NULL CHECK (last_seq >= 0),
+    schema_cleared_seq INTEGER NOT NULL DEFAULT 0 CHECK (schema_cleared_seq >= 0),
     settings_json TEXT NOT NULL,
     created_at_sec INTEGER NOT NULL,
     created_at_nsec INTEGER NOT NULL CHECK (created_at_nsec >= 0 AND created_at_nsec < 1000000000)

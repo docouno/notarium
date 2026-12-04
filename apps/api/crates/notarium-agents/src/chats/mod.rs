@@ -208,6 +208,8 @@ struct SupervisorState {
     run_slots: Arc<Semaphore>,
     threads: Mutex<ThreadRuns>,
     shutdown: Cancellation,
+    #[cfg(feature = "test-support")]
+    active_tasks: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -284,12 +286,42 @@ enum ClaimSettlement {
     Cleared,
     Changed,
     Pending,
+    Uncertain,
     Abandoned,
+}
+
+pub(super) enum DrainOutcome {
+    Settled,
+    Changed,
 }
 
 enum RunTaskStart {
     Admitted(ThreadEntrySeq),
-    DrainOnly(PortError),
+    DrainOnly {
+        error: PortError,
+        predecessor: Option<Arc<ActiveRun>>,
+    },
+}
+
+pub(super) fn refresh_budget(
+    budget: &CallBudget,
+    deadline: Instant,
+) -> Result<CallBudget, PortError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(gate_deadline());
+    }
+    let mut next = budget.clone();
+    next.remaining = remaining;
+    Ok(next)
+}
+
+pub(super) fn refresh_account(
+    account: &mut AccountContext,
+    deadline: Instant,
+) -> Result<(), PortError> {
+    account.budget = refresh_budget(&account.budget, deadline)?;
+    Ok(())
 }
 
 impl AgentRunSupervisor {
@@ -326,6 +358,8 @@ impl AgentRunSupervisor {
                 run_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHAT_RUNS)),
                 threads: Mutex::new(ThreadRuns::default()),
                 shutdown: Cancellation::default(),
+                #[cfg(feature = "test-support")]
+                active_tasks: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -344,6 +378,7 @@ impl AgentRunSupervisor {
             if account.auth().kind() != &PrincipalKind::DirectHuman {
                 return Err(DomainError::AccessDenied.into());
             }
+            refresh_account(&mut account, deadline)?;
             service
                 .authorize_chat_space_write(&account, &request.scope)
                 .await?;
@@ -355,19 +390,18 @@ impl AgentRunSupervisor {
                     deadline,
                 )
                 .await?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(gate_deadline());
-            }
-            account.budget.remaining = remaining;
+            refresh_account(&mut account, deadline)?;
             account = service.live_account(account).await?;
             if account.auth().kind() != &PrincipalKind::DirectHuman {
                 return Err(DomainError::AccessDenied.into());
             }
+            refresh_account(&mut account, deadline)?;
             service
                 .authorize_chat_space_write(&account, &request.scope)
                 .await?;
+            refresh_account(&mut account, deadline)?;
             let owner = service.independent_chat_human(&account).await?;
+            refresh_account(&mut account, deadline)?;
             let ctx = SpaceContext::new(
                 account.auth().clone(),
                 request.scope.clone(),
@@ -376,6 +410,7 @@ impl AgentRunSupervisor {
             let branch = service
                 .thread_at(ctx, &request.thread, request.expected_leaf)
                 .await?;
+            refresh_account(&mut account, deadline)?;
             match service
                 .launch(
                     AccountContext::new(owner, account.budget),
@@ -383,6 +418,7 @@ impl AgentRunSupervisor {
                     branch.thread,
                     None,
                     None,
+                    deadline,
                 )
                 .await?
             {
@@ -707,42 +743,45 @@ impl AgentRunSupervisor {
             require_write_bearer(account.auth())?;
             let mut account = service.live_account(account).await?;
             require_write_bearer(account.auth())?;
+            refresh_account(&mut account, deadline)?;
             service.authorize_chat_space_write(&account, &scope).await?;
             let _admission = service
                 .lock_thread_gate(&scope, &thread, &mut account.budget, deadline)
                 .await?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(gate_deadline());
-            }
-            account.budget.remaining = remaining;
+            refresh_account(&mut account, deadline)?;
             account = service.live_account(account).await?;
             require_write_bearer(account.auth())?;
+            refresh_account(&mut account, deadline)?;
             service.authorize_chat_space_write(&account, &scope).await?;
+            refresh_account(&mut account, deadline)?;
             let caller_cancellation = account.budget.cancellation.clone();
             let ownership_lost = Cancellation::default();
             let _cancel_bridge = CancelBridge::link(caller_cancellation, ownership_lost.clone());
             account.budget = bounded(&account.budget, MAINTENANCE_BUDGET, ownership_lost);
+            let op_deadline = deadline_from(account.budget.remaining);
             let route = service
                 .admit_chat_route(&scope, &thread, &account.budget)
                 .await?;
+            refresh_account(&mut account, op_deadline)?;
             let ctx = SpaceContext::new(
                 account.auth().clone(),
                 scope.clone(),
                 account.budget.clone(),
             )?;
-            let ctx = service
+            let mut ctx = service
                 .inner
                 .registry
                 .control()
                 .fence_canonical_effect(account.auth().clone(), ctx, CanonicalEffect::ChatRedaction)
                 .await?;
+            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
             // A redaction changes the thread revision. Once this precondition
             // is stale, the writer can only replay a receipt or reject the
             // command. Runs admitted since that commit use the scrubbed history.
             let current = service
                 .thread_at(ctx.clone(), &thread, ThreadEntrySeq::ZERO)
                 .await?;
+            ctx.budget = refresh_budget(&ctx.budget, op_deadline)?;
             let can_change = current.thread.revision == request.input.expected_thread_revision;
             let mut hold = can_change.then(|| {
                 service
@@ -826,6 +865,13 @@ impl AgentRunSupervisor {
     #[cfg(feature = "test-support")]
     pub fn available_run_slots(&self) -> usize {
         self.inner.run_slots.available_permits()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn active_task_count(&self) -> usize {
+        self.inner
+            .active_tasks
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(feature = "test-support")]
@@ -1073,12 +1119,14 @@ impl AgentRunSupervisor {
 
     async fn launch(
         &self,
-        account: AccountContext,
+        mut account: AccountContext,
         request: StartChatRun,
         thread: ChatThread,
         predecessor: Option<&ActiveRun>,
         sender: Option<(&PendingCredentialKey, &PendingCredential)>,
+        deadline: Instant,
     ) -> Result<LaunchOutcome, PortError> {
+        refresh_account(&mut account, deadline)?;
         let predecessor_id = predecessor.map(|previous| &previous.id);
         if self.inner.shutdown.is_cancelled() {
             return Err(owner_unavailable());
@@ -1152,9 +1200,14 @@ impl AgentRunSupervisor {
             requested,
         )?;
         let cancellation = Cancellation::default();
-        let admission = bounded(&account.budget, MAINTENANCE_BUDGET, cancellation.clone());
+        let admission = bounded(
+            &refresh_budget(&account.budget, deadline)?,
+            MAINTENANCE_BUDGET,
+            cancellation.clone(),
+        );
+        let launch_deadline = deadline.min(deadline_from(admission.remaining));
         let lease = self.inner.revocations.register_run_with_sender(
-            maintenance(admission.clone()),
+            maintenance(refresh_budget(&admission, launch_deadline)?),
             &auth,
             None,
             cancellation.clone(),
@@ -1192,7 +1245,7 @@ impl AgentRunSupervisor {
                 OwnerLease::Clustered(
                     authority
                         .register_owner(
-                            maintenance(admission.clone()),
+                            maintenance(refresh_budget(&admission, launch_deadline)?),
                             RunOwnershipRequest {
                                 scope: request.scope.clone(),
                                 thread: request.thread.clone(),
@@ -1209,12 +1262,13 @@ impl AgentRunSupervisor {
             return Ok(LaunchOutcome::Settled(owner_unavailable()));
         }
         lease.check()?;
-        let account = self
+        let mut account = self
             .live_account(AccountContext::new(
                 account.auth().clone(),
-                admission.clone(),
+                refresh_budget(&admission, launch_deadline)?,
             ))
             .await?;
+        refresh_account(&mut account, launch_deadline)?;
         let auth = auth.intersect_current(account.auth())?;
         let mut ctx = SpaceContext::new(auth, request.scope.clone(), account.budget.clone())?;
         let leaf = self
@@ -1228,6 +1282,7 @@ impl AgentRunSupervisor {
             if thread.active_run.as_ref() != Some(previous) || !owner.can_recover(previous) {
                 return Ok(LaunchOutcome::Settled(owner_unavailable()));
             }
+            refresh_account(&mut account, launch_deadline)?;
             let recovered = self
                 .recover_orphaned_run(&account, &request.scope, &request.thread, previous, || {
                     owner.check()?;
@@ -1240,6 +1295,7 @@ impl AgentRunSupervisor {
             owner.check()?;
             lease.check()?;
         }
+        ctx.budget = refresh_budget(&ctx.budget, launch_deadline)?;
         ctx = self
             .inner
             .registry
@@ -1248,7 +1304,7 @@ impl AgentRunSupervisor {
             .await?;
         owner.check()?;
         lease.check()?;
-        let launch_deadline = deadline_from(account.budget.remaining);
+        ctx.budget = refresh_budget(&ctx.budget, launch_deadline)?;
         let key = (request.scope.space_id.clone(), request.thread.clone());
         let state = Arc::new(ActiveRun {
             id: run.clone(),
@@ -1333,7 +1389,10 @@ impl AgentRunSupervisor {
             .await;
         let claim = match claim {
             Err(first) if queue::unknown_commit(&first) => {
-                match self.retry_claim(&state, claim_request).await {
+                match self
+                    .retry_claim(&state, claim_request, launch_deadline)
+                    .await
+                {
                     Err(retry) if !queue::unknown_commit(&retry) => Err(first),
                     settled => settled,
                 }
@@ -1368,7 +1427,30 @@ impl AgentRunSupervisor {
         match self.settle_unpublished_claim(&state, launch_deadline).await {
             ClaimSettlement::Pending => {
                 candidate_guard.disarmed = true;
-                self.spawn_run(state, RunTaskStart::DrainOnly(error.clone()));
+                self.spawn_run(
+                    state,
+                    RunTaskStart::DrainOnly {
+                        error: error.clone(),
+                        predecessor: None,
+                    },
+                );
+                Ok(LaunchOutcome::Draining(error))
+            }
+            ClaimSettlement::Uncertain => {
+                candidate_guard.disarmed = true;
+                // Storage has not confirmed whether `state.id` replaced
+                // `predecessor` or `predecessor` still owns `active_run_id`.
+                // Hand `predecessor` to the background drain worker so if
+                // `state.id` observes `Changed`, `predecessor` is drained and
+                // cleared rather than permanently stranding `active_run_id`.
+                let predecessor = candidate_guard.previous.take();
+                self.spawn_run(
+                    state,
+                    RunTaskStart::DrainOnly {
+                        error: error.clone(),
+                        predecessor,
+                    },
+                );
                 Ok(LaunchOutcome::Draining(error))
             }
             ClaimSettlement::Changed => {
@@ -1397,9 +1479,16 @@ impl AgentRunSupervisor {
         &self,
         run: &ActiveRun,
         request: ClaimChatRun,
+        deadline: Instant,
     ) -> Result<ClaimChatRunOutcome, PortError> {
-        let ctx = run.context(MAINTENANCE_BUDGET)?;
-        let ctx = self
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(MAINTENANCE_BUDGET);
+        if remaining.is_zero() {
+            return Err(gate_deadline());
+        }
+        let ctx = run.context(remaining)?;
+        let mut ctx = self
             .inner
             .registry
             .control()
@@ -1407,6 +1496,7 @@ impl AgentRunSupervisor {
             .await?;
         run.owner.check()?;
         run.lease.check()?;
+        ctx.budget = refresh_budget(&ctx.budget, deadline)?;
         self.inner
             .registry
             .engine()
@@ -1435,7 +1525,7 @@ impl AgentRunSupervisor {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return if owner_live && !self.inner.shutdown.is_cancelled() {
-                    ClaimSettlement::Pending
+                    ClaimSettlement::Uncertain
                 } else {
                     ClaimSettlement::Abandoned
                 };
@@ -1516,7 +1606,7 @@ impl AgentRunSupervisor {
             let wait = delay.min(deadline.saturating_duration_since(Instant::now()));
             if wait.is_zero() {
                 return if owner_live && !self.inner.shutdown.is_cancelled() {
-                    ClaimSettlement::Pending
+                    ClaimSettlement::Uncertain
                 } else {
                     ClaimSettlement::Abandoned
                 };
@@ -1581,8 +1671,17 @@ impl AgentRunSupervisor {
                     self.worker
                         .finish_and_remove_run(&self.run, Some(owner_unavailable()));
                 }
+                #[cfg(feature = "test-support")]
+                self.worker
+                    .inner
+                    .active_tasks
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
+        #[cfg(feature = "test-support")]
+        self.inner
+            .active_tasks
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let worker = self.clone();
         tokio::spawn(async move {
             let mut guard = RunTaskGuard {

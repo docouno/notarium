@@ -199,6 +199,9 @@ pub(crate) async fn structural_overlay_supported(
             SELECT 1 FROM space_field_schemas
             WHERE space_id = $1 AND visibility_seq > $2 AND visibility_seq <= $3
         ) OR EXISTS(
+            SELECT 1 FROM spaces
+            WHERE space_id = $1 AND schema_cleared_seq > $2 AND schema_cleared_seq <= $3
+        ) OR EXISTS(
             SELECT 1 FROM change_log
             WHERE space_id = $1 AND space_seq > $2 AND space_seq <= $3
               AND entity_type = 'folder'

@@ -22,7 +22,6 @@ use crate::{
 };
 use approvals::{ApprovalDbCheck, ScheduleScope, note_refs, system_names};
 use calendar::Calendar;
-pub use calendar::compute_next_slot;
 pub(crate) use calendar::validate_stored_calendar;
 use notarium_core::{
     DomainError,

@@ -778,6 +778,15 @@ pub(super) async fn ability_summary(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                if crate::runtime::is_note_purge_fenced_tx(
+                    tx,
+                    &note.space_id,
+                    note.note_id.as_str(),
+                )
+                .await?
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 let head = load_note_head_row_tx(tx, &note.space_id, &note.note_id).await?;
                 let mut cache = FolderAncestryCache::default();
                 let summary = summary_from_note_tx(
@@ -910,6 +919,15 @@ pub(super) async fn pin_schedule(
                         let space_rec = spaces
                             .get(&note.space_id)
                             .ok_or(DomainError::ResourceNotFound)?;
+                        if crate::runtime::is_note_purge_fenced_tx(
+                            &mut tx,
+                            &note.space_id,
+                            note.note_id.as_str(),
+                        )
+                        .await?
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         let head =
                             load_note_head_row_tx(&mut tx, &note.space_id, &note.note_id).await?;
                         let current = summary_from_note_tx(

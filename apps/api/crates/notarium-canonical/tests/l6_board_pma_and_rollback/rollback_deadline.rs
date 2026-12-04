@@ -14,6 +14,10 @@ struct DelayedReservations {
     delay: AtomicBool,
     received: Mutex<Vec<Duration>>,
     returned: AtomicUsize,
+    step1_entered: tokio::sync::Notify,
+    step1_release: tokio::sync::Notify,
+    step2_entered: tokio::sync::Notify,
+    step2_release: tokio::sync::Notify,
 }
 
 impl LiveCollabInterceptor for DelayedReservations {
@@ -30,9 +34,19 @@ impl LiveCollabInterceptor for DelayedReservations {
         identity: CommandIdentity,
     ) -> PortFuture<'_, RollbackReservation> {
         Box::pin(async move {
-            self.received.lock().unwrap().push(ctx.budget.remaining);
+            let ordinal = {
+                let mut rec = self.received.lock().unwrap();
+                rec.push(ctx.budget.remaining);
+                rec.len()
+            };
             if self.delay.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                if ordinal == 1 {
+                    self.step1_entered.notify_one();
+                    self.step1_release.notified().await;
+                } else {
+                    self.step2_entered.notify_one();
+                    self.step2_release.notified().await;
+                }
             }
             let result = self
                 .fences
@@ -100,6 +114,10 @@ async fn rollback_deadline_spans_room_reservations_and_writer_ack_on_both_backen
             delay: AtomicBool::new(true),
             received: Mutex::new(Vec::new()),
             returned: AtomicUsize::new(0),
+            step1_entered: tokio::sync::Notify::new(),
+            step1_release: tokio::sync::Notify::new(),
+            step2_entered: tokio::sync::Notify::new(),
+            step2_release: tokio::sync::Notify::new(),
         });
         store.register_collab_interceptor(rooms.clone()).unwrap();
         let before = store.read_space(&scope.space_id).await.unwrap().last_seq;
@@ -109,11 +127,26 @@ async fn rollback_deadline_spans_room_reservations_and_writer_ack_on_both_backen
             .unwrap();
 
         let mut short = ctx.clone();
-        short.budget.remaining = Duration::from_millis(420);
-        let failure = store
-            .rollback_agent_run_by_id(short.clone(), command.clone())
-            .await
-            .unwrap_err();
+        short.budget.remaining = Duration::from_millis(600);
+        // Synchronize phase 1 and phase 2 deterministically so host scheduling jitter
+        // can never expire the total budget before phase 2 begins:
+        // phase 1 waits 250 ms after entering, completes cleanly, then phase 2 stays
+        // parked until the shared 600 ms total deadline fires.
+        let driver = {
+            let rooms = Arc::clone(&rooms);
+            async move {
+                rooms.step1_entered.notified().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                rooms.step1_release.notify_one();
+                rooms.step2_entered.notified().await;
+            }
+        };
+        let (failure, ()) = tokio::join!(
+            store.rollback_agent_run_by_id(short.clone(), command.clone()),
+            driver,
+        );
+        let failure = failure.unwrap_err();
+        rooms.step2_release.notify_waiters();
         assert!(
             matches!(failure, PortError::DeadlineExceeded(ref f) if f.effect()==CommitEffect::NotCommitted),
             "{failure:?}"

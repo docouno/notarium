@@ -261,7 +261,7 @@ pub(super) async fn overrides_and_promotion(fixture: &RuntimeFixture) {
         )
         .await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
-            if diagnostic.reason == ValidationReason::InvalidState
+            if diagnostic.reason == ValidationReason::InvalidQuery
     ));
 
     // 3. Precedence: Project > Space > Instance.

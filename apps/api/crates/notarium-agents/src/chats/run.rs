@@ -9,13 +9,13 @@ use serde_json::{Value, json};
 impl AgentRunSupervisor {
     pub(super) fn run_task(
         &self,
-        run: Arc<ActiveRun>,
+        mut run: Arc<ActiveRun>,
         start: RunTaskStart,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            let result = match start {
-                RunTaskStart::Admitted(leaf) => self.run_turn(&run, leaf).await,
-                RunTaskStart::DrainOnly(error) => Err(error),
+            let (mut result, mut fallback_predecessor) = match start {
+                RunTaskStart::Admitted(leaf) => (self.run_turn(&run, leaf).await, None),
+                RunTaskStart::DrainOnly { error, predecessor } => (Err(error), predecessor),
             };
             if result.is_err() && !self.inner.shutdown.is_cancelled() {
                 let _ = self.refresh_head(&run, None, true).await;
@@ -56,11 +56,13 @@ impl AgentRunSupervisor {
                         .settle_unpublished_claim(&run, deadline_from(MAINTENANCE_BUDGET))
                         .await
                     {
-                        ClaimSettlement::Pending if pending_stalls < 3 => {
+                        ClaimSettlement::Pending | ClaimSettlement::Uncertain
+                            if pending_stalls < 3 =>
+                        {
                             pending_stalls += 1;
                             drop(admission);
                         }
-                        ClaimSettlement::Pending
+                        ClaimSettlement::Pending | ClaimSettlement::Uncertain
                             if run.owner.check().is_ok() && !self.inner.shutdown.is_cancelled() =>
                         {
                             // Clear blocking pending rows so finish_run_if_queue_empty
@@ -93,7 +95,7 @@ impl AgentRunSupervisor {
                                         deadline_from(MAINTENANCE_BUDGET),
                                     )
                                     .await,
-                                    ClaimSettlement::Pending
+                                    ClaimSettlement::Pending | ClaimSettlement::Uncertain
                                 )
                                 && pending_stalls < 6
                                 && run.owner.check().is_ok()
@@ -109,6 +111,32 @@ impl AgentRunSupervisor {
                                 return;
                             }
                         }
+                        ClaimSettlement::Changed => {
+                            if let Some(prev) = fallback_predecessor.take() {
+                                self.finish_and_remove_run(
+                                    &run,
+                                    result.as_ref().err().cloned().or(Some(error)),
+                                );
+                                self.restore_predecessor(
+                                    (prev.scope.space_id.clone(), prev.thread.clone()),
+                                    Some(Arc::clone(&prev)),
+                                );
+                                run = prev;
+                                result = Ok(());
+                                unsettled = None;
+                                pending_stalls = 0;
+                                internal_retries = 0;
+                                delay = Duration::from_millis(25);
+                                drop(admission);
+                                continue;
+                            }
+                            if !self.inner.shutdown.is_cancelled() {
+                                let _ = self.refresh_head(&run, None, true).await;
+                            }
+                            self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                            drop(admission);
+                            return;
+                        }
                         _ => {
                             if !self.inner.shutdown.is_cancelled() {
                                 let _ = self.refresh_head(&run, None, true).await;
@@ -118,7 +146,33 @@ impl AgentRunSupervisor {
                             return;
                         }
                     },
-                    Ok(()) => {
+                    Ok(DrainOutcome::Changed) => {
+                        if let Some(prev) = fallback_predecessor.take() {
+                            // Storage confirmed `run` does not hold `active_run_id`,
+                            // so an uncertain handoff may have left `prev` active in
+                            // storage. Restore `prev` and drain it under the gate.
+                            self.finish_and_remove_run(&run, result.as_ref().err().cloned());
+                            self.restore_predecessor(
+                                (prev.scope.space_id.clone(), prev.thread.clone()),
+                                Some(Arc::clone(&prev)),
+                            );
+                            run = prev;
+                            result = Ok(());
+                            unsettled = None;
+                            pending_stalls = 0;
+                            internal_retries = 0;
+                            delay = Duration::from_millis(25);
+                            drop(admission);
+                            continue;
+                        }
+                        if !self.inner.shutdown.is_cancelled() {
+                            let _ = self.refresh_head(&run, None, true).await;
+                        }
+                        self.finish_and_remove_run(&run, result.err());
+                        drop(admission);
+                        return;
+                    }
+                    Ok(DrainOutcome::Settled) => {
                         if !self.inner.shutdown.is_cancelled() {
                             let _ = self.refresh_head(&run, None, true).await;
                         }

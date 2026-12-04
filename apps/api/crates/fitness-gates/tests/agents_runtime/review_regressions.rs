@@ -674,7 +674,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
     let rejected_append = fixture
         .canonical
         .append_chat(
-            shared_agent_ctx,
+            shared_agent_ctx.clone(),
             Mutation {
                 identity: CommandIdentity {
                     scope: shared.history.clone(),
@@ -685,7 +685,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: AppendChat {
                     thread: shared_thread.clone(),
-                    parent: shared_model.seq,
+                    parent: shared_tool.seq,
                     kind: ChatEntryKind::Tool {
                         call_id: shared_req_key.clone(),
                     },
@@ -703,8 +703,29 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
         )
         .await;
     assert!(
-        rejected_append.is_err(),
-        "pg={pg}: canonical append_chat with proposed_diff in Shared Space must fail: {rejected_append:?}"
+        matches!(
+            rejected_append,
+            Err(PortError::Domain(DomainError::CrossSpaceTainted))
+        ),
+        "pg={pg}: canonical append_chat with proposed_diff in Shared Space on current head must fail CrossSpaceTainted, got {rejected_append:?}"
+    );
+    let shared_branch = fixture
+        .canonical
+        .read_chat(
+            SpaceContext::new(human.auth().clone(), shared.history.clone(), budget()).unwrap(),
+            ChatRead {
+                thread: shared_thread.clone(),
+                leaf: shared_tool.seq,
+                before: None,
+                max_entries: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shared_branch.entries.last().map(|e| e.seq),
+        Some(shared_tool.seq),
+        "pg={pg}: rejected Shared Space proposal append must not write an entry"
     );
     let shared_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let shared_provider = loopback_provider(&fixture, &human, &shared_listener, 180, true).await;
@@ -866,6 +887,28 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
         .expect("pg positive control: ProposalHumanAccess::ReadOnly must read Tool proposal in Personal Space");
     assert_eq!(pos_read.call_id, pos_call_key);
 
+    // Seed a structurally valid `chat_proposals` row directly in the Shared Space so
+    // `read_chat_proposal` would SUCCEED if the `SpaceKind::Personal` guard were removed.
+    let shared_last_seq = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    fixture
+        .canonical
+        .insert_diagnostic_chat_proposal_for_test(
+            &shared.history.space_id,
+            &shared_thread,
+            shared_tool.seq,
+            shared_model.seq,
+            &shared_req_key,
+            "create_note",
+            "{\"v\":1}",
+            shared_last_seq,
+        )
+        .await
+        .unwrap();
     let rejected_read = fixture
         .canonical
         .read_chat_proposal(
@@ -881,7 +924,7 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
             rejected_read,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: read_chat_proposal on Shared Space with ProposalHumanAccess::ReadOnly must return ResourceNotFound, got {rejected_read:?}"
+        "pg={pg}: read_chat_proposal on Shared Space with valid diagnostic row must still return ResourceNotFound, got {rejected_read:?}"
     );
     approve_disclosure(
         &fixture,
@@ -1250,8 +1293,31 @@ async fn exercise_shared_proposals_abilities_and_viewer_logout(pg: bool) {
     let first_frame = timeout(Duration::from_secs(2), sub.next()).await.unwrap();
     assert!(matches!(first_frame, StreamRead::Snapshot(_)));
 
-    let parked = tokio::spawn(async move { sub.next().await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Poll the exact subscription future on a separate task until it demonstrably
+    // returns Poll::Pending (registering its task waker) BEFORE revoking the PAT.
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let parked = tokio::spawn(async move {
+        let mut fut = std::pin::pin!(sub.next());
+        let mut signal = Some(parked_tx);
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(val) => std::task::Poll::Ready(val),
+            std::task::Poll::Pending => {
+                if let Some(tx) = signal.take() {
+                    let _ = tx.send(());
+                }
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    });
+    timeout(Duration::from_secs(2), parked_rx)
+        .await
+        .expect("viewer subscription task must reach Poll::Pending before PAT revocation")
+        .unwrap();
+    assert!(
+        !parked.is_finished(),
+        "pg={pg}: viewer subscription must remain parked while provider stays open"
+    );
     fixture
         .control
         .revoke_pat(
@@ -5655,7 +5721,17 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Hold the successor's provider connection open while waiting until the
+    // predecessor's spawned run task has completely exited (`active_task_count == 1`),
+    // proving the zero free slots come from the handed-off successor alone.
+    timeout(Duration::from_secs(5), async {
+        while supervisor.active_task_count() > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("predecessor run task must exit while successor holds provider connection");
+    assert_eq!(supervisor.active_task_count(), 1);
     assert_eq!(
         supervisor.available_run_slots(),
         0,
@@ -18957,34 +19033,44 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .unwrap()
         .to_owned();
 
+    let link_missing = local
+        .registry
+        .call_tool(
+            ext_call(3),
+            "link",
+            json!({ "from": n_src_id, "relation": "relates_to" }),
+        )
+        .await;
     assert!(
-        local
-            .registry
-            .call_tool(
-                ext_call(3),
-                "link",
-                json!({ "from": n_src_id, "relation": "relates_to" }),
-            )
-            .await
-            .is_err(),
-        "pg={pg}: link without to/toTitle must fail schema validation"
+        matches!(
+            link_missing,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: link without to/toTitle must fail ValidationReason::InvalidQuery, got {:?}",
+        link_missing.err()
     );
+    let link_both = local
+        .registry
+        .call_tool(
+            ext_call(3),
+            "link",
+            json!({
+                "from": n_src_id,
+                "relation": "relates_to",
+                "to": n_dst_id,
+                "toTitle": "Schema Link Target",
+            }),
+        )
+        .await;
     assert!(
-        local
-            .registry
-            .call_tool(
-                ext_call(3),
-                "link",
-                json!({
-                    "from": n_src_id,
-                    "relation": "relates_to",
-                    "to": n_dst_id,
-                    "toTitle": "Schema Link Target",
-                }),
-            )
-            .await
-            .is_err(),
-        "pg={pg}: link with both to and toTitle must fail schema validation"
+        matches!(
+            link_both,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: link with both to and toTitle must fail ValidationReason::InvalidQuery, got {:?}",
+        link_both.err()
     );
     // Exact same request_key `ext_call(3)` must now succeed because schema rejection did NOT reserve it!
     local
@@ -19001,22 +19087,75 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .await
         .expect("retrying fixed link with same request_key after schema rejection must succeed");
 
-    // 2. `edit_note` handles bare CR (`\r`) line endings cleanly and Canonical enforces
+    // 2. `edit_note` handles bare CR (`\r`) YAML frontmatter + body line endings cleanly
+    //    (verifying read-back carrier integrity) and Canonical enforces
     //    `Preconditions::schema_revision` atomically against concurrent schema updates.
+    let cr_note_id = NoteId::from_bytes([0xF2, 0xCC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xF2, 0xCC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xF2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: cr_note_id.clone(),
+                    parent: Some(proj_id.clone()),
+                    slug: "bare-cr-frontmatter".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "---\rtitle: Bare CR Title\r---\rLine 1\rLine 2\r".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
     let edited_cr = local
         .registry
         .call_tool(
             ext_call(4),
             "edit_note",
             json!({
-                "ref": n_src_id,
+                "ref": cr_note_id,
                 "operation": "append",
                 "content": "Line 3\n",
             }),
         )
         .await
-        .expect("edit_note append on bare-CR body must succeed");
+        .expect("edit_note append on bare-CR frontmatter+body note must succeed");
     assert!(edited_cr.structured_content["versionToken"].is_string());
+    let cr_snap = fixture
+        .canonical
+        .get_note(
+            personal_scope.clone(),
+            GetNote {
+                note: cr_note_id.clone(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let cr_text = cr_snap.document.explicit_read(human.auth()).unwrap();
+    let cr_parsed = notarium_syntax::frontmatter::analyze(cr_text, DocClass::UserDoc).unwrap();
+    assert_eq!(
+        cr_parsed.fields.as_ref().and_then(|f| f.get("title")),
+        Some(&notarium_core::value::YamlValue::String(
+            "Bare CR Title".into()
+        ))
+    );
+    let cr_body = cr_parsed.carrier.body.slice(cr_text).unwrap();
+    assert!(
+        cr_body.contains("Line 1") && cr_body.contains("Line 2") && cr_body.contains("Line 3"),
+        "pg={pg}: bare-CR edited carrier must preserve lines 1-3, got {cr_body:?}"
+    );
 
     let schema_note_id = NoteId::from_bytes([0xF3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let schema_v1 = fixture
@@ -19170,13 +19309,18 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         stale_mute_err.err()
     );
     // `use_skill {}` rejected before key reservation -> same key with valid selector succeeds (and skill is NOT muted!).
+    let use_skill_empty = local
+        .registry
+        .call_tool(ext_call(8), "use_skill", json!({}))
+        .await;
     assert!(
-        local
-            .registry
-            .call_tool(ext_call(8), "use_skill", json!({}))
-            .await
-            .is_err(),
-        "pg={pg}: use_skill {{}} must fail schema validation"
+        matches!(
+            use_skill_empty,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: use_skill {{}} must fail ValidationReason::InvalidQuery, got {:?}",
+        use_skill_empty.err()
     );
     let skill_loaded = local
         .registry
@@ -19192,7 +19336,76 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         json!("Updated body v2")
     );
 
-    // 4. `use_role` degrades an oversized (>32 KiB) optional attached skill into `omittedSkills`
+    // Seed an ability note ending at EOF `---` with NO trailing newline and verify
+    // `edit_ability(instructions: ...)` writes valid frontmatter + body that re-parses cleanly.
+    let abilities_folder = fixture
+        .canonical
+        .resolve_folder_path(
+            personal_scope.clone(),
+            Some(proj_id.clone()),
+            ".abilities".into(),
+        )
+        .await
+        .unwrap()
+        .expect(".abilities folder must exist after create_ability");
+    let eof_skill_id = NoteId::from_bytes([0xF2, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let eof_created = fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xF2, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEE; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: eof_skill_id.clone(),
+                    parent: Some(abilities_folder.reference.folder_id),
+                    slug: "eof-delim-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nkind: skill\nname: eof-delim-skill\ndescription: EOF delim\n---"
+                        .into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let eof_edited = local
+        .registry
+        .call_tool(
+            ext_call(21),
+            "edit_ability",
+            json!({
+                "ref": eof_skill_id,
+                "versionToken": eof_created.value.revision,
+                "instructions": "Body after EOF delimiter",
+            }),
+        )
+        .await
+        .expect("pg edit_ability on EOF --- without trailing newline must succeed");
+    assert!(eof_edited.structured_content["versionToken"].is_string());
+    let eof_loaded = local
+        .registry
+        .call_tool(
+            ext_call(22),
+            "use_skill",
+            json!({ "ref": eof_skill_id, "project": proj_handle }),
+        )
+        .await
+        .expect("use_skill must parse ability edited from EOF --- without trailing newline");
+    assert_eq!(
+        eof_loaded.structured_content["instructions"],
+        json!("Body after EOF delimiter")
+    );
+
+    // 4. `use_role {}` rejected before key reservation -> same key with valid selector succeeds;
+    //    and `use_role` degrades an oversized (>32 KiB) optional attached skill into `omittedSkills`
     //    instead of aborting the call with `BudgetExceeded`.
     local
         .registry
@@ -19228,6 +19441,32 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .as_str()
         .unwrap()
         .to_owned();
+    let use_role_empty = local
+        .registry
+        .call_tool(ext_call(23), "use_role", json!({}))
+        .await;
+    assert!(
+        matches!(
+            use_role_empty,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: use_role {{}} must fail ValidationReason::InvalidQuery, got {:?}",
+        use_role_empty.err()
+    );
+    let role_loaded = local
+        .registry
+        .call_tool(
+            ext_call(23),
+            "use_role",
+            json!({ "ref": role_ref, "project": proj_handle }),
+        )
+        .await
+        .expect("retrying use_role with same key after schema rejection must succeed");
+    assert_eq!(
+        role_loaded.structured_content["instructions"],
+        json!("Concise role instructions.")
+    );
     let iap_run = human
         .auth()
         .for_agent_run(
@@ -19553,6 +19792,663 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         json!(true),
         "pg={pg}: project-scoped in-app recent_activity without since must emit truncated=true when more notes exist: {:?}",
         proj_in_app_page.structured_content
+    );
+
+    // 7. Project-confined `recent_activity` (without `since`) must find visible Project A
+    //    activity and report `truncated: false` even after >200 changes in sibling Project B.
+    let active_epoch = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let proj_a_id = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch,
+            folder_id: FolderId::from_bytes([0xFD, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            parent: None,
+            slug: "proj-a-isolated".into(),
+            display_name: "Proj A Isolated".into(),
+            is_project: true,
+            project_slug: Some("proj-a-isolated".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap()
+        .0
+        .folder_id;
+    let proj_b_id = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch,
+            folder_id: FolderId::from_bytes([0xFD, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            parent: None,
+            slug: "proj-b-noisy".into(),
+            display_name: "Proj B Noisy".into(),
+            is_project: true,
+            project_slug: Some("proj-b-noisy".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap()
+        .0
+        .folder_id;
+    let note_a_id = NoteId::from_bytes([0xFD, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: note_a_id.clone(),
+                    parent: Some(proj_a_id.clone()),
+                    slug: "proj-a-lone-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Project A Lone Note\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Push 205 changes in sibling Project B (> SPACE_WINDOW=200).
+    for i in 0u16..205 {
+        let mut id_b = [0u8; 16];
+        id_b[0] = 0xFE;
+        id_b[1..3].copy_from_slice(&i.to_be_bytes());
+        let mut key_b = [0u8; 16];
+        key_b[0] = 0xFF;
+        key_b[1..3].copy_from_slice(&i.to_be_bytes());
+        fixture
+            .canonical
+            .create_note(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes(key_b),
+                        hash: ContentDigest::from_bytes([0xFF; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: NoteId::from_bytes(id_b),
+                        parent: Some(proj_b_id.clone()),
+                        slug: format!("proj-b-noise-{i:03}"),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# Noise {i:03}\n"),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let proj_a_ref = FolderRef {
+        space_id: personal_scope.scope().space_id.clone(),
+        folder_id: proj_a_id.clone(),
+    };
+    let proj_a_pinned_auth = human.auth().restrict_to_project(&proj_a_ref).unwrap();
+    let proj_a_recent = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(proj_a_pinned_auth, budget()),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xFD, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "recent_activity",
+            json!({ "limit": 20 }),
+        )
+        .await
+        .unwrap();
+    let proj_a_items = proj_a_recent.structured_content["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        proj_a_items.len(),
+        1,
+        "pg={pg}: Project A confined recent_activity must return Project A's note despite >200 changes in Project B: {:?}",
+        proj_a_recent.structured_content
+    );
+    assert_eq!(proj_a_items[0]["noteId"], json!(note_a_id));
+    assert_eq!(
+        proj_a_recent.structured_content["truncated"],
+        json!(false),
+        "pg={pg}: Project A confined recent_activity must report truncated=false independently of sibling Project B volume"
+    );
+
+    // 8. Canonical `NoteWritePort::link` rejects raw NoteId / path-traversal `AuthoredName`
+    //    via SSOT `notarium-syntax` validation (`InvalidPathComponent`).
+    for bad_authored in [n_dst_id.clone(), "../escape".into(), "a/b".into()] {
+        let bad_link = fixture
+            .canonical
+            .link(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xFD,
+                            5,
+                            bad_authored.len() as u8,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xFD; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: Link {
+                        source: note_a_id.clone(),
+                        relation: "relates".into(),
+                        target: notarium_core::ports::LinkTarget::AuthoredName(
+                            bad_authored.clone(),
+                        ),
+                        target_title: None,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                bad_link,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidPathComponent
+            ),
+            "pg={pg}: canonical link with invalid AuthoredName `{bad_authored}` must fail InvalidPathComponent, got {bad_link:?}"
+        );
+    }
+
+    // 9. Canonical `Export { encrypted: true }` requires `DocClass::EncryptedNote` across
+    //    `create_job`, `list_jobs`, and `cancel_job`.
+    let no_enc_auth = human
+        .auth()
+        .restrict_read_classes(
+            &personal_scope.scope().space_id,
+            &BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+        )
+        .unwrap();
+    let no_enc_scope =
+        SpaceContext::new(no_enc_auth, personal_scope.scope().clone(), budget()).unwrap();
+    let enc_create_denied = fixture
+        .canonical
+        .create_job(
+            no_enc_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::ContentJobKind::Export {
+                    notes: vec![],
+                    encrypted: true,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            enc_create_denied,
+            Err(PortError::Domain(DomainError::AccessDenied))
+        ),
+        "pg={pg}: create_job(Export encrypted=true) without EncryptedNote read must fail AccessDenied, got {enc_create_denied:?}"
+    );
+    // Positive control: human with EncryptedNote creates the job, then caller without EncryptedNote
+    // cannot list or cancel it.
+    let enc_job = fixture
+        .canonical
+        .create_job(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::ContentJobKind::Export {
+                    notes: vec![],
+                    encrypted: true,
+                },
+            },
+        )
+        .await
+        .expect("human with EncryptedNote must create encrypted Export job")
+        .value;
+    let listed_no_enc = fixture
+        .canonical
+        .list_jobs(
+            no_enc_scope.clone(),
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::JobQuery {
+                    states: vec![],
+                    limit: PageLimit::new(50).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !listed_no_enc.items.iter().any(|j| j.id == enc_job.id),
+        "pg={pg}: list_jobs without EncryptedNote must hide encrypted Export jobs"
+    );
+    let cancel_no_enc = fixture
+        .canonical
+        .cancel_job(
+            no_enc_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CancelJob {
+                    job: enc_job.id,
+                    expected_lease: enc_job.lease,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            cancel_no_enc,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: cancel_job(Export encrypted=true) without EncryptedNote must fail ResourceNotFound, got {cancel_no_enc:?}"
+    );
+
+    // 10. Deterministic pre-write validation in `rename_note` (`title: "index"`) and
+    //     `edit_note` (`findReplace` miss) fails BEFORE journaling `note_route`:
+    //     - trashing a probe note after failed `rename_note` causes same-key retry to see
+    //       `ResourceNotFound` (proving no `note_route` replay entry was journaled);
+    //     - appending the needle after failed `edit_note` causes same-key retry to resolve
+    //       the fresh revision and succeed cleanly.
+    let rename_probe_id = NoteId::from_bytes([0xFD, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: rename_probe_id.clone(),
+                    parent: Some(proj_a_id.clone()),
+                    slug: "rename-probe-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Rename Probe\n".into(),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bad_rename = local
+        .registry
+        .call_tool(
+            ext_call(91),
+            "rename_note",
+            json!({ "ref": rename_probe_id, "title": "index" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_rename,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidPathComponent
+        ),
+        "pg={pg}: rename_note to 'index' on non-folder-page must fail InvalidPathComponent, got {:?}",
+        bad_rename.err()
+    );
+    fixture
+        .canonical
+        .delete_note(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xFD, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xFD; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: rename_probe_id.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let trashed_retry_rename = local
+        .registry
+        .call_tool(
+            ext_call(91),
+            "rename_note",
+            json!({ "ref": rename_probe_id, "title": "index" }),
+        )
+        .await;
+    assert!(
+        matches!(
+            trashed_retry_rename,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: retrying rename_note with same request_key after trashing note must see ResourceNotFound (not replayed note_route), got {:?}",
+        trashed_retry_rename.err()
+    );
+
+    let bad_edit = local
+        .registry
+        .call_tool(
+            ext_call(92),
+            "edit_note",
+            json!({
+                "ref": note_a_id,
+                "operation": "findReplace",
+                "find": "NEEDLE_BEFORE_APPEND",
+                "content": "REPLACED_AFTER_APPEND",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_edit,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: edit_note findReplace miss must fail ResourceNotFound, got {:?}",
+        bad_edit.err()
+    );
+    local
+        .registry
+        .call_tool(
+            ext_call(93),
+            "edit_note",
+            json!({
+                "ref": note_a_id,
+                "operation": "append",
+                "content": "NEEDLE_BEFORE_APPEND\n",
+            }),
+        )
+        .await
+        .unwrap();
+    local
+        .registry
+        .call_tool(
+            ext_call(92),
+            "edit_note",
+            json!({
+                "ref": note_a_id,
+                "operation": "findReplace",
+                "find": "NEEDLE_BEFORE_APPEND",
+                "content": "REPLACED_AFTER_APPEND",
+            }),
+        )
+        .await
+        .expect("retrying edit_note with same request_key after needle appears must resolve fresh revision and succeed");
+
+    // 11. `notarium-search` empty-query shortcut must authorize `folder` BEFORE `filter` validation.
+    let unauthorized_search = search
+        .search(
+            SpaceContext::new(
+                human.auth().restrict_to_project(&proj_a_ref).unwrap(),
+                personal_scope.scope().clone(),
+                budget(),
+            )
+            .unwrap(),
+            notarium_core::ports::SearchQuery {
+                text: String::new(),
+                filter: notarium_core::query::FieldFilterAstV1 {
+                    version: 99,
+                    predicate: notarium_core::query::Predicate::Exists {
+                        key: "nonexistent_schema_field".into(),
+                    },
+                },
+                classes: [DocClass::UserDoc].into(),
+                folder: Some(proj_b_id.clone()),
+                causal: CausalBasis::Await(Default::default()),
+                include_chats: false,
+                top_k: PageLimit::new(10).unwrap(),
+                model: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            unauthorized_search,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: empty-query search against inaccessible folder must return ResourceNotFound before filter checks, got {unauthorized_search:?}"
+    );
+
+    // 12. `whoami.has_completion_provider` must reflect live credential state (false after disabling credential).
+    let cred_id = CredentialId::from_bytes([0xFD, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let cred_saved = local
+        .provider
+        .create_credential(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xE8).await,
+                input: NewProviderCredential {
+                    id: cred_id.clone(),
+                    name: "Whoami Cred".into(),
+                    injection: CredentialInjection {
+                        header: "Authorization".into(),
+                        prefix: "Bearer ".into(),
+                    },
+                    secret: notarium_core::auth::SecretString::new("secret-token-value".into()),
+                    limits: ProviderLimits::default(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let cred_res_id =
+        ProviderResourceId::from_bytes([0xFD, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let cred_model_id =
+        ModelProfileId::from_bytes([0xFD, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    let cred_res = local
+        .provider
+        .create_resource(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xE9).await,
+                input: ProviderResourceSpec {
+                    id: cred_res_id.clone(),
+                    name: "Credentialed Whoami Resource".into(),
+                    wire: ProviderWireKind::OpenaiCompatible,
+                    base_url: "https://provider.example/v1".into(),
+                    credential: Some(cred_id.clone()),
+                    headers: vec![],
+                    limits: ProviderLimits::default(),
+                    timeout_ms: 10_000,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    local
+        .provider
+        .put_model(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xEA).await,
+                input: PutProviderModel {
+                    resource: cred_res_id.clone(),
+                    expected: cred_res.revision,
+                    default: false,
+                    model: ProviderModelSpec {
+                        id: cred_model_id,
+                        wire_name: "gpt-test".into(),
+                        kind: ProviderModelKind::Completion,
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 1024,
+                        tools: false,
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Remove uncredentialed `local.resource` so `whoami.has_completion_provider` depends purely on `cred_res`.
+    let resources_now = local
+        .provider
+        .list_resources(human.clone(), ControlPageRequest::new(200, None).unwrap())
+        .await
+        .unwrap()
+        .items;
+    let local_rev = resources_now
+        .iter()
+        .find(|r| r.id == local.resource.id)
+        .unwrap()
+        .revision;
+    let cred_res_now = resources_now
+        .iter()
+        .find(|r| r.id == cred_res_id)
+        .unwrap()
+        .clone();
+    local
+        .provider
+        .delete_resource(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xEB).await,
+                input: DeleteProviderResource {
+                    resource: local.resource.id.clone(),
+                    expected: local_rev,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let consent = || {
+        ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+            classes: [DocClass::UserDoc].into(),
+        })
+    };
+    let cred_attachment = local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xEC).await,
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xEC; 16]),
+                    expected: None,
+                    resource: cred_res_id,
+                    resource_consent_epoch: cred_res_now.consent_epoch,
+                    credential_consent_epoch: Some(cred_saved.consent_epoch),
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_scope.scope().space_id.clone(),
+                    },
+                    consent: consent(),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    if cred_attachment.state != ProviderAttachmentState::Approved {
+        local
+            .provider
+            .approve_attachment(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(&fixture, &human, 0xED).await,
+                    input: ApproveProviderAttachment {
+                        id: cred_attachment.id,
+                        expected: cred_attachment.revision,
+                        resource_consent_epoch: cred_attachment.resource_consent_epoch,
+                        credential_consent_epoch: cred_attachment.credential_consent_epoch,
+                        consent: consent(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let whoami_active = fixture.control.whoami(human.clone()).await.unwrap();
+    assert!(
+        whoami_active.has_completion_provider,
+        "pg={pg}: whoami.has_completion_provider must be true while provider credential is active"
+    );
+    local
+        .provider
+        .update_credential(
+            human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &human, 0xEE).await,
+                input: UpdateProviderCredential {
+                    id: cred_id,
+                    expected: cred_saved.revision,
+                    name: cred_saved.name,
+                    injection: cred_saved.injection,
+                    secret: None,
+                    limits: cred_saved.limits,
+                    disabled: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let whoami_disabled = fixture.control.whoami(human.clone()).await.unwrap();
+    assert!(
+        !whoami_disabled.has_completion_provider,
+        "pg={pg}: whoami.has_completion_provider must become false after disabling provider credential"
     );
 
     search.shutdown().await;

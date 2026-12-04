@@ -1944,6 +1944,42 @@ impl crate::CanonicalStore {
         }
     }
 
+    pub(crate) fn uses_s3_blobs(&self) -> bool {
+        matches!(self.inner.blobs, BlobBackendDriver::S3(_))
+    }
+
+    pub(crate) async fn read_prepared_blob_bounded(
+        &self,
+        space_id: &SpaceId,
+        plan: &PreparedBlobRead,
+        budget: Option<&CallBudget>,
+        max_raw_bytes: u64,
+    ) -> Result<Vec<u8>, PortError> {
+        let cap = max_raw_bytes.min(MAX_BLOB_DECODE_BYTES);
+        if plan.raw_size > cap {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+        }
+        match &self.inner.blobs {
+            BlobBackendDriver::Local(local) => {
+                let outcome = FastLocalBlobReadPlan::new(
+                    Arc::clone(local),
+                    space_id.clone(),
+                    plan.publication_id.clone(),
+                    plan.digest,
+                    plan.raw_size,
+                )
+                .read_verified_or_not_found_async()
+                .await?;
+                self.resolve_local_read_outcome(space_id, &plan.publication_id, outcome, budget)
+                    .await
+            }
+            BlobBackendDriver::S3(s3) => {
+                s3.read_verified_chunked(plan.digest, plan.raw_size, &plan.s3_parts)
+                    .await
+            }
+        }
+    }
+
     /// Retires zero-ref digests in `scope` (`Purge` or `Gc`), fencing stale PUT/DELETE and preserving shared refs.
     pub async fn retire_zero_ref_digests(
         &self,
@@ -3926,6 +3962,260 @@ async fn load_s3_manifest_parts_tx(
     }
 
     Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedBlobRead {
+    pub(crate) digest: ContentDigest,
+    pub(crate) raw_size: u64,
+    pub(crate) publication_id: String,
+    pub(crate) s3_parts: Vec<S3ManifestPart>,
+}
+
+/// Batch-resolves active blob publication metadata (and S3 part manifests when
+/// `include_s3_parts` is true) inside an existing read transaction, eliminating
+/// per-entry SQL round-trips during chat payload hydration.
+pub(crate) async fn load_active_blob_reads_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    digests: &[ContentDigest],
+    include_s3_parts: bool,
+) -> Result<HashMap<ContentDigest, PreparedBlobRead>, PortError> {
+    let unique: Vec<ContentDigest> = {
+        let mut seen = BTreeSet::new();
+        digests
+            .iter()
+            .copied()
+            .filter(|d| seen.insert(*d))
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut plans: HashMap<ContentDigest, (PreparedBlobRead, u32)> =
+        HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(128) {
+        let rows: Vec<(Vec<u8>, i64, String, String, String, i32)> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let mut qb = sqlx::QueryBuilder::new(
+                    "SELECT bc.content_blake3, bc.raw_size, bc.blob_state, bc.current_publication_id, \
+                            bp.state AS pub_state, bp.part_count \
+                     FROM blob_catalog bc \
+                     JOIN blob_publications bp \
+                       ON bp.space_id = bc.space_id AND bp.publication_id = bc.current_publication_id \
+                     WHERE bc.space_id = ",
+                );
+                qb.push_bind(space_id.as_str());
+                qb.push(" AND bc.admission_state = 'open' AND bc.ref_count > 0 AND bc.content_blake3 IN (");
+                let mut sep = qb.separated(", ");
+                for d in chunk {
+                    sep.push_bind(d.as_bytes().as_slice());
+                }
+                qb.push(")");
+                let fetched = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
+                    internal_not_committed("sqlite_load_blob_batch_meta", err.to_string())
+                })?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("content_blake3"),
+                            r.get("raw_size"),
+                            r.get("blob_state"),
+                            r.get("current_publication_id"),
+                            r.get("pub_state"),
+                            r.get::<i64, _>("part_count") as i32,
+                        )
+                    })
+                    .collect()
+            }
+            BackendConn::Postgres(conn) => {
+                let digest_vecs: Vec<Vec<u8>> =
+                    chunk.iter().map(|d| d.as_bytes().to_vec()).collect();
+                let fetched = sqlx::query(
+                    "SELECT bc.content_blake3, bc.raw_size, bc.blob_state, bc.current_publication_id, \
+                            bp.state AS pub_state, bp.part_count \
+                     FROM blob_catalog bc \
+                     JOIN blob_publications bp \
+                       ON bp.space_id = bc.space_id AND bp.publication_id = bc.current_publication_id \
+                     WHERE bc.space_id = $1 AND bc.admission_state = 'open' AND bc.ref_count > 0 \
+                       AND bc.content_blake3 = ANY($2)",
+                )
+                .bind(space_id.as_str())
+                .bind(&digest_vecs)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_blob_batch_meta", err))?;
+                fetched
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get("content_blake3"),
+                            r.get("raw_size"),
+                            r.get("blob_state"),
+                            r.get("current_publication_id"),
+                            r.get("pub_state"),
+                            r.get("part_count"),
+                        )
+                    })
+                    .collect()
+            }
+        };
+
+        for (digest_bytes, raw_sz, blob_state, pub_id, pub_state, part_cnt) in rows {
+            if blob_state != "active" || pub_state != "active" {
+                continue;
+            }
+            let arr: [u8; 32] = digest_bytes.try_into().map_err(|_| {
+                internal_not_committed("corrupt_blob_batch_digest", "content_blake3 != 32B")
+            })?;
+            let raw_size = u64::try_from(raw_sz).map_err(|_| {
+                internal_not_committed("corrupt_blob_batch_size", "negative raw_size")
+            })?;
+            let part_count = u32::try_from(part_cnt).map_err(|_| {
+                internal_not_committed("corrupt_blob_batch_parts", "negative part_count")
+            })?;
+            let digest = ContentDigest::from_bytes(arr);
+            plans.insert(
+                digest,
+                (
+                    PreparedBlobRead {
+                        digest,
+                        raw_size,
+                        publication_id: pub_id,
+                        s3_parts: Vec::new(),
+                    },
+                    part_count,
+                ),
+            );
+        }
+    }
+
+    if include_s3_parts && !plans.is_empty() {
+        let mut pub_to_digests: HashMap<String, Vec<ContentDigest>> = HashMap::new();
+        for (digest, (plan, _)) in &plans {
+            pub_to_digests
+                .entry(plan.publication_id.clone())
+                .or_default()
+                .push(*digest);
+        }
+        let pub_ids: Vec<String> = pub_to_digests.keys().cloned().collect();
+        let mut parts_by_pub: HashMap<String, Vec<S3ManifestPart>> =
+            HashMap::with_capacity(pub_ids.len());
+        for chunk in pub_ids.chunks(128) {
+            type BlobBatchRow = (String, i32, i64, i64, Vec<u8>, String, i32);
+            let raw_rows: Vec<BlobBatchRow> = match tx {
+                BackendConn::Sqlite(conn) => {
+                    let mut qb = sqlx::QueryBuilder::new(
+                        "SELECT publication_id, part_index, raw_size, compressed_size, \
+                                part_blake3, physical_key, upload_confirmed \
+                         FROM blob_parts WHERE space_id = ",
+                    );
+                    qb.push_bind(space_id.as_str());
+                    qb.push(" AND publication_id IN (");
+                    let mut sep = qb.separated(", ");
+                    for pid in chunk {
+                        sep.push_bind(pid.as_str());
+                    }
+                    qb.push(") ORDER BY publication_id ASC, part_index ASC");
+                    let fetched = qb.build().fetch_all(&mut **conn).await.map_err(|err| {
+                        internal_not_committed("sqlite_load_s3_parts_batch", err.to_string())
+                    })?;
+                    fetched
+                        .into_iter()
+                        .map(|r| {
+                            (
+                                r.get("publication_id"),
+                                r.get::<i64, _>("part_index") as i32,
+                                r.get("raw_size"),
+                                r.get("compressed_size"),
+                                r.get("part_blake3"),
+                                r.get("physical_key"),
+                                r.get::<i64, _>("upload_confirmed") as i32,
+                            )
+                        })
+                        .collect()
+                }
+                BackendConn::Postgres(conn) => {
+                    let fetched = sqlx::query(
+                        "SELECT publication_id, part_index, raw_size, compressed_size, \
+                                part_blake3, physical_key, upload_confirmed \
+                         FROM blob_parts \
+                         WHERE space_id = $1 AND publication_id = ANY($2) \
+                         ORDER BY publication_id ASC, part_index ASC",
+                    )
+                    .bind(space_id.as_str())
+                    .bind(chunk)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|err| crate::runtime::pg_read_error("pg_load_s3_parts_batch", err))?;
+                    fetched
+                        .into_iter()
+                        .map(|r| {
+                            (
+                                r.get("publication_id"),
+                                r.get("part_index"),
+                                r.get("raw_size"),
+                                r.get("compressed_size"),
+                                r.get("part_blake3"),
+                                r.get("physical_key"),
+                                r.get("upload_confirmed"),
+                            )
+                        })
+                        .collect()
+                }
+            };
+            for (pid, idx, raw_sz, comp_sz, digest_bytes, key, confirmed) in raw_rows {
+                if confirmed != 1 {
+                    return Err(internal_not_committed(
+                        "corrupt_s3_unconfirmed_part",
+                        format!("part {idx} in active publication not upload_confirmed"),
+                    ));
+                }
+                let entry = parts_by_pub.entry(pid).or_default();
+                let expected_idx = entry.len();
+                if idx < 0 || idx as usize != expected_idx {
+                    return Err(internal_not_committed(
+                        "corrupt_s3_part_sequence",
+                        format!("expected part index {expected_idx}, found {idx}"),
+                    ));
+                }
+                let arr: [u8; 32] = digest_bytes.try_into().map_err(|_| {
+                    internal_not_committed("corrupt_part_digest", "part_blake3 != 32B")
+                })?;
+                entry.push(S3ManifestPart {
+                    part_index: idx as u32,
+                    raw_size: raw_sz as u64,
+                    compressed_size: comp_sz as u64,
+                    part_blake3: ContentDigest::from_bytes(arr),
+                    physical_key: key,
+                });
+            }
+        }
+        for (plan, expected_part_count) in plans.values_mut() {
+            let parts = parts_by_pub
+                .get(&plan.publication_id)
+                .cloned()
+                .unwrap_or_default();
+            if parts.len() != *expected_part_count as usize {
+                return Err(internal_not_committed(
+                    "corrupt_s3_manifest_count",
+                    format!(
+                        "expected {} parts, found {}",
+                        *expected_part_count,
+                        parts.len()
+                    ),
+                ));
+            }
+            plan.s3_parts = parts;
+        }
+    }
+
+    Ok(plans
+        .into_iter()
+        .map(|(digest, (plan, _))| (digest, plan))
+        .collect())
 }
 
 // A provisional discard uses its unique publication ID as retirement ID. It owns

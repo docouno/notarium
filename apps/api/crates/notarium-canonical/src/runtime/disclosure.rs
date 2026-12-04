@@ -69,6 +69,7 @@ impl DisclosureLocks {
     }
 
     pub(crate) async fn pin(&self, ids: &BTreeSet<SpaceId>) -> DisclosurePin {
+        let store = self.whole_store.clone().read_owned().await;
         let mut spaces = Vec::with_capacity(ids.len());
         for id in ids {
             let space = self.space(id);
@@ -79,7 +80,7 @@ impl DisclosureLocks {
         }
         DisclosurePin {
             _spaces: spaces,
-            _store: self.whole_store.clone().read_owned().await,
+            _store: store,
         }
     }
 }

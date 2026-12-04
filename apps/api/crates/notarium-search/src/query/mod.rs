@@ -127,10 +127,10 @@ impl SearchEngine {
             let snapshot = self
                 .projection(&ctx, request.causal, clock, preflight)
                 .await?;
-            let _ = snapshot.filter_notes(&request.filter).await?;
             if let Some(folder) = &request.folder {
                 let _ = snapshot.folder_descendants(folder).await?;
             }
+            let _ = snapshot.filter_notes(&request.filter).await?;
             return Ok(SearchResult {
                 hits: Vec::new(),
                 chat_hits: Vec::new(),

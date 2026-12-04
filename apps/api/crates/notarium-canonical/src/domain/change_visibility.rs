@@ -287,12 +287,11 @@ impl<'a> ChangeVisibility<'a> {
     ) -> Result<bool, PortError> {
         let cut = change.command_range.last_seq;
         if self.cut != cut {
-            let prev_cut = self.cut;
             self.cut = cut;
             self.visible_versions.clear();
             let keep_historical = self.folder_cuts.as_ref().is_some_and(|cuts| {
                 let epoch = cuts.partition_point(|&v| v <= cut.get() as i64);
-                let can_keep = cut >= prev_cut && self.historical_epoch == Some(epoch);
+                let can_keep = self.historical_epoch == Some(epoch);
                 if !can_keep {
                     self.historical_epoch = Some(epoch);
                 }

@@ -75,7 +75,7 @@ async fn observe_note_with_class(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     expected: Option<&RevisionId>,
-) -> Result<(NoteRoute, DocClass), PortError> {
+) -> Result<(NoteRoute, SpaceContext, NoteMetadataSnapshot), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
@@ -115,7 +115,8 @@ async fn observe_note_with_class(
             note: note.clone(),
             revision,
         },
-        current.metadata.class(),
+        scope,
+        current,
     ))
 }
 
@@ -232,57 +233,169 @@ async fn verify_note_replay_write_inner(
     Ok(true)
 }
 
-async fn route(
+enum RoutePrecheck<'a> {
+    None,
+    Move { destination: &'a str },
+    Rename { title: &'a str },
+    Edit { input: &'a edit::EditInput },
+}
+
+pub(super) struct FreshEditPrecheck {
+    pub(super) scope: SpaceContext,
+    pub(super) observed: NoteSnapshot,
+    pub(super) source: String,
+    pub(super) plan: notarium_core::patch::CarrierPatchPlan,
+    pub(super) schema_revision: Option<RevisionId>,
+}
+
+enum FreshRouteData {
+    Rename(Box<(SpaceContext, NoteMetadataSnapshot)>),
+    Edit(Box<FreshEditPrecheck>),
+}
+
+pub(super) async fn route_for_edit(
+    call: &ToolCallContext<'_>,
+    input: &edit::EditInput,
+) -> Result<(NoteRoute, bool, Option<Box<FreshEditPrecheck>>), PortError> {
+    let (route, trashed_replay, fresh) = route_inner(
+        call,
+        &input.note,
+        input.version_token.as_ref(),
+        RoutePrecheck::Edit { input },
+    )
+    .await?;
+    let fresh_edit = match fresh {
+        Some(FreshRouteData::Edit(data)) => Some(data),
+        _ => None,
+    };
+    Ok((route, trashed_replay, fresh_edit))
+}
+
+async fn route_for_rename(
     call: &ToolCallContext<'_>,
     note: &NoteId,
-    expected: Option<&RevisionId>,
-) -> Result<(NoteRoute, bool), PortError> {
-    route_inner(call, note, expected, None).await
+    title: &str,
+) -> Result<(NoteRoute, Option<(SpaceContext, NoteMetadataSnapshot)>), PortError> {
+    let (route, _, fresh) = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
+    let fresh_meta = match fresh {
+        Some(FreshRouteData::Rename(pair)) => Some(*pair),
+        _ => None,
+    };
+    Ok((route, fresh_meta))
 }
 
 async fn route_for_delete(
     call: &ToolCallContext<'_>,
     note: &NoteId,
 ) -> Result<NoteRoute, PortError> {
-    route_inner(call, note, None, None)
+    route_inner(call, note, None, RoutePrecheck::None)
         .await
-        .map(|(route, _)| route)
+        .map(|(route, _, _)| route)
 }
 
 async fn route_inner(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     expected: Option<&RevisionId>,
-    move_destination: Option<&str>,
-) -> Result<(NoteRoute, bool), PortError> {
+    precheck: RoutePrecheck<'_>,
+) -> Result<(NoteRoute, bool, Option<FreshRouteData>), PortError> {
+    let mut fresh_data: Option<FreshRouteData> = None;
+    let fresh_slot = &mut fresh_data;
     let (route, replayed): (NoteRoute, bool) = call
-        .journal_plan("note_route", || async {
-            let (route, class) = observe_note_with_class(call, note, expected).await?;
-            if let Some(folder) = move_destination {
-                let scope = call.space(route.scope.clone())?;
-                let base = scope
-                    .auth()
-                    .spaces()
-                    .get(&route.scope.space_id)
-                    .and_then(|grant| grant.project_root.clone());
-                let suffix = if let Some(root_id) = &base {
-                    let root = folder_base(call, &scope, root_id).await?;
-                    corpus::strip_folder_prefix(folder, &root.path).ok_or_else(|| {
-                        if matches!(call.target, EgressTarget::ExternalMcp) {
-                            PortError::from(DomainError::SpaceReadOnly)
-                        } else {
-                            PortError::from(DomainError::ResourceNotFound)
-                        }
-                    })?
-                } else {
-                    folder.to_owned()
-                };
-                corpus::authorize_nearest_folder_write(call, &scope, &scope, base, &suffix, class)
+        .journal_plan("note_route", || async move {
+            let (route, scope, current) = observe_note_with_class(call, note, expected).await?;
+            match precheck {
+                RoutePrecheck::None => {}
+                RoutePrecheck::Move { destination } => {
+                    let class = current.metadata.class();
+                    let base = scope
+                        .auth()
+                        .spaces()
+                        .get(&route.scope.space_id)
+                        .and_then(|grant| grant.project_root.clone());
+                    let suffix = if let Some(root_id) = &base {
+                        let root = folder_base(call, &scope, root_id).await?;
+                        corpus::strip_folder_prefix(destination, &root.path).ok_or_else(|| {
+                            if matches!(call.target, EgressTarget::ExternalMcp) {
+                                PortError::from(DomainError::SpaceReadOnly)
+                            } else {
+                                PortError::from(DomainError::ResourceNotFound)
+                            }
+                        })?
+                    } else {
+                        destination.to_owned()
+                    };
+                    corpus::authorize_nearest_folder_write(
+                        call, &scope, &scope, base, &suffix, class,
+                    )
                     .await?;
+                }
+                RoutePrecheck::Rename { title } => {
+                    let metadata = current
+                        .provenance
+                        .as_ref()
+                        .ok_or_else(|| invalid(ValidationReason::NotReady))?;
+                    let slug = if metadata.folder_page {
+                        "index".to_owned()
+                    } else {
+                        generated_slug(title, &route.note)
+                    };
+                    if !metadata.folder_page
+                        && notarium_syntax::unicode::lookup_key(&slug) == "index"
+                    {
+                        return Err(invalid(ValidationReason::InvalidPathComponent));
+                    }
+                    *fresh_slot = Some(FreshRouteData::Rename(Box::new((scope, current))));
+                }
+                RoutePrecheck::Edit { input } => {
+                    let read_scope = call.refresh_space(&scope)?;
+                    let observed = snapshot(
+                        call,
+                        &read_scope,
+                        &route.note,
+                        Some(route.revision.clone()),
+                        CausalBasis::Await(Default::default()),
+                    )
+                    .await?;
+                    let source =
+                        corpus::note_document(call, &read_scope, &observed.document).await?;
+                    let (plan, schema_revision) = if input.edits_view() {
+                        let schema = call
+                            .registry
+                            .engine
+                            .space_schema_snapshot(call.refresh_space(&read_scope)?, None)
+                            .await?;
+                        let plan = input.plan(
+                            &source,
+                            observed.document.class(),
+                            &route,
+                            &schema.fields,
+                        )?;
+                        (plan, schema.revision)
+                    } else {
+                        let plan = input.plan(
+                            &source,
+                            observed.document.class(),
+                            &route,
+                            &std::collections::BTreeMap::new(),
+                        )?;
+                        (plan, None)
+                    };
+                    *fresh_slot = Some(FreshRouteData::Edit(Box::new(FreshEditPrecheck {
+                        scope: read_scope,
+                        observed,
+                        source,
+                        plan,
+                        schema_revision,
+                    })));
+                }
             }
             Ok(route)
         })
         .await?;
+    if replayed {
+        fresh_data = None;
+    }
     if &route.note != note || expected.is_some_and(|revision| revision != &route.revision) {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
@@ -342,7 +455,7 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     }
-    Ok((route, trashed_replay))
+    Ok((route, trashed_replay, fresh_data))
 }
 
 async fn snapshot(
@@ -650,12 +763,12 @@ pub(super) fn strip_optional_project_prefix(
     strip_leading_segments(raw_path, stripped)
 }
 
-fn segment_count(path: &str) -> Result<u16, PortError> {
+pub(super) fn segment_count(path: &str) -> Result<u16, PortError> {
     u16::try_from(path.split('/').filter(|seg| !seg.is_empty()).count())
         .map_err(|_| invalid(ValidationReason::InvalidPathComponent))
 }
 
-fn strip_leading_segments(path: &str, count: u16) -> Result<String, PortError> {
+pub(super) fn strip_leading_segments(path: &str, count: u16) -> Result<String, PortError> {
     if count == 0 {
         return Ok(path.to_owned());
     }
@@ -715,8 +828,15 @@ struct MovePrefixPlan {
 async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
     let folder = clean_path(&input.to_folder)?;
-    let (route, trashed_replay) =
-        route_inner(call, &input.target.note, None, Some(&folder)).await?;
+    let (route, trashed_replay, _) = route_inner(
+        call,
+        &input.target.note,
+        None,
+        RoutePrecheck::Move {
+            destination: &folder,
+        },
+    )
+    .await?;
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
     let slug = note_slug(before.provenance.as_ref())?;
     let class = before.metadata.class();
@@ -845,8 +965,11 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let title = validated_title(&input.title)?;
-    let (route, _) = route(call, &input.target.note, None).await?;
-    let (scope, before) = route_metadata_snapshot(call, &route).await?;
+    let (route, fresh_meta) = route_for_rename(call, &input.target.note, &title).await?;
+    let (scope, before) = match fresh_meta {
+        Some((scope, before)) => (call.refresh_space(&scope)?, before),
+        None => route_metadata_snapshot(call, &route).await?,
+    };
     let metadata = before
         .provenance
         .as_ref()

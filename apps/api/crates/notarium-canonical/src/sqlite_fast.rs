@@ -384,6 +384,12 @@ pub(crate) async fn get_note_sqlite_local_fast(
     mut ctx: SpaceContext,
     request: GetNote,
 ) -> Result<NoteSnapshot, PortError> {
+    if request.revision.is_some() {
+        return Err(internal_not_committed(
+            "sqlite_fast_historical_disallowed",
+            "live-head SQLite fast path does not serve historical revisions",
+        ));
+    }
     let caller_deadline =
         crate::runtime::deadline_after(tokio::time::Instant::now(), ctx.budget.remaining);
     store.ensure_open()?;
@@ -453,7 +459,6 @@ pub(crate) async fn get_note_sqlite_local_fast(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let req_note = request.note.clone();
-    let req_rev_opt = request.revision.clone();
     let causal = request.causal.clone();
     let wal_for_err = Arc::clone(wal);
 
@@ -566,7 +571,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 }
                 auth.authorize_read(&live_facts)?;
 
-                let target_rev_id = req_rev_opt.unwrap_or_else(|| live_head.head_rev_id.clone());
+                let target_rev_id = live_head.head_rev_id.clone();
                 let raw_meta: Option<Vec<u8>> = {
                     let mut rstmt = conn
                         .prepare_cached(
@@ -613,16 +618,12 @@ pub(crate) async fn get_note_sqlite_local_fast(
                 );
                 let parent_opt =
                     (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
-                let effective_lc = if target_rev_id == live_head.head_rev_id {
-                    live_effective_lc
-                } else {
-                    nm.lifecycle
-                };
+                let effective_lc = live_effective_lc;
 
                 let fields: BTreeMap<String, FieldObservation<FieldValue>> =
                     if live_head.doc_class == DocClass::EncryptedNote {
                         BTreeMap::new()
-                    } else if target_rev_id == live_head.head_rev_id {
+                    } else {
                         let cur_schema =
                             load_current_space_schema_rusqlite(conn, &scope.space_id)?;
                         if cur_schema.as_ref().map(|s| &s.schema_revision)
@@ -636,8 +637,6 @@ pub(crate) async fn get_note_sqlite_local_fast(
                                 cur_schema.as_ref().map(|s| &s.fields),
                             )
                         }
-                    } else {
-                        nm.evaluated_fields
                     };
 
                 let (raw_size, pub_id) =

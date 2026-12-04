@@ -272,6 +272,9 @@ async fn schema_changed_in_range(
     const SQL: &str = "SELECT EXISTS (
             SELECT 1 FROM space_field_schemas
             WHERE space_id = $1 AND visibility_seq > $2 AND visibility_seq <= $3
+        ) OR EXISTS (
+            SELECT 1 FROM spaces
+            WHERE space_id = $1 AND schema_cleared_seq > $2 AND schema_cleared_seq <= $3
         )";
     let (changed,) = read_rows!(
         tx,

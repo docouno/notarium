@@ -629,23 +629,54 @@ async fn sqlite_aborted_logout_after_commit_still_closes_open_collab_session() {
             .await,
         Err(PortError::Domain(DomainError::AuthenticationFailed))
     ));
-    // Drop the caller future completely before revoker finishes!
+    // Capture the exact pending revocation event ID before aborting the caller task.
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT COUNT(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        1,
+        "logout must have persisted exactly one undelivered revocation event"
+    );
+    let pending_event_id = fixture
+        .observer
+        .text("SELECT event_id FROM revocation_events WHERE delivered_at IS NULL LIMIT 1")
+        .await;
+    // Drop the caller future completely before revoker finishes and confirm cancellation!
     logout.abort();
-    let _ = logout.await;
+    let join_err = logout
+        .await
+        .expect_err("aborted logout task must finish with JoinError::is_cancelled");
+    assert!(
+        join_err.is_cancelled(),
+        "expected cancelled JoinError, got {join_err:?}"
+    );
 
     // Unblock local revoker: detached delivery must close the open collab client
-    // and settle `revocation_events.delivered_at` on its own.
+    // and stamp `delivered_at` on the exact same row (not delete it).
     registry.release.add_permits(1);
     assert_eq!(close_code(&mut connected.peer).await, 1008);
 
-    // Wait briefly for the detached task to mark `delivered_at`.
+    // Wait for the detached task to stamp `delivered_at IS NOT NULL` on the exact event row.
     let marked = timeout(Duration::from_secs(5), async {
         loop {
-            let pending = fixture
-                .observer
-                .count("SELECT COUNT(*) FROM revocation_events WHERE delivered_at IS NULL")
-                .await;
-            if pending == 0 {
+            let delivered = match &mut fixture.observer {
+                control_support::Observer::Sqlite(c) => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT delivered_at FROM revocation_events WHERE event_id = ?",
+                )
+                .bind(&pending_event_id)
+                .fetch_optional(c)
+                .await
+                .unwrap(),
+                control_support::Observer::Postgres(c) => sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT delivered_at FROM revocation_events WHERE event_id = $1",
+                )
+                .bind(&pending_event_id)
+                .fetch_optional(c)
+                .await
+                .unwrap(),
+            };
+            if matches!(delivered, Some(Some(_))) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -654,8 +685,13 @@ async fn sqlite_aborted_logout_after_commit_still_closes_open_collab_session() {
     .await;
     assert!(
         marked.is_ok(),
-        "detached SQLite revocation delivery must mark delivered_at after caller abort"
+        "detached SQLite revocation delivery must stamp delivered_at on event {pending_event_id} without deleting it"
     );
+    // Exact retry of logout with the same session token must succeed cleanly.
+    control
+        .logout(evidence(AuthEvidenceKind::Session, active.token.expose()))
+        .await
+        .expect("idempotent retry of logout after detached delivery must succeed");
 
     // The remaining valid editor still writes and syncs normally.
     retained

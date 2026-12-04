@@ -21,7 +21,6 @@ mod pats;
 pub mod provider;
 mod provisioning;
 mod schedules;
-pub use schedules::compute_next_slot;
 pub(crate) use schedules::validate_stored_calendar;
 #[cfg(test)]
 mod plan_tests;

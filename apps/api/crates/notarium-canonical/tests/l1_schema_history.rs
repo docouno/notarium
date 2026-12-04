@@ -339,7 +339,7 @@ async fn l1_postgres_bootstrap_idempotence_and_fail_closed_guards() {
         );
     }
     sqlx::raw_sql(
-        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,'{}',0,0);
+        "INSERT INTO spaces VALUES ('sp_00000000000000000000000000000001',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,0,0,'{}',0,0);
          INSERT INTO content_jobs(space_id,job_id,job_kind,state,lease_epoch,artifacts_json,result_msgpack,created_seq,updated_seq)
          VALUES ('sp_00000000000000000000000000000001','j','backup','queued',0,'[]',decode(repeat('aa',8192),'hex'),1,1);
          INSERT INTO account_catalog_receipts VALUES ('owner','actor','key',decode(repeat('00',32),'hex'),decode(repeat('aa',4096),'hex'))",
@@ -1242,7 +1242,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     let mut sq = temp.open_raw_sqlite().await;
     let sid_sq = sample_space_id(81);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',zeroblob(16),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
@@ -1343,7 +1343,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format, compacts_through
-             ) VALUES (?,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
+             ) VALUES (?,'thread',3,2,'r3','compaction','owner','ok','[]',0,1,2,3,0,0,NULL)",
         )
         .bind(sid_sq.as_str())
         .execute(&mut sq)
@@ -1356,7 +1356,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format, compacts_through
-             ) VALUES (?,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+             ) VALUES (?,'thread',4,2,'r4','model','owner','ok','[]',0,1,2,4,0,0,1)",
         )
         .bind(sid_sq.as_str())
         .execute(&mut sq)
@@ -1383,7 +1383,7 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
     .unwrap();
     let sid_pg = sample_space_id(82);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,'{{}}',0,0);
+        "INSERT INTO spaces VALUES('{}',decode('00000000000000000000000000000000','hex'),'root','home','home','personal','owner','active',1,10,0,'{{}}',0,0);
          INSERT INTO chat_threads(
              space_id, history_incarnation, thread_id, kind, owner_id, project_folder_id,
              title, head_leaf_seq, head_rev_id, next_entry_seq, active_run_id,
@@ -1473,34 +1473,53 @@ async fn v1_baseline_enforces_32k_inline_limit_and_rejects_staged_chat_both_dial
         .is_err(),
         "PG v1 must reject model_entry_seq >= entry_seq in chat_proposals"
     );
-    assert!(
-        sqlx::query(
+    for (label, sql) in [
+        (
+            "PG compaction NULL",
             "INSERT INTO chat_entries(
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format, compacts_through
-             ) VALUES ($1,'thread',2,1,'r2','compaction','owner','ok','[]',0,1,1,2,0,0,NULL)",
-        )
-        .bind(sid_pg.as_str())
-        .execute(&mut raw)
-        .await
-        .is_err(),
-        "PG v1 must reject compaction entry without compacts_through"
-    );
-    assert!(
-        sqlx::query(
+             ) VALUES ($1,'thread',3,2,'r3','compaction','owner','ok','[]',0,1,2,3,0,0,NULL)",
+        ),
+        (
+            "PG non-compaction compacts_through",
             "INSERT INTO chat_entries(
                 space_id, thread_id, entry_seq, parent_seq, revision_id, kind, author_id,
                 inline_text, referenced_notes_json, ext_space_tainted, is_chain_node,
                 branch_depth, created_space_seq, human_origin, body_format, compacts_through
-             ) VALUES ($1,'thread',2,1,'r2','model','owner','ok','[]',0,1,1,2,0,0,1)",
+             ) VALUES ($1,'thread',4,2,'r4','model','owner','ok','[]',0,1,2,4,0,0,1)",
+        ),
+    ] {
+        let err = sqlx::query(sql)
+            .bind(sid_pg.as_str())
+            .execute(&mut raw)
+            .await
+            .expect_err(label);
+        let db_err = err.as_database_error().expect("expected PG database error");
+        assert_eq!(
+            db_err.code().as_deref(),
+            Some("23514"),
+            "{label} must fail CHECK violation 23514, got {err}"
+        );
+        let conname = db_err
+            .constraint()
+            .expect("CHECK violation must report constraint name");
+        let def: String = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+             JOIN pg_namespace n ON n.oid = c.connamespace
+             WHERE n.nspname = $1 AND c.conname = $2",
         )
-        .bind(sid_pg.as_str())
-        .execute(&mut raw)
+        .bind(&schema)
+        .bind(conname)
+        .fetch_one(&mut raw)
         .await
-        .is_err(),
-        "PG v1 must reject compacts_through on non-compaction entry"
-    );
+        .unwrap();
+        assert!(
+            def.contains("compacts_through"),
+            "{label} violated unexpected constraint `{conname}` ({def})"
+        );
+    }
     let _ = raw.close().await;
     fixtures.drop_pg_schema(&schema).await;
 }

@@ -151,32 +151,14 @@ impl Target {
     }
 }
 
-fn valid_title(value: &str) -> bool {
-    !value.trim().is_empty()
-        && !value.chars().any(char::is_control)
-        && !value.contains(['[', ']', '|', '\\'])
-}
-
 fn authored_name(value: &str) -> Result<&str, PortError> {
-    let value = value.trim();
-    if !valid_title(value)
-        || value.contains(['/', '#'])
-        || matches!(value, "." | "..")
-        || NoteId::parse(value).is_ok()
-    {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
-    Ok(value)
+    Ok(notarium_syntax::extract::validate_authored_link_name(
+        value,
+    )?)
 }
 
 pub(in super::super) fn validate_link_args(edge: &LinkArgs) -> Result<(), PortError> {
-    let relation = edge.relation.trim();
-    if relation.is_empty()
-        || relation.chars().any(char::is_control)
-        || relation.contains([':', '[', ']', '|', '\\'])
-    {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
+    let relation = notarium_syntax::extract::validate_link_relation(&edge.relation)?;
     corpus::validate_field_key(relation)?;
     match (edge.to.as_deref(), edge.to_title.as_deref()) {
         (Some(id), None) => {
@@ -196,26 +178,11 @@ pub(in super::super) fn format_link_line(
     target: &LinkTarget,
     label: Option<&str>,
 ) -> Result<String, PortError> {
-    let relation = relation.trim();
-    if relation.is_empty()
-        || relation.chars().any(char::is_control)
-        || relation.contains([':', '[', ']', '|', '\\'])
-    {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
+    let relation = notarium_syntax::extract::validate_link_relation(relation)?;
     corpus::validate_field_key(relation)?;
-    let (target, accepts_label) = match target {
-        LinkTarget::Note(note) => (note.as_str(), true),
-        LinkTarget::Folder(folder) => (folder.as_str(), false),
-        LinkTarget::AuthoredName(name) => (authored_name(name)?, false),
-    };
-    match label {
-        None => Ok(format!("- {relation}: [[{target}]]\n")),
-        Some(label) if accepts_label && valid_title(label) => {
-            Ok(format!("- {relation}: [[{target}|{}]]\n", label.trim()))
-        }
-        Some(_) => Err(invalid(ValidationReason::InvalidPathComponent)),
-    }
+    Ok(notarium_syntax::extract::format_link_line(
+        relation, target, label,
+    )?)
 }
 
 async fn metadata_snapshot(
@@ -231,7 +198,7 @@ async fn metadata_snapshot(
         .registry
         .engine
         .get_note_metadata(
-            scope.clone(),
+            call.refresh_space(scope)?,
             GetNote {
                 note: note.clone(),
                 revision,
@@ -299,7 +266,9 @@ async fn resolve(
                 current
                     .provenance
                     .as_ref()
-                    .filter(|data| valid_title(&data.title))
+                    .filter(|data| {
+                        notarium_syntax::extract::validate_link_label(&data.title).is_ok()
+                    })
                     .map(|data| TargetAlias {
                         title: data.title.trim().to_owned(),
                         revision: current.metadata.revision().clone(),
@@ -705,6 +674,144 @@ async fn render(
     Ok(json!({"ok": true, "noteId": plan.source, "versionToken": exact_rev}))
 }
 
+async fn render_batch(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    committed_items: Vec<(usize, Prepared, Committed<Link>)>,
+    results: &mut [Option<Value>],
+) -> Result<(), PortError> {
+    const LABEL: &str = "notarium.mcp.link-many-batch.v1";
+    if committed_items.is_empty() {
+        return Ok(());
+    }
+    let mut lookup_items = Vec::with_capacity(committed_items.len());
+    for (_, prepared, committed) in &committed_items {
+        scope
+            .scope()
+            .check(committed.receipt.scope())
+            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
+        if committed.value.source != prepared.plan.source {
+            return Err(super::super::note_tools::post_commit_error(
+                LABEL,
+                invalid(ValidationReason::SourceMismatch),
+            ));
+        }
+        lookup_items.push((prepared.plan.source.clone(), committed.receipt.clone()));
+    }
+    let revisions = proposal::exact_link_revisions_batch(call, scope, &lookup_items)
+        .await
+        .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+    let mut exact_revs = Vec::with_capacity(committed_items.len());
+    for (_, _, committed) in &committed_items {
+        let rev = revisions
+            .get(&committed.receipt.seq())
+            .cloned()
+            .ok_or_else(|| {
+                super::super::note_tools::post_commit_error(
+                    LABEL,
+                    invalid(ValidationReason::SourceMismatch),
+                )
+            })?;
+        exact_revs.push(rev);
+    }
+
+    if matches!(
+        call.target,
+        super::super::EgressTarget::InAppProvider { .. }
+    ) {
+        let mut requests = Vec::with_capacity(committed_items.len());
+        for ((_, prepared, committed), exact_rev) in committed_items.iter().zip(&exact_revs) {
+            let receipts = ReceiptSet::new([committed.receipt.clone()]).map_err(|error| {
+                super::super::note_tools::post_commit_error(LABEL, error.into())
+            })?;
+            requests.push(GetNote {
+                note: prepared.plan.source.clone(),
+                revision: Some(exact_rev.clone()),
+                causal: CausalBasis::Exact(receipts),
+            });
+        }
+        let batch_scope = call
+            .refresh_space(scope)
+            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+        match call
+            .registry
+            .engine
+            .get_note_metadata_batch(batch_scope, requests)
+            .await
+        {
+            Ok(metas) => {
+                if metas.len() != committed_items.len() {
+                    return Err(super::super::note_tools::post_commit_error(
+                        LABEL,
+                        invalid(ValidationReason::SourceMismatch),
+                    ));
+                }
+                for (((index, prepared, _), exact_rev), maybe_meta) in
+                    committed_items.into_iter().zip(exact_revs).zip(metas)
+                {
+                    let Some(current) = maybe_meta else {
+                        results[index] = Some(json!({"index": index, "ok": true}));
+                        continue;
+                    };
+                    if current.metadata.reference().space_id != scope.scope().space_id
+                        || current.metadata.reference().note_id != prepared.plan.source
+                        || current.metadata.revision() != &exact_rev
+                        || super::super::note_tools::is_note_metadata_hidden(
+                            &current.metadata,
+                            true,
+                        )
+                    {
+                        results[index] = Some(json!({"index": index, "ok": true}));
+                        continue;
+                    }
+                    match corpus::note_metadata(call, scope, &current.metadata).await {
+                        Ok(()) => {
+                            results[index] = Some(json!({
+                                "index": index,
+                                "ok": true,
+                                "noteId": prepared.plan.source,
+                                "versionToken": exact_rev,
+                            }));
+                        }
+                        Err(error) if corpus::hidden(&error) => {
+                            tracing::debug!(
+                                code = error.code(),
+                                "link batch receipt metadata unavailable"
+                            );
+                            results[index] = Some(json!({"index": index, "ok": true}));
+                        }
+                        Err(error) => {
+                            return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                        }
+                    }
+                }
+            }
+            Err(error) if corpus::hidden(&error) => {
+                tracing::debug!(
+                    code = error.code(),
+                    "link batch receipt metadata unavailable"
+                );
+                for (index, _, _) in committed_items {
+                    results[index] = Some(json!({"index": index, "ok": true}));
+                }
+            }
+            Err(error) => {
+                return Err(super::super::note_tools::post_commit_error(LABEL, error));
+            }
+        }
+    } else {
+        for ((index, prepared, _), exact_rev) in committed_items.into_iter().zip(exact_revs) {
+            results[index] = Some(json!({
+                "index": index,
+                "ok": true,
+                "noteId": prepared.plan.source,
+                "versionToken": exact_rev,
+            }));
+        }
+    }
+    Ok(())
+}
+
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
     let (journaled, replayed): (JournaledLinkPlan, bool) = call
         .journal_plan("link-route", || async {
@@ -871,13 +978,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        for (index, prepared, committed) in committed_items {
-            let mut value = render(call, &scope, &prepared.plan, committed)
-                .await
-                .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
-            value["index"] = json!(index);
-            results[index] = Some(value);
-        }
+        render_batch(call, &scope, committed_items, &mut results).await?;
     }
     let results = results
         .into_iter()

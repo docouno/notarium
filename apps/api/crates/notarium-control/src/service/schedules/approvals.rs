@@ -191,6 +191,7 @@ impl ApprovalRefs<'_> {
         scope: ScheduleScope<'_>,
         instance_space: Option<&SpaceId>,
         summaries: &[AbilitySummary],
+        project_only_abilities: bool,
     ) -> bool {
         if !valid_skill_set(self.skills) || summaries.len() != self.skills.len() + 1 {
             return false;
@@ -218,7 +219,34 @@ impl ApprovalRefs<'_> {
             }
             skill_summaries.push(summary);
         }
-        notarium_core::ports::attached_skills_match_links(role, &skill_summaries, instance_space)
+        if !notarium_core::ports::attached_skills_match_links(
+            role,
+            &skill_summaries,
+            instance_space,
+        ) {
+            return false;
+        }
+        // A project-pinned caller cannot observe Space-root `.abilities/` and therefore
+        // cannot attest that a `Project`-scoped role's `Slug` link resolving below `Project`
+        // precedence (`Instance` or `System`) is not shadowed by an invisible `Space` skill
+        // at claim time. Fail closed deterministically independent of Space-root contents.
+        if project_only_abilities && matches!(role.reference.scope, AbilityScope::Project(_)) {
+            for link in &role.skill_links {
+                if let AbilitySkillLink::Slug(slug) = link {
+                    let winners = notarium_core::ports::select_best_slug_matches(
+                        role,
+                        slug,
+                        &skill_summaries,
+                    );
+                    if winners.len() != 1
+                        || !matches!(winners[0].reference.scope, AbilityScope::Project(_))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -406,6 +434,19 @@ impl ControlService {
                                 if winners.len() != 1 {
                                     return Err(DomainError::ResourceNotFound.into());
                                 }
+                                let project_pinned = auth
+                                    .spaces()
+                                    .get(scope.space)
+                                    .is_some_and(|grant| grant.project_root.is_some());
+                                if project_pinned
+                                    && matches!(role.reference.scope, AbilityScope::Project(_))
+                                    && !matches!(
+                                        winners[0].reference.scope,
+                                        AbilityScope::Project(_)
+                                    )
+                                {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
                                 winners[0].clone()
                             }
                         };
@@ -534,6 +575,7 @@ impl ControlService {
             return Ok(None);
         }
         let instance_space = ctx.auth().instance_space().cloned();
+        let project_only_abilities = ctx.auth().readonly_abilities_in_project_only();
         let mut lease = match self
             .catalog
             .pin_schedule_abilities(ctx, ability_refs(role, skills), muted)
@@ -548,6 +590,7 @@ impl ControlService {
                 scope,
                 instance_space.as_ref(),
                 lease.abilities(),
+                project_only_abilities,
             )
         {
             Ok(Some(lease))
@@ -617,8 +660,12 @@ impl ControlService {
             }
             summaries.push(current);
         }
-        if !(ApprovalRefs { role, skills }).matches(scope, ctx.auth().instance_space(), &summaries)
-        {
+        if !(ApprovalRefs { role, skills }).matches(
+            scope,
+            ctx.auth().instance_space(),
+            &summaries,
+            ctx.auth().readonly_abilities_in_project_only(),
+        ) {
             return Err(denied());
         }
         let has_slug_links = summaries.iter().any(|summary| {

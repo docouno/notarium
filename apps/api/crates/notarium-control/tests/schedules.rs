@@ -2168,8 +2168,39 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         created.push(sched);
     }
 
+    // Add a 4th schedule whose next_slot crosses the cutoff BETWEEN page 1 and page 2:
+    // the continued scan must pin page 1's cutoff and exclude it, while a fresh scan
+    // after the clock advances must include all 4.
+    let boundary_due = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 204).await,
+                input: CreateSchedule {
+                    id: ScheduleId::from_bytes([0x44; 16]),
+                    definition: ScheduleDefinition {
+                        space: personal.space.id.clone(),
+                        project: None,
+                        title: "Pinned Boundary".into(),
+                        init_prompt: "Run checks".into(),
+                        cron: "0 */1 * * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: role.clone(),
+                        limits: RunLimits::default(),
+                    },
+                    approved_skills: vec![],
+                    next_slot: tick(t0 + 60_000),
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+
     // 1. Paginate `list_due_schedules` with `requested > control_now` and advance Control's
-    //    clock between page 1 and page 2: cursor pins page-1 cutoff and must NOT return CursorStale.
+    //    clock between page 1 and page 2: cursor pins page-1 cutoff (`t0`) so `boundary_due`
+    //    (`t0 + 60s`) stays excluded even after Control's clock passes `t0 + 60s`.
     let requested = tick(t0 + 120_000);
     let mut seen_due = Vec::new();
     let mut cursor = None;
@@ -2187,10 +2218,40 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
             break;
         }
         cursor = page.continuation;
-        // Advance Control clock between pages!
-        fixture.clock.0.fetch_add(15_000, Ordering::SeqCst);
+        // Advance Control clock past `t0 + 60_000` between pages!
+        fixture.clock.0.fetch_add(40_000, Ordering::SeqCst);
     }
+    let expected_due: std::collections::BTreeSet<_> =
+        created.iter().map(|s| s.id.clone()).collect();
+    let seen_due_set: std::collections::BTreeSet<_> = seen_due.iter().cloned().collect();
     assert_eq!(seen_due.len(), 3);
+    assert_eq!(
+        seen_due_set, expected_due,
+        "continued due scan must pin page-1 cutoff and exclude boundary_due"
+    );
+    let mut fresh_due = std::collections::BTreeSet::new();
+    let mut fresh_cursor = None;
+    loop {
+        let page = service
+            .list_due_schedules(
+                scheduler(),
+                requested,
+                ControlPageRequest::new(10, fresh_cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        fresh_due.extend(page.items.into_iter().map(|s| s.id));
+        if page.continuation.is_none() {
+            break;
+        }
+        fresh_cursor = page.continuation;
+    }
+    let mut expected_all_due = expected_due;
+    expected_all_due.insert(boundary_due.id.clone());
+    assert_eq!(
+        fresh_due, expected_all_due,
+        "fresh due scan after clock advance must observe boundary_due"
+    );
 
     // 2. Claim all 3 schedules when Control clock is 7 minutes ahead of `slot` (t0):
     //    Control must authoritatively compute `next_slot` strictly after Control's clock (t0 + 10m).
@@ -2220,10 +2281,31 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         );
         claimed_runs.push(run);
     }
+    // Claim `boundary_due` 25s later so its run expires 25s after `claimed_runs`.
+    fixture.clock.0.store(ahead + 25_000, Ordering::SeqCst);
+    let ScheduleClaim::Claimed {
+        run: boundary_run, ..
+    } = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: boundary_due.id.clone(),
+                slot: tick(t0 + 60_000),
+                current_role: role.clone(),
+                expected: boundary_due.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected boundary Claimed");
+    };
 
-    // 3. Advance past run expiry and paginate `list_expired_schedule_runs` while clock keeps
-    //    advancing between pages (with `requested > control_now`): must not fail CursorStale.
-    let after_expiry = ahead + 400_000;
+    // 3. Advance past the first 3 runs' expiry (`ahead + 300_000`) while `boundary_run`
+    //    expires at `ahead + 325_000`, then advance clock across `+325_000` between pages:
+    //    continued scan must pin page-1 cutoff and exclude `boundary_run`, while a fresh
+    //    scan after the clock advances must include all 4 runs.
+    let after_expiry = ahead + 305_000;
     fixture.clock.0.store(after_expiry, Ordering::SeqCst);
     let expired_cutoff = tick(after_expiry + 120_000);
     let mut seen_expired = Vec::new();
@@ -2242,9 +2324,38 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
             break;
         }
         cursor = page.continuation;
-        fixture.clock.0.fetch_add(10_000, Ordering::SeqCst);
+        fixture.clock.0.fetch_add(15_000, Ordering::SeqCst);
     }
+    let expected_expired: std::collections::BTreeSet<_> = claimed_runs.iter().cloned().collect();
+    let seen_expired_set: std::collections::BTreeSet<_> = seen_expired.iter().cloned().collect();
     assert_eq!(seen_expired.len(), claimed_runs.len());
+    assert_eq!(
+        seen_expired_set, expected_expired,
+        "continued expired-run scan must pin page-1 cutoff and exclude boundary_run"
+    );
+    let mut fresh_expired = std::collections::BTreeSet::new();
+    let mut fresh_exp_cursor = None;
+    loop {
+        let page = service
+            .list_expired_schedule_runs(
+                scheduler(),
+                expired_cutoff,
+                ControlPageRequest::new(10, fresh_exp_cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        fresh_expired.extend(page.items.into_iter().map(|r| r.run));
+        if page.continuation.is_none() {
+            break;
+        }
+        fresh_exp_cursor = page.continuation;
+    }
+    let mut expected_all_expired = expected_expired;
+    expected_all_expired.insert(boundary_run);
+    assert_eq!(
+        fresh_expired, expected_all_expired,
+        "fresh expired-run scan after clock advance must observe boundary_run"
+    );
 
     // 4. Config edit after a claim must fail with IdempotencyKeyReused when
     //    re-claiming the same slot with a stale revision:
@@ -2286,8 +2397,9 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
     ));
 
     // 5. Concurrent schedule edit between precheck (`observe_schedule` + `pin_schedule_abilities`)
-    //    and the write transaction must be rejected with `ControlRevisionConflict` even if the
-    //    caller's `expected` revision matches the post-race revision.
+    //    and the write transaction must be rejected with `ControlRevisionConflict` pointing to the
+    //    schedule's new revision even when BOTH the caller's account revision AND schedule expected
+    //    revision match the post-B state.
     let mut def_race_a = updated.definition.clone();
     def_race_a.title = "Race A stale precheck".into();
     let mut def_race_b = updated.definition.clone();
@@ -2299,9 +2411,12 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         .store(true, Ordering::SeqCst);
     let svc_a = service.clone();
     let ctx_a = ctx.clone();
-    let id_a = identity(&service, &ctx, 211).await;
+    let mut id_a = identity(&service, &ctx, 211).await;
+    // Set A's expected account revision to the post-B account revision so A passes
+    // `expect_revision(&owner, ...)` and specifically trips the observed-schedule-revision check!
+    id_a.expected = ControlRevision::new(id_a.expected.get() + 1).unwrap();
     let sched_id = created[0].id.clone();
-    let task_a = tokio::spawn(async move {
+    let mut task_a = tokio::spawn(async move {
         svc_a
             .update_schedule(
                 ctx_a,
@@ -2319,15 +2434,21 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
             )
             .await
     });
-    fixture
-        .catalog
-        .pin_schedule_gate
-        .entered
-        .acquire()
-        .await
-        .unwrap()
-        .forget();
-    // Commit B (rev 2 -> rev 3) while A is paused after observing rev 2.
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.catalog.pin_schedule_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for race A to enter pin_schedule_gate")
+                .unwrap()
+                .forget();
+        }
+        early = &mut task_a => {
+            panic!("race A exited before entering pin_schedule_gate: {early:?}");
+        }
+    }
+    // Commit B (rev 2 -> rev 3, account rev -> +1) while A is paused after observing rev 2.
     let winner_b = service
         .update_schedule(
             ctx.clone(),
@@ -2353,11 +2474,20 @@ async fn pinned_schedule_cursors_and_control_next_slot(pg: bool) {
         matches!(
             race_a_res,
             Err(PortError::Domain(
-                DomainError::ControlRevisionConflict { .. }
-            ))
+                DomainError::ControlRevisionConflict { current }
+            )) if current == winner_b.revision
         ),
-        "update_schedule whose observed (revision, config_revision) changed before write lock must fail ControlRevisionConflict, got {race_a_res:?}"
+        "update_schedule whose observed (revision, config_revision) changed before write lock must fail ControlRevisionConflict(current=winner_b.revision), got {race_a_res:?}"
     );
+    let stored_after_race = service
+        .get_schedule(
+            SpaceContext::new(ctx.auth().clone(), personal.history.clone(), budget()).unwrap(),
+            created[0].id.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored_after_race.revision, winner_b.revision);
+    assert_eq!(stored_after_race.definition.title, "Race B winner");
     fixture
         .catalog
         .pin_schedule_gate
@@ -2859,6 +2989,109 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
         "pg={pg}: empty read_classes delete_schedule must return ResourceNotFound, got {del_err:?}"
+    );
+
+    // 3. Project-pinned caller (`readonly_abilities_in_project_only`) must be rejected
+    //    when approving a Project-scoped role carrying a Slug that resolves below Project
+    //    precedence (System skill) because the Space-root tier is unobserved.
+    let proj_folder = FolderId::from_bytes([0x6A; 16]);
+    let proj_ref = FolderRef {
+        space_id: personal.space.id.clone(),
+        folder_id: proj_folder.clone(),
+    };
+    fixture.catalog.project_entries.lock().unwrap().insert(
+        (personal.space.id.clone(), proj_folder.clone()),
+        notarium_core::ports::ProjectInfo {
+            folder: proj_ref.clone(),
+            name: "Pinned Proj".into(),
+            project_slug: "pinned-proj".into(),
+        },
+    );
+    let sys_skill_ref = AbilityRef {
+        identity: AbilityIdentity::System {
+            name: "lower-tier-slug-skill".into(),
+        },
+        scope: AbilityScope::System,
+        revision: RevisionId::from_bytes([0x6B; 16]),
+    };
+    let proj_role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: NoteId::from_bytes([0x6C; 16]),
+            },
+        },
+        scope: AbilityScope::Project(proj_ref.clone()),
+        revision: RevisionId::from_bytes([0x6D; 16]),
+    };
+    {
+        let mut entries = fixture.catalog.ability_entries.lock().unwrap();
+        entries.push(AbilitySummary {
+            reference: sys_skill_ref,
+            kind: AbilityKind::Skill,
+            name: "lower-tier-slug-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![],
+            metadata: None,
+        });
+        entries.push(AbilitySummary {
+            reference: proj_role_ref.clone(),
+            kind: AbilityKind::Role,
+            name: "proj-slug-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![AbilitySkillLink::Slug("lower-tier-slug-skill".into())],
+            metadata: None,
+        });
+    }
+    // Positive control: Space-wide caller resolves the Project role + System skill cleanly.
+    let space_wide_cand = service
+        .schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref.clone()),
+                role: proj_role_ref.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        space_wide_cand.is_ok(),
+        "pg={pg}: Space-wide caller must resolve Project role with Slug -> System skill, got {space_wide_cand:?}"
+    );
+    // Project-pinned Keeper (created via `restrict_to_project` -> `readonly_abilities_in_project_only`)
+    // must fail closed rather than approving a Slug resolving below Project precedence.
+    let proj_pinned_keeper = auth
+        .for_keeper_with_abilities(
+            AgentRunId::from_bytes([0x6E; 16]),
+            personal.space.id.clone(),
+            Some(proj_folder),
+            BTreeSet::from([NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: NoteId::from_bytes([0x6C; 16]),
+            }]),
+            BTreeSet::from(["lower-tier-slug-skill".to_owned()]),
+        )
+        .unwrap()
+        .restrict_to_project(&proj_ref)
+        .unwrap();
+    assert!(proj_pinned_keeper.readonly_abilities_in_project_only());
+    let pinned_cand = service
+        .schedule_ability_candidate(
+            AccountContext::new(proj_pinned_keeper, budget()),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref),
+                role: proj_role_ref.identity,
+            },
+        )
+        .await;
+    assert!(
+        pinned_cand.is_err(),
+        "pg={pg}: project-pinned caller must not approve Project role with Slug resolving below Project precedence"
     );
 
     drop(service);

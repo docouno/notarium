@@ -825,31 +825,15 @@ fn job_state_from_db(raw: &str) -> Result<JobState, PortError> {
 }
 
 fn authorize_job_read_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), DomainError> {
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if space.lifecycle != SpaceLifecycle::Active || grant.project_root.is_some() {
-        return Err(DomainError::ResourceNotFound);
-    }
-    // Note: EngineAuthContext::authorize_chat_read marks external read taint when reading outside write_space;
-    // mirror that whole-Space read check for unscoped job metadata.
-    auth.authorize_chat_read(space, None, false)
+    auth.authorize_job_read(space, None)
 }
 
 fn authorize_job_write_on_space(
     auth: &EngineAuthContext,
     space: &Space,
+    encrypted_export: bool,
 ) -> Result<(), DomainError> {
-    auth.authorize_space_write(space)?;
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if grant.project_root.is_some() {
-        return Err(DomainError::SpaceReadOnly);
-    }
-    Ok(())
+    auth.authorize_job_write(space, encrypted_export)
 }
 
 fn new_job_id() -> Result<JobId, PortError> {
@@ -1097,6 +1081,7 @@ async fn authorize_job_payload_tx(
     auth: &EngineAuthContext,
     job: &ContentJob,
 ) -> Result<(), PortError> {
+    auth.can_view_job_kind(space, &job.kind)?;
     if let ContentJobKind::Export { notes, .. } = &job.kind {
         authorize_export_notes_tx(tx, space, auth, notes).await?;
     }
@@ -1109,8 +1094,9 @@ pub(crate) async fn authorize_job_replay_tx(
     auth: &EngineAuthContext,
     job: Option<&JobId>,
     notes: &[NoteId],
+    encrypted_export: bool,
 ) -> Result<(), PortError> {
-    authorize_job_write_on_space(auth, space)?;
+    authorize_job_write_on_space(auth, space, encrypted_export)?;
     if let Some(id) = job {
         let (current, ..) = load_job_row_opt_tx(tx, &space.id, id)
             .await?
@@ -1137,12 +1123,12 @@ async fn create_job_impl(
 
     let payload_wire = StoredJobPayloadV1::from(&request.input);
     let payload_bytes = encode_msgpack(&payload_wire)?;
-    let export_notes = match &request.input {
-        ContentJobKind::Export { notes, .. } => notes.as_slice(),
-        _ => &[],
+    let (export_notes, export_encrypted) = match &request.input {
+        ContentJobKind::Export { notes, encrypted } => (notes.as_slice(), *encrypted),
+        _ => (&[][..], false),
     };
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "create_job", &payload_bytes)
-        .for_job(ctx.auth(), None, export_notes);
+        .for_job(ctx.auth(), None, export_notes, export_encrypted);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1159,7 +1145,7 @@ async fn create_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space)?;
+                authorize_job_write_on_space(&auth, &live_space.space, export_encrypted)?;
 
                 let mut owner_notes: Vec<NoteId> = Vec::new();
                 let mut total_units: Option<u64> = None;
@@ -1340,12 +1326,14 @@ pub(crate) async fn read_visible_job_tx(
     auth: &EngineAuthContext,
     job: &JobId,
 ) -> Result<ContentJob, PortError> {
-    authorize_job_read_on_space(auth, space)?;
+    auth.can_view_job_kind(space, &ContentJobKind::Backup)?;
 
     let Some((found, ..)) = load_job_row_opt_tx(tx, &space.id, job).await? else {
         return Err(DomainError::ResourceNotFound.into());
     };
+    auth.can_view_job_kind(space, &found.kind)?;
     authorize_job_payload_tx(tx, space, auth, &found).await?;
+    auth.authorize_job_read(space, Some(&found.kind))?;
     Ok(found)
 }
 
@@ -1853,7 +1841,7 @@ async fn cancel_job_impl(
         request.input.expected_lease.get()
     );
     let idemp = derive_command_identity_spec(&ctx, &request.identity, "cancel_job", fp.as_bytes())
-        .for_job(ctx.auth(), Some(&request.input.job), &[]);
+        .for_job(ctx.auth(), Some(&request.input.job), &[], false);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1870,7 +1858,7 @@ async fn cancel_job_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                authorize_job_write_on_space(&auth, &live_space.space)?;
+                authorize_job_write_on_space(&auth, &live_space.space, false)?;
 
                 let Some((mut cur_job, ..)) =
                     load_job_row_opt_tx(tx, &scope.space_id, &input.job).await?
@@ -1878,9 +1866,7 @@ async fn cancel_job_impl(
                     return Err(DomainError::ResourceNotFound.into());
                 };
 
-                if let ContentJobKind::Export { notes, .. } = &cur_job.kind {
-                    authorize_export_notes_tx(tx, &live_space.space, &auth, notes).await?;
-                }
+                authorize_job_payload_tx(tx, &live_space.space, &auth, &cur_job).await?;
 
                 if cur_job.lease != input.expected_lease {
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());

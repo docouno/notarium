@@ -239,6 +239,98 @@ pub(in crate::mcp) async fn plan_links(
     Ok(planned)
 }
 
+pub(super) async fn exact_link_revisions_batch(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    items: &[(NoteId, MutationReceiptToken)],
+) -> Result<BTreeMap<SpaceSeq, RevisionId>, PortError> {
+    if items.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    const PAGE_SIZE: u16 = 200;
+    const MAX_CLUSTER_GAP: u64 = 200;
+    let mut expected: BTreeMap<SpaceSeq, NoteId> = BTreeMap::new();
+    for (source, receipt) in items {
+        scope.scope().check(receipt.scope())?;
+        let seq = receipt.seq();
+        if seq == SpaceSeq::ZERO {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        if let Some(prev) = expected.get(&seq) {
+            if prev != source {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+        } else {
+            expected.insert(seq, source.clone());
+        }
+    }
+    let mut spans: Vec<(SpaceSeq, SpaceSeq)> = Vec::new();
+    for &seq in expected.keys() {
+        if let Some(last) = spans.last_mut()
+            && seq.get().saturating_sub(last.1.get()) <= MAX_CLUSTER_GAP
+        {
+            last.1 = seq;
+        } else {
+            spans.push((seq, seq));
+        }
+    }
+    let limit = PageLimit::new(PAGE_SIZE)?;
+    let mut resolved: BTreeMap<SpaceSeq, RevisionId> = BTreeMap::new();
+    for (span_start, span_end) in spans {
+        let mut after_seq = SpaceSeq::new(span_start.get() - 1)?;
+        loop {
+            let after = ChangeCursor {
+                scope: scope.scope().clone(),
+                after: after_seq,
+            };
+            let result = call
+                .registry
+                .engine
+                .read_changes(
+                    call.refresh_space(scope)?,
+                    ChangeRead::Log {
+                        after,
+                        through: span_end,
+                        limit,
+                    },
+                )
+                .await?;
+            let ChangeReadResult::Log(page) = result else {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            };
+            if page.cutoff != span_end || page.next.scope != *scope.scope() {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            for change in page.changes {
+                let seq = change.cursor.after;
+                if let Some(expected_source) = expected.get(&seq) {
+                    if change.cursor.scope != *scope.scope()
+                        || change.command_range.first_seq != seq
+                        || change.command_range.last_seq != seq
+                        || change.entity != EntityId::Note(expected_source.clone())
+                        || change.kind != ChangeKind::Edit
+                        || change.lifecycle != Lifecycle::Active
+                    {
+                        return Err(invalid(ValidationReason::SourceMismatch));
+                    }
+                    resolved.insert(seq, change.revision);
+                }
+            }
+            if page.complete {
+                break;
+            }
+            if page.next.after <= after_seq || page.next.after > span_end {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            after_seq = page.next.after;
+        }
+    }
+    if resolved.len() != expected.len() {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    Ok(resolved)
+}
+
 pub(super) async fn exact_link_revision(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -255,7 +347,7 @@ pub(super) async fn exact_link_revision(
         .registry
         .engine
         .read_changes(
-            scope.clone(),
+            call.refresh_space(scope)?,
             ChangeRead::Log {
                 after,
                 through: seq,

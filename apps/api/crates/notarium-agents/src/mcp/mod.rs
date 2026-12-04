@@ -554,6 +554,13 @@ impl ToolRegistry {
             .map(EpisodeId::parse)
             .transpose()
             .map_err(|e| pre(e.into()))?;
+        if tool == ToolName::UseRole
+            && episode.is_some()
+            && auth.is_external_principal()
+            && auth.bearer_scope() == Some(notarium_core::ports::BearerScope::Read)
+        {
+            return Err(pre(DomainError::AccessDenied.into()));
+        }
         let transport = match target {
             EgressTarget::ExternalMcp => AgentTransport::Mcp,
             EgressTarget::InAppProvider { .. } => AgentTransport::Internal,
@@ -1093,6 +1100,35 @@ impl<'a> ToolCallContext<'a> {
             cancellation: self.cancellation.clone(),
             remaining: self.deadline.saturating_duration_since(Instant::now()),
         }
+    }
+
+    fn refresh_space(&self, scope: &SpaceContext) -> Result<SpaceContext, PortError> {
+        let budget = self.budget();
+        if budget.cancellation.is_cancelled() {
+            return Err(PortError::Cancelled(
+                OperationalFailure::new(
+                    derive_digest("notarium.mcp.cancelled.v1", &[self.tool.name().as_bytes()]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("valid cancellation failure"),
+            ));
+        }
+        if budget.remaining.is_zero() {
+            return Err(PortError::DeadlineExceeded(
+                OperationalFailure::new(
+                    derive_digest("notarium.mcp.deadline.v1", &[self.tool.name().as_bytes()]),
+                    CommitEffect::NotCommitted,
+                    RetryAdvice::Never,
+                    false,
+                )
+                .expect("valid deadline failure"),
+            ));
+        }
+        let mut next = scope.clone();
+        next.budget = budget;
+        Ok(next)
     }
 
     fn command_key(&self, label: &str, ordinal: u16) -> CommandKey {

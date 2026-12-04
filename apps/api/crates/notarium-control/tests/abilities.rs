@@ -2323,36 +2323,37 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
         .ability_tip_gate
         .enabled
         .store(true, Ordering::SeqCst);
-    let (new_res, next_rev) = tokio::join!(
-        service.start_or_resume_episode(
-            member_ctx_1,
-            AccountMutation {
-                identity: command(&member_id, &member_id, 11, ControlRevision::ZERO),
-                input: StartEpisode {
-                    selector: EpisodeSelector::New {
-                        requested: new_ep_id.clone(),
-                        name: Some("race-new-ep".into()),
-                    },
-                    project_hint: None,
-                    active_role: Some(s1_role.clone()),
+    let mut new_fut = std::pin::pin!(service.start_or_resume_episode(
+        member_ctx_1,
+        AccountMutation {
+            identity: command(&member_id, &member_id, 11, ControlRevision::ZERO),
+            input: StartEpisode {
+                selector: EpisodeSelector::New {
+                    requested: new_ep_id.clone(),
+                    name: Some("race-new-ep".into()),
                 },
+                project_hint: None,
+                active_role: Some(s1_role.clone()),
             },
-        ),
-        async {
-            fixture
-                .catalog
-                .ability_tip_gate
-                .entered
-                .acquire()
-                .await
+        },
+    ));
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.catalog.ability_tip_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for StartEpisode::New at ability_tip_gate")
                 .unwrap()
                 .forget();
-            let rev = remove_member(s1_rev, 12).await;
-            fixture.catalog.ability_tip_gate.release.add_permits(1);
-            rev
         }
-    );
-    s1_rev = next_rev;
+        early = &mut new_fut => {
+            panic!("StartEpisode::New exited before ability_tip_gate: {early:?}");
+        }
+    }
+    s1_rev = remove_member(s1_rev, 12).await;
+    fixture.catalog.ability_tip_gate.release.add_permits(1);
+    let new_res = new_fut.await;
     assert!(
         matches!(
             new_res,
@@ -2405,34 +2406,35 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
         .ability_tip_gate
         .enabled
         .store(true, Ordering::SeqCst);
-    let (upd_res, next_rev) = tokio::join!(
-        service.update_episode(
-            member_ctx_2,
-            AccountMutation {
-                identity: command(&member_id, &member_id, 15, ControlRevision::ZERO),
-                input: EpisodeMutation::BindRole(BindEpisodeRole {
-                    episode: clean_ep_id.clone(),
-                    active_role: s1_role.clone(),
-                    project_hint: None,
-                    clear_project_hint: false,
-                }),
-            },
-        ),
-        async {
-            fixture
-                .catalog
-                .ability_tip_gate
-                .entered
-                .acquire()
-                .await
+    let mut upd_fut = std::pin::pin!(service.update_episode(
+        member_ctx_2,
+        AccountMutation {
+            identity: command(&member_id, &member_id, 15, ControlRevision::ZERO),
+            input: EpisodeMutation::BindRole(BindEpisodeRole {
+                episode: clean_ep_id.clone(),
+                active_role: s1_role.clone(),
+                project_hint: None,
+                clear_project_hint: false,
+            }),
+        },
+    ));
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.catalog.ability_tip_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for BindRole at ability_tip_gate")
                 .unwrap()
                 .forget();
-            let rev = remove_member(s1_rev, 16).await;
-            fixture.catalog.ability_tip_gate.release.add_permits(1);
-            rev
         }
-    );
-    s1_rev = next_rev;
+        early = &mut upd_fut => {
+            panic!("BindRole exited before ability_tip_gate: {early:?}");
+        }
+    }
+    s1_rev = remove_member(s1_rev, 16).await;
+    fixture.catalog.ability_tip_gate.release.add_permits(1);
+    let upd_res = upd_fut.await;
     assert!(
         matches!(
             upd_res,
@@ -2454,32 +2456,34 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
         .ability_tip_gate
         .enabled
         .store(true, Ordering::SeqCst);
-    let (resume_res, _next_rev) = tokio::join!(
-        service.start_or_resume_episode(
-            member_ctx_3,
-            AccountMutation {
-                identity: command(&member_id, &member_id, 18, ControlRevision::ZERO),
-                input: StartEpisode {
-                    selector: EpisodeSelector::Id(clean_ep_id.clone()),
-                    project_hint: None,
-                    active_role: Some(s1_role),
-                },
+    let mut resume_fut = std::pin::pin!(service.start_or_resume_episode(
+        member_ctx_3,
+        AccountMutation {
+            identity: command(&member_id, &member_id, 18, ControlRevision::ZERO),
+            input: StartEpisode {
+                selector: EpisodeSelector::Id(clean_ep_id.clone()),
+                project_hint: None,
+                active_role: Some(s1_role),
             },
-        ),
-        async {
-            fixture
-                .catalog
-                .ability_tip_gate
-                .entered
-                .acquire()
-                .await
+        },
+    ));
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.catalog.ability_tip_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for StartEpisode::Id at ability_tip_gate")
                 .unwrap()
                 .forget();
-            let rev = remove_member(s1_rev, 19).await;
-            fixture.catalog.ability_tip_gate.release.add_permits(1);
-            rev
         }
-    );
+        early = &mut resume_fut => {
+            panic!("StartEpisode::Id exited before ability_tip_gate: {early:?}");
+        }
+    }
+    let _next_rev = remove_member(s1_rev, 19).await;
+    fixture.catalog.ability_tip_gate.release.add_permits(1);
+    let resume_res = resume_fut.await;
     assert!(
         matches!(
             resume_res,

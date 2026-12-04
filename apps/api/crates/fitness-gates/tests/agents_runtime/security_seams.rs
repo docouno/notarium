@@ -715,16 +715,107 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
         .send(notarium_collab::wire::LineageHello::Fresh.encode())
         .await
         .unwrap();
-    assert!(matches!(
-        timeout(Duration::from_secs(5), room_peer.recv())
+    fn decode_messages(frame: &[u8]) -> Vec<yrs::sync::Message> {
+        use yrs::updates::decoder::DecoderV1;
+        let mut decoder = DecoderV1::new(yrs::encoding::read::Cursor::new(frame));
+        yrs::sync::MessageReader::new(&mut decoder)
+            .map(|msg| msg.expect("valid y-sync message"))
+            .collect()
+    }
+    let client_doc = yrs::Doc::with_options(yrs::Options {
+        offset_kind: yrs::OffsetKind::Utf16,
+        ..yrs::Options::with_client_id(yrs::block::ClientID::new(991))
+    });
+    let client_body = client_doc.get_or_insert_text("body");
+    // Complete full handshake: LineageReady -> SyncStep1 -> client SyncStep1 -> SyncStep2.
+    let mut saw_ready = false;
+    let mut saw_step1 = false;
+    while !saw_ready || !saw_step1 {
+        let Some(notarium_collab::SessionEvent::Binary(frame)) =
+            timeout(Duration::from_secs(5), room_peer.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected binary handshake frame from collab room");
+        };
+        for msg in decode_messages(&frame) {
+            match msg {
+                yrs::sync::Message::Custom(tag, _)
+                    if tag == notarium_collab::wire::LINEAGE_READY =>
+                {
+                    saw_ready = true;
+                }
+                yrs::sync::Message::Sync(yrs::sync::SyncMessage::SyncStep1(_)) => {
+                    saw_step1 = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    {
+        use yrs::updates::encoder::Encode;
+        room_peer
+            .send(
+                yrs::sync::Message::Sync(yrs::sync::SyncMessage::SyncStep1(
+                    yrs::StateVector::default(),
+                ))
+                .encode_v1(),
+            )
             .await
-            .unwrap(),
-        Some(notarium_collab::SessionEvent::Binary(_))
-    ));
+            .unwrap();
+    }
+    let mut synced_initial = false;
+    while !synced_initial {
+        let Some(notarium_collab::SessionEvent::Binary(frame)) =
+            timeout(Duration::from_secs(5), room_peer.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected SyncStep2 from collab room");
+        };
+        for msg in decode_messages(&frame) {
+            if let yrs::sync::Message::Sync(yrs::sync::SyncMessage::SyncStep2(raw)) = msg {
+                use yrs::Transact;
+                use yrs::updates::decoder::Decode;
+                client_doc
+                    .transact_mut()
+                    .apply_update(yrs::Update::decode_v1(&raw).unwrap())
+                    .unwrap();
+                synced_initial = true;
+            }
+        }
+    }
     assert_eq!(fixture.collab.active_room_count(), 1);
 
+    async fn recv_yrs_update(peer: &mut notarium_collab::CollabPeerSession, doc: &yrs::Doc) {
+        use tokio::time::{Duration, timeout};
+        use yrs::Transact;
+        use yrs::updates::decoder::Decode;
+        loop {
+            let Some(notarium_collab::SessionEvent::Binary(frame)) =
+                timeout(Duration::from_secs(5), peer.recv())
+                    .await
+                    .expect("timed out waiting for Yrs Update broadcast")
+            else {
+                panic!("expected binary Yrs Update frame");
+            };
+            let mut applied = false;
+            for msg in decode_messages(&frame) {
+                if let yrs::sync::Message::Sync(yrs::sync::SyncMessage::Update(raw)) = msg {
+                    doc.transact_mut()
+                        .apply_update(yrs::Update::decode_v1(&raw).unwrap())
+                        .unwrap();
+                    applied = true;
+                }
+            }
+            if applied {
+                return;
+            }
+        }
+    }
+
     // 1. ExternalMcp edit_note must succeed through live room interception and
-    // broadcast an update frame to the connected peer.
+    // broadcast an actual Yrs Update containing the appended text to the connected peer.
     let edited = call(
         fixture,
         owner,
@@ -742,15 +833,15 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(
-        matches!(
-            timeout(Duration::from_secs(5), room_peer.recv())
-                .await
-                .unwrap(),
-            Some(notarium_collab::SessionEvent::Binary(_))
-        ),
-        "live collab peer must receive broadcast from ExternalMcp edit_note"
-    );
+    recv_yrs_update(&mut room_peer, &client_doc).await;
+    {
+        use yrs::{GetString, Transact};
+        let peer_text = client_body.get_string(&client_doc.transact());
+        assert!(
+            peer_text.contains("Edited via ExternalMcp in active room."),
+            "client Yrs doc must contain ExternalMcp broadcast edit, got: {peer_text:?}"
+        );
+    }
 
     // 2. Confirmed chat proposal edit_note must ALSO succeed through live room interception.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -916,15 +1007,16 @@ async fn live_collab_room_accepts_mcp_and_confirmed_edits(
         .await
         .unwrap();
     assert_eq!(outcome.result["outcome"], "edited");
-    assert!(
-        matches!(
-            timeout(Duration::from_secs(5), room_peer.recv())
-                .await
-                .unwrap(),
-            Some(notarium_collab::SessionEvent::Binary(_))
-        ),
-        "live collab peer must receive broadcast from confirmed proposal edit_note"
-    );
+    recv_yrs_update(&mut room_peer, &client_doc).await;
+    {
+        use yrs::{GetString, Transact};
+        let peer_text = client_body.get_string(&client_doc.transact());
+        assert!(
+            peer_text.contains("Edited via ExternalMcp in active room.")
+                && peer_text.contains("Confirmed edit inside live room."),
+            "client Yrs doc must contain BOTH ExternalMcp and confirmed-proposal broadcasts, got: {peer_text:?}"
+        );
+    }
     assert_eq!(fixture.collab.active_room_count(), 1);
     drop(room_peer);
 

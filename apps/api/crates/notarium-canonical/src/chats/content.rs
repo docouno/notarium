@@ -553,6 +553,25 @@ pub(super) fn decode_turn(format: i32, kind: &str, body: String) -> Result<Model
     })
 }
 
+pub(super) fn collect_payload_digests(
+    payloads: &[PayloadRow],
+) -> Result<Vec<ContentDigest>, PortError> {
+    let mut digests = Vec::new();
+    for row in payloads {
+        if row.kind == "redacted" || row.inline_text.is_some() {
+            continue;
+        }
+        if let Some(raw) = &row.payload_blake3 {
+            let arr: [u8; 32] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| internal_not_committed("chat_body_digest", "digest length"))?;
+            digests.push(ContentDigest::from_bytes(arr));
+        }
+    }
+    Ok(digests)
+}
+
 pub(super) async fn read_chat_contents(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -565,8 +584,9 @@ pub(super) async fn read_chat_contents(
     let started = tokio::time::Instant::now();
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    let uses_s3 = store.uses_s3_blobs();
     let deadline = CommandDeadline::start(&budget, "hydrate_chat_proof");
-    let (space, thread, payloads, egress_scopes) = store
+    let (space, thread, payloads, egress_scopes, blob_reads) = store
         .with_read_tx_budget(Some(&budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
@@ -594,7 +614,15 @@ pub(super) async fn read_chat_contents(
                 let egress_scopes =
                     load_egress_scopes_for_rows_tx(tx, &scope.space_id, &request.thread, &payloads)
                         .await?;
-                Ok((space, thread, payloads, egress_scopes))
+                let digests = collect_payload_digests(&payloads)?;
+                let blob_reads = crate::blobs::load_active_blob_reads_batch_tx(
+                    tx,
+                    &scope.space_id,
+                    &digests,
+                    uses_s3,
+                )
+                .await?;
+                Ok((space, thread, payloads, egress_scopes, blob_reads))
             })
         })
         .await?;
@@ -605,6 +633,7 @@ pub(super) async fn read_chat_contents(
         &thread,
         payloads,
         &egress_scopes,
+        &blob_reads,
         &budget,
         started,
         deadline,
@@ -620,6 +649,7 @@ pub(super) async fn hydrate_payloads(
     thread: &ThreadHeadRow,
     payloads: Vec<PayloadRow>,
     egress_scopes: &HashMap<i64, Arc<BranchEgressScope>>,
+    blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
     budget: &CallBudget,
     started: tokio::time::Instant,
     deadline: CommandDeadline,
@@ -631,6 +661,7 @@ pub(super) async fn hydrate_payloads(
         thread,
         payloads,
         egress_scopes,
+        blob_reads,
         budget,
         started,
         deadline,
@@ -648,22 +679,33 @@ pub(super) async fn hydrate_payloads_bounded(
     thread: &ThreadHeadRow,
     payloads: Vec<PayloadRow>,
     egress_scopes: &HashMap<i64, Arc<BranchEgressScope>>,
+    blob_reads: &HashMap<ContentDigest, crate::blobs::PreparedBlobRead>,
     budget: &CallBudget,
     started: tokio::time::Instant,
     deadline: CommandDeadline,
     max_bytes: Option<usize>,
 ) -> Result<(Vec<HydratedChatEntry>, Option<usize>), PortError> {
+    enum PlannedBody {
+        Inline(String),
+        Blob {
+            plan: crate::blobs::PreparedBlobRead,
+            decode_cap: u64,
+        },
+    }
+
     let empty_scope = Arc::new(BranchEgressScope::default());
-    let mut results = Vec::with_capacity(payloads.len().min(64));
+    let mut planned: Vec<(PayloadRow, ThreadEntrySeq, PlannedBody)> =
+        Vec::with_capacity(payloads.len().min(64));
     let mut hydrated_bytes = 0usize;
     let mut prev_group_non_cp = false;
     let mut has_valid_cut = false;
     let mut in_model_group = false;
     let mut truncated_len: Option<usize> = None;
+
     for (idx, row) in payloads.into_iter().enumerate() {
         if let Some(limit) = max_bytes
             && hydrated_bytes >= limit
-            && results.len() >= 2
+            && planned.len() >= 2
         {
             let next_starts_non_tool_group =
                 matches!(row.kind.as_str(), "human" | "model" | "compaction");
@@ -685,54 +727,51 @@ pub(super) async fn hydrate_payloads_bounded(
             None => MAX_CHAT_READ_HYDRATE_BYTES,
         }
         .saturating_sub(hydrated_bytes) as u64;
-        let body = match hydrate_body(
-            store,
-            &space.scope,
-            row.inline_text.clone(),
-            row.payload_blake3.clone(),
-            budget,
-            started,
-            decode_cap,
-        )
-        .await
-        {
-            Ok(body) => body,
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::BudgetExceeded
-                    && max_bytes.is_some()
-                    && results.len() >= 2 =>
-            {
-                let next_starts_non_tool_group =
-                    matches!(row.kind.as_str(), "human" | "model" | "compaction");
-                if next_starts_non_tool_group || !in_model_group {
-                    truncated_len = Some(idx);
-                    break;
+
+        let (planned_body, body_len) = if let Some(inline) = row.inline_text.clone() {
+            let len = inline.len();
+            if len as u64 > decode_cap {
+                if max_bytes.is_some() && planned.len() >= 2 {
+                    let next_starts_non_tool_group =
+                        matches!(row.kind.as_str(), "human" | "model" | "compaction");
+                    if next_starts_non_tool_group || !in_model_group {
+                        truncated_len = Some(idx);
+                        break;
+                    }
                 }
                 return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
             }
-            Err(err) => return Err(err),
+            (PlannedBody::Inline(inline), len)
+        } else {
+            let arr: [u8; 32] = row
+                .payload_blake3
+                .as_deref()
+                .ok_or(DomainError::ResourceNotFound)?
+                .try_into()
+                .map_err(|_| internal_not_committed("chat_body_digest", "digest length"))?;
+            let digest = ContentDigest::from_bytes(arr);
+            let plan = blob_reads
+                .get(&digest)
+                .ok_or(DomainError::ResourceNotFound)?
+                .clone();
+            if plan.raw_size > decode_cap {
+                if max_bytes.is_some() && planned.len() >= 2 {
+                    let next_starts_non_tool_group =
+                        matches!(row.kind.as_str(), "human" | "model" | "compaction");
+                    if next_starts_non_tool_group || !in_model_group {
+                        truncated_len = Some(idx);
+                        break;
+                    }
+                }
+                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+            }
+            let len = usize::try_from(plan.raw_size)
+                .map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded))?;
+            (PlannedBody::Blob { plan, decode_cap }, len)
         };
-        hydrated_bytes = hydrated_bytes.saturating_add(body.len());
-        let ModelTurn {
-            text,
-            tool_calls,
-            interruption,
-        } = decode_turn(row.body_format, &row.kind, body)?;
-        let content = transcript(
-            auth,
-            &space.space,
-            thread,
-            &row,
-            text,
-            egress_scopes,
-            &empty_scope,
-        )?;
-        results.push(HydratedChatEntry {
-            seq,
-            content,
-            interruption,
-            tool_calls,
-        });
+
+        hydrated_bytes = hydrated_bytes.saturating_add(body_len);
+        planned.push((row, seq, planned_body));
         match kind_str.as_str() {
             "human" => {
                 if prev_group_non_cp {
@@ -761,6 +800,77 @@ pub(super) async fn hydrate_payloads_bounded(
             _ => {}
         }
     }
+
+    use futures_util::stream::{self, StreamExt};
+    const CHAT_BLOB_FETCH_CONCURRENCY: usize = 8;
+    const MAX_INFLIGHT_CHAT_BLOB_KIB: u32 = 16 * 1024;
+    let byte_limiter = Arc::new(tokio::sync::Semaphore::new(
+        MAX_INFLIGHT_CHAT_BLOB_KIB as usize,
+    ));
+    let space_id = space.scope.space_id.clone();
+    let mut fetched = stream::iter(planned.into_iter().map(|(row, seq, planned_body)| {
+        let space_id_cl = space_id.clone();
+        let budget_cl = budget.clone();
+        let limiter_cl = Arc::clone(&byte_limiter);
+        async move {
+            let body = match planned_body {
+                PlannedBody::Inline(text) => text,
+                PlannedBody::Blob { plan, decode_cap } => {
+                    let permits =
+                        (plan.raw_size.div_ceil(1024) as u32).clamp(1, MAX_INFLIGHT_CHAT_BLOB_KIB);
+                    let _permit = limiter_cl
+                        .acquire_many_owned(permits)
+                        .await
+                        .map_err(|err| {
+                            internal_not_committed("chat_blob_byte_sem", err.to_string())
+                        })?;
+                    let mut remaining = budget_cl;
+                    remaining.remaining = remaining.remaining.saturating_sub(started.elapsed());
+                    let fetch_deadline = CommandDeadline::start(&remaining, "hydrate_chat_body");
+                    let raw = fetch_deadline
+                        .prepare_read(&remaining, || {
+                            store.read_prepared_blob_bounded(
+                                &space_id_cl,
+                                &plan,
+                                Some(&remaining),
+                                decode_cap,
+                            )
+                        })
+                        .await?;
+                    String::from_utf8(raw)
+                        .map_err(|_| internal_not_committed("chat_body_utf8", "invalid UTF-8"))?
+                }
+            };
+            Ok::<_, PortError>((row, seq, body))
+        }
+    }))
+    .buffered(CHAT_BLOB_FETCH_CONCURRENCY);
+
+    let mut results = Vec::new();
+    while let Some(item) = fetched.next().await {
+        let (row, seq, body) = item?;
+        let ModelTurn {
+            text,
+            tool_calls,
+            interruption,
+        } = decode_turn(row.body_format, &row.kind, body)?;
+        let content = transcript(
+            auth,
+            &space.space,
+            thread,
+            &row,
+            text,
+            egress_scopes,
+            &empty_scope,
+        )?;
+        results.push(HydratedChatEntry {
+            seq,
+            content,
+            interruption,
+            tool_calls,
+        });
+    }
+    drop(fetched);
     deadline.remaining(budget)?;
     Ok((results, truncated_len))
 }

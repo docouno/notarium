@@ -189,9 +189,14 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
         .unwrap();
     }
     let (locked, wait_for_first) = tokio::sync::oneshot::channel();
+    let (diag_queued, wait_for_diag_queued) = tokio::sync::oneshot::channel();
     let release = async {
         wait_for_blocked_session(&mut spaces).await;
         locked.send(()).unwrap();
+        // Start the first 50 ms hold only AFTER `wait_for_pool` has started its
+        // diagnostic pool-acquire future so preemption between `locked.send` and
+        // `started = Instant::now()` cannot cut into the 3x50 ms = 150 ms budget.
+        wait_for_diag_queued.await.unwrap();
         let step1 = tokio::time::Instant::now();
         tokio::time::sleep_until(step1 + Duration::from_millis(50)).await;
         sqlx::raw_sql("COMMIT").execute(&mut spaces).await.unwrap();
@@ -207,10 +212,23 @@ async fn postgres_read_admission_statements_and_snapshot_have_distinct_deadlines
     let wait_for_pool = async {
         wait_for_first.await.unwrap();
         let started = std::time::Instant::now();
-        let one = store
-            .execute_diagnostic_read_sql_for_test(Some(&ctx.budget), "SELECT 1::bigint")
-            .await
-            .unwrap();
+        let mut diag_fut = std::pin::pin!(
+            store.execute_diagnostic_read_sql_for_test(Some(&ctx.budget), "SELECT 1::bigint")
+        );
+        // Poll once so the acquire request is genuinely queued on the 1-connection pool
+        // BEFORE releasing the timer in `release`.
+        let mut signal = Some(diag_queued);
+        let one = std::future::poll_fn(|cx| match diag_fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => {
+                if let Some(tx) = signal.take() {
+                    let _ = tx.send(());
+                }
+                std::task::Poll::Pending
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(one, 1);
         assert!(started.elapsed() >= statement);
     };

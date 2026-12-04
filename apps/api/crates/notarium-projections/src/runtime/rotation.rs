@@ -279,7 +279,9 @@ async fn rotate_local(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&reservation.generation);
                 drop(candidate);
-                if let Err(error) = coordinator.cancel_candidate(&reservation).await {
+                if let Err(error) =
+                    cancel_candidate_recovering(&engine.control, &coordinator, &reservation).await
+                {
                     // A failed cleanup is resumable at retry or at owner restart.
                     tracing::warn!(
                         error = error.code(),
@@ -334,7 +336,23 @@ async fn prepare_local(
         }
         Some(_) => return Err(not_ready()),
         None => {
-            match coordinator.reserve_candidate(Some(old), &planned).await {
+            if stop.is_cancelled() || budget.cancellation.is_cancelled() {
+                return Err(handoff_cancelled());
+            }
+            let reserve_left = budget.remaining.saturating_sub(started.elapsed());
+            if reserve_left.is_zero() {
+                return Err(handoff_deadline());
+            }
+            match coordinator
+                .reserve_candidate_bounded(
+                    Some(old),
+                    &planned,
+                    reserve_left,
+                    &stop,
+                    &budget.cancellation,
+                )
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => return Err(not_ready()),
                 Err(error) => {
@@ -705,6 +723,29 @@ pub(super) fn fingerprint(catalog: &Catalog) -> Result<ContentDigest, PortError>
     rows.sort_by(|left, right| left.1.cmp(&right.1));
     let bytes = encode_msgpack(&rows)?;
     Ok(ContentDigest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+}
+
+pub(super) async fn cancel_candidate_recovering(
+    control: &GenerationControl,
+    coordinator: &GenerationControl,
+    reservation: &GenerationDescriptor,
+) -> Result<bool, PortError> {
+    match coordinator.cancel_candidate(reservation).await {
+        Ok(cancelled) => Ok(cancelled),
+        Err(error) if control.is_postgres() => {
+            // If an interrupted write dropped the previous coordinator session
+            // (releasing its advisory lock), acquire a fresh bounded coordinator
+            // session to CAS-cancel this exact candidate reservation instead of
+            // leaking the aborted generation/schema until process restart.
+            let fresh = tokio::time::timeout(Duration::from_secs(5), control.acquire_coordinator())
+                .await
+                .map_err(|_| error.clone())??;
+            tokio::time::timeout(Duration::from_secs(5), fresh.cancel_candidate(reservation))
+                .await
+                .map_err(|_| error)?
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn not_ready() -> PortError {

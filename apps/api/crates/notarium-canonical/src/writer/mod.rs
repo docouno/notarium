@@ -379,6 +379,10 @@ pub struct WriterFaultState {
     pub active_sql_pause_once: std::sync::Mutex<Option<ActiveSqlPauseGate>>,
     #[cfg(feature = "test-support")]
     pub planned_observation_pause_once: std::sync::Mutex<Option<PlannedObservationPause>>,
+    #[cfg(feature = "test-support")]
+    pub safe_point_blocked_waiters: AtomicUsize,
+    #[cfg(feature = "test-support")]
+    pub safe_point_blocked_notify: Notify,
     pub pre_commit_space_delays: Mutex<HashMap<SpaceId, Duration>>,
 }
 
@@ -1537,6 +1541,20 @@ impl crate::CanonicalStore {
     pub fn take_writer_batch_samples(&self) -> Result<Vec<(u64, u32)>, PortError> {
         Ok(self.inner.writer()?.batch_telemetry().take_samples())
     }
+
+    /// Waits until at least one queued command inside `WriteBatchActor` is actively
+    /// blocked waiting on an exclusive writer safe point.
+    #[cfg(feature = "test-support")]
+    pub async fn wait_for_writer_safe_point_block_for_test(&self) -> Result<(), PortError> {
+        let faults = Arc::clone(&self.inner.writer()?.faults);
+        loop {
+            let notified = faults.safe_point_blocked_notify.notified();
+            if faults.safe_point_blocked_waiters.load(Ordering::Acquire) > 0 {
+                return Ok(());
+            }
+            notified.await;
+        }
+    }
 }
 
 fn entry_logical_len(entry: &QueuedWriteEntry) -> usize {
@@ -1640,6 +1658,24 @@ async fn run_batch_worker_loop(
                 Ok(g) => Some(g),
                 Err(_) => {
                     let _waiting = inner.yield_pg_writer();
+                    #[cfg(feature = "test-support")]
+                    struct SafePointBlockGuard<'a>(&'a WriterFaultState);
+                    #[cfg(feature = "test-support")]
+                    impl Drop for SafePointBlockGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0
+                                .safe_point_blocked_waiters
+                                .fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    #[cfg(feature = "test-support")]
+                    let _block_guard = {
+                        faults
+                            .safe_point_blocked_waiters
+                            .fetch_add(1, Ordering::AcqRel);
+                        faults.safe_point_blocked_notify.notify_waiters();
+                        SafePointBlockGuard(&faults)
+                    };
                     let cancel_notified = standalone.cancel_notify.notified();
                     tokio::pin!(cancel_notified);
                     cancel_notified.as_mut().enable();
@@ -1771,6 +1807,24 @@ async fn run_batch_worker_loop(
             Ok(g) => g,
             Err(_) => {
                 let _waiting = inner.yield_pg_writer();
+                #[cfg(feature = "test-support")]
+                struct BatchSafePointBlockGuard<'a>(&'a WriterFaultState);
+                #[cfg(feature = "test-support")]
+                impl Drop for BatchSafePointBlockGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0
+                            .safe_point_blocked_waiters
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                #[cfg(feature = "test-support")]
+                let _block_guard = {
+                    faults
+                        .safe_point_blocked_waiters
+                        .fetch_add(1, Ordering::AcqRel);
+                    faults.safe_point_blocked_notify.notify_waiters();
+                    BatchSafePointBlockGuard(&faults)
+                };
                 commit_gate.read().await
             }
         };

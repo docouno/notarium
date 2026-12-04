@@ -212,11 +212,61 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    // Hold an ACCESS EXCLUSIVE lock on `v1_control.revocation_events` across
-    // backend termination so reconnect catch-up (`poll_pg_events`) is deterministically
-    // blocked until we commit the missed version-5 event. This eliminates the race where
-    // reconnect finishes before INSERT and proves admissions stay closed until catch-up
-    // completes.
+    // Phase A: prove terminating the LISTEN backend on an UNLOCKED `revocation_events`
+    // table immediately cancels leases and increments `listener_failures()` independently
+    // of any fallback-poll lock timeout, then recovers cleanly.
+    for pid in &listener_pids {
+        sqlx::query("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .execute(&mut killer)
+            .await
+            .unwrap();
+    }
+    wait_for(
+        Duration::from_secs(5),
+        || async { drop_cancel.is_cancelled() && secondary.listener_failures() >= 1 },
+        "fail-closed cancellation after pg_terminate_backend on unlocked table",
+    )
+    .await;
+    wait_for(
+        Duration::from_secs(10),
+        || async { !secondary.is_authority_lost() },
+        "listener recovery after unlocked LISTEN backend termination",
+    )
+    .await;
+
+    // Phase B: now test blocked reconnect catch-up deterministically. Register a new lease,
+    // locate the reconnected LISTEN backend, hold ACCESS EXCLUSIVE on `revocation_events`,
+    // terminate LISTEN, confirm catch-up is actively blocked on the lock via `pg_locks`,
+    // verify admissions stay closed, then insert the missed version-5 event and COMMIT.
+    let drop_cancel_2 = Cancellation::default();
+    let _drop_lease_2 = secondary
+        .register(
+            maintenance_ctx(20),
+            vec![VersionedSelector::new(
+                RevocationSelector::Principal(notarium_core::ids::PrincipalId::from_bytes(
+                    [0xed; 16],
+                )),
+                0,
+            )],
+            drop_cancel_2.clone(),
+        )
+        .await
+        .unwrap();
+    let listener_pids_2: Vec<i32> = sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND pid <> pg_backend_pid()
+           AND query ILIKE '%LISTEN%'",
+    )
+    .fetch_all(&mut killer)
+    .await
+    .unwrap();
+    assert!(
+        !listener_pids_2.is_empty(),
+        "expected a reconnected LISTEN backend for phase B"
+    );
+
     let mut locker = sqlx::PgConnection::connect_with(
         &sqlx::postgres::PgConnectOptions::new()
             .socket(&socket)
@@ -231,7 +281,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
         .await
         .unwrap();
 
-    for pid in &listener_pids {
+    for pid in &listener_pids_2 {
         sqlx::query("SELECT pg_terminate_backend($1)")
             .bind(pid)
             .execute(&mut killer)
@@ -241,14 +291,32 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
 
     wait_for(
         Duration::from_secs(5),
-        || async { drop_cancel.is_cancelled() && secondary.listener_failures() >= 1 },
-        "fail-closed cancellation after pg_terminate_backend",
+        || async { drop_cancel_2.is_cancelled() && secondary.listener_failures() >= 2 },
+        "fail-closed cancellation after phase B pg_terminate_backend",
     )
     .await;
 
-    // Give reconnect enough time to establish LISTEN and block on the locked table;
-    // admissions MUST stay closed while catch-up is blocked.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Confirm reconnect catch-up has actually entered and blocked on our table lock
+    // via `pg_locks` before verifying admissions stay closed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l
+             JOIN pg_class c ON c.oid = l.relation
+             WHERE c.relname = 'revocation_events' AND NOT l.granted",
+        )
+        .fetch_one(&mut killer)
+        .await
+        .unwrap();
+        if blocked >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for reconnect catch-up to block on locked revocation_events"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         secondary.is_authority_lost(),
         "admissions must stay closed while reconnect catch-up is blocked on revocation_events"

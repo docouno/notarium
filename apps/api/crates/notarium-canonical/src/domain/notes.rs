@@ -4859,42 +4859,11 @@ fn build_failing_item_intent(
 }
 
 fn validate_and_format_link_line(link: &Link) -> Result<String, PortError> {
-    let rel = link.relation.trim();
-    if rel.is_empty() || rel.contains(['\r', '\n', '\0', ':', '[', ']', '|', '\\']) {
-        return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-    }
-    authorize_field_key(rel)?;
-
-    let target_token = match &link.target {
-        LinkTarget::Note(nid) => nid.as_str().to_owned(),
-        LinkTarget::Folder(fid) => fid.as_str().to_owned(),
-        LinkTarget::AuthoredName(name) => {
-            let trimmed = name.trim();
-            if trimmed.is_empty()
-                || trimmed.contains('\r')
-                || trimmed.contains('\n')
-                || trimmed.contains('\0')
-                || trimmed.contains(['[', ']', '|'])
-            {
-                return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-            }
-            trimmed.to_owned()
-        }
-    };
-    let label = match link.target_title.as_deref() {
-        Some(title) => {
-            let title = title.trim();
-            if !matches!(link.target, LinkTarget::Note(_))
-                || title.is_empty()
-                || title.contains(['\r', '\n', '\0', '[', ']', '|'])
-            {
-                return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-            }
-            format!("|{title}")
-        }
-        None => String::new(),
-    };
-    Ok(format!("- {rel}: [[{target_token}{label}]]\n"))
+    Ok(notarium_syntax::extract::format_link_line(
+        &link.relation,
+        &link.target,
+        link.target_title.as_deref(),
+    )?)
 }
 
 fn link_identity(

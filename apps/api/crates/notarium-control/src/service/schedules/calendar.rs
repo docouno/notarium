@@ -99,7 +99,8 @@ fn invalid_timestamp() -> DomainError {
 }
 
 /// Calculate the next civil window after both the due slot and trusted time.
-pub fn compute_next_slot(
+#[cfg(test)]
+pub(crate) fn compute_next_slot(
     cron: &str,
     zone: &str,
     claimed: Timestamp,

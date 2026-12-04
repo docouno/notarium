@@ -41,7 +41,7 @@ pub(crate) enum ReplayPolicy {
     Schema(Vec<ReplayResource>),
     Memory(ResolvedMemoryTarget),
     Chat(ChatThreadId, Option<ThreadEntrySeq>, Vec<NoteRef>),
-    Job(Option<JobId>, Vec<NoteId>),
+    Job(Option<JobId>, Vec<NoteId>, bool),
 }
 
 #[derive(Debug)]
@@ -147,8 +147,12 @@ impl UnboundCommand {
         auth: &EngineAuthContext,
         job: Option<&JobId>,
         notes: &[NoteId],
+        encrypted_export: bool,
     ) -> CommandIdentitySpec {
-        self.with_policy(auth, ReplayPolicy::Job(job.cloned(), notes.to_vec()))
+        self.with_policy(
+            auth,
+            ReplayPolicy::Job(job.cloned(), notes.to_vec(), encrypted_export),
+        )
     }
 
     pub(crate) fn for_chat(
@@ -339,9 +343,16 @@ impl CommandIdentitySpec {
                     }
                 }
             }
-            ReplayPolicy::Job(job, notes) => {
-                crate::peers::authorize_job_replay_tx(tx, &srec.space, auth, job.as_ref(), notes)
-                    .await?
+            ReplayPolicy::Job(job, notes, encrypted_export) => {
+                crate::peers::authorize_job_replay_tx(
+                    tx,
+                    &srec.space,
+                    auth,
+                    job.as_ref(),
+                    notes,
+                    *encrypted_export,
+                )
+                .await?
             }
             ReplayPolicy::Documents(targets) | ReplayPolicy::Schema(targets) => {
                 auth.authorize_space_write(&srec.space)?;

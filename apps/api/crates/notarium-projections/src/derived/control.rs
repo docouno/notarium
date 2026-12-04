@@ -68,8 +68,8 @@ impl PostgresControl {
             let mut session = guard
                 .take()
                 .ok_or_else(|| internal("projection_coordinator_closed"))?;
-            let result = write_postgres_on(&mut session, schema, operation).await;
-            if result.is_ok() || matches!(result, Err(PortError::Domain(_))) {
+            let (result, clean) = write_postgres_on(&mut session, schema, operation).await;
+            if clean {
                 *guard = Some(session);
             }
             return result;
@@ -93,23 +93,32 @@ impl PostgresControl {
             let mut session = guard
                 .take()
                 .ok_or_else(|| internal("projection_coordinator_closed"))?;
-            let outcome = tokio::select! {
+            let (outcome, clean) = tokio::select! {
                 biased;
-                _ = stop.cancelled() => Err(unknown_commit_outcome(
-                    "projection_handoff",
-                    "coordinator write interrupted by stop",
-                )),
-                _ = cancel.cancelled() => Err(unknown_commit_outcome(
-                    "projection_handoff",
-                    "coordinator write interrupted by cancellation",
-                )),
-                _ = tokio::time::sleep_until(deadline) => Err(unknown_commit_outcome(
-                    "projection_handoff",
-                    "coordinator write exceeded deadline",
-                )),
+                _ = stop.cancelled() => (
+                    Err(unknown_commit_outcome(
+                        "projection_handoff",
+                        "coordinator write interrupted by stop",
+                    )),
+                    false,
+                ),
+                _ = cancel.cancelled() => (
+                    Err(unknown_commit_outcome(
+                        "projection_handoff",
+                        "coordinator write interrupted by cancellation",
+                    )),
+                    false,
+                ),
+                _ = tokio::time::sleep_until(deadline) => (
+                    Err(unknown_commit_outcome(
+                        "projection_handoff",
+                        "coordinator write exceeded deadline",
+                    )),
+                    false,
+                ),
                 res = write_postgres_on_bounded(&mut session, schema, timeout, operation) => res,
             };
-            if outcome.is_ok() || matches!(outcome, Err(PortError::Domain(_))) {
+            if clean {
                 *guard = Some(session);
             }
             return outcome;
@@ -424,6 +433,46 @@ impl GenerationControl {
             .map_err(|_| internal("projection_coordinator_witness_timeout"))??;
         *guard = Some(session);
         Ok(state)
+    }
+
+    pub(crate) async fn reserve_candidate_bounded(
+        &self,
+        expected: Option<&GenerationDescriptor>,
+        next: &GenerationDescriptor,
+        timeout: std::time::Duration,
+        stop: &Cancellation,
+        cancel: &Cancellation,
+    ) -> Result<bool, PortError> {
+        if !self.is_postgres() {
+            return self.reserve_candidate(expected, next).await;
+        }
+        validate_transition(expected, next)?;
+        let expected = expected.cloned();
+        let next = next.clone();
+        let ControlBackend::Postgres(pg) = &*self.0 else {
+            unreachable!();
+        };
+        pg.write_bounded(timeout, stop, cancel, move |mut tx| {
+            Box::pin(async move {
+                let mut state = read_postgres(&mut tx, true).await?;
+                if state.active != expected {
+                    return Ok(false);
+                }
+                match state.candidate.as_ref() {
+                    Some(candidate) => Ok(candidate == &next),
+                    None => {
+                        state.candidate = Some(next);
+                        tx.execute(
+                            "UPDATE projection_generation_control SET descriptor = ? WHERE row_id = 1",
+                            vec![value(&encode(&state)?)],
+                        )
+                        .await?;
+                        Ok(true)
+                    }
+                }
+            })
+        })
+        .await
     }
 
     pub(crate) async fn compare_and_swap_bounded(
