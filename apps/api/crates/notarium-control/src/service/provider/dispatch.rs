@@ -512,7 +512,10 @@ impl ProviderService {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
-            let egress = job.egress(&parts)?;
+            let mut egress = job.egress(&parts)?;
+            if let Some(keeper) = &keeper {
+                egress.approved_abilities = keeper.approved().cloned().collect();
+            }
             let extra_spaces = egress.extra_spaces.clone();
             let project_folders = egress.project_folders.clone();
             let lease = runtime

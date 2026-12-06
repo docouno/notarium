@@ -91,6 +91,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     // limits, paths, or cursors cannot become zero-taint project-slug oracles.
     let limit = PageLimit::new(args.limit.unwrap_or(50))?;
     let cleaned_path = note_tools::clean_path(args.path.as_deref().unwrap_or_default())?;
+    args.fields.validate_syntax()?;
     let filter_key = args.fields.canonical_key();
     let tag = args.tag.map(|tag| lookup_key(&tag));
     let previous = args

@@ -1298,7 +1298,7 @@ pub(super) async fn resolve_note_alias_tx(
                        AND substr(title_fold, 1, 256) = substr(?, 1, 256)
                        AND title_fold = ?
                        AND lifecycle_state = 'active'
-                     ORDER BY updated_seq DESC, note_id ASC
+                     ORDER BY created_at_sec ASC, created_at_nsec ASC, note_id ASC
                      LIMIT 16",
                 )
                 .bind(scope.space_id.as_str())
@@ -1319,7 +1319,7 @@ pub(super) async fn resolve_note_alias_tx(
                        AND (substr(title_fold, 1, 256) COLLATE \"C\") = (substr($3, 1, 256) COLLATE \"C\")
                        AND title_fold = $3
                        AND lifecycle_state = 'active'
-                     ORDER BY updated_seq DESC, note_id COLLATE \"C\" ASC
+                     ORDER BY created_at_sec ASC, created_at_nsec ASC, note_id COLLATE \"C\" ASC
                      LIMIT 16",
                 )
                 .bind(scope.space_id.as_str())

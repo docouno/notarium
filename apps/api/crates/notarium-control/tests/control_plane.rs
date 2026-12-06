@@ -248,6 +248,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -555,6 +556,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                                 selector: EpisodeSelector::Id(episode_id),
                                 project_hint: None,
                                 active_role: None,
+                                expected_project_hint: Default::default(),
                             },
                         },
                     )

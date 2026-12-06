@@ -244,6 +244,15 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
                             }) as Box<dyn ScheduleAbilityLease>,
                         ))
                     }
+                    notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(inner) => Ok(
+                        notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(Box::new(
+                            SystemScheduleLease {
+                                inner,
+                                abilities: Vec::new(),
+                            },
+                        )
+                            as Box<dyn ScheduleAbilityLease>),
+                    ),
                 };
             }
             match self
@@ -266,6 +275,15 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
                         }) as Box<dyn ScheduleAbilityLease>,
                     ))
                 }
+                notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(inner) => Ok(
+                    notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(Box::new(
+                        SystemScheduleLease {
+                            inner,
+                            abilities: Vec::new(),
+                        },
+                    )
+                        as Box<dyn ScheduleAbilityLease>),
+                ),
             }
         })
     }
@@ -458,6 +476,19 @@ impl<C: ProviderEgressCatalogPort + ?Sized> ProviderEgressCatalogPort for System
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
             let requested = std::mem::take(&mut request.origins);
+            let mut note_approved = Vec::with_capacity(request.approved_abilities.len());
+            for approved in std::mem::take(&mut request.approved_abilities) {
+                match &approved.identity {
+                    AbilityIdentity::System { name } => {
+                        let builtin = get_builtin(&ctx, name)?;
+                        if builtin.revision() != approved.revision {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
+                    AbilityIdentity::Note { .. } => note_approved.push(approved),
+                }
+            }
+            request.approved_abilities = note_approved;
             let mut system = Vec::with_capacity(requested.len());
             for origin in requested {
                 match origin {

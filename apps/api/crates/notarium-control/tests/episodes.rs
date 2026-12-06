@@ -113,6 +113,7 @@ async fn exercise(pg: bool) {
             },
             project_hint: Some(project.clone()),
             active_role: None,
+            expected_project_hint: Default::default(),
         },
     };
     let (one, replay) = tokio::join!(
@@ -151,6 +152,7 @@ async fn exercise(pg: bool) {
                     selector: EpisodeSelector::Id(original.id.clone()),
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -171,6 +173,7 @@ async fn exercise(pg: bool) {
                     selector: EpisodeSelector::Name("working".into()),
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -192,6 +195,7 @@ async fn exercise(pg: bool) {
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -400,6 +404,7 @@ async fn exercise(pg: bool) {
                         },
                         project_hint: Some(amb_proj.clone()),
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -426,6 +431,7 @@ async fn exercise(pg: bool) {
                         selector: EpisodeSelector::Name("shared-only-name".into()),
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -444,6 +450,7 @@ async fn exercise(pg: bool) {
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -488,6 +495,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                         },
                         project_hint: Some(amb_proj.clone()),
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -613,6 +621,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                         },
                         project_hint: Some(amb_proj.clone()),
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -685,6 +694,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -766,6 +776,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     },
                     project_hint: None,
                     active_role: Some(missing_role),
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -789,6 +800,7 @@ async fn exercise_shared_isolation_and_revoked_space(
             },
             project_hint: None,
             active_role: Some(live_role.clone()),
+            expected_project_hint: Default::default(),
         },
     };
     let atomic_created = result(
@@ -838,6 +850,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                         },
                         project_hint: None,
                         active_role: Some(live_role.clone()),
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -899,6 +912,7 @@ async fn exercise_shared_isolation_and_revoked_space(
                     },
                     project_hint: None,
                     active_role: Some(live_role),
+                    expected_project_hint: Default::default(),
                 },
             },
         )

@@ -675,6 +675,10 @@ pub struct ProviderEgressRequest {
     pub project: Option<FolderRef>,
     pub extra_spaces: BTreeSet<SpaceId>,
     pub project_folders: BTreeSet<FolderId>,
+    /// Optional Keeper approved abilities whose live tips must match their
+    /// approved revisions inside the same canonical egress snapshot (including
+    /// query-only embedding requests that carry no instruction parts).
+    pub approved_abilities: Vec<super::AbilityRef>,
 }
 pub const MAX_PROVIDER_ORIGINS: usize = 4096;
 pub const MAX_PROVIDER_SOURCE_SPACES: usize = 64;

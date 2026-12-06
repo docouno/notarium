@@ -6193,6 +6193,7 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
                     },
                     project_hint: Some(p2.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -6215,6 +6216,7 @@ async fn exercise_provider_reconciliation_egress_and_replay_invariants(pg: bool)
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -7293,6 +7295,7 @@ async fn exercise_provider_confinement_abilities_and_replay_invariants(pg: bool)
                     },
                     project_hint: Some(p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -9835,6 +9838,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1.clone()),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9877,6 +9881,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1.clone()),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -9899,6 +9904,7 @@ async fn exercise_provider_egress_visibility_and_replay_hardening(pg: bool) {
                 project: Some(p1),
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -14823,7 +14829,136 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     struct StaleEpisodeControl {
         inner: Arc<dyn ControlPort>,
         pinned_episode: Option<AgentEpisode>,
-        revalidate_seq: std::sync::Mutex<std::collections::VecDeque<EngineAuthContext>>,
+        revalidate_seq: Arc<std::sync::Mutex<std::collections::VecDeque<EngineAuthContext>>>,
+    }
+    struct RevokingSeqTelemetry {
+        inner: Arc<dyn notarium_core::ports::AgentTelemetryPort>,
+        revalidate_seq: Arc<std::sync::Mutex<std::collections::VecDeque<EngineAuthContext>>>,
+    }
+    impl notarium_core::ports::AgentTelemetryPort for RevokingSeqTelemetry {
+        fn telemetry_settings(
+            &self,
+            ctx: AccountContext,
+        ) -> PortFuture<'_, notarium_core::ports::TelemetrySettings> {
+            self.inner.telemetry_settings(ctx)
+        }
+        fn update_telemetry_settings(
+            &self,
+            ctx: AccountContext,
+            request: AccountMutation<notarium_core::ports::TelemetrySettings>,
+        ) -> PortFuture<'_, ControlCommit<notarium_core::ports::TelemetrySettings>> {
+            self.inner.update_telemetry_settings(ctx, request)
+        }
+        fn begin_agent_call(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::BeginAgentCall,
+        ) -> PortFuture<'_, ()> {
+            self.inner.begin_agent_call(ctx, request)
+        }
+        fn finish_agent_call(
+            &self,
+            ctx: MaintenanceContext,
+            request: notarium_core::ports::FinishAgentCall,
+        ) -> PortFuture<'_, ()> {
+            self.inner.finish_agent_call(ctx, request)
+        }
+        fn finish_external_agent_call(
+            &self,
+            account: AccountContext,
+            maintenance: MaintenanceContext,
+            request: notarium_core::ports::FinishExternalAgentCall,
+        ) -> PortFuture<'_, Result<(), PortError>> {
+            let popped = self
+                .revalidate_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let inner = Arc::clone(&self.inner);
+            Box::pin(async move {
+                if let Some(fresh) = popped {
+                    let check = account
+                        .auth()
+                        .check_external_read_not_narrowed(&fresh)
+                        .and_then(|()| {
+                            account.auth().check_external_not_narrowed(
+                                &fresh,
+                                request.check_writes,
+                                request.check_ability_writes,
+                            )
+                        })
+                        .and_then(|()| {
+                            if request.require_write_bearer
+                                && matches!(
+                                    fresh.kind(),
+                                    notarium_core::auth::PrincipalKind::Pat
+                                        | notarium_core::auth::PrincipalKind::OAuth { .. }
+                                )
+                                && fresh.bearer_scope() != Some(BearerScope::Write)
+                            {
+                                Err(DomainError::AccessDenied)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .map_err(PortError::from);
+                    if let Err(rev_err) = check {
+                        let rejected_finish = notarium_core::ports::FinishAgentCall {
+                            call: request.finish.call,
+                            outcome: request.rejected_outcome.0,
+                            failure: request.rejected_outcome.1,
+                            output_bytes: 0,
+                            detail: None,
+                        };
+                        inner
+                            .finish_agent_call(maintenance, rejected_finish)
+                            .await?;
+                        return Ok(Err(rev_err));
+                    }
+                    if let Some(retrieval) = request.retrieval {
+                        inner
+                            .record_agent_retrieval(
+                                AccountContext::new(fresh, account.budget),
+                                retrieval,
+                            )
+                            .await?;
+                    }
+                    inner.finish_agent_call(maintenance, request.finish).await?;
+                    return Ok(Ok(()));
+                }
+                inner
+                    .finish_external_agent_call(account, maintenance, request)
+                    .await
+            })
+        }
+        fn record_agent_retrieval(
+            &self,
+            ctx: AccountContext,
+            request: notarium_core::ports::AgentRetrieval,
+        ) -> PortFuture<'_, ()> {
+            self.inner.record_agent_retrieval(ctx, request)
+        }
+        fn get_agent_call(
+            &self,
+            ctx: AccountContext,
+            call: RequestId,
+        ) -> PortFuture<'_, notarium_core::ports::AgentCallInfo> {
+            self.inner.get_agent_call(ctx, call)
+        }
+        fn list_agent_calls(
+            &self,
+            ctx: AccountContext,
+            page: ControlPageRequest,
+        ) -> PortFuture<'_, ControlPage<notarium_core::ports::AgentCallInfo>> {
+            self.inner.list_agent_calls(ctx, page)
+        }
+        fn cleanup_telemetry(
+            &self,
+            ctx: MaintenanceContext,
+            limit: u16,
+        ) -> PortFuture<'_, notarium_core::ports::TelemetryCleanup> {
+            self.inner.cleanup_telemetry(ctx, limit)
+        }
     }
     impl ControlPort for StaleEpisodeControl {
         fn resolve_auth(&self, _: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
@@ -15582,18 +15717,22 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
     );
     let make_revoking_registry = |seq: Vec<EngineAuthContext>| {
+        let shared_seq = Arc::new(std::sync::Mutex::new(seq.into()));
         ToolRegistry::new(
             Arc::new(StaleEpisodeControl {
                 inner: real_control.clone(),
                 pinned_episode: None,
-                revalidate_seq: std::sync::Mutex::new(seq.into()),
+                revalidate_seq: Arc::clone(&shared_seq),
             }),
             real_catalog.clone(),
             Arc::new(TestEngine(
                 fixture.canonical.clone(),
                 fixture.projections.clone(),
             )),
-            fixture.control.clone(),
+            Arc::new(RevokingSeqTelemetry {
+                inner: fixture.control.clone(),
+                revalidate_seq: shared_seq,
+            }),
         )
     };
     let no_revoke_reg =
@@ -16538,18 +16677,22 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // (5) `edit_ability(muted: true)` replay narrowing & `proposals::preview` for `Memory`.
     box_step(|| async {
         let make_revoking_registry = |seq: Vec<EngineAuthContext>| {
+            let shared_seq = Arc::new(std::sync::Mutex::new(seq.into()));
             ToolRegistry::new(
                 Arc::new(StaleEpisodeControl {
                     inner: real_control.clone(),
                     pinned_episode: None,
-                    revalidate_seq: std::sync::Mutex::new(seq.into()),
+                    revalidate_seq: Arc::clone(&shared_seq),
                 }),
                 real_catalog.clone(),
                 Arc::new(TestEngine(
                     fixture.canonical.clone(),
                     fixture.projections.clone(),
                 )),
-                fixture.control.clone(),
+                Arc::new(RevokingSeqTelemetry {
+                    inner: fixture.control.clone(),
+                    revalidate_seq: shared_seq,
+                }),
             )
         };
         let other_proj_id =
@@ -16811,6 +16954,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             inner: Arc<dyn ControlPort>,
             tentative_records: Arc<std::sync::atomic::AtomicUsize>,
             aborted_tentatives: Arc<std::sync::atomic::AtomicUsize>,
+            get_episode_calls: Arc<std::sync::atomic::AtomicUsize>,
             lock_after_nth_tentative: Arc<std::sync::Mutex<Option<TentativeLockTrigger>>>,
         }
         impl ControlPort for CountingDedupControl {
@@ -16899,6 +17043,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: AccountContext,
                 episode: EpisodeId,
             ) -> PortFuture<'_, AgentEpisode> {
+                self.get_episode_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.inner.get_episode(ctx, episode)
             }
             fn get_episode_by_name(
@@ -17125,12 +17271,14 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         let tentative_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let aborted_tentatives = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_episode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lock_after_nth_tentative = Arc::new(std::sync::Mutex::new(None));
         let counting_dedup_reg = ToolRegistry::new(
             Arc::new(CountingDedupControl {
                 inner: real_control.clone(),
                 tentative_records: tentative_writes.clone(),
                 aborted_tentatives: aborted_tentatives.clone(),
+                get_episode_calls: get_episode_calls.clone(),
                 lock_after_nth_tentative: lock_after_nth_tentative.clone(),
             }),
             real_catalog.clone(),
@@ -17170,6 +17318,93 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             0,
             "pg={pg}: move_folder PathConflict must never invoke record_mcp_dedup(tentative=true)"
         );
+        // `list_notes` with `session` (NO explicit `project`) must fetch the episode
+        // at most once on BOTH page 1 and cursor continuation.
+        box_step(|| async {
+            let ln_ep = local
+                .registry
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([
+                            0xEC, 42, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "start_session",
+                    json!({ "project": shared_proj_handle }),
+                )
+                .await
+                .expect("start_session for list_notes session continuation check")
+                .structured_content["session"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for idx in 1u8..=2 {
+                local
+                    .registry
+                    .call_tool(
+                        McpInvocationContext {
+                            account: human.clone(),
+                            target: EgressTarget::ExternalMcp,
+                            request_key: CommandKey::from_bytes([
+                                0xEC, 42, 41, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                            ]),
+                        },
+                        "create_note",
+                        json!({
+                            "project": shared_proj_handle,
+                            "title": format!("Session Page Note {idx}"),
+                            "body": format!("Body {idx}\n"),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            get_episode_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            let ln_sess_p1 = counting_dedup_reg
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([
+                            0xEC, 42, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "list_notes",
+                    json!({ "session": ln_ep, "limit": 1 }),
+                )
+                .await
+                .expect("list_notes(session) page 1")
+                .structured_content;
+            assert!(
+                get_episode_calls.load(std::sync::atomic::Ordering::SeqCst) <= 1,
+                "pg={pg}: list_notes(session) page 1 must call get_episode at most once"
+            );
+            let ln_sess_cursor = ln_sess_p1["nextCursor"]
+                .as_str()
+                .expect("list_notes(session) page 1 must emit nextCursor");
+            get_episode_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            let _ln_sess_p2 = counting_dedup_reg
+                .call_tool(
+                    McpInvocationContext {
+                        account: human.clone(),
+                        target: EgressTarget::ExternalMcp,
+                        request_key: CommandKey::from_bytes([
+                            0xEC, 42, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                    },
+                    "list_notes",
+                    json!({ "session": ln_ep, "limit": 1, "cursor": ln_sess_cursor }),
+                )
+                .await
+                .expect("list_notes(session, cursor) page 2");
+            assert!(
+                get_episode_calls.load(std::sync::atomic::Ordering::SeqCst) <= 1,
+                "pg={pg}: list_notes(session, cursor) continuation must call get_episode at most once"
+            );
+        })
+        .await;
         let rn_conflict_err = counting_dedup_reg
             .call_tool(
                 McpInvocationContext {
@@ -17331,7 +17566,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             "pg={pg}: rename_project must fail ResourceNotFound when narrowed to project_root mid-call, got {:?}",
             rp_narrow_err.err()
         );
-
+        box_step(|| async {
         // 3. `create_notes` replay returning `Ok({ results: [{ ok: false, error: "path_conflict" }] })`
         //    must reject mid-call `project_root` narrowing AND `UserDoc` removal.
         local
@@ -18303,6 +18538,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             .set_folder_write_lock(shared_owner_ctx.clone(), locked_lm_dir, false)
             .await
             .unwrap();
+        })
+        .await;
     })
     .await;
 
@@ -18427,6 +18664,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18460,6 +18698,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -18557,7 +18796,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     };
     use std::collections::{BTreeMap, BTreeSet};
 
-    let fixture = RuntimeFixture::open_named(pg, "mcp_schema_mute_recent_pag").await;
+    let mut fixture = RuntimeFixture::open_named(pg, "mcp_schema_mute_recent_pag").await;
     let owner_id = fixture.human.auth().principal().clone();
     let human = AccountContext::new(
         fixture
@@ -19232,7 +19471,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .expect("list_notes page 1 must return nextCursor")
         .to_owned();
     // Remove `priority` from Space schema, then continue using `list_cursor`.
-    fixture
+    let schema_v2 = fixture
         .canonical
         .update_space_schema(
             personal_scope.clone(),
@@ -19245,7 +19484,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 },
                 preconditions: Preconditions::default(),
                 input: UpdateSpaceSchema {
-                    schema_note: schema_note_id,
+                    schema_note: schema_note_id.clone(),
                     parent: None,
                     slug: "space-schema".into(),
                     carrier: "---\ntitle: Space Schema Empty\n---\n".into(),
@@ -19716,39 +19955,150 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .await
         .expect("retrying edit_note with same request_key after needle appears must resolve fresh revision and succeed");
 
-    // 11. `notarium-search` empty-query shortcut must authorize `folder` BEFORE `filter` validation.
-    let unauthorized_search = search
-        .search(
-            SpaceContext::new(
-                human.auth().restrict_to_project(&proj_a_ref).unwrap(),
-                personal_scope.scope().clone(),
-                budget(),
+    // 11. `notarium-search` empty-query shortcut ordering:
+    //     (a) pure caller-side filter syntax (`version: 99`) fails `UnsupportedQueryVersion`
+    //         BEFORE folder existence probes (zero folder existence oracle);
+    //     (b) valid syntax (`version: 1`) + Space-schema-disclosing type mismatch against an
+    //         inaccessible folder (`proj_b_id`) fails `ResourceNotFound` BEFORE Space schema
+    //         validation (while the same filter on accessible `proj_a_id` fails `InvalidQuery`).
+    box_step(|| async {
+        let pure_syntax_search = search
+            .search(
+                SpaceContext::new(
+                    human.auth().restrict_to_project(&proj_a_ref).unwrap(),
+                    personal_scope.scope().clone(),
+                    budget(),
+                )
+                .unwrap(),
+                notarium_core::ports::SearchQuery {
+                    text: String::new(),
+                    filter: notarium_core::query::FieldFilterAstV1 {
+                        version: 99,
+                        predicate: notarium_core::query::Predicate::Exists {
+                            key: "nonexistent_schema_field".into(),
+                        },
+                    },
+                    classes: [DocClass::UserDoc].into(),
+                    folder: Some(proj_b_id.clone()),
+                    causal: CausalBasis::Await(Default::default()),
+                    include_chats: false,
+                    top_k: PageLimit::new(10).unwrap(),
+                    model: None,
+                },
             )
-            .unwrap(),
-            notarium_core::ports::SearchQuery {
-                text: String::new(),
-                filter: notarium_core::query::FieldFilterAstV1 {
-                    version: 99,
-                    predicate: notarium_core::query::Predicate::Exists {
-                        key: "nonexistent_schema_field".into(),
+            .await;
+        assert!(
+            matches!(
+                pure_syntax_search,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::UnsupportedQueryVersion
+            ),
+            "pg={pg}: pure syntax error (version 99) must fail UnsupportedQueryVersion before folder probes, got {pure_syntax_search:?}"
+        );
+        // Seed a declared numeric field in personal Space schema so valid syntax with a
+        // wrong scalar type discloses Space schema unless blocked by folder auth first.
+        let schema_note_committed = fixture
+            .canonical
+            .update_space_schema(
+                personal_scope.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal_scope.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xFB, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([0xFB; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_canonical::UpdateSpaceSchema {
+                        schema_note: schema_note_id.clone(),
+                        parent: None,
+                        slug: "space-schema".into(),
+                        carrier: "---\ntitle: Space Schema Number\n---\n".into(),
+                        schema: BTreeMap::from([(
+                            "priority".into(),
+                            notarium_core::query::FieldSchema {
+                                kind: notarium_core::query::FieldType::Scalar(
+                                    notarium_core::query::ScalarType::Number,
+                                ),
+                                nullable: false,
+                            },
+                        )]),
+                        expected_schema_revision: Some(schema_v2.value.schema_revision),
                     },
                 },
-                classes: [DocClass::UserDoc].into(),
-                folder: Some(proj_b_id.clone()),
-                causal: CausalBasis::Await(Default::default()),
-                include_chats: false,
-                top_k: PageLimit::new(10).unwrap(),
-                model: None,
+            )
+            .await
+            .unwrap();
+        let schema_causal =
+            CausalBasis::Await(notarium_core::receipt::AwaitWatermarks::from_receipts([
+                schema_note_committed.receipt,
+            ]));
+        let schema_mismatch_filter = notarium_core::query::FieldFilterAstV1 {
+            version: 1,
+            predicate: notarium_core::query::Predicate::Eq {
+                key: "priority".into(),
+                value: notarium_core::value::ScalarValue::String("wrong-type".into()),
             },
-        )
-        .await;
-    assert!(
-        matches!(
-            unauthorized_search,
-            Err(PortError::Domain(DomainError::ResourceNotFound))
-        ),
-        "pg={pg}: empty-query search against inaccessible folder must return ResourceNotFound before filter checks, got {unauthorized_search:?}"
-    );
+        };
+        let unauthorized_search = search
+            .search(
+                SpaceContext::new(
+                    human.auth().restrict_to_project(&proj_a_ref).unwrap(),
+                    personal_scope.scope().clone(),
+                    budget(),
+                )
+                .unwrap(),
+                notarium_core::ports::SearchQuery {
+                    text: String::new(),
+                    filter: schema_mismatch_filter.clone(),
+                    classes: [DocClass::UserDoc].into(),
+                    folder: Some(proj_b_id.clone()),
+                    causal: schema_causal.clone(),
+                    include_chats: false,
+                    top_k: PageLimit::new(10).unwrap(),
+                    model: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                unauthorized_search,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "pg={pg}: empty-query search against inaccessible folder must return ResourceNotFound before Space schema checks, got {unauthorized_search:?}"
+        );
+        let accessible_schema_err = search
+            .search(
+                SpaceContext::new(
+                    human.auth().restrict_to_project(&proj_a_ref).unwrap(),
+                    personal_scope.scope().clone(),
+                    budget(),
+                )
+                .unwrap(),
+                notarium_core::ports::SearchQuery {
+                    text: String::new(),
+                    filter: schema_mismatch_filter,
+                    classes: [DocClass::UserDoc].into(),
+                    folder: Some(proj_a_ref.folder_id.clone()),
+                    causal: schema_causal,
+                    include_chats: false,
+                    top_k: PageLimit::new(10).unwrap(),
+                    model: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                accessible_schema_err,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidQuery
+            ),
+            "pg={pg}: empty-query search against accessible folder must still run Space schema check and fail InvalidQuery, got {accessible_schema_err:?}"
+        );
+    })
+    .await;
 
     // 12. `whoami.has_completion_provider` must reflect live credential state (false after disabling credential).
     let cred_id = CredentialId::from_bytes([0xFD, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
@@ -20169,6 +20519,39 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
                 inner.finish_agent_call(ctx, request).await
             })
         }
+        fn finish_external_agent_call(
+            &self,
+            account: AccountContext,
+            maintenance: MaintenanceContext,
+            request: notarium_core::ports::FinishExternalAgentCall,
+        ) -> notarium_core::ports::PortFuture<'_, Result<(), PortError>> {
+            let inner = Arc::clone(&self.inner);
+            let control = Arc::clone(&self.control);
+            let owner = self.owner.clone();
+            let pat_id = self.pat_id.clone();
+            let identity = self.identity.clone();
+            let should_revoke = !self.revoked.swap(true, std::sync::atomic::Ordering::AcqRel);
+            Box::pin(async move {
+                if should_revoke {
+                    control
+                        .revoke_pat(
+                            owner.clone(),
+                            AccountMutation {
+                                identity,
+                                input: notarium_core::ports::RevokePat {
+                                    account: owner.auth().principal().clone(),
+                                    token: pat_id,
+                                },
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                inner
+                    .finish_external_agent_call(account, maintenance, request)
+                    .await
+            })
+        }
         fn record_agent_retrieval(
             &self,
             ctx: AccountContext,
@@ -20365,6 +20748,15 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             ) -> notarium_core::ports::PortFuture<'_, ()> {
                 self.inner.finish_agent_call(ctx, request)
             }
+            fn finish_external_agent_call(
+                &self,
+                account: AccountContext,
+                maintenance: MaintenanceContext,
+                request: notarium_core::ports::FinishExternalAgentCall,
+            ) -> notarium_core::ports::PortFuture<'_, Result<(), PortError>> {
+                self.inner
+                    .finish_external_agent_call(account, maintenance, request)
+            }
             fn record_agent_retrieval(
                 &self,
                 ctx: AccountContext,
@@ -20464,6 +20856,94 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             mid_call_rec.output_bytes,
             Some(0),
             "pg={pg}: mid-call revoked ExternalMcp call must record output_bytes == 0"
+        );
+    })
+    .await;
+
+    // 25c. ExternalMcp `search` PAT revocation at `finish_external_agent_call`
+    //      must fail closed with `AuthenticationFailed`, record `Failed` + `0`
+    //      `output_bytes`, AND commit ZERO rows in `agent_retrievals` (atomic
+    //      single-TX release gate).
+    box_step(|| async {
+        let retrievals_before = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM agent_retrievals")
+            .await;
+        let search_pat = fixture.pat(BearerScope::Read, false).await;
+        let search_pat_id = match search_pat.auth().credential() {
+            Some(notarium_core::auth::AuthenticatedCredential::Pat(id)) => id.clone(),
+            other => panic!("expected PAT credential, got {other:?}"),
+        };
+        let search_req_id = RequestId::from_bytes([0xE3; 16]);
+        let mut search_pat_req = search_pat.clone();
+        search_pat_req.budget.request = search_req_id.clone();
+        let revoke_search_identity = identity(&fixture, &human, 0xCF).await;
+        let revoking_search_registry = notarium_agents::mcp::ToolRegistry::new(
+            fixture.control_plane.clone(),
+            Arc::new(SystemAbilityCatalog::new(Arc::new(
+                fixture.canonical.clone(),
+            ))),
+            Arc::new(TestEngine(
+                fixture.canonical.clone(),
+                fixture.projections.clone(),
+            )),
+            Arc::new(RevokeDuringTelemetryFinish {
+                inner: fixture.control.clone(),
+                control: fixture.control.clone(),
+                owner: human.clone(),
+                pat_id: search_pat_id,
+                identity: revoke_search_identity,
+                revoked: std::sync::atomic::AtomicBool::new(false),
+            }),
+        );
+        let revoked_search = revoking_search_registry
+            .call_tool(
+                McpInvocationContext {
+                    account: search_pat_req,
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xE3; 16]),
+                },
+                "search",
+                json!({ "query": "alpha", "project": proj_handle }),
+            )
+            .await;
+        assert!(
+            matches!(
+                revoked_search,
+                Err(PortError::Domain(DomainError::AuthenticationFailed))
+            ),
+            "pg={pg}: search revoked during finish_external_agent_call must fail AuthenticationFailed, got {:?}",
+            revoked_search.err()
+        );
+        let retrievals_after = fixture
+            .storage
+            .observer
+            .count("SELECT COUNT(*) FROM agent_retrievals")
+            .await;
+        assert_eq!(
+            retrievals_after, retrievals_before,
+            "pg={pg}: revoked search must leave 0 new rows in agent_retrievals"
+        );
+        let calls_page = fixture
+            .control
+            .list_agent_calls(human.clone(), ControlPageRequest::new(50, None).unwrap())
+            .await
+            .expect("list_agent_calls after revoked search");
+        let search_call_rec = calls_page
+            .items
+            .iter()
+            .find(|item| item.start.request == search_req_id)
+            .expect("revoked search call must be recorded in list_agent_calls");
+        assert_eq!(
+            search_call_rec.outcome,
+            Some(notarium_core::ports::AgentOutcome::Failed),
+            "pg={pg}: revoked search must record AgentOutcome::Failed"
+        );
+        assert_eq!(
+            search_call_rec.output_bytes,
+            Some(0),
+            "pg={pg}: revoked search must record output_bytes == 0"
         );
     })
     .await;
@@ -21153,6 +21633,224 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         "pg={pg}: changing an unrelated Space grant must not break foreign list_notes pagination, got {:?}",
         ok_page2.err()
     );
+
+    // (c2b) `list_notes` invalid filter syntax (missing `note.` prefix) on a foreign
+    //       project must fail `InvalidQuery` with ZERO taint before target resolution.
+    let (auth_bad_filt, acc_bad_filt) = make_in_app_run(10, human_with_s2.auth().spaces().clone());
+    let bad_filt_err = fixture
+        .registry
+        .call_tool(
+            in_app_ctx(&acc_bad_filt, 44),
+            "list_notes",
+            json!({
+                "project": s2_p1_handle,
+                "filters": { "equals": { "status": "draft" } },
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_filt_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidQuery
+        ),
+        "pg={pg}: list_notes filter without note. prefix must fail InvalidQuery, got {:?}",
+        bad_filt_err.err()
+    );
+    assert!(
+        !auth_bad_filt.taint().is_tainted(),
+        "pg={pg}: list_notes syntax error on foreign project must not taint BranchTaint"
+    );
+
+    // (c2c) `use_role(..., space, session)` on the SAME Space must preserve
+    //       `episode.project_hint` (and bind project-scoped roles cleanly), while
+    //       a concurrent `ExpectedEpisodeProject` mismatch fails `ScopeMismatch`,
+    //       and `start_session` reconciles `session.diagnostics["role_unavailable"]`
+    //       with the actual rendered `activeRole`.
+    box_step(|| async {
+        let role_proj_res = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "role",
+                    "name": "same-space-proj-role",
+                    "description": "Project role preserved across space+session",
+                    "instructions": "Keep project hint.",
+                    "scope": { "kind": "project", "project": proj_handle },
+                }),
+            )
+            .await
+            .expect("create project-scoped role");
+        let space_role_res = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "role",
+                    "name": "fallback-preview-role",
+                    "description": "Space role for read-only preview",
+                    "instructions": "Preview instructions.",
+                    "scope": { "kind": "space" },
+                }),
+            )
+            .await
+            .expect("create space-scoped role");
+        let _ = space_role_res;
+        let started_ss = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+                },
+                "start_session",
+                json!({ "project": proj_handle }),
+            )
+            .await
+            .expect("start_session on proj_handle")
+            .structured_content;
+        let ss_ep_str = started_ss["session"]["id"].as_str().unwrap().to_owned();
+        let ss_ep_id = EpisodeId::parse(&ss_ep_str).unwrap();
+
+        // Calling `use_role` with explicit SAME `space` + `session` (no `project`)
+        // must preserve `episode.project_hint` and activate the project-scoped role!
+        let bound_same_space = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]),
+                },
+                "use_role",
+                json!({
+                    "name": "same-space-proj-role",
+                    "space": personal_rec.slug,
+                    "session": ss_ep_str,
+                }),
+            )
+            .await
+            .expect("use_role(space, session) on same Space must preserve project_hint");
+        assert_eq!(bound_same_space.structured_content["name"], json!("same-space-proj-role"));
+        let ep_after = fixture
+            .control
+            .get_episode(human.clone(), ss_ep_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            ep_after.project_hint.as_ref().map(|p| &p.folder_id),
+            Some(&proj_id),
+            "pg={pg}: use_role(space, session) on same Space must preserve episode.project_hint"
+        );
+        // Direct Control `BindRole` optimistic precondition check (`ExpectedEpisodeProject`):
+        // expecting `Unscoped` while episode holds `proj_id` must fail `ScopeMismatch`.
+        let stale_bind = fixture
+            .control
+            .update_episode(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(&fixture, &human, 0xD6).await,
+                    input: EpisodeMutation::BindRole(BindEpisodeRole {
+                        episode: ss_ep_id.clone(),
+                        active_role: ep_after.active_role.clone().unwrap(),
+                        project_hint: None,
+                        clear_project_hint: false,
+                        expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Unscoped,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                stale_bind,
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::ScopeMismatch
+            ),
+            "pg={pg}: BindRole with mismatched expected_project_hint must fail ScopeMismatch, got {:?}",
+            stale_bind.err()
+        );
+
+        // Delete the bound role note so the stored `active_role` becomes broken.
+        let proj_role_ref_str = role_proj_res.structured_content["ref"].as_str().unwrap().to_owned();
+        fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]),
+                },
+                "delete_ability",
+                json!({ "ref": proj_role_ref_str }),
+            )
+            .await
+            .expect("delete bound role to make stored active_role unavailable");
+
+        // Resuming without a preview role must emit `session.diagnostics == ["role_unavailable"]`.
+        let resumed_broken = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]),
+                },
+                "start_session",
+                json!({ "session": { "id": ss_ep_str } }),
+            )
+            .await
+            .expect("resume session with deleted role")
+            .structured_content;
+        assert!(resumed_broken.get("activeRole").is_none());
+        assert_eq!(
+            resumed_broken["session"]["diagnostics"],
+            json!(["role_unavailable"]),
+            "pg={pg}: start_session with unavailable stored role must emit role_unavailable diagnostic"
+        );
+
+        // Read-only PAT previewing a healthy role on that same broken-role episode
+        // must render `activeRole` AND omit `"role_unavailable"` from diagnostics.
+        let ro_pat = fixture.pat(BearerScope::Read, false).await;
+        let resumed_preview = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: ro_pat,
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([0xD5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]),
+                },
+                "start_session",
+                json!({
+                    "session": { "id": ss_ep_str },
+                    "role": "fallback-preview-role",
+                }),
+            )
+            .await
+            .expect("read-only preview start_session with healthy role")
+            .structured_content;
+        assert_eq!(
+            resumed_preview["activeRole"]["name"],
+            json!("fallback-preview-role")
+        );
+        assert!(
+            resumed_preview["session"].get("diagnostics").is_none(),
+            "pg={pg}: read-only preview rendering healthy activeRole must not emit stale role_unavailable diagnostic, got {:?}",
+            resumed_preview["session"].get("diagnostics")
+        );
+    })
+    .await;
 
     // (c3) Rotate s2's incarnation and assert cursor replay fails `HistoryIncarnationMismatch`.
     let s2_latest = fixture

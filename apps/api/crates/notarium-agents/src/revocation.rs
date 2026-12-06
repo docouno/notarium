@@ -72,6 +72,7 @@ struct LocalRun {
     space: SpaceId,
     cancellation: Cancellation,
     thread: Option<(HistoryScope, ChatThreadId)>,
+    thread_cut: Option<SpaceSeq>,
     run_owner: (PrincipalId, bool),
     _leases: Vec<Box<dyn RevocationLease>>,
 }
@@ -305,6 +306,7 @@ impl RevocationHub {
                 space: primary.clone(),
                 cancellation: cancellation.clone(),
                 thread,
+                thread_cut: None,
                 run_owner: (auth.principal().clone(), shared_group),
                 _leases: vec![reg_lease],
             },
@@ -597,7 +599,12 @@ impl RevocationHub {
         }
     }
 
-    pub(crate) fn cancel_thread_runs(&self, scope: &HistoryScope, thread: &ChatThreadId) {
+    pub(crate) fn cancel_thread_runs(
+        &self,
+        scope: &HistoryScope,
+        thread: &ChatThreadId,
+        redaction_seq: Option<SpaceSeq>,
+    ) {
         let cancellations: Vec<Cancellation> = {
             let state = self.inner.lock();
             state
@@ -608,6 +615,8 @@ impl RevocationHub {
                         .thread
                         .as_ref()
                         .is_some_and(|(s, t)| s == scope && t == thread)
+                        && redaction_seq
+                            .is_none_or(|seq| entry.thread_cut.is_none_or(|cut| cut < seq))
                 })
                 .map(|entry| entry.cancellation.clone())
                 .collect()
@@ -814,6 +823,15 @@ pub(crate) struct RunRevocationLease {
     hub: RevocationHub,
     run: AgentRunId,
     cancellation: Cancellation,
+}
+
+impl RunRevocationLease {
+    pub(crate) fn set_thread_cut(&self, seq: SpaceSeq) {
+        let mut state = self.hub.inner.lock();
+        if let Some(entry) = state.runs.get_mut(&self.run) {
+            entry.thread_cut = Some(seq);
+        }
+    }
 }
 
 #[cfg(test)]

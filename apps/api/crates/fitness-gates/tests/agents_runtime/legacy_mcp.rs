@@ -32,6 +32,7 @@ pub(super) async fn stored_legacy_episodes_and_notes_round_trip_through_mcp(
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -156,6 +157,7 @@ async fn exercise_episode_target_commands_replay_old_receipts_and_survive_accoun
             },
             project_hint: None,
             active_role: None,
+            expected_project_hint: Default::default(),
         },
     };
     let saved = fixture
@@ -235,6 +237,7 @@ async fn exercise_episode_target_commands_replay_old_receipts_and_survive_accoun
             active_role: next_role.reference.clone(),
             project_hint: None,
             clear_project_hint: false,
+            expected_project_hint: Default::default(),
         }),
     };
     let rebound = plane.update_episode(human.clone(), binding).await.unwrap();

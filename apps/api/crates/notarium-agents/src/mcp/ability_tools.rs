@@ -2180,15 +2180,34 @@ async fn use_ability(
         if let Some(episode_id) = &args.session
             && call.auth.is_external_principal()
         {
-            let explicit_space_override = args.space.is_some() && args.project.is_none();
-            let explicit_project = args.project.is_some().then_some(project.as_ref()).flatten();
+            let same_space_preserved = args.space.is_some()
+                && args.project.is_none()
+                && preloaded_episode.as_ref().is_some_and(|ep| {
+                    !ep.diagnostics
+                        .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                        && ep.project_hint.is_some()
+                        && ep.project_hint == project
+                });
+            let explicit_space_override =
+                args.space.is_some() && args.project.is_none() && project.is_none();
+            let explicit_project =
+                if args.project.is_some() || (args.space.is_some() && !same_space_preserved) {
+                    project.as_ref()
+                } else {
+                    None
+                };
+            let expected_project_hint = if explicit_project.is_none() && !explicit_space_override {
+                ExpectedEpisodeProject::exact(project.clone())
+            } else {
+                ExpectedEpisodeProject::Any
+            };
             let plan = bind_episode_role_from_mcp(
                 call,
                 episode_id,
-                preloaded_episode.as_ref(),
                 &summary,
                 explicit_project,
                 explicit_space_override,
+                expected_project_hint,
             )
             .await?;
             if plan.role != summary.reference {
@@ -2244,6 +2263,8 @@ struct RoleBindPlan {
     project_hint: Option<FolderRef>,
     #[serde(default)]
     clear_project_hint: bool,
+    #[serde(default)]
+    expected_project_hint: ExpectedEpisodeProject,
 }
 
 async fn replay_bind_episode_role(
@@ -2282,6 +2303,7 @@ async fn replay_bind_episode_role(
                     active_role: plan.role.clone(),
                     project_hint: plan.project_hint.clone(),
                     clear_project_hint: plan.clear_project_hint,
+                    expected_project_hint: plan.expected_project_hint.clone(),
                 }),
             },
         )
@@ -2293,10 +2315,10 @@ async fn replay_bind_episode_role(
 async fn bind_episode_role_from_mcp(
     call: &ToolCallContext<'_>,
     episode_id: &EpisodeId,
-    preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
     summary: &AbilitySummary,
     explicit_project: Option<&FolderRef>,
     explicit_space_override: bool,
+    expected_project_hint: ExpectedEpisodeProject,
 ) -> Result<RoleBindPlan, PortError> {
     if !call.auth.is_external_principal()
         || call.auth.chat_audience() == Some(ChatAudience::Shared)
@@ -2314,18 +2336,14 @@ async fn bind_episode_role_from_mcp(
         Some(saved) => (saved, true),
         None => {
             let built: Result<RoleBindPlan, PortError> = async {
-                let fetched_episode = match preloaded_episode {
-                    Some(_) => None,
-                    None => Some(
-                        call.registry
-                            .control
-                            .get_episode(call.account(), episode_id.clone())
-                            .await?,
-                    ),
-                };
-                let episode = preloaded_episode
-                    .or(fetched_episode.as_ref())
-                    .expect("episode loaded");
+                let episode = call
+                    .registry
+                    .control
+                    .get_episode(call.account(), episode_id.clone())
+                    .await?;
+                if !expected_project_hint.matches(episode.project_hint.as_ref()) {
+                    return Err(invalid(ValidationReason::ScopeMismatch));
+                }
                 let hint_unavailable = episode
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable);
@@ -2359,6 +2377,7 @@ async fn bind_episode_role_from_mcp(
                     role: summary.reference.clone(),
                     project_hint: explicit_project.cloned(),
                     clear_project_hint,
+                    expected_project_hint,
                 })
             }
             .await;
@@ -2673,6 +2692,7 @@ pub(super) async fn render_session_role(
         role: role.clone(),
         project_hint: episode.project_hint.clone(),
         clear_project_hint: false,
+        expected_project_hint: ExpectedEpisodeProject::Any,
     };
     replay_pinned_role_payload(call, &plan, None, true).await
 }
@@ -2849,6 +2869,7 @@ pub async fn bind_chat_role(
         active_role: ability.reference,
         project_hint: project.cloned(),
         clear_project_hint: project.is_none(),
+        expected_project_hint: ExpectedEpisodeProject::Any,
     });
     let hash = super::derive_digest(
         "notarium.chats.bind-role-input.v1",

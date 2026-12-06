@@ -182,6 +182,7 @@ struct PeerRegistration {
     note: NoteId,
     evicted_scope: EvictedPeerScope,
     guard: Weak<PeerGuard>,
+    admitted: bool,
 }
 
 impl Drop for HubInner {
@@ -414,6 +415,7 @@ impl CollabHub {
                 note: note.clone(),
                 evicted_scope: EvictedPeerScope::from_context(&ctx),
                 guard: Arc::downgrade(&guard),
+                admitted: false,
             },
         );
         guard.attach_hub_registration(Arc::downgrade(&self.0), id);
@@ -867,12 +869,35 @@ impl HubInner {
         self.accept_closed.clone()
     }
 
+    /// Marks `id` as having entered a room join attempt so subsequent policy
+    /// eviction records settlement against that room; rejects already-stopped
+    /// or revoked peers under `self.peers`.
+    fn mark_peer_admitted(&self, id: u64, guard: &PeerGuard) -> bool {
+        let mut peers = self.peers.lock().expect("peer registry");
+        if guard.stopped().is_cancelled() || guard.check().is_err() {
+            return false;
+        }
+        if let Some(peer) = peers.get_mut(&id) {
+            peer.admitted = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_peer_admitted(&self, id: u64) {
+        if let Some(peer) = self.peers.lock().expect("peer registry").get_mut(&id) {
+            peer.admitted = false;
+        }
+    }
+
     /// Lock order across `HubInner` is strictly:
     /// `peers` -> `active` -> `unsettled_shutdown_rooms`.
     pub fn unregister_peer(&self, id: u64, revoked: bool) {
         let mut peers = self.peers.lock().expect("peer registry");
         if let Some(peer) = peers.remove(&id)
             && revoked
+            && peer.admitted
         {
             self.record_policy_eviction_for_key(&peer.scope, &peer.note, peer.evicted_scope);
         }
@@ -1085,20 +1110,24 @@ impl HubInner {
                         peer.scope.clone(),
                         peer.evicted_scope.clone(),
                         peer.guard.upgrade(),
+                        peer.admitted,
                     )
                 })
                 .collect()
         };
         let mut affected = HashSet::new();
-        for (key, scope, evicted_scope, guard) in selected {
+        for (key, scope, evicted_scope, guard, was_admitted) in selected {
             // Close the peer guard BEFORE recording policy eviction so no
-            // further admission/edit can race past settlement, and always record
-            // into either the active room or `unsettled_shutdown_rooms`.
+            // further admission/edit can race past settlement. If an unadmitted
+            // pending peer became admitted right before `close`, `unregister_peer`
+            // records the policy eviction atomically under `peers -> active`.
             if let Some(guard) = guard {
                 guard.close(SessionClose::POLICY);
             }
-            self.record_policy_eviction_for_key(&scope, &key.1, evicted_scope);
-            affected.insert(key);
+            if was_admitted {
+                self.record_policy_eviction_for_key(&scope, &key.1, evicted_scope);
+                affected.insert(key);
+            }
         }
         affected
     }
@@ -1746,6 +1775,9 @@ async fn attach_peer(
                 return None;
             }
         };
+        if !owner.mark_peer_admitted(peer.id, guard) {
+            return None;
+        }
         peer.room = Some(room.clone());
         let (reply, received) = tokio::sync::oneshot::channel();
         let join = RoomCommand::Join {
@@ -1771,19 +1803,26 @@ async fn attach_peer(
             } {
                 Ok(JoinOutcome::Accepted) => return Some(room),
                 Ok(JoinOutcome::CapacityExceeded) => {
+                    owner.clear_peer_admitted(peer.id);
                     guard.close(SessionClose::ROOM_CAPACITY);
                     return None;
                 }
                 Ok(JoinOutcome::Denied) => {
+                    owner.clear_peer_admitted(peer.id);
                     guard.close(SessionClose::POLICY);
                     return None;
                 }
                 Ok(JoinOutcome::Unavailable) => {
+                    owner.clear_peer_admitted(peer.id);
                     guard.close(SessionClose::UNAVAILABLE);
                     return None;
                 }
-                Ok(JoinOutcome::RoomClosing) | Err(_) => {}
+                Ok(JoinOutcome::RoomClosing) | Err(_) => {
+                    owner.clear_peer_admitted(peer.id);
+                }
             }
+        } else {
+            owner.clear_peer_admitted(peer.id);
         }
         // The idle-unload timer may have won against a newly enqueued join.
         // Recheck lineage under a new open before returning any setup frames.
@@ -2155,6 +2194,7 @@ mod tests {
                 note: note_a.clone(),
                 evicted_scope: EvictedPeerScope::from_context(&ctx_a),
                 guard: Arc::downgrade(&guard_a),
+                admitted: true,
             },
         );
         guard_a.attach_hub_registration(Arc::downgrade(&hub.0), 101);
@@ -2691,6 +2731,89 @@ mod tests {
         let (empty_scopes, empty_overflow) = room.unsettled_policy_evictions();
         assert!(empty_scopes.is_empty() && !empty_overflow);
 
+        // 1b. Descending-generation ABA check: re-recording `scope_a` at `g3 > g2`
+        //     after `scope_b` at `g2` must survive settling `g2`.
+        let g_b = room.record_policy_eviction(scope_b.clone());
+        let g_a_new = room.record_policy_eviction(scope_a.clone());
+        assert!(g_a_new > g_b);
+        room.mark_policy_eviction_settled(g_b);
+        let (remaining_after_b, _) = room.unsettled_policy_evictions();
+        assert!(
+            remaining_after_b.contains(&scope_a) && !remaining_after_b.contains(&scope_b),
+            "settling older g_b must preserve re-recorded scope_a at g_a_new"
+        );
+        room.mark_policy_eviction_settled(g_a_new);
+
+        // 1c. `PeerGuard::policy_closed` without `Cancellation::cancel` (e.g.
+        //     expired token closed with POLICY) records eviction on an admitted
+        //     peer, while an unadmitted `PendingPeer` (`admitted: false`) NEVER
+        //     pollutes an active room for the same `(scope, note)`.
+        let active_room =
+            RoomHandle::detached_for_test(scope.clone(), note.clone(), Arc::from("active-owner"));
+        hub.0
+            .active
+            .lock()
+            .unwrap()
+            .insert((scope.space_id.clone(), note.clone()), active_room.clone());
+
+        let pending_cancel = Cancellation::default();
+        let pending_guard = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            pending_cancel,
+            None,
+        ));
+        hub.0.peers.lock().unwrap().insert(
+            201,
+            PeerRegistration {
+                scope: scope.clone(),
+                note: note.clone(),
+                evicted_scope: scope_a.clone(),
+                guard: Arc::downgrade(&pending_guard),
+                admitted: false,
+            },
+        );
+        pending_guard.attach_hub_registration(Arc::downgrade(&hub.0), 201);
+        pending_guard.close(SessionClose::POLICY);
+        assert_eq!(
+            active_room.tracked_policy_eviction_len(),
+            0,
+            "unadmitted PendingPeer closing with POLICY must not pollute active room evictions"
+        );
+
+        let expired_cancel = Cancellation::default();
+        let expired_guard = PeerGuard::new(CollabSessionAuth::new(
+            Box::new(NoopLease),
+            expired_cancel.clone(),
+            Some(tokio::time::Instant::now() - Duration::from_secs(1)),
+        ));
+        hub.0.peers.lock().unwrap().insert(
+            202,
+            PeerRegistration {
+                scope: scope.clone(),
+                note: note.clone(),
+                evicted_scope: scope_a.clone(),
+                guard: Arc::downgrade(&expired_guard),
+                admitted: true,
+            },
+        );
+        expired_guard.attach_hub_registration(Arc::downgrade(&hub.0), 202);
+        assert!(
+            !expired_cancel.is_cancelled(),
+            "test must exercise policy_closed without Cancellation::cancel"
+        );
+        expired_guard.close(SessionClose::POLICY);
+        assert!(expired_guard.policy_closed());
+        assert_eq!(
+            active_room.tracked_policy_eviction_len(),
+            1,
+            "admitted peer closing with POLICY (without Cancellation::cancel) must record eviction"
+        );
+        hub.0
+            .active
+            .lock()
+            .unwrap()
+            .remove(&(scope.space_id.clone(), note.clone()));
+
         // Overflow bound on RoomHandle: >128 distinct scopes cap storage at 128 and
         // conservatively match any selector until settled.
         let mut last_overflow_gen = 0u64;
@@ -2790,6 +2913,78 @@ mod tests {
                 )
             }));
         }
+        // Overflow `unsettled_shutdown_rooms` (> MAX_TRACKED_POLICY_EVICTIONS distinct scopes)
+        // and verify `CollabHub::revoke` conservatively matches/waits on the overflowed entry.
+        for idx in 0..=(crate::room::MAX_TRACKED_POLICY_EVICTIONS as u64 + 4) {
+            let mut p = [0u8; 16];
+            p[..8].copy_from_slice(&(idx + 500).to_le_bytes());
+            let grant = SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            };
+            let verified = VerifiedHuman::attest(
+                PrincipalId::from_bytes(p),
+                GrantId::from_bytes(p),
+                BTreeMap::from([(scope.space_id.clone(), grant)]),
+                false,
+            )
+            .with_principal_version(1)
+            .with_space_versions(BTreeMap::from([(scope.space_id.clone(), (1, 1))]));
+            let ctx_i = SpaceContext::new(
+                EngineAuthContext::for_human(verified),
+                scope.clone(),
+                CallBudget {
+                    request: RequestId::from_bytes(p),
+                    cancellation: Cancellation::default(),
+                    remaining: Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+            hub.0.record_policy_eviction_for_key(
+                &scope,
+                &note,
+                EvictedPeerScope::from_context(&ctx_i),
+            );
+        }
+        {
+            let map = hub.0.unsettled_shutdown_rooms.lock().unwrap();
+            let meta = map.get(&(scope.clone(), note.clone())).unwrap();
+            assert_eq!(
+                meta.policy_evicted_scopes.len(),
+                crate::room::MAX_TRACKED_POLICY_EVICTIONS,
+                "unsettled_shutdown_rooms must cap policy_evicted_scopes at MAX_TRACKED_POLICY_EVICTIONS"
+            );
+            assert!(
+                meta.policy_evictions_overflowed,
+                "overflowing unsettled_shutdown_rooms must flip policy_evictions_overflowed"
+            );
+        }
+        let short_revoke = hub
+            .revoke(
+                &MaintenanceContext {
+                    authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                    budget: CallBudget {
+                        request: RequestId::from_bytes([0xD0; 16]),
+                        cancellation: Cancellation::default(),
+                        remaining: Duration::from_millis(20),
+                    },
+                },
+                &RevocationSelector::Principal(PrincipalId::from_bytes([0xEE; 16])),
+                2,
+                RevocationReason::PermissionChanged,
+            )
+            .await;
+        assert!(
+            short_revoke.is_err(),
+            "CollabHub::revoke must conservatively wait (and time out on short budget) when unsettled_shutdown_rooms has policy_evictions_overflowed == true"
+        );
+        hub.0
+            .unsettled_shutdown_rooms
+            .lock()
+            .unwrap()
+            .remove(&(scope.clone(), note.clone()));
         hub.0
             .active
             .lock()

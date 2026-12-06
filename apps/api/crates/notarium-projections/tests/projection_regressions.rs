@@ -4694,7 +4694,9 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     );
 
     // 4b. Cross-Space `note_links` with MATCHING `(scope, note, direction)` but stale `cut`
-    //     must also fail `CursorStale` BEFORE `authorize_graph_entry` (zero taint).
+    //     must also fail `CursorStale` BEFORE `authorize_graph_entry` (zero taint),
+    //     even when targeting an ABSENT note (preventing existence oracles).
+    let absent_note = NoteId::from_bytes(rand16());
     let (auth_nl_stale, ctx_b_nl_stale) = make_cross_agent();
     let stale_cut_cursor = notarium_projections::NoteLinkCursor {
         cut: notarium_core::model::SnapshotCut {
@@ -4703,7 +4705,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             canonical_seq: SpaceSeq::new(1).unwrap(),
             projected_seq: SpaceSeq::new(1).unwrap(),
         },
-        note: view_note_id.clone(),
+        note: absent_note.clone(),
         direction: NoteLinkDirection::Outgoing,
         src_dense_id: 0,
         link_ord: 0,
@@ -4712,7 +4714,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
         .engine()
         .note_links(
             ctx_b_nl_stale,
-            &view_note_id,
+            &absent_note,
             NoteLinkDirection::Outgoing,
             Some(&stale_cut_cursor),
             PageLimit::new(10).unwrap(),
@@ -4724,7 +4726,7 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
             Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
         ),
-        "note_links with stale cut on matching note must fail CursorStale, got {:?}",
+        "note_links with stale cut on absent note must fail CursorStale (not ResourceNotFound), got {:?}",
         nl_stale_err.err()
     );
     assert!(
@@ -4735,7 +4737,6 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     // 4c. Cross-Space `chat_backlinks_page`: stale `after.generation` and wrong-incarnation
     //     `causal` fail BEFORE `can_view_active` (zero taint, even on absent note IDs),
     //     while a future target-Space cutoff fails `InvalidCutoff` WITH taint.
-    let absent_note = NoteId::from_bytes(rand16());
     let (auth_cb_gen, ctx_b_cb_gen) = make_cross_agent();
     let stale_gen_cursor = notarium_projections::ChatBacklinkCursor {
         scope: scope_b.clone(),
@@ -4953,6 +4954,169 @@ async fn cross_space_subscribe_invalid_cutoff_view_probes_and_note_links_cursor_
     assert!(
         auth_dup_v.taint().is_tainted(),
         "query_view(Open) DuplicateViewId on foreign Space must commit BranchTaint"
+    );
+
+    // 6. `query_graph` `Neighborhood` (non-matching filter -> ResourceNotFound) and
+    //    `Lens { cluster }` (missing cluster -> ResourceNotFound) on a foreign Space
+    //    must commit BranchTaint (no zero-taint frontmatter/cluster existence oracle).
+    let (auth_gn, ctx_b_gn) = make_cross_agent();
+    let gn_err = runtime
+        .engine()
+        .query_graph(
+            ctx_b_gn,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Neighborhood {
+                    note: view_note_id.clone(),
+                    hops: 1,
+                },
+                filter: FieldFilterAstV1 {
+                    version: 1,
+                    predicate: Predicate::Eq {
+                        key: "nonexistent_flag".to_owned(),
+                        value: ScalarValue::String("impossible".to_owned()),
+                    },
+                },
+                causal: Some(CausalBasis::Await(AwaitWatermarks::default())),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            gn_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph Neighborhood non-matching filter must return ResourceNotFound, got {:?}",
+        gn_err.err()
+    );
+    assert!(
+        auth_gn.taint().is_tainted(),
+        "query_graph Neighborhood ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    let (auth_gl, ctx_b_gl) = make_cross_agent();
+    let gl_err = runtime
+        .engine()
+        .query_graph(
+            ctx_b_gl,
+            notarium_core::ports::GraphQuery {
+                tier: notarium_core::ports::GraphTier::Lens {
+                    cluster: Some(notarium_core::ids::ClusterId::from_bytes(rand16())),
+                    project: None,
+                    tags: vec![],
+                },
+                filter: empty_filter(),
+                causal: Some(CausalBasis::Await(AwaitWatermarks::default())),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            gl_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "query_graph Lens missing cluster must return ResourceNotFound, got {:?}",
+        gl_err.err()
+    );
+    assert!(
+        auth_gl.taint().is_tainted(),
+        "query_graph Lens ResourceNotFound on foreign Space must commit BranchTaint"
+    );
+
+    // 7. `StructuralSnapshot::filter_notes` preflight taint: pure syntax error (`__proto__`)
+    //    must fail `InvalidQuery` with ZERO taint; valid syntax commits taint.
+    let (auth_fb_bad, ctx_b_fb_bad) = make_cross_agent();
+    let snap_bad = notarium_core::ports::StructuralReadPort::acquire_snapshot_preflight(
+        runtime.engine().as_ref(),
+        ctx_b_fb_bad,
+        CausalBasis::Await(AwaitWatermarks::default()),
+    )
+    .await
+    .unwrap();
+    let bad_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "__proto__".to_owned(),
+            value: ScalarValue::String("x".to_owned()),
+        },
+    };
+    let fb_bad_err = snap_bad.filter_notes(&bad_filter).await;
+    assert!(
+        matches!(
+            fb_bad_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "filter_notes with __proto__ must fail InvalidQuery, got {:?}",
+        fb_bad_err.err()
+    );
+    assert!(
+        !auth_fb_bad.taint().is_tainted(),
+        "filter_notes pure syntax failure must not taint BranchTaint"
+    );
+    let (auth_fb_schema, ctx_b_fb_schema) = make_cross_agent();
+    let snap_schema = notarium_core::ports::StructuralReadPort::acquire_snapshot_preflight(
+        runtime.engine().as_ref(),
+        ctx_b_fb_schema,
+        CausalBasis::Await(AwaitWatermarks::default()),
+    )
+    .await
+    .unwrap();
+    let schema_filter = FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Eq {
+            key: "weight".to_owned(),
+            value: ScalarValue::String("wrong-type".to_owned()),
+        },
+    };
+    let fb_schema_err = snap_schema.filter_notes(&schema_filter).await;
+    assert!(
+        matches!(
+            fb_schema_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidQuery
+        ),
+        "filter_notes schema type mismatch must fail InvalidQuery, got {:?}",
+        fb_schema_err.err()
+    );
+    assert!(
+        auth_fb_schema.taint().is_tainted(),
+        "schema-disclosing filter_notes InvalidQuery on foreign Space must commit BranchTaint even in preflight mode"
+    );
+
+    // 8. `chat_backlinks_page` with non-target causal incarnation mismatch must fail
+    //    `HistoryIncarnationMismatch` BEFORE checking target note existence (zero taint).
+    let (auth_cb_non_target, ctx_b_cb_non_target) = make_cross_agent();
+    let non_target_wm =
+        AwaitWatermarks::from_receipts([notarium_core::receipt::MutationReceiptToken::new(
+            HistoryScope {
+                space_id: scope_a.space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes(rand16()),
+            },
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap()]);
+    let cb_nt_err = runtime
+        .engine()
+        .chat_backlinks_page(
+            ctx_b_cb_non_target,
+            &absent_note,
+            CausalBasis::Await(non_target_wm),
+            None,
+            PageLimit::new(10).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(
+            cb_nt_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "chat_backlinks_page non-target incarnation mismatch must fail before target check, got {:?}",
+        cb_nt_err.err()
+    );
+    assert!(
+        !auth_cb_non_target.taint().is_tainted(),
+        "chat_backlinks_page non-target incarnation mismatch must leave BranchTaint untainted"
     );
 
     runtime.shutdown().await.unwrap();

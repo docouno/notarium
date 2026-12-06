@@ -122,9 +122,10 @@ impl AgentRunSupervisor {
                 }
                 if let Some(orphaned) = latest.thread.active_run.as_ref()
                     && self.active(&scope, &thread).is_none()
-                    && !self
+                    && self
                         .reclaim_abandoned_claim(&scope, &thread, orphaned, op_deadline)
                         .await?
+                        == ReclaimOutcome::NotTracked
                 {
                     let (can_recover, mut recovery_fence) = match &self.inner.coordination {
                         Coordination::Local => (true, None),

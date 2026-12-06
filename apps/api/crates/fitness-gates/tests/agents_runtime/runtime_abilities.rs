@@ -132,6 +132,7 @@ pub(super) async fn secondary_project_abilities_reach_the_wire(
                     },
                     project_hint: Some(project.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )

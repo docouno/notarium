@@ -125,6 +125,31 @@ pub(super) async fn supervise(
     Ok(())
 }
 
+fn invalidate_detached_slot(
+    engine: &Arc<ProjectionEngine>,
+    generation: &Arc<Generation>,
+    scope: Option<&HistoryScope>,
+    slot: Arc<SpaceSlot>,
+) {
+    if let Some(cut) = slot.cut.load_full() {
+        // Close admissions and evict synchronously, then offload
+        // filesystem unlink/fsync off the supervisor loop.
+        cut.base.begin_invalidate(&engine.pool);
+        let base = cut.base.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = base.finish_invalidate() {
+                tracing::warn!(error = %error, "projection checkpoint invalidation deferred");
+            }
+        });
+    }
+    slot.replace(None);
+    if let Some(scope) = scope
+        && engine.generation.load().store.generation() == generation.store.generation()
+    {
+        engine.reads.invalidate_history(scope);
+    }
+}
+
 fn refresh_workers(
     engine: &Arc<ProjectionEngine>,
     generation: &Arc<Generation>,
@@ -146,38 +171,34 @@ fn refresh_workers(
         let previous = generation.detach_slot(id);
         cancellation.cancel();
         if let Some(slot) = previous {
-            if let Some(cut) = slot.cut.load_full() {
-                // Close admissions and evict synchronously, then offload
-                // filesystem unlink/fsync off the supervisor loop.
-                cut.base.begin_invalidate(&engine.pool);
-                let base = cut.base.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) = base.finish_invalidate() {
-                        tracing::warn!(error = %error, "projection checkpoint invalidation deferred");
-                    }
-                });
-            }
-            slot.replace(None);
-        }
-        if engine.generation.load().store.generation() == generation.store.generation() {
+            invalidate_detached_slot(engine, generation, Some(scope), slot);
+        } else if engine.generation.load().store.generation() == generation.store.generation() {
             engine.reads.invalidate_history(scope);
         }
         false
     });
+    // Also clean up any slots orphaned by a prior worker panic/exit when the
+    // Space was deleted or restored before `refresh_workers` ran.
+    for (old_scope, slot) in generation.detach_orphaned_slots(&current) {
+        invalidate_detached_slot(engine, generation, old_scope.as_ref(), slot);
+    }
     for (id, scope) in current {
         known.entry(id.clone()).or_insert_with(|| {
             let stop = Cancellation::default();
-            let engine = Arc::clone(engine);
+            let engine_clone = Arc::clone(engine);
             let generation_clone = Arc::clone(generation);
-            let slot = generation.ensure_slot(&id);
-            slot.bind_scope(&scope);
+            let (slot, replaced) = generation.ensure_slot_for_scope(&scope);
+            if let Some(old_slot) = replaced {
+                let old_scope = old_slot.scope.get().cloned();
+                invalidate_detached_slot(engine, generation, old_scope.as_ref(), old_slot);
+            }
             let scope_clone = scope.clone();
             let seed_slots = Arc::clone(seed_slots);
             let worker_stop = stop.clone();
             let space_id = id.clone();
             let handle = workers.spawn(async move {
                 run_space(
-                    engine,
+                    engine_clone,
                     generation_clone,
                     slot,
                     scope_clone,

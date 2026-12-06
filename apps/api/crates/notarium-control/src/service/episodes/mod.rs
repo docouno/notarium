@@ -695,6 +695,13 @@ impl ControlService {
                         {
                             return Err(invalid(ValidationReason::ScopeMismatch));
                         }
+                        if !request
+                            .input
+                            .expected_project_hint
+                            .matches(old_project.as_ref())
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
                         if let Some(summary) = prechecked_role? {
                             if let Some(preserved) = &old_project {
                                 match prechecked_preserved {
@@ -750,6 +757,13 @@ impl ControlService {
                         }
                         Started::Resumed(EpisodeId::parse(&old.session_id)?)
                     } else {
+                        if !request
+                            .input
+                            .expected_project_hint
+                            .matches(request.input.project_hint.as_ref())
+                        {
+                            return Err(invalid(ValidationReason::ScopeMismatch));
+                        }
                         prechecked_project?;
                         if !episode_project_admitted(
                             current.auth(),
@@ -866,46 +880,54 @@ impl ControlService {
         ctx: AccountContext,
         request: AccountMutation<EpisodeMutation>,
     ) -> Result<ControlCommit<AgentEpisode>, PortError> {
-        let (episode_id, project_hint, clear_project_hint, active_role, full_name) =
-            match &request.input {
-                EpisodeMutation::Full(update) => {
-                    if ctx.auth().bearer_scope() == Some(BearerScope::Read) {
-                        return Err(DomainError::SpaceReadOnly.into());
-                    }
-                    if !ctx.auth().is_external_principal() {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    if ctx.auth().taint().is_tainted() {
-                        return Err(DomainError::CrossSpaceTainted.into());
-                    }
-                    validate_name(update.name.as_deref())?;
-                    (
-                        update.episode.clone(),
-                        update.project_hint.clone(),
-                        false,
-                        update.active_role.clone(),
-                        Some(update.name.clone()),
-                    )
+        let (
+            episode_id,
+            project_hint,
+            clear_project_hint,
+            expected_project_hint,
+            active_role,
+            full_name,
+        ) = match &request.input {
+            EpisodeMutation::Full(update) => {
+                if ctx.auth().bearer_scope() == Some(BearerScope::Read) {
+                    return Err(DomainError::SpaceReadOnly.into());
                 }
-                EpisodeMutation::BindRole(bind) => {
-                    if !ctx.auth().is_external_principal()
-                        || ctx.auth().chat_audience() == Some(ChatAudience::Shared)
-                        || ctx.auth().bearer_scope() == Some(BearerScope::Read)
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    if ctx.auth().taint().is_tainted() {
-                        return Err(DomainError::CrossSpaceTainted.into());
-                    }
-                    (
-                        bind.episode.clone(),
-                        bind.project_hint.clone(),
-                        bind.clear_project_hint,
-                        Some(bind.active_role.clone()),
-                        None,
-                    )
+                if !ctx.auth().is_external_principal() {
+                    return Err(DomainError::AccessDenied.into());
                 }
-            };
+                if ctx.auth().taint().is_tainted() {
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
+                validate_name(update.name.as_deref())?;
+                (
+                    update.episode.clone(),
+                    update.project_hint.clone(),
+                    false,
+                    notarium_core::ports::ExpectedEpisodeProject::Any,
+                    update.active_role.clone(),
+                    Some(update.name.clone()),
+                )
+            }
+            EpisodeMutation::BindRole(bind) => {
+                if !ctx.auth().is_external_principal()
+                    || ctx.auth().chat_audience() == Some(ChatAudience::Shared)
+                    || ctx.auth().bearer_scope() == Some(BearerScope::Read)
+                {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                if ctx.auth().taint().is_tainted() {
+                    return Err(DomainError::CrossSpaceTainted.into());
+                }
+                (
+                    bind.episode.clone(),
+                    bind.project_hint.clone(),
+                    bind.clear_project_hint,
+                    bind.expected_project_hint.clone(),
+                    Some(bind.active_role.clone()),
+                    None,
+                )
+            }
+        };
         let command = match &request.input {
             EpisodeMutation::Full(update) => {
                 Command::new(request.identity, "update-episode", update)?
@@ -1045,6 +1067,9 @@ impl ControlService {
                         None,
                     ) {
                         return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if !expected_project_hint.matches(old_project.as_ref()) {
+                        return Err(invalid(ValidationReason::ScopeMismatch));
                     }
                     let is_full = full_name.is_some();
                     let effective_project = if !is_full

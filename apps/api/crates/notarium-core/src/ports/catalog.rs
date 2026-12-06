@@ -263,6 +263,11 @@ pub enum ScheduleAbilityPin {
     /// shadowed; the lease still pins the involved Spaces across the Control
     /// write lock so a transient catalog edit cannot race a `RoleChanged` pause.
     Mismatched(Box<dyn ScheduleAbilityLease>),
+    /// The target Space is active, but the schedule's scoped `project_root` is
+    /// currently missing, trashed, or demoted; the lease still pins the target
+    /// Space across the Control write lock so a concurrent restore/promote
+    /// cannot race a `SpaceUnavailable` pause.
+    ProjectUnavailable(Box<dyn ScheduleAbilityLease>),
 }
 
 /// Cross-owner writes are idempotent on the supplied identity and exact payload.
@@ -484,7 +489,8 @@ pub trait ControlCatalogPort: Send + Sync {
                 .await?
             {
                 ScheduleAbilityPin::Ready(lease) => Ok(lease),
-                ScheduleAbilityPin::Mismatched(mut lease) => {
+                ScheduleAbilityPin::Mismatched(mut lease)
+                | ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
                     let _ = lease.close().await;
                     Err(DomainError::ResourceNotFound.into())
                 }

@@ -1084,6 +1084,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -3177,6 +3178,217 @@ async fn schedule_instance_mint_and_empty_read_hiding(pg: bool) {
             })) if diagnostic.reason == ValidationReason::InvalidState
         ),
         "pg={pg}: project-pinned create_schedule must reject System skill for Project role Slug with InvalidState, got {pinned_create:?}"
+    );
+
+    // Sibling-project unqualified Note-link isolation & Space precedence/mute:
+    // A project-scoped schedule in `proj_ref` (P1) must NOT resolve an
+    // unqualified `AbilitySkillLink::Note { space_id: None, note_id }` stored
+    // in sibling project `P2` of the same Space; adding a Space-level skill of
+    // the same NoteId resolves cleanly until muted.
+    let sibling_proj_id = FolderId::from_bytes([0x73; 16]);
+    let sibling_proj_ref = FolderRef {
+        space_id: personal.space.id.clone(),
+        folder_id: sibling_proj_id.clone(),
+    };
+    fixture.catalog.project_entries.lock().unwrap().insert(
+        (personal.space.id.clone(), sibling_proj_id),
+        notarium_core::ports::ProjectInfo {
+            folder: sibling_proj_ref.clone(),
+            name: "Sibling P2".into(),
+            project_slug: "sibling-p2".into(),
+        },
+    );
+    let shared_note_id = NoteId::from_bytes([0x74; 16]);
+    let sibling_skill_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: shared_note_id.clone(),
+            },
+        },
+        scope: AbilityScope::Project(sibling_proj_ref.clone()),
+        revision: RevisionId::from_bytes([0x75; 16]),
+    };
+    let unq_note_role_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: NoteId::from_bytes([0x76; 16]),
+            },
+        },
+        scope: AbilityScope::Project(proj_ref.clone()),
+        revision: RevisionId::from_bytes([0x77; 16]),
+    };
+    {
+        let mut entries = fixture.catalog.ability_entries.lock().unwrap();
+        entries.push(AbilitySummary {
+            reference: sibling_skill_ref.clone(),
+            kind: AbilityKind::Skill,
+            name: "sibling-only-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: Vec::new(),
+            metadata: None,
+        });
+        entries.push(AbilitySummary {
+            reference: unq_note_role_ref.clone(),
+            kind: AbilityKind::Role,
+            name: "p1-unq-note-role".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: vec![AbilitySkillLink::Note {
+                space_id: None,
+                note_id: shared_note_id.clone(),
+            }],
+            metadata: None,
+        });
+    }
+    let sibling_unq_err = service
+        .schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref.clone()),
+                role: unq_note_role_ref.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            sibling_unq_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: project-scoped approval must ignore sibling-project unqualified Note link, got {sibling_unq_err:?}"
+    );
+    // Add a Space-scoped skill in the same Space with the same NoteId -> now resolves!
+    let space_skill_ref = AbilityRef {
+        identity: AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: personal.space.id.clone(),
+                note_id: shared_note_id.clone(),
+            },
+        },
+        scope: AbilityScope::Space(personal.space.id.clone()),
+        revision: RevisionId::from_bytes([0x78; 16]),
+    };
+    fixture
+        .catalog
+        .ability_entries
+        .lock()
+        .unwrap()
+        .push(AbilitySummary {
+            reference: space_skill_ref.clone(),
+            kind: AbilityKind::Skill,
+            name: "space-level-skill".into(),
+            description: None,
+            healthy: true,
+            lifecycle: Lifecycle::Active,
+            skill_links: Vec::new(),
+            metadata: None,
+        });
+    let space_unq_ok = service
+        .schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref.clone()),
+                role: unq_note_role_ref.identity.clone(),
+            },
+        )
+        .await
+        .expect("Space-scoped skill must resolve unqualified Note link for project-scoped role");
+    assert_eq!(space_unq_ok.approved_skills, vec![space_skill_ref.clone()]);
+    // Mute that Space-scoped skill -> candidate resolution must fail closed.
+    service
+        .set_ability_mute(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 249).await,
+                input: SetAbilityMute {
+                    ability: space_skill_ref.identity.clone(),
+                    muted: true,
+                    expected_revision: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let muted_unq_err = service
+        .schedule_ability_candidate(
+            ctx.clone(),
+            ScheduleAbilitySelection {
+                space: personal.space.id.clone(),
+                project: Some(proj_ref.clone()),
+                role: unq_note_role_ref.identity.clone(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            muted_unq_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "pg={pg}: muted Space-scoped unqualified Note link must fail ResourceNotFound, got {muted_unq_err:?}"
+    );
+
+    // Expired `ScheduleAbilityLease::pin_deadline` must abort schedule claim
+    // with `CommitEffect::NotCommitted` and leave zero run/outbox writes.
+    let exp_sched_id = ScheduleId::from_bytes([0x79; 16]);
+    let mut exp_def = base_def.clone();
+    exp_def.title = "Expired Pin Deadline".into();
+    let exp_slot = tick(t0);
+    let exp_created = service
+        .create_schedule(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 250).await,
+                input: CreateSchedule {
+                    id: exp_sched_id.clone(),
+                    definition: exp_def,
+                    approved_skills: Vec::new(),
+                    next_slot: exp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    *fixture.catalog.pin_deadline.lock().unwrap() =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    let expired_claim = service
+        .claim_schedule(
+            scheduler(),
+            ClaimSchedule {
+                schedule: exp_sched_id.clone(),
+                slot: exp_slot,
+                current_role: role.clone(),
+                expected: exp_created.revision,
+            },
+        )
+        .await;
+    *fixture.catalog.pin_deadline.lock().unwrap() = None;
+    assert!(
+        matches!(
+            expired_claim,
+            Err(PortError::Unavailable(ref f) | PortError::DeadlineExceeded(ref f))
+                if f.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "pg={pg}: expired ScheduleAbilityLease::pin_deadline must fail with CommitEffect::NotCommitted, got {expired_claim:?}"
+    );
+    let runs_after_expired = service
+        .list_schedule_runs(
+            ScheduleRunContext::Owner(Box::new(ctx.clone())),
+            exp_sched_id.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        runs_after_expired.items.is_empty(),
+        "pg={pg}: expired pin_deadline claim must leave zero schedule_runs rows"
     );
 
     drop(service);

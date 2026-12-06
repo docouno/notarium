@@ -68,7 +68,6 @@ impl ProjectionEngine {
         ctx: &SpaceContext,
         query: GraphQuery,
     ) -> Result<GraphResult, PortError> {
-        query.validate()?;
         let mut attempt = 0u8;
         loop {
             let staged = ctx.with_staged_taint();
@@ -87,8 +86,12 @@ impl ProjectionEngine {
                 Err(err) => {
                     if matches!(
                         &err,
+                        PortError::Domain(DomainError::ResourceNotFound)
+                            | PortError::Domain(DomainError::ValidationFailed { .. })
+                    ) && !matches!(
+                        &err,
                         PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if !matches!(
+                            if matches!(
                                 diagnostic.reason,
                                 ValidationReason::CursorStale
                                     | ValidationReason::NotReady
@@ -116,21 +119,21 @@ impl ProjectionEngine {
         }
         let scope = ctx.scope();
         self.preauthorize_projection_read(ctx, |permit| {
-            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)?;
-            query.filter.validate_declared(&BTreeMap::new())?;
-            if let Some(causal) = &query.causal {
-                match causal {
-                    CausalBasis::Await(watermarks) => {
-                        watermarks.required(scope)?;
-                    }
-                    CausalBasis::Exact(receipts) => {
-                        receipts.for_scope(scope)?;
-                    }
-                }
-            }
-            can_view_graph_query(permit, ctx, permit.root_folder_id(), &query.tier)
+            super::read::can_view_space_entry(permit, ctx, permit.root_folder_id(), true)
         })
         .await?;
+        query.validate()?;
+        query.filter.validate_declared(&BTreeMap::new())?;
+        if let Some(causal) = &query.causal {
+            match causal {
+                CausalBasis::Await(watermarks) => {
+                    watermarks.required(scope)?;
+                }
+                CausalBasis::Exact(receipts) => {
+                    receipts.for_scope(scope)?;
+                }
+            }
+        }
         let cut = if let Some(causal) = &query.causal {
             let grace = (ctx.budget.remaining / 2).min(Duration::from_millis(50));
             let base = match self.published_cut(scope) {
@@ -205,13 +208,12 @@ impl ProjectionEngine {
                 return Err(stale());
             }
             can_view_graph_query(&permit, ctx, &cut.root_folder_id, &query.tier)?;
-            // Validate declared schema BEFORE mutating branch taint for non-schema
-            // errors, while still committing taint when an authorized cross-space
-            // caller receives a schema-disclosing `InvalidQuery`.
-            if let Err(err) = query.filter.validate_declared(&cut.fields) {
-                authorize_graph_entry(&permit, ctx, &cut)?;
-                return Err(err.into());
-            }
+            // Stage cross-Space taint immediately once target visibility succeeds,
+            // BEFORE inspecting declared schema, frontmatter filters, or clusters,
+            // so negative Neighborhood filter matches and absent Lens clusters
+            // (`ResourceNotFound`) cannot act as zero-taint exfiltration oracles.
+            authorize_graph_entry(&permit, ctx, &cut)?;
+            query.filter.validate_declared(&cut.fields)?;
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
             let (authorized, permit) = current_bitmap(
                 &index,

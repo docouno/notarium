@@ -1060,6 +1060,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )

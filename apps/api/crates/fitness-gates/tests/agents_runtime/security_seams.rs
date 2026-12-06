@@ -1358,6 +1358,7 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
                             active_role: role_ref.clone(),
                             project_hint: None,
                             clear_project_hint: false,
+                            expected_project_hint: Default::default(),
                         }),
                     },
                 )
@@ -1389,6 +1390,7 @@ async fn episode_mutation_blocked_for_read_and_shared_agents(fixture: &RuntimeFi
                             selector: EpisodeSelector::Id(episode_id.clone()),
                             project_hint: None,
                             active_role: None,
+                            expected_project_hint: Default::default(),
                         },
                     },
                 )
@@ -1470,6 +1472,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -1513,6 +1516,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -1531,6 +1535,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -1912,6 +1917,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                     selector: EpisodeSelector::Id(ep_id.clone()),
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -2192,6 +2198,7 @@ async fn exact_causal_graph_and_control_replay_seams(
                 project: None,
                 extra_spaces: std::collections::BTreeSet::new(),
                 project_folders: std::collections::BTreeSet::new(),
+                approved_abilities: Vec::new(),
                 origins: vec![
                     proofs[0].current().origin(),
                     shared_full_proof.current().origin(),
@@ -2786,6 +2793,7 @@ async fn episode_project_and_folder_journal_regressions(
                     },
                     project_hint: Some(proj_gone_ref.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -2882,6 +2890,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: research_role,
                     project_hint: None,
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )
@@ -3085,6 +3094,7 @@ async fn episode_project_and_folder_journal_regressions(
                     },
                     project_hint: Some(live_proj_ref.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -3167,6 +3177,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: other_space_role,
                     project_hint: None,
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )
@@ -3197,6 +3208,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: same_proj_role.clone(),
                     project_hint: None,
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )
@@ -3231,6 +3243,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: same_proj_role.clone(),
                     project_hint: Some(live_proj_ref.clone()),
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )
@@ -3304,6 +3317,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: same_proj_role.clone(),
                     project_hint: None,
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )
@@ -3337,6 +3351,7 @@ async fn episode_project_and_folder_journal_regressions(
                     active_role: same_proj_role,
                     project_hint: Some(live_proj_ref),
                     clear_project_hint: false,
+                    expected_project_hint: Default::default(),
                 }),
             },
         )

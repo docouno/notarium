@@ -412,7 +412,7 @@ struct StoredCommittedRedactedChatV1 {
 }
 
 impl StoredCommittedRedactedChatV1 {
-    fn into_committed(self) -> Committed<RedactedChat> {
+    fn into_committed(self, replayed: bool) -> Committed<RedactedChat> {
         Committed {
             value: RedactedChat {
                 thread: self.value.thread,
@@ -422,7 +422,7 @@ impl StoredCommittedRedactedChatV1 {
                 thread_revision: self.value.thread_revision,
             },
             receipt: self.receipt,
-            replayed: false,
+            replayed,
         }
     }
 }
@@ -2042,8 +2042,11 @@ async fn append_chat_impl(
     let ChatInputBody::Text(text) = &request.input.body;
     let large_text = if text.len() as u64 > ChatInputBody::INLINE_MAX_BYTES {
         authorize_chat_write_on_space(ctx.auth(), &space_rec.space)?;
-        let prepared =
-            PreparedBlobSource::prepare_async(text.as_bytes(), store.blob_codec()).await?;
+        let prepared = deadline
+            .prepare(&ctx.budget, || {
+                PreparedBlobSource::prepare_async(text.as_bytes(), store.blob_codec())
+            })
+            .await?;
         let ticket = deadline
             .prepare(&ctx.budget, || {
                 store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared)
@@ -3326,6 +3329,10 @@ async fn consume_chat_input_impl(
                 {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
+                let current_tainted =
+                    read_leaf_taint(tx, &scope.space_id, &input.thread, input.current_leaf).await?;
+                let mut consume_taint =
+                    authorize_thread_mutation(&auth, &live_space.space, &th, current_tainted)?;
                 queue::authorize_run_claim(
                     &owner_store,
                     &live_space,
@@ -3434,6 +3441,12 @@ async fn consume_chat_input_impl(
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
+                    if consume_taint.will_taint() {
+                        let auth_commit = auth.clone();
+                        item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
+                    } else {
+                        consume_taint.discard();
+                    }
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3478,6 +3491,7 @@ async fn consume_chat_input_impl(
                     })?)?;
 
                 // Verify continuation ancestry: `queued_leaf` must be an ancestor of (or equal to) `current_leaf`.
+                let mut queued_tainted = false;
                 let branch_matches = if queued_leaf == ThreadEntrySeq::ZERO {
                     if input.current_leaf == ThreadEntrySeq::ZERO {
                         true
@@ -3492,6 +3506,8 @@ async fn consume_chat_input_impl(
                         .is_some()
                     }
                 } else if input.current_leaf == ThreadEntrySeq::ZERO {
+                    queued_tainted =
+                        read_leaf_taint(tx, &scope.space_id, &input.thread, queued_leaf).await?;
                     false
                 } else {
                     let Some((cur_depth, _)) = load_entry_depth_and_taint_tx(
@@ -3504,7 +3520,7 @@ async fn consume_chat_input_impl(
                     else {
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    let Some((queued_depth, _)) = load_entry_depth_and_taint_tx(
+                    let Some((queued_depth, q_tainted)) = load_entry_depth_and_taint_tx(
                         tx,
                         &scope.space_id,
                         &input.thread,
@@ -3514,6 +3530,7 @@ async fn consume_chat_input_impl(
                     else {
                         return Err(DomainError::ResourceNotFound.into());
                     };
+                    queued_tainted = q_tainted;
                     if cur_depth < queued_depth {
                         false
                     } else if cur_depth == queued_depth {
@@ -3530,6 +3547,14 @@ async fn consume_chat_input_impl(
                             == Some(queued_leaf)
                     }
                 };
+                if queued_tainted {
+                    consume_taint.merge(authorize_thread_mutation(
+                        &auth,
+                        &live_space.space,
+                        &th,
+                        true,
+                    )?);
+                }
 
                 if !branch_matches {
                     // Leave `chat_pending_inputs` untouched in `status = 'pending'` so caller can decide explicitly!
@@ -3545,6 +3570,12 @@ async fn consume_chat_input_impl(
                     };
                     let resp_bytes = CanonicalStore::encode_command_outcome(&stored)?;
                     let cmd_id = new_prefixed_hex_id("cmd_")?;
+                    if consume_taint.will_taint() {
+                        let auth_commit = auth.clone();
+                        item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
+                    } else {
+                        consume_taint.discard();
+                    }
                     return Ok(ItemCommitArtifacts {
                         command_id: cmd_id,
                         command_kind: "consume_chat_input".to_owned(),
@@ -3802,6 +3833,12 @@ async fn consume_chat_input_impl(
                     Vec::new(),
                 )?;
 
+                if consume_taint.will_taint() {
+                    let auth_commit = auth.clone();
+                    item_ctx.on_commit(move || consume_taint.commit(&auth_commit));
+                } else {
+                    consume_taint.discard();
+                }
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
                     command_kind: "consume_chat_input".to_owned(),
@@ -3894,7 +3931,7 @@ async fn redact_chat_entry_impl(
             .await?
     {
         replay_taint.commit(ctx.auth());
-        let committed = replayed.into_committed();
+        let committed = replayed.into_committed(true);
         store.inner.live_visibility.record_erasure(
             committed.receipt.scope(),
             committed.receipt.seq(),
@@ -4263,8 +4300,10 @@ async fn redact_chat_entry_impl(
         }),
     };
 
-    let stored: StoredCommittedRedactedChatV1 = deadline.submit(store, &ctx.budget, intent).await?;
-    let committed = stored.into_committed();
+    let (stored, replayed): (StoredCommittedRedactedChatV1, bool) = deadline
+        .submit_with_replay(store, &ctx.budget, intent)
+        .await?;
+    let committed = stored.into_committed(replayed);
     if !committed_in_writer.load(Ordering::Acquire) {
         store.inner.live_visibility.record_erasure(
             committed.receipt.scope(),
@@ -4374,57 +4413,82 @@ async fn find_nearest_non_redacted_ancestor_tx(
     thread_id: &ChatThreadId,
     start_parent_seq: i64,
 ) -> Result<Option<ThreadEntrySeq>, PortError> {
-    let found_opt: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "WITH RECURSIVE anc(entry_seq, parent_seq, kind, hops) AS (
-                 SELECT entry_seq, parent_seq, CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, 0
-                 FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?
-                 UNION ALL
-                 SELECT e.entry_seq, e.parent_seq, CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, a.hops + 1
-                 FROM anc a
-                 JOIN chat_entries e
-                   ON e.space_id = ? AND e.thread_id = ? AND e.entry_seq = a.parent_seq
-                 WHERE a.kind = 'redacted' AND a.parent_seq IS NOT NULL AND a.hops < 100000
-             )
-             SELECT entry_seq FROM anc WHERE kind <> 'redacted' ORDER BY hops ASC LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(start_parent_seq)
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_nearest_non_redacted", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "WITH RECURSIVE anc(entry_seq, parent_seq, kind, hops) AS (
-                 SELECT entry_seq, parent_seq, CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, 0::BIGINT
-                 FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
-                 UNION ALL
-                 SELECT e.entry_seq, e.parent_seq, CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, a.hops + 1
-                 FROM anc a
-                 JOIN chat_entries e
-                   ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = a.parent_seq
-                 WHERE a.kind = 'redacted' AND a.parent_seq IS NOT NULL AND a.hops < 100000
-             )
-             SELECT entry_seq FROM anc WHERE kind <> 'redacted' ORDER BY hops ASC LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(thread_id.as_str())
-        .bind(start_parent_seq)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_nearest_non_redacted", err.to_string()))?,
-    };
+    const CHUNK_HOPS: i64 = 10_000;
+    const MAX_CHUNKS: usize = 20;
+    let mut cursor = start_parent_seq;
+    for _ in 0..MAX_CHUNKS {
+        let terminal: Option<(i64, Option<i64>, String, i64)> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "WITH RECURSIVE anc(entry_seq, parent_seq, kind, hops) AS (
+                     SELECT entry_seq, parent_seq, CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, 0
+                     FROM chat_entries
+                     WHERE space_id = ? AND thread_id = ? AND entry_seq = ?
+                     UNION ALL
+                     SELECT e.entry_seq, e.parent_seq, CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, a.hops + 1
+                     FROM anc a
+                     JOIN chat_entries e
+                       ON e.space_id = ? AND e.thread_id = ? AND e.entry_seq = a.parent_seq
+                     WHERE a.kind = 'redacted' AND a.parent_seq IS NOT NULL AND a.hops < ?
+                 )
+                 SELECT entry_seq, parent_seq, kind, hops
+                 FROM anc
+                 WHERE kind <> 'redacted' OR parent_seq IS NULL OR hops = ?
+                 ORDER BY hops ASC
+                 LIMIT 1",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor)
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(CHUNK_HOPS)
+            .bind(CHUNK_HOPS)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_nearest_non_redacted", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "WITH RECURSIVE anc(entry_seq, parent_seq, kind, hops) AS (
+                     SELECT entry_seq, parent_seq, CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END, 0::BIGINT
+                     FROM chat_entries
+                     WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3
+                     UNION ALL
+                     SELECT e.entry_seq, e.parent_seq, CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END, a.hops + 1
+                     FROM anc a
+                     JOIN chat_entries e
+                       ON e.space_id = $1 AND e.thread_id = $2 AND e.entry_seq = a.parent_seq
+                     WHERE a.kind = 'redacted' AND a.parent_seq IS NOT NULL AND a.hops < $4
+                 )
+                 SELECT entry_seq, parent_seq, kind, hops
+                 FROM anc
+                 WHERE kind <> 'redacted' OR parent_seq IS NULL OR hops = $4
+                 ORDER BY hops ASC
+                 LIMIT 1",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(cursor)
+            .bind(CHUNK_HOPS)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("pg_nearest_non_redacted", err.to_string()))?,
+        };
 
-    match found_opt {
-        Some(raw) => Ok(Some(ThreadEntrySeq::new(u64::try_from(raw).map_err(
-            |_| internal_not_committed("corrupt_non_redacted_seq", "negative entry_seq"),
-        )?)?)),
-        None => Ok(None),
+        let Some((entry_seq, parent_seq, kind, _hops)) = terminal else {
+            return Ok(None);
+        };
+        if kind != "redacted" {
+            return Ok(Some(ThreadEntrySeq::new(
+                u64::try_from(entry_seq).map_err(|_| {
+                    internal_not_committed("corrupt_non_redacted_seq", "negative entry_seq")
+                })?,
+            )?));
+        }
+        let Some(next_parent) = parent_seq else {
+            return Ok(None);
+        };
+        cursor = next_parent;
     }
+    Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
 }
 
 async fn sanitize_chat_entry_receipts_batch_tx(
@@ -4549,16 +4613,18 @@ async fn sanitize_chat_entry_receipts_batch_tx(
 
 /// Deduplicating upward walk over `anc_256_seq` pointers from `start_seqs` down
 /// to `spine_base`, visiting each shared mod-256 spine node at most once across
-/// all candidates.
+/// all candidates. Returns `Ok(None)` without materializing unbounded rows if
+/// the spine exceeds `MAX_SPINE_ROWS` so the caller switches to downward fallback.
 async fn walk_anc_256_spine_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     start_seqs: &[i64],
     spine_base: u32,
-) -> Result<std::collections::HashMap<i64, (u32, Option<i64>)>, PortError> {
+) -> Result<Option<std::collections::HashMap<i64, (u32, Option<i64>)>>, PortError> {
+    const MAX_SPINE_ROWS: i64 = 100_000;
     if start_seqs.is_empty() {
-        return Ok(std::collections::HashMap::new());
+        return Ok(Some(std::collections::HashMap::new()));
     }
     let rows: Vec<(i64, i32, Option<i64>)> = match tx {
         BackendConn::Sqlite(conn) => {
@@ -4581,12 +4647,13 @@ async fn walk_anc_256_spine_tx(
                        AND sp.branch_depth > ?4
                        AND e.branch_depth < sp.branch_depth
                  )
-                 SELECT entry_seq, branch_depth, anc_256_seq FROM spine",
+                 SELECT entry_seq, branch_depth, anc_256_seq FROM spine LIMIT ?5",
             )
             .bind(space_id.as_str())
             .bind(thread_id.as_str())
             .bind(&encoded)
             .bind(i64::from(spine_base))
+            .bind(MAX_SPINE_ROWS + 1)
             .fetch_all(&mut **conn)
             .await
             .map_err(|err| internal_not_committed("sqlite_walk_anc256_spine", err.to_string()))?
@@ -4611,23 +4678,27 @@ async fn walk_anc_256_spine_tx(
                    AND sp.branch_depth > $4
                    AND e.branch_depth < sp.branch_depth
              )
-             SELECT entry_seq, branch_depth, anc_256_seq FROM spine",
+             SELECT entry_seq, branch_depth, anc_256_seq FROM spine LIMIT $5",
         )
         .bind(space_id.as_str())
         .bind(thread_id.as_str())
         .bind(start_seqs)
         .bind(i64::from(spine_base))
+        .bind(MAX_SPINE_ROWS + 1)
         .fetch_all(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("pg_walk_anc256_spine", err.to_string()))?,
     };
+    if rows.len() > MAX_SPINE_ROWS as usize {
+        return Ok(None);
+    }
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for (seq, depth, anc_256) in rows {
         let depth_u32 = u32::try_from(depth)
             .map_err(|_| internal_not_committed("corrupt_spine_depth", "negative branch_depth"))?;
         map.insert(seq, (depth_u32, anc_256));
     }
-    Ok(map)
+    Ok(Some(map))
 }
 
 #[cfg(feature = "test-support")]
@@ -4864,8 +4935,18 @@ async fn mark_descendant_compactions_stale_tx(
                     std::collections::HashMap::new()
                 } else {
                     let spine_starts: Vec<i64> = spine_starts_set.into_iter().collect();
-                    walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base)
+                    match walk_anc_256_spine_tx(tx, space_id, thread_id, &spine_starts, spine_base)
                         .await?
+                    {
+                        Some(edges) => edges,
+                        None => {
+                            matched = descendant_compactions_downward_tx(
+                                tx, space_id, thread_id, target_raw,
+                            )
+                            .await?;
+                            break;
+                        }
+                    }
                 };
 
                 let mut unique_base_nodes = BTreeSet::new();

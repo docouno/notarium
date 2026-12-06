@@ -39,6 +39,25 @@ impl Filters {
         )
     }
 
+    /// Validates schema-independent predicate syntax (`note.` prefix,
+    /// `:` separator, field key characters, and date literal format) BEFORE
+    /// resolving any target Space or project so malformed filters never taint
+    /// or leak project existence.
+    pub(super) fn validate_syntax(&self) -> Result<(), PortError> {
+        let input = [
+            (self.field.as_slice(), Condition::Compare),
+            (self.field_day.as_slice(), Condition::Day),
+            (self.field_any.as_slice(), Condition::Present),
+            (self.field_bad.as_slice(), Condition::Bad),
+        ];
+        for (values, condition) in input {
+            for value in values {
+                condition.validate_syntax(value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn compile(
         &self,
         schema: &BTreeMap<String, FieldSchema>,
@@ -84,11 +103,7 @@ enum Condition {
 }
 
 impl Condition {
-    fn parse<'a>(
-        self,
-        input: &'a str,
-        schema: &BTreeMap<String, FieldSchema>,
-    ) -> Result<(&'a str, Predicate), PortError> {
+    fn split_key_value(self, input: &str) -> Result<(&str, &str), PortError> {
         let bad = || invalid(ValidationReason::InvalidQuery);
         let address = input.strip_prefix("note.").ok_or_else(bad)?;
         let (key, raw) = match self {
@@ -103,6 +118,24 @@ impl Condition {
             return Err(bad());
         }
         corpus::validate_field_key(key)?;
+        Ok((key, raw))
+    }
+
+    fn validate_syntax(self, input: &str) -> Result<(), PortError> {
+        let (_, raw) = self.split_key_value(input)?;
+        if matches!(self, Self::Day) {
+            Date::parse(raw)?;
+        }
+        Ok(())
+    }
+
+    fn parse<'a>(
+        self,
+        input: &'a str,
+        schema: &BTreeMap<String, FieldSchema>,
+    ) -> Result<(&'a str, Predicate), PortError> {
+        let bad = || invalid(ValidationReason::InvalidQuery);
+        let (key, raw) = self.split_key_value(input)?;
         let field = schema.get(key).ok_or_else(bad)?;
         let owned = key.to_owned();
         let predicate = match self {

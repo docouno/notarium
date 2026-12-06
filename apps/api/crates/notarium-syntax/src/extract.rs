@@ -298,6 +298,43 @@ pub fn validate_link_label(raw: &str) -> DomainResult<&str> {
     Ok(label)
 }
 
+/// Maximum number of authored frontmatter `aliases` entries indexed per note
+/// for wikilink resolution. Shared between `notarium-projections` and
+/// `notarium-agents` as the single source of truth.
+pub const MAX_AUTHORED_ALIASES_PER_NOTE: usize = 64;
+
+/// Extracts normalized wikilink candidate keys from parsed YAML frontmatter
+/// (`slug` and up to `MAX_AUTHORED_ALIASES_PER_NOTE` string `aliases`),
+/// filtering empty and dot-only keys (`""`, `"."`, `".."`).
+pub fn authored_frontmatter_link_keys(
+    fields: &std::collections::BTreeMap<String, notarium_core::value::YamlValue>,
+) -> (Option<String>, Vec<String>) {
+    let normalize = |raw: &str| {
+        let key = crate::unicode::lookup_key(raw);
+        (!matches!(key.as_str(), "" | "." | "..")).then_some(key)
+    };
+    let slug = fields.get("slug").and_then(|value| match value {
+        notarium_core::value::YamlValue::String(slug) => normalize(slug),
+        _ => None,
+    });
+    let mut aliases = Vec::new();
+    if let Some(notarium_core::value::YamlValue::Sequence(items)) = fields.get("aliases") {
+        let mut checked = 0usize;
+        for item in items {
+            if let notarium_core::value::YamlValue::String(alias) = item {
+                if checked >= MAX_AUTHORED_ALIASES_PER_NOTE {
+                    break;
+                }
+                if let Some(key) = normalize(alias) {
+                    aliases.push(key);
+                }
+                checked += 1;
+            }
+        }
+    }
+    (slug, aliases)
+}
+
 /// Validates an authored wikilink name (`LinkTarget::AuthoredName`).
 ///
 /// Rejects stable `NoteId` / `FolderId` tokens and path/fragment navigation

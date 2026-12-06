@@ -26,6 +26,7 @@ use notarium_core::{
         SearchRecipient, SearchResult, SpaceContext, StructuralSnapshot,
     },
     query::Predicate,
+    receipt::CausalBasis,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -66,6 +67,9 @@ impl SearchPort for SearchEngine {
         recipient: Option<&'a dyn SearchRecipient>,
     ) -> PortFuture<'a, SearchResult> {
         Box::pin(async move {
+            if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             if request.graph_depth > RecallQuery::MAX_GRAPH_DEPTH {
                 return Err(invalid(ValidationReason::InvalidLimit));
             }
@@ -109,6 +113,9 @@ impl SearchEngine {
         delivery: QueryDelivery<'_>,
         clock: &Clock,
     ) -> Result<SearchResult, PortError> {
+        if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         let recall = delivery.recall;
         let browse = request.text.trim().is_empty();
         let filtered = request.folder.is_some()
@@ -127,9 +134,17 @@ impl SearchEngine {
             let snapshot = self
                 .projection(&ctx, request.causal, clock, preflight)
                 .await?;
+            // 1. Pure caller-side filter syntax check before folder probes
+            //    (prevents zero-taint folder existence oracles).
+            request
+                .filter
+                .validate_declared(&std::collections::BTreeMap::new())?;
+            // 2. Authorize target folder BEFORE Space-schema filter validation
+            //    so inaccessible folders fail ResourceNotFound without revealing schema.
             if let Some(folder) = &request.folder {
                 let _ = snapshot.folder_descendants(folder).await?;
             }
+            // 3. Space-schema filter validation (taints on foreign schema mismatch).
             let _ = snapshot.filter_notes(&request.filter).await?;
             return Ok(SearchResult {
                 hits: Vec::new(),
@@ -139,10 +154,36 @@ impl SearchEngine {
                 truncated: false,
             });
         }
+        // Authorize Space entry & acquire initial projection snapshot BEFORE
+        // pinning/spawning a search worker or validating Exact causal tokens.
+        let structural_causal = match &request.causal {
+            CausalBasis::Await(_) => request.causal.clone(),
+            CausalBasis::Exact(_) => CausalBasis::Exact(Default::default()),
+        };
+        let initial_snapshot = self
+            .projection(&ctx, structural_causal, clock, preflight)
+            .await?;
+        let required = match &request.causal {
+            CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
+            CausalBasis::Exact(receipts) => receipts
+                .for_scope(ctx.scope())?
+                .into_iter()
+                .map(|receipt| receipt.seq())
+                .max()
+                .unwrap_or_default(),
+        };
         let pinned = self.pin_space(ctx.scope().clone())?;
         let handle = &pinned.handle;
         let aligned = self
-            .align(&ctx, &request.causal, handle, clock, preflight)
+            .align(
+                &ctx,
+                &request.causal,
+                required,
+                initial_snapshot,
+                handle,
+                clock,
+                preflight,
+            )
             .await?;
         let snapshot = aligned.snapshot;
         let state = aligned.state;
@@ -1022,6 +1063,12 @@ impl Eligible {
                 .has_readonly_abilities_in_space(&cut.scope.space_id);
         let note_root = root.filter(|_| !includes_pins);
         let scope_folders = [query.folder.as_ref(), note_root];
+        // 1. Validate pure caller-side filter syntax BEFORE probing target folder
+        //    existence so malformed filters cannot act as a folder existence oracle.
+        query
+            .filter
+            .validate_declared(&std::collections::BTreeMap::new())?;
+        // 2. Authorize target/project folders BEFORE Space-schema filter validation.
         let mut folders: Option<BTreeSet<FolderId>> = None;
         for folder in scope_folders.into_iter().flatten() {
             let descendants: BTreeSet<_> = snapshot
@@ -1035,6 +1082,12 @@ impl Eligible {
                 folders = Some(descendants);
             }
         }
+        // 3. Space-schema filter validation & exact note-set evaluation.
+        let mut nodes = snapshot
+            .filter_note_set(&query.filter)
+            .await?
+            .map(|set| dense_node_set_to_bitmap(set, cut.generation))
+            .transpose()?;
         let ordinals = folders.as_ref().map(|folders| {
             Arc::new(
                 folders
@@ -1061,11 +1114,6 @@ impl Eligible {
             }
             None => ordinals.clone(),
         };
-        let mut nodes = snapshot
-            .filter_note_set(&query.filter)
-            .await?
-            .map(|set| dense_node_set_to_bitmap(set, cut.generation))
-            .transpose()?;
         for folder in scope_folders.into_iter().flatten() {
             let mask = dense_node_set_to_bitmap(
                 snapshot.folder_subtree_set(folder).await?,

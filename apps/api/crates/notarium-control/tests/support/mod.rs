@@ -116,11 +116,13 @@ pub struct Catalog {
     pub ability_entries: Mutex<Vec<AbilitySummary>>,
     pub note_entries: Mutex<BTreeMap<(SpaceId, NoteId), CatalogNote>>,
     pub folder_entries: Mutex<BTreeMap<(SpaceId, FolderId), CatalogFolder>>,
+    pub pin_deadline: Mutex<Option<std::time::Instant>>,
     pub memory_calls: AtomicUsize,
 }
 struct TestSchedulePin {
     history: HistoryScope,
     summaries: Vec<AbilitySummary>,
+    deadline: Option<std::time::Instant>,
 }
 impl ScheduleAbilityLease for TestSchedulePin {
     fn history(&self) -> &HistoryScope {
@@ -128,6 +130,9 @@ impl ScheduleAbilityLease for TestSchedulePin {
     }
     fn abilities(&self) -> &[AbilitySummary] {
         &self.summaries
+    }
+    fn pin_deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
     }
     fn close(&mut self) -> PortFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -388,6 +393,7 @@ impl ControlCatalogPort for Catalog {
             let mut mismatched = refs
                 .iter()
                 .any(|reference| muted.contains(&reference.identity));
+            let mut project_unavailable = false;
             if let Some(folder_id) = &grant.project_root {
                 match self
                     .project(
@@ -405,14 +411,14 @@ impl ControlCatalogPort for Catalog {
                 {
                     Ok(_) => {}
                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                        mismatched = true;
+                        project_unavailable = true;
                     }
                     Err(err) => return Err(err),
                 }
             }
             let entries = self.ability_entries.lock().unwrap();
             let mut summaries = Vec::with_capacity(refs.len());
-            if !mismatched {
+            if !mismatched && !project_unavailable {
                 for reference in refs {
                     let Some(summary) = entries
                         .iter()
@@ -426,11 +432,19 @@ impl ControlCatalogPort for Catalog {
                     summaries.push(summary.clone());
                 }
             }
+            let deadline = *self.pin_deadline.lock().unwrap();
             let lease = Box::new(TestSchedulePin {
                 history: facts.history,
-                summaries: if mismatched { Vec::new() } else { summaries },
+                summaries: if mismatched || project_unavailable {
+                    Vec::new()
+                } else {
+                    summaries
+                },
+                deadline,
             }) as Box<dyn ScheduleAbilityLease>;
-            if mismatched {
+            if project_unavailable {
+                Ok(notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(lease))
+            } else if mismatched {
                 Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(lease))
             } else {
                 Ok(notarium_core::ports::ScheduleAbilityPin::Ready(lease))

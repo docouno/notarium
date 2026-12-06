@@ -708,4 +708,5 @@ CREATE TABLE revocation_events (
     CHECK (8 + 8 + coalesce(length(CAST(event_id AS BLOB)),0) <= 2048)
 ) STRICT;
 CREATE INDEX revocation_pending ON revocation_events(delivered_at,committed_at,event_id);
+CREATE INDEX revocation_pending_selector ON revocation_events(selector,event_id) WHERE delivered_at IS NULL;
 CREATE INDEX revocation_events_committed ON revocation_events(committed_at,event_id);

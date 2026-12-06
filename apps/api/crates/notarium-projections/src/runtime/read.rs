@@ -372,49 +372,57 @@ impl ProjectionEngine {
         query: Option<&RetainedQuery>,
     ) -> Result<ChosenRead, PortError> {
         let scope = ctx.scope();
-        // Fail closed on unauthorized callers, pure caller-side filter syntax,
-        // and target-Space causal incarnation mismatches BEFORE target note/folder
-        // visibility checks or `wait_for_cut` so none of those paths can act as a
-        // zero-taint existence or timing oracle.
+        let active_only = match query {
+            Some(RetainedQuery::Notes(notes)) => matches!(notes.lifecycle, LifecycleMask::Active),
+            Some(RetainedQuery::View(_)) | None => true,
+        };
+        // Fail closed on unauthorized Space callers first, then validate pure
+        // caller-side query syntax (`filter`, `sort`, `group_by`) and target-Space
+        // causal incarnation unconditionally (even during registration gaps)
+        // BEFORE waiting for cuts or checking target folder/view visibility so
+        // none of those paths can act as a zero-taint existence or timing oracle.
         self.preauthorize_projection_read(ctx, |permit| {
-            let active_only = match query {
-                Some(RetainedQuery::Notes(notes)) => {
-                    matches!(notes.lifecycle, LifecycleMask::Active)
-                }
-                Some(RetainedQuery::View(_)) | None => true,
-            };
-            can_view_space_entry(permit, ctx, permit.root_folder_id(), active_only)?;
-            match query {
-                Some(RetainedQuery::Notes(notes)) => {
-                    notes.filter.validate_declared(&BTreeMap::new())?;
-                }
-                Some(RetainedQuery::View(view)) => {
-                    view.filter.validate_declared(&BTreeMap::new())?;
-                }
-                None => {}
-            }
-            match causal {
-                CausalBasis::Await(watermarks) => {
-                    watermarks.required(scope)?;
-                }
-                CausalBasis::Exact(receipts) => {
-                    receipts.for_scope(scope)?;
-                }
-            }
-            match query {
-                Some(RetainedQuery::Notes(notes)) => can_view_query_entry(
-                    permit,
-                    ctx,
-                    permit.root_folder_id(),
-                    notes.folder.as_ref(),
-                    active_only,
-                )
-                .map(|_| ()),
-                Some(RetainedQuery::View(view)) => can_view_active(permit, ctx, &view.view.note),
-                None => Ok(()),
-            }
+            can_view_space_entry(permit, ctx, permit.root_folder_id(), active_only)
         })
         .await?;
+        let validate_pure_sort = |sort: &notarium_core::query::SortSpec| -> Result<(), PortError> {
+            for key in sort.keys() {
+                if let notarium_core::query::SortColumn::Field { key, .. } = &key.column
+                    && (key.is_empty() || key == "__proto__")
+                {
+                    return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+                }
+            }
+            Ok(())
+        };
+        match query {
+            Some(RetainedQuery::Notes(notes)) => {
+                notes.filter.validate_declared(&BTreeMap::new())?;
+                validate_pure_sort(&notes.sort)?;
+            }
+            Some(RetainedQuery::View(view)) => {
+                view.filter.validate_declared(&BTreeMap::new())?;
+                if let Some(sort) = &view.sort {
+                    validate_pure_sort(sort)?;
+                }
+                if view
+                    .group_by
+                    .as_deref()
+                    .is_some_and(|group| group.is_empty() || group == "__proto__")
+                {
+                    return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+                }
+            }
+            None => {}
+        }
+        match causal {
+            CausalBasis::Await(watermarks) => {
+                watermarks.required(scope)?;
+            }
+            CausalBasis::Exact(receipts) => {
+                receipts.for_scope(scope)?;
+            }
+        }
         let mut apply_overlay = query.is_some();
         loop {
             let erasure_floor = self
@@ -497,23 +505,6 @@ impl ProjectionEngine {
                 }
             };
             let (selections, overlay) = if let Some(receipts) = pending {
-                if let Some(query) = query {
-                    let permit = cut.live.try_read()?;
-                    match query {
-                        RetainedQuery::Notes(notes) => {
-                            can_view_query_entry(
-                                &permit,
-                                ctx,
-                                &cut.root_folder_id,
-                                notes.folder.as_ref(),
-                                matches!(notes.lifecycle, LifecycleMask::Active),
-                            )?;
-                        }
-                        RetainedQuery::View(view) => {
-                            can_view_active(&permit, ctx, &view.view.note)?;
-                        }
-                    }
-                }
                 match self.try_exact(ctx, &cut, receipts).await {
                     Ok(Some(overlay)) => overlay,
                     Ok(None) => {
@@ -977,19 +968,11 @@ impl ProjectionEngine {
             return Err(DomainError::ResourceNotFound.into());
         }
         within_budget(&ctx, async {
-            self.preauthorize_projection_read(&ctx, |permit| {
-                can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)?;
-                match &causal {
-                    CausalBasis::Await(watermarks) => {
-                        watermarks.required(ctx.scope())?;
-                    }
-                    CausalBasis::Exact(receipts) => {
-                        receipts.for_scope(ctx.scope())?;
-                    }
-                }
-                can_view_entry(permit, &ctx, &project.folder_id)
-            })
-            .await?;
+            let pre_permit = self
+                .preauthorize_projection_read(&ctx, |permit| {
+                    can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)
+                })
+                .await?;
             let required = match &causal {
                 CausalBasis::Await(watermarks) => watermarks.required(ctx.scope())?,
                 CausalBasis::Exact(receipts) => receipts
@@ -999,6 +982,14 @@ impl ProjectionEngine {
                     .max()
                     .unwrap_or(SpaceSeq::ZERO),
             };
+            if let Some(permit) = pre_permit
+                && required > permit.head()
+            {
+                let staged = ctx.with_staged_taint();
+                authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
+                ctx.commit_staged_taint(&staged);
+                return Err(DomainError::validation(ValidationReason::InvalidCutoff).into());
+            }
             let grace_wait = (ctx.budget.remaining / 4).min(PROJECT_COUNTS_WAIT_CAP);
             for attempt in 0..3 {
                 let staged = ctx.with_staged_taint();
@@ -1022,8 +1013,16 @@ impl ProjectionEngine {
                     };
                     let head = {
                         let permit = initial.live.read(&staged.budget).await?;
-                        can_view_entry(&permit, &staged, &project.folder_id)?;
-                        permit.head()
+                        can_view_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
+                        let head = permit.head();
+                        if required > head {
+                            authorize_space_entry(&permit, &staged, &initial.root_folder_id, true)?;
+                            ctx.commit_staged_taint(&staged);
+                            return Err(
+                                DomainError::validation(ValidationReason::InvalidCutoff).into()
+                            );
+                        }
+                        head
                     };
                     let target = head.max(required);
                     // Moving a subtree can change thousands of memberships at once. Wait
@@ -2083,6 +2082,10 @@ impl ViewGraphPort for ProjectionEngine {
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
+                        self.preauthorize_projection_read(&ctx, |permit| {
+                            can_view_space_entry(permit, &ctx, permit.root_folder_id(), true)
+                        })
+                        .await?;
                         let staged = ctx.with_staged_taint();
                         let state = self.reads.get(&cursor, &staged)?;
                         let RetainedQuery::View(query) = &state.query else {
@@ -2174,6 +2177,10 @@ impl ProjectionEngine {
                         Err(stale())
                     }
                     ReadRequest::Continue { cursor } => {
+                        self.preauthorize_projection_read(&ctx, |permit| {
+                            can_view_space_entry(permit, &ctx, permit.root_folder_id(), false)
+                        })
+                        .await?;
                         let staged = ctx.with_staged_taint();
                         let state = self.reads.get(&cursor, &staged)?;
                         let RetainedQuery::Notes(query) = &state.query else {
@@ -2802,12 +2809,10 @@ impl Snapshot {
         &self,
         filter: &FieldFilterAstV1,
     ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+        let permit = self.read_live().await?;
+        can_view_space_entry(&permit, &self.ctx, &self.published.root_folder_id, true)?;
         // Validate pure caller-side filter syntax before inspecting Space schema.
         filter.validate_declared(&BTreeMap::new())?;
-        let permit = self.read_live().await?;
-        if permit.space().lifecycle != SpaceLifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
         if let Err(err) = filter.validate_declared(&self.published.fields) {
             // Schema-disclosing `InvalidQuery` on a foreign Space must taint
             // the caller even when this snapshot is running in preflight mode.

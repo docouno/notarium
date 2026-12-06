@@ -151,13 +151,14 @@ impl ProjectionEngine {
         if !ctx.auth().spaces().contains_key(&scope.space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        {
+        let staged = ctx.with_staged_taint();
+        let target_cut = {
             let permit = self
                 .canonical
                 .live_visibility_fence()
-                .read_verified_for_projection(scope, &ctx.budget)
+                .read_verified_for_projection(scope, &staged.budget)
                 .await?;
-            super::read::can_view_space_entry(&permit, &ctx, permit.root_folder_id(), true)?;
+            super::read::can_view_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
             // Reject mismatched cursor scope/note/generation, target-Space causal
             // incarnation mismatches, and future target-Space cutoffs BEFORE
             // checking note visibility or awaiting foreign watermarks.
@@ -188,24 +189,43 @@ impl ProjectionEngine {
                 }
             }
             if let Err(err) = check_causal_head(&permit, target_required) {
-                ctx.auth().mark_chat_read_taint(permit.space(), false);
+                // Respect `SpaceKind::Instance` exemption when committing target
+                // `InvalidCutoff` taint.
+                let _ = authorize_entry(&staged, &permit);
+                ctx.commit_staged_taint(&staged);
                 return Err(err);
             }
-            super::read::can_view_active(&permit, &ctx, note)?;
-        }
-
-        let target_cut = tokio::select! {
-            biased;
-            _ = ctx.budget.cancellation.cancelled() => {
-                Err(cancelled_not_committed("chat_backlinks", "caller cancelled"))
+            drop(permit);
+            // Validate all causal watermarks (including non-target incarnations
+            // and cutoffs) and await required cuts BEFORE checking target note
+            // existence, so non-target watermarks cannot form a zero-taint note
+            // existence oracle and cancelled/timed-out waits leave live taint clean.
+            let cut_res = tokio::select! {
+                biased;
+                _ = ctx.budget.cancellation.cancelled() => {
+                    Err(cancelled_not_committed("chat_backlinks", "caller cancelled"))
+                }
+                result = tokio::time::timeout(
+                    ctx.budget.remaining.saturating_sub(started.elapsed()),
+                    self.chat_backlink_cut(&staged, &causal, after, started),
+                ) => {
+                    result.map_err(|_| deadline_not_committed("chat_backlinks", "causal cut unavailable"))?
+                }
+            };
+            match cut_res {
+                Ok(cut) => cut,
+                Err(err) => {
+                    if matches!(
+                        &err,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidCutoff
+                    ) {
+                        ctx.commit_staged_taint(&staged);
+                    }
+                    return Err(err);
+                }
             }
-            result = tokio::time::timeout(
-                ctx.budget.remaining.saturating_sub(started.elapsed()),
-                self.chat_backlink_cut(&ctx, &causal, after, started),
-            ) => {
-                result.map_err(|_| deadline_not_committed("chat_backlinks", "causal cut unavailable"))?
-            }
-        }?;
+        };
         let generation = target_cut.cut.generation;
         // Hide raw pagination state, including pages containing only private
         // threads. No source permit is held while scanning derived pages.
@@ -221,7 +241,7 @@ impl ProjectionEngine {
             }
             result = tokio::time::timeout(remaining, async {
                 let (mut verified, has_more) =
-                    self.visible_backlinks(&ctx, note, &target_cut, after, limit).await?;
+                    self.visible_backlinks(&staged, note, &target_cut, after, limit).await?;
                 let _admission = after
                     .is_none()
                     .then(|| self.current_admission(generation))
@@ -233,9 +253,10 @@ impl ProjectionEngine {
                     .get(&scope.space_id)
                     .ok_or(DomainError::ResourceNotFound)?
                     .permit;
-                authorize_entry(&ctx, target)?;
-                super::read::ensure_active(target, &ctx, note)?;
-                apply_delivered_taint(&ctx, &verified);
+                authorize_entry(&staged, target)?;
+                super::read::ensure_active(target, &staged, note)?;
+                apply_delivered_taint(&staged, &verified);
+                ctx.commit_staged_taint(&staged);
                 verified.visible.truncate(usize::from(limit.get()));
                 Ok(visible_page(scope, generation, note, has_more, verified))
             }) => {
@@ -355,7 +376,7 @@ impl ProjectionEngine {
             super::read::can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
             let required = watermarks.remove(target).unwrap_or(SpaceSeq::ZERO);
             if let Err(err) = check_causal_head(&permit, required) {
-                ctx.auth().mark_chat_read_taint(permit.space(), false);
+                let _ = authorize_entry(ctx, &permit);
                 return Err(err);
             }
             required.max(permit.required_erasure_seq())
@@ -396,8 +417,10 @@ impl ProjectionEngine {
                 {
                     continue;
                 }
-                // Observing a foreign Space's causal state taints a pinned run.
-                ctx.auth().mark_chat_read_taint(read.permit.space(), false);
+                // Stage taint on observing a foreign Space's causal state so
+                // `InvalidCutoff` or final delivery commits it while cancelled
+                // waits leave the caller's live taint latch untouched.
+                let _ = authorize_entry(&source_ctx, &read.permit);
                 check_causal_head(&read.permit, seq)?;
                 seq.max(read.permit.required_erasure_seq())
             };

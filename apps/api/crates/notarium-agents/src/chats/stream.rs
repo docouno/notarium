@@ -269,6 +269,10 @@ impl StreamState {
 
     fn apply_redaction(&mut self, redaction: &ThreadRedactionState) -> bool {
         let mut changed = false;
+        let affects_run = redaction
+            .watermark
+            .as_ref()
+            .is_none_or(|wm| wm.seq > self.head.base_seq);
         if self.terminal.is_none()
             && redaction.generation > self.base_redaction_gen
             && let Some(wm) = &redaction.watermark
@@ -281,7 +285,7 @@ impl StreamState {
         }
         if redaction.generation > self.observed_redaction_gen {
             self.observed_redaction_gen = redaction.generation;
-            if redaction.generation > self.base_redaction_gen {
+            if redaction.generation > self.base_redaction_gen && affects_run {
                 if let Some(step) = self.ephemeral.take()
                     && step.has_output()
                 {
@@ -901,6 +905,52 @@ mod redaction_watermark_tests {
         assert_eq!(state.head.seq, SpaceSeq::new(120).unwrap());
         assert_eq!(state.head.leaf, ThreadEntrySeq::new(4).unwrap());
         assert_eq!(state.head.revision, rev_r5);
+
+        // A run admitted AT OR AFTER a redaction's committed SpaceSeq (e.g. while
+        // the redaction was still waiting on GC before dropping its hold) must
+        // NOT be marked `redacted = true` or abort its ephemeral step when that
+        // redaction guard later drops and bumps `generation`.
+        let mut late_guard = hub.begin_thread_redaction(&scope, &thread);
+        let gen_while_pending = rx.borrow().generation;
+        let mut post_cut_state = StreamState {
+            head: HeadCursor {
+                base_seq: SpaceSeq::new(130).unwrap(),
+                seq: SpaceSeq::new(130).unwrap(),
+                leaf: ThreadEntrySeq::new(5).unwrap(),
+                revision: rev_r5.clone(),
+            },
+            base_redaction_gen: gen_while_pending,
+            observed_redaction_gen: gen_while_pending,
+            redacted: false,
+            terminal: None,
+            entry_tainted: false,
+            last_step: None,
+            ephemeral: Some(EphemeralStep {
+                step: 1,
+                base_leaf: ThreadEntrySeq::new(5).unwrap(),
+                text: "already-post-redaction".into(),
+                tool_calls: Vec::new(),
+                tool_call_bytes: 0,
+            }),
+            aborted_step: None,
+            sync_seq: 0,
+            ephemeral_seq: 0,
+        };
+        late_guard.record_watermark(
+            SpaceSeq::new(130).unwrap(),
+            Some(ThreadEntrySeq::new(4).unwrap()),
+            rev_r4,
+        );
+        drop(late_guard);
+        let post_drop = rx.borrow().clone();
+        assert_eq!(post_drop.generation, gen_while_pending + 1);
+        assert!(
+            !post_cut_state.apply_redaction(&post_drop),
+            "redaction completing at wm.seq <= base_seq must not mark a post-cut run redacted"
+        );
+        assert!(!post_cut_state.redacted);
+        assert!(post_cut_state.ephemeral.is_some());
+        assert!(post_cut_state.aborted_step.is_none());
     }
 }
 

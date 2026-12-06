@@ -125,6 +125,37 @@ impl AgentRunSupervisor {
                                 drop(admission);
                                 return;
                             }
+                            ClaimSettlement::StaleAuthority => {
+                                self.clear_abandoned_claim(&run.scope, &run.thread, Some(&run.id));
+                                if let Some(prev) = fallback_predecessor.take()
+                                    && prev.owner.check().is_ok()
+                                {
+                                    self.finish_and_remove_run(
+                                        &run,
+                                        result.as_ref().err().cloned().or(Some(error)),
+                                    );
+                                    self.restore_predecessor(
+                                        (prev.scope.space_id.clone(), prev.thread.clone()),
+                                        Some(Arc::clone(&prev)),
+                                    );
+                                    *tracked_run = Arc::clone(&prev);
+                                    run = prev;
+                                    result = Ok(());
+                                    unsettled = None;
+                                    pending_stalls = 0;
+                                    internal_retries = 0;
+                                    ran_shutdown_dismiss = false;
+                                    delay = Duration::from_millis(25);
+                                    drop(admission);
+                                    continue;
+                                }
+                                if !self.inner.shutdown.is_cancelled() {
+                                    let _ = self.refresh_head(&run, None, true).await;
+                                }
+                                self.finish_and_remove_run(&run, result.err().or(Some(error)));
+                                drop(admission);
+                                return;
+                            }
                             ClaimSettlement::Abandoned
                             | ClaimSettlement::Uncertain
                             | ClaimSettlement::Pending => {
@@ -576,6 +607,7 @@ impl AgentRunSupervisor {
                                 },
                                 project_hint: run.project.clone(),
                                 active_role: None,
+                                expected_project_hint: Default::default(),
                             },
                         },
                     )

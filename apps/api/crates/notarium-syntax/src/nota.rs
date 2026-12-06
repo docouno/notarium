@@ -610,7 +610,11 @@ fn advance_yaml_inline_state(text: &str, open_quote: &mut Option<char>, flow_dep
         }
         match ch {
             '#' if prev.is_none_or(|c| c == ' ' || c == '\t') => break,
-            '"' | '\'' => *open_quote = Some(ch),
+            '"' | '\''
+                if prev.is_none_or(|c| matches!(c, ' ' | '\t' | ':' | ',' | '[' | '{' | '-')) =>
+            {
+                *open_quote = Some(ch);
+            }
             '[' | '{' => *flow_depth = flow_depth.saturating_add(1),
             ']' | '}' => *flow_depth = flow_depth.saturating_sub(1),
             _ => {}
@@ -738,7 +742,23 @@ mod tests {
         assert_eq!(recover_top_level_id(&after_second_doc), None);
 
         let after_leading_doc_start = format!("---\nkind: list\nid: {}\nbad: [", key.as_str());
-        assert_eq!(recover_top_level_id(&after_leading_doc_start), Some(key));
+        assert_eq!(
+            recover_top_level_id(&after_leading_doc_start),
+            Some(key.clone())
+        );
+
+        let apostrophe_in_plain_scalar =
+            format!("title: Bob's dashboard\nid: {}\nbad: [", key.as_str());
+        assert_eq!(
+            recover_top_level_id(&apostrophe_in_plain_scalar),
+            Some(key.clone())
+        );
+
+        let double_quote_in_plain_scalar = format!("title: foo\"bar\nid: {}\nbad: [", key.as_str());
+        assert_eq!(
+            recover_top_level_id(&double_quote_in_plain_scalar),
+            Some(key)
+        );
     }
 
     #[test]

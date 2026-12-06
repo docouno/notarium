@@ -280,6 +280,35 @@ pub enum EpisodeSelector {
     Id(EpisodeId),
     Name(String),
 }
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", content = "project", rename_all = "snake_case")]
+pub enum ExpectedEpisodeProject {
+    /// No optimistic precondition on the session's stored `project_hint`.
+    #[default]
+    Any,
+    /// Require the session's stored `project_hint` to be `None`.
+    Unscoped,
+    /// Require the session's stored `project_hint` to equal this project.
+    Project(FolderRef),
+}
+
+impl ExpectedEpisodeProject {
+    pub fn exact(project: Option<FolderRef>) -> Self {
+        match project {
+            Some(folder) => Self::Project(folder),
+            None => Self::Unscoped,
+        }
+    }
+
+    pub fn matches(&self, current: Option<&FolderRef>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unscoped => current.is_none(),
+            Self::Project(expected) => current == Some(expected),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
@@ -290,6 +319,10 @@ pub struct StartEpisode {
     /// starting or resuming this session (forbidden for `BearerScope::Read`).
     #[serde(default)]
     pub active_role: Option<AbilityRef>,
+    /// Optimistic precondition on the session's stored `project_hint` so
+    /// bare-name role resolution cannot race a concurrent project switch.
+    #[serde(default)]
+    pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug)]
 pub enum EpisodeStartResult {
@@ -310,6 +343,10 @@ pub struct BindEpisodeRole {
     pub project_hint: Option<FolderRef>,
     #[serde(default)]
     pub clear_project_hint: bool,
+    /// Optimistic precondition on the stored `project_hint` when inheriting the
+    /// session's project during bare-name role resolution.
+    #[serde(default)]
+    pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum EpisodeMutation {

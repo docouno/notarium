@@ -780,27 +780,66 @@ impl WriteResources {
             Transaction::Postgres(mut tx) => {
                 if let Some(pin_deadline) = schedule_pin.as_ref().and_then(|pin| pin.pin_deadline())
                 {
+                    const PIN_ABORT_THRESHOLD: Duration = Duration::from_millis(150);
+                    const PIN_COMMIT_POST_SAFETY: Duration = Duration::from_millis(25);
+                    const MAX_PG_COMMIT_TIMEOUT: Duration = Duration::from_secs(29);
                     let rem = pin_deadline.saturating_duration_since(std::time::Instant::now());
-                    if rem <= Duration::from_millis(150) {
+                    if rem <= PIN_ABORT_THRESHOLD {
                         let _ = tx.rollback().await;
                         Err(PortError::DeadlineExceeded(lease::budget_failure(
                             CommitEffect::NotCommitted,
                         )))
                     } else {
-                        let commit_ms = rem
-                            .saturating_sub(Duration::from_millis(75))
-                            .as_millis()
-                            .clamp(1, i32::MAX as u128);
+                        let reserve = if rem > Duration::from_millis(600) {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_millis(125)
+                        };
+                        let set_config_budget = rem
+                            .saturating_sub(if rem > Duration::from_millis(600) {
+                                Duration::from_millis(300)
+                            } else {
+                                PIN_ABORT_THRESHOLD
+                            })
+                            .min(Duration::from_secs(5));
+                        let commit_budget = rem.saturating_sub(reserve).min(MAX_PG_COMMIT_TIMEOUT);
+                        let commit_ms = commit_budget.as_millis().clamp(1, i32::MAX as u128);
                         let setting = format!("{commit_ms}ms");
-                        match sqlx::query("SELECT set_config('statement_timeout',$1,true)")
-                            .bind(&setting)
-                            .execute(&mut *tx)
-                            .await
+                        match tokio::time::timeout(
+                            set_config_budget,
+                            sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+                                .bind(&setting)
+                                .execute(&mut *tx),
+                        )
+                        .await
                         {
-                            Ok(_) => tx.commit().await.map_err(database),
-                            Err(err) => {
+                            Ok(Ok(_)) => {
+                                let rem_after = pin_deadline
+                                    .saturating_duration_since(std::time::Instant::now());
+                                let required = Duration::from_millis(commit_ms as u64)
+                                    .saturating_add(PIN_COMMIT_POST_SAFETY);
+                                if rem_after < required {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(25),
+                                        tx.rollback(),
+                                    )
+                                    .await;
+                                    Err(PortError::DeadlineExceeded(lease::budget_failure(
+                                        CommitEffect::NotCommitted,
+                                    )))
+                                } else {
+                                    tx.commit().await.map_err(database)
+                                }
+                            }
+                            Ok(Err(err)) => {
                                 let _ = tx.rollback().await;
                                 Err(database_not_committed(err))
+                            }
+                            Err(_) => {
+                                drop(tx);
+                                Err(PortError::DeadlineExceeded(lease::budget_failure(
+                                    CommitEffect::NotCommitted,
+                                )))
                             }
                         }
                     }

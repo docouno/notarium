@@ -1,7 +1,7 @@
 use super::*;
 
 enum ClaimedApproval {
-    SpaceUnavailable,
+    SpaceUnavailable(Option<Box<dyn ScheduleAbilityLease>>),
     RoleChanged(
         Option<Box<dyn ScheduleAbilityLease>>,
         BTreeSet<AbilityIdentity>,
@@ -64,13 +64,6 @@ impl ControlService {
         budget
             .run(
                 async {
-                    let history = match self.schedule_history(&current, scope).await {
-                        Ok(history) => history,
-                        Err(error) if hidden(&error) => {
-                            return Ok(Some(ClaimedApproval::SpaceUnavailable));
-                        }
-                        Err(error) => return Err(error),
-                    };
                     match self
                         .pin_schedule_approval(
                             current,
@@ -81,14 +74,13 @@ impl ControlService {
                         )
                         .await?
                     {
+                        PinnedScheduleApproval::ProjectUnavailable(pin) => {
+                            Ok(Some(ClaimedApproval::SpaceUnavailable(pin)))
+                        }
                         PinnedScheduleApproval::RoleChanged(pin) => {
                             Ok(Some(ClaimedApproval::RoleChanged(pin, mutes)))
                         }
-                        PinnedScheduleApproval::Ready(mut pin) => {
-                            if let Err(error) = history.check(pin.history()) {
-                                let _ = pin.close().await;
-                                return Err(error.into());
-                            }
+                        PinnedScheduleApproval::Ready(pin) => {
                             Ok(Some(ClaimedApproval::Ready(pin, mutes)))
                         }
                     }
@@ -127,8 +119,8 @@ impl ControlService {
                     let snapshot = (pin.abilities().to_vec(), pin.history().clone(), mutes);
                     (Ok(Some(Ok(snapshot))), Some(pin))
                 }
-                Ok(Some(ClaimedApproval::SpaceUnavailable)) => {
-                    (Ok(Some(Err((SchedulePauseReason::SpaceUnavailable, None)))), None)
+                Ok(Some(ClaimedApproval::SpaceUnavailable(pin))) => {
+                    (Ok(Some(Err((SchedulePauseReason::SpaceUnavailable, None)))), pin)
                 }
                 Ok(Some(ClaimedApproval::RoleChanged(pin, mutes))) => {
                     (Ok(Some(Err((SchedulePauseReason::RoleChanged, Some(mutes))))), pin)

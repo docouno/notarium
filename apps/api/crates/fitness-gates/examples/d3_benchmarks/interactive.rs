@@ -134,6 +134,7 @@ fn ns(t: Duration) -> u64 {
     u64::try_from(t.as_nanos()).expect("duration fits u64 ns")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     worker: usize,
     users: usize,
@@ -222,7 +223,9 @@ fn write_json(path: &Path, val: &Value) {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 pub(super) async fn series(args: &[String]) {
-    assert!(!cfg!(debug_assertions), "release executable required");
+    if cfg!(debug_assertions) {
+        panic!("release executable required");
+    }
     let a = args;
     assert_eq!(a.len(), 4, "expected backend, users, output and data path");
     let users: usize = a[1].parse().unwrap();

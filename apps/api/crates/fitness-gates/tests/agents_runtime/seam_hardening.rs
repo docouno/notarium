@@ -5755,6 +5755,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                     },
                     project_hint: Some(active_gone_proj.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -5861,6 +5862,7 @@ async fn closed_chat_episode_recovers_and_role_typo_leaves_no_orphan(
                     },
                     project_hint: Some(role_proj.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -12773,6 +12775,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -12801,6 +12804,7 @@ async fn authority_narrowing_chat_and_replay_seams(
                             active_role: sched_role.clone(),
                             project_hint: Some(sa_p1.clone()),
                             clear_project_hint: false,
+                            expected_project_hint: Default::default(),
                         }),
                     },
                 )
@@ -14639,6 +14643,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     },
                     project_hint: Some(s1_p2.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -14660,6 +14665,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                     },
                     project_hint: Some(s2_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -14693,6 +14699,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         selector: EpisodeSelector::Id(ep_s1_p2.clone()),
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -14710,6 +14717,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         selector: EpisodeSelector::Name("ep-s2".into()),
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -14728,6 +14736,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         selector: EpisodeSelector::Name("ep-s2".into()),
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -14749,6 +14758,7 @@ async fn episodes_context_and_ability_overlay_replay_hardening(
                         },
                         project_hint: None,
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -15725,6 +15735,7 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
                     },
                     project_hint: Some(s2_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -16248,7 +16259,52 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
         "use_skill failing BudgetExceeded on foreign consented skill MUST commit caller BranchTaint"
     );
 
-    // list_notes frontmatter schema probe on consented foreign Space commits BranchTaint even on ValidationFailed.
+    // list_notes pure syntax error (`not-a-date`) must fail BEFORE resolving the foreign
+    // project (zero taint), whereas a syntactically valid frontmatter schema probe on the
+    // consented foreign Space commits BranchTaint even on ValidationFailed.
+    let run_syntax_auth = owner
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]),
+            pscope.space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap();
+    let syntax_probe = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: AccountContext::new(run_syntax_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                ]),
+            },
+            "list_notes",
+            json!({
+                "project": format!("{}/h-s2-p1", s2.slug),
+                "fieldDay": ["note.nonexistent_schema_key:not-a-date"],
+            }),
+        )
+        .await;
+    assert!(
+        matches!(
+            syntax_probe,
+            Err(PortError::Domain(DomainError::ValidationFailed { .. }))
+        ),
+        "malformed fieldDay syntax must fail ValidationFailed, got {:?}",
+        syntax_probe.err()
+    );
+    assert!(
+        !run_syntax_auth.taint().is_tainted(),
+        "list_notes pure syntax error must reject before foreign project resolution without tainting"
+    );
+
     let run_schema = AgentRunId::from_bytes([0xE9, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let run_schema_auth = owner
         .auth()
@@ -16276,7 +16332,7 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             "list_notes",
             json!({
                 "project": format!("{}/h-s2-p1", s2.slug),
-                "fieldDay": ["note.nonexistent_schema_key:not-a-date"],
+                "fieldDay": ["note.nonexistent_schema_key:2026-01-01"],
             }),
         )
         .await;
@@ -16285,7 +16341,7 @@ async fn authority_cursors_oracles_and_trashed_ancestry_hardening(
             schema_probe,
             Err(PortError::Domain(DomainError::ValidationFailed { .. }))
         ),
-        "invalid fieldDay predicate must fail ValidationFailed, got {:?}",
+        "undeclared fieldDay schema probe must fail ValidationFailed, got {:?}",
         schema_probe.err()
     );
     assert!(
@@ -16865,6 +16921,7 @@ async fn authority_and_cursor_edge_seams(
                     },
                     project_hint: Some(s1_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -16884,6 +16941,7 @@ async fn authority_and_cursor_edge_seams(
                         },
                         project_hint: Some(s2_p1.clone()),
                         active_role: None,
+                        expected_project_hint: Default::default(),
                     },
                 },
             )
@@ -16901,6 +16959,7 @@ async fn authority_and_cursor_edge_seams(
                     selector: EpisodeSelector::Name("dup-vis-hid".into()),
                     project_hint: Some(s1_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -17726,6 +17785,7 @@ async fn oracle_and_link_many_seams(
                     },
                     project_hint: Some(s2_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -18428,6 +18488,7 @@ async fn foreign_oracle_and_management_seams(
                     },
                     project_hint: Some(s2_p1.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -22007,6 +22068,7 @@ async fn verify_part_i_mcp_hardening(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -23055,6 +23117,7 @@ async fn verify_part_j_cross_space_role_and_validation_hardening(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -23236,6 +23299,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -23263,6 +23327,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -25022,6 +25087,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 project: None,
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
+                approved_abilities: Default::default(),
             },
             notarium_core::ports::Cancellation::default(),
         )
@@ -25066,6 +25132,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 project: None,
                 extra_spaces: Default::default(),
                 project_folders: Default::default(),
+                approved_abilities: Default::default(),
             },
             notarium_core::ports::Cancellation::default(),
         )

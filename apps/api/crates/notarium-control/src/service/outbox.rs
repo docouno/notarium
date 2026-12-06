@@ -229,9 +229,10 @@ impl ControlService {
             let mut commit_timed_out = false;
             if is_sqlite {
                 // On SQLite, `sqlx`'s worker thread cannot cancel a queued COMMIT
-                // once dispatched; keep owning the commit result until completion
-                // (or service shutdown) so local revocations are never left
-                // committed without delivering to `revoker`.
+                // once dispatched; spawn the commit so any attached `schedule_pin`
+                // and OS `file_fence` stay held until DB completion even if
+                // service shutdown interrupts our wait.
+                let commit_handle = tx.spawn_commit();
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {
@@ -240,26 +241,39 @@ impl ControlService {
                             CommitEffect::Unknown,
                         ));
                     }
-                    res = tx.commit() => res?,
+                    res = commit_handle => {
+                        res.map_err(|_| unavailable(
+                            "control revocation commit worker failed",
+                            CommitEffect::Unknown,
+                        ))??;
+                    }
                 }
             } else {
                 let pin_deadline = tx.pin_deadline();
                 let pg_commit_budget = match pin_deadline {
                     Some(dl) => {
-                        let rem = dl
-                            .saturating_duration_since(std::time::Instant::now())
-                            .saturating_sub(Duration::from_millis(100));
-                        if rem.is_zero() {
-                            let _ = tx.rollback().await;
+                        let rem = dl.saturating_duration_since(std::time::Instant::now());
+                        if rem <= Duration::from_millis(150) {
+                            let rollback_handle = tx.spawn_rollback();
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(500), rollback_handle)
+                                    .await;
                             return Err(unavailable(
                                 "canonical schedule pin expired before control commit",
                                 CommitEffect::NotCommitted,
                             ));
                         }
+                        // Strictly longer than `WriteResources::commit`'s PG
+                        // `statement_timeout` (at most `min(rem - 125ms, 29s)`),
+                        // so server-side timeout aborts cleanly before client wait.
                         rem.min(DETACHED_DELIVERY_BUDGET)
                     }
                     None => DETACHED_DELIVERY_BUDGET,
                 };
+                // Detach DB commit onto its own task so timing out or shutting
+                // down never drops `WriteResources` (and its held canonical
+                // `schedule_pin` `FOR SHARE` lock) while PG `COMMIT` is in flight.
+                let commit_handle = tx.spawn_commit();
                 let commit_outcome = tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {
@@ -268,11 +282,17 @@ impl ControlService {
                             CommitEffect::Unknown,
                         ));
                     }
-                    res = tokio::time::timeout(pg_commit_budget, tx.commit()) => res,
+                    res = tokio::time::timeout(pg_commit_budget, commit_handle) => res,
                 };
                 match commit_outcome {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Err(err),
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => return Err(err),
+                    Ok(Err(_)) => {
+                        return Err(unavailable(
+                            "control revocation commit worker failed",
+                            CommitEffect::Unknown,
+                        ));
+                    }
                     Err(_) => {
                         commit_timed_out = true;
                     }

@@ -1332,6 +1332,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         project: None,
         extra_spaces: BTreeSet::new(),
         project_folders: BTreeSet::new(),
+        approved_abilities: Vec::new(),
     };
     let mut first = store
         .acquire_egress(account(), request.clone(), Cancellation::default())
@@ -1383,6 +1384,7 @@ async fn nested_chat_egress_dependencies(store: &CanonicalStore) {
         project: None,
         extra_spaces: BTreeSet::new(),
         project_folders: BTreeSet::new(),
+        approved_abilities: Vec::new(),
     };
     assert!(
         matches!(

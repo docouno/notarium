@@ -789,6 +789,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -1639,7 +1640,8 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
             lease.close().await.unwrap();
         }
-        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
+        notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease)
+        | notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
             lease.close().await.unwrap();
             panic!("unshadowed unqualified note link must pin Ready");
         }
@@ -1672,13 +1674,30 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
                     },
                     slug: "unhealthy-same-id-shadow".into(),
                     class: DocClass::Skill,
-                    carrier: "---\nkind: skill\n---\nMISSING_NAME_UNHEALTHY\n".into(),
+                    carrier: "---\nkind: skill\nname: \"   \"\n---\nBLANK_NAME_UNHEALTHY\n".into(),
                     folder_page: false,
                 },
             },
         )
         .await
         .unwrap();
+    let shadow_summary = fixture
+        .canonical
+        .ability_summary(
+            admin_refreshed.clone(),
+            AbilityIdentity::Note {
+                note: notarium_core::model::NoteRef {
+                    space_id: shared.space.id.clone(),
+                    note_id: inst_skill_note_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !shadow_summary.healthy,
+        "shadowing note must be genuinely unhealthy before testing Keeper pin mismatch"
+    );
     match fixture
         .canonical
         .pin_schedule_abilities_checked(
@@ -1692,7 +1711,8 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         notarium_core::ports::ScheduleAbilityPin::Mismatched(mut lease) => {
             lease.close().await.unwrap();
         }
-        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease) => {
+        notarium_core::ports::ScheduleAbilityPin::Ready(mut lease)
+        | notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(mut lease) => {
             lease.close().await.unwrap();
             panic!(
                 "same-Space note with matching NoteId must shadow unqualified Note link under Keeper auth"

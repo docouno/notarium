@@ -981,10 +981,19 @@ pub(super) async fn pin_schedule_checked(
         }
     }
 
-    let (mut guard, history, abilities, matched) = loop {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum PinOutcome {
+        Ready,
+        Mismatched,
+        ProjectUnavailable,
+    }
+    let started = std::time::Instant::now();
+    let (mut guard, history, abilities, outcome) = loop {
+        let mut iter_budget = ctx.budget.clone();
+        iter_budget.remaining = ctx.budget.remaining.saturating_sub(started.elapsed());
         let mut guard = store
             .pin_disclosure(
-                &ctx.budget,
+                &iter_budget,
                 &pin_spaces,
                 &ctx.budget.cancellation,
                 super::egress::PgDisclosureMode::HoldForShare,
@@ -993,7 +1002,7 @@ pub(super) async fn pin_schedule_checked(
         let snapshot_deadline = guard.snapshot_deadline();
         let attempt = {
             let query = async {
-                let (history, abilities, matched, needs_inst_pin) = {
+                let (history, abilities, outcome, needs_inst_pin) = {
                     let mut tx = guard.connection();
                     let mut spaces = BTreeMap::new();
                     let mut mismatched = initial_mismatch;
@@ -1003,7 +1012,10 @@ pub(super) async fn pin_schedule_checked(
                             Err(PortError::Domain(DomainError::ResourceNotFound))
                                 if sid != &target_space =>
                             {
-                                mismatched = true;
+                                // Skip missing secondary (Instance) Space without
+                                // forcing `mismatched`: if `refs` requires it, the
+                                // per-ref lookup below marks `mismatched`; otherwise
+                                // target-Space-only slug schedules stay valid.
                                 continue;
                             }
                             Err(err) => return Err(err),
@@ -1012,7 +1024,8 @@ pub(super) async fn pin_schedule_checked(
                             if sid == &target_space {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            mismatched = true;
+                            // Keep the `FOR SHARE` lock on the inactive secondary
+                            // Space row, but omit it from active slug candidates.
                             continue;
                         }
                         spaces.insert(sid.clone(), rec);
@@ -1024,6 +1037,7 @@ pub(super) async fn pin_schedule_checked(
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    let mut project_unavailable = false;
                     if let Some(project) = &grant.project_root {
                         let reference = FolderRef {
                             space_id: target_space.clone(),
@@ -1032,35 +1046,46 @@ pub(super) async fn pin_schedule_checked(
                         match folder_metadata(&mut tx, ctx.auth(), target_rec, reference).await {
                             Ok((_, row)) if row.is_project => {}
                             Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                mismatched = true;
+                                project_unavailable = true;
                             }
                             Err(err) => return Err(err),
                         }
                     }
                     let mut abilities = Vec::with_capacity(refs.len());
                     let mut live_ancestry = FolderAncestryCache::default();
-                    if !mismatched {
-                        for reference in &refs {
-                            let AbilityIdentity::Note { note } = &reference.identity else {
-                                continue;
-                            };
-                            let Some(space_rec) = spaces.get(&note.space_id) else {
-                                mismatched = true;
-                                break;
-                            };
-                            if crate::runtime::is_note_purge_fenced_tx(
-                                &mut tx,
-                                &note.space_id,
-                                note.note_id.as_str(),
-                            )
-                            .await?
-                            {
-                                mismatched = true;
-                                break;
-                            }
-                            let head =
-                                match load_note_head_row_tx(&mut tx, &note.space_id, &note.note_id)
-                                    .await
+                    if project_unavailable {
+                        (
+                            target_rec.scope.clone(),
+                            Vec::new(),
+                            PinOutcome::ProjectUnavailable,
+                            false,
+                        )
+                    } else {
+                        if !mismatched {
+                            for reference in &refs {
+                                let AbilityIdentity::Note { note } = &reference.identity else {
+                                    continue;
+                                };
+                                let Some(space_rec) = spaces.get(&note.space_id) else {
+                                    mismatched = true;
+                                    break;
+                                };
+                                if crate::runtime::is_note_purge_fenced_tx(
+                                    &mut tx,
+                                    &note.space_id,
+                                    note.note_id.as_str(),
+                                )
+                                .await?
+                                {
+                                    mismatched = true;
+                                    break;
+                                }
+                                let head = match load_note_head_row_tx(
+                                    &mut tx,
+                                    &note.space_id,
+                                    &note.note_id,
+                                )
+                                .await
                                 {
                                     Ok(head) => head,
                                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
@@ -1069,230 +1094,261 @@ pub(super) async fn pin_schedule_checked(
                                     }
                                     Err(err) => return Err(err),
                                 };
-                            let Some(current) = summary_from_note_tx(
-                                &mut tx,
-                                ctx.auth(),
-                                space_rec,
-                                &note.note_id,
-                                &head.parent_folder_id,
-                                &head.slug,
-                                &head.head_rev_id,
-                                head.doc_class,
-                                head.lifecycle,
-                                head.content_digest,
-                                head.updated_seq,
-                                None,
-                                None,
-                                &mut live_ancestry,
-                                false,
-                            )
-                            .await?
-                            else {
-                                mismatched = true;
-                                break;
-                            };
-                            if !current.healthy || &current.reference != reference {
-                                mismatched = true;
-                                break;
-                            }
-                            abilities.push(current);
-                        }
-                    }
-                    // Guard slug-based and unqualified note-ID skill links on any pinned Role
-                    // against higher-precedence shadowing or equal-precedence ambiguity.
-                    let needs_slug_check = !mismatched
-                        && abilities.iter().any(|item| {
-                            item.kind == AbilityKind::Role
-                                && item
-                                    .skill_links
-                                    .iter()
-                                    .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
-                        });
-                    let need_inst_for_pin = (needs_slug_check || mismatched)
-                        && inst_space.as_ref().is_some_and(|inst| {
-                            ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
-                        });
-                    if need_inst_for_pin {
-                        (target_rec.scope.clone(), Vec::new(), !mismatched, true)
-                    } else {
-                        if needs_slug_check {
-                            let mut live_catalog = Vec::new();
-                            for space_rec in spaces.values() {
-                                if let Some(root_ab) = find_active_abilities_folder_tx(
+                                let Some(current) = summary_from_note_tx(
                                     &mut tx,
-                                    &space_rec.scope.space_id,
-                                    &space_rec.root_folder_id,
+                                    ctx.auth(),
+                                    space_rec,
+                                    &note.note_id,
+                                    &head.parent_folder_id,
+                                    &head.slug,
+                                    &head.head_rev_id,
+                                    head.doc_class,
+                                    head.lifecycle,
+                                    head.content_digest,
+                                    head.updated_seq,
+                                    None,
+                                    None,
+                                    &mut live_ancestry,
+                                    false,
                                 )
                                 .await?
-                                {
-                                    let ab_scope = if space_rec.space.kind == SpaceKind::Instance {
-                                        AbilityScope::Instance
-                                    } else {
-                                        AbilityScope::Space(space_rec.scope.space_id.clone())
-                                    };
-                                    scan_abilities_folder_tx(
-                                        &mut tx,
-                                        ctx.auth(),
-                                        space_rec,
-                                        &root_ab,
-                                        ab_scope,
-                                        &mut live_ancestry,
-                                        &mut live_catalog,
-                                        true,
-                                    )
-                                    .await?;
+                                else {
+                                    mismatched = true;
+                                    break;
+                                };
+                                if !current.healthy || &current.reference != reference {
+                                    mismatched = true;
+                                    break;
                                 }
-                                if space_rec.scope.space_id == target_space
-                                    && let Some(project_id) = &grant.project_root
-                                    && let Some(proj_ab) = find_active_abilities_folder_tx(
+                                abilities.push(current);
+                            }
+                        }
+                        // Guard slug-based and unqualified note-ID skill links on any pinned Role
+                        // against higher-precedence shadowing or equal-precedence ambiguity.
+                        let needs_slug_check = !mismatched
+                            && abilities.iter().any(|item| {
+                                item.kind == AbilityKind::Role
+                                    && item
+                                        .skill_links
+                                        .iter()
+                                        .any(|link| matches!(link, AbilitySkillLink::Slug(_)))
+                            });
+                        let need_inst_for_pin = (needs_slug_check || mismatched)
+                            && inst_space.as_ref().is_some_and(|inst| {
+                                ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
+                            });
+                        if need_inst_for_pin {
+                            (
+                                target_rec.scope.clone(),
+                                Vec::new(),
+                                if mismatched {
+                                    PinOutcome::Mismatched
+                                } else {
+                                    PinOutcome::Ready
+                                },
+                                true,
+                            )
+                        } else {
+                            if needs_slug_check {
+                                let mut live_catalog = Vec::new();
+                                for space_rec in spaces.values() {
+                                    if let Some(root_ab) = find_active_abilities_folder_tx(
                                         &mut tx,
                                         &space_rec.scope.space_id,
-                                        project_id,
+                                        &space_rec.root_folder_id,
                                     )
                                     .await?
-                                {
-                                    let ab_scope = AbilityScope::Project(FolderRef {
-                                        space_id: target_space.clone(),
-                                        folder_id: project_id.clone(),
-                                    });
-                                    scan_abilities_folder_tx(
-                                        &mut tx,
-                                        ctx.auth(),
-                                        space_rec,
-                                        &proj_ab,
-                                        ab_scope,
-                                        &mut live_ancestry,
-                                        &mut live_catalog,
-                                        true,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            let unmuted_live: Vec<&AbilitySummary> = live_catalog
-                                .iter()
-                                .filter(|cand| !muted.contains(&cand.reference.identity))
-                                .collect();
-                            'slug_shadow: for role in
-                                abilities.iter().filter(|a| a.kind == AbilityKind::Role)
-                            {
-                                for link in &role.skill_links {
-                                    if let AbilitySkillLink::Slug(slug) = link {
-                                        let winners =
-                                            notarium_core::ports::select_best_slug_matches(
-                                                role,
-                                                slug,
-                                                &unmuted_live,
-                                            );
-                                        if !winners.is_empty()
-                                            && (winners.len() != 1
-                                                || !refs.contains(&winners[0].reference))
+                                    {
+                                        let ab_scope = if space_rec.space.kind
+                                            == SpaceKind::Instance
                                         {
-                                            mismatched = true;
-                                            break 'slug_shadow;
+                                            AbilityScope::Instance
+                                        } else {
+                                            AbilityScope::Space(space_rec.scope.space_id.clone())
+                                        };
+                                        scan_abilities_folder_tx(
+                                            &mut tx,
+                                            ctx.auth(),
+                                            space_rec,
+                                            &root_ab,
+                                            ab_scope,
+                                            &mut live_ancestry,
+                                            &mut live_catalog,
+                                            true,
+                                        )
+                                        .await?;
+                                    }
+                                    if space_rec.scope.space_id == target_space
+                                        && let Some(project_id) = &grant.project_root
+                                        && let Some(proj_ab) = find_active_abilities_folder_tx(
+                                            &mut tx,
+                                            &space_rec.scope.space_id,
+                                            project_id,
+                                        )
+                                        .await?
+                                    {
+                                        let ab_scope = AbilityScope::Project(FolderRef {
+                                            space_id: target_space.clone(),
+                                            folder_id: project_id.clone(),
+                                        });
+                                        scan_abilities_folder_tx(
+                                            &mut tx,
+                                            ctx.auth(),
+                                            space_rec,
+                                            &proj_ab,
+                                            ab_scope,
+                                            &mut live_ancestry,
+                                            &mut live_catalog,
+                                            true,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                let unmuted_live: Vec<&AbilitySummary> = live_catalog
+                                    .iter()
+                                    .filter(|cand| !muted.contains(&cand.reference.identity))
+                                    .collect();
+                                'slug_shadow: for role in
+                                    abilities.iter().filter(|a| a.kind == AbilityKind::Role)
+                                {
+                                    for link in &role.skill_links {
+                                        if let AbilitySkillLink::Slug(slug) = link {
+                                            let winners =
+                                                notarium_core::ports::select_best_slug_matches(
+                                                    role,
+                                                    slug,
+                                                    &unmuted_live,
+                                                );
+                                            if !winners.is_empty()
+                                                && (winners.len() != 1
+                                                    || !refs.contains(&winners[0].reference))
+                                            {
+                                                mismatched = true;
+                                                break 'slug_shadow;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if !mismatched {
-                            // Unqualified note-ID links prefer a skill in the role's own Space
-                            // over an Instance-Space fallback with the same `NoteId`.
-                            'note_shadow: for role in
-                                abilities.iter().filter(|a| a.kind == AbilityKind::Role)
-                            {
-                                let Some(role_note) = role.reference.note_ref() else {
-                                    continue;
-                                };
-                                if role.reference.scope == AbilityScope::Instance {
-                                    continue;
-                                }
-                                let Some(role_space_rec) = spaces.get(&role_note.space_id) else {
-                                    continue;
-                                };
-                                for link in &role.skill_links {
-                                    let AbilitySkillLink::Note {
-                                        space_id: None,
-                                        note_id,
-                                    } = link
+                            if !mismatched {
+                                // Unqualified note-ID links prefer a skill in the role's own Space
+                                // over an Instance-Space fallback with the same `NoteId`.
+                                'note_shadow: for role in
+                                    abilities.iter().filter(|a| a.kind == AbilityKind::Role)
+                                {
+                                    let Some(role_note) = role.reference.note_ref() else {
+                                        continue;
+                                    };
+                                    if role.reference.scope == AbilityScope::Instance {
+                                        continue;
+                                    }
+                                    let Some(role_space_rec) = spaces.get(&role_note.space_id)
                                     else {
                                         continue;
                                     };
-                                    let preferred_id = AbilityIdentity::Note {
-                                        note: NoteRef {
-                                            space_id: role_note.space_id.clone(),
-                                            note_id: note_id.clone(),
-                                        },
-                                    };
-                                    if refs.iter().any(|r| r.identity == preferred_id) {
-                                        continue;
-                                    }
-                                    if muted.contains(&preferred_id) {
-                                        mismatched = true;
-                                        break 'note_shadow;
-                                    }
-                                    if crate::runtime::is_note_purge_fenced_tx(
-                                        &mut tx,
-                                        &role_note.space_id,
-                                        note_id.as_str(),
-                                    )
-                                    .await?
-                                    {
-                                        continue;
-                                    }
-                                    let head = match load_note_head_row_tx(
-                                        &mut tx,
-                                        &role_note.space_id,
-                                        note_id,
-                                    )
-                                    .await
-                                    {
-                                        Ok(head) => head,
-                                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                    for link in &role.skill_links {
+                                        let AbilitySkillLink::Note {
+                                            space_id: None,
+                                            note_id,
+                                        } = link
+                                        else {
+                                            continue;
+                                        };
+                                        let preferred_id = AbilityIdentity::Note {
+                                            note: NoteRef {
+                                                space_id: role_note.space_id.clone(),
+                                                note_id: note_id.clone(),
+                                            },
+                                        };
+                                        if refs.iter().any(|r| r.identity == preferred_id) {
                                             continue;
                                         }
-                                        Err(err) => return Err(err),
-                                    };
-                                    if summary_from_note_tx(
-                                        &mut tx,
-                                        ctx.auth(),
-                                        role_space_rec,
-                                        note_id,
-                                        &head.parent_folder_id,
-                                        &head.slug,
-                                        &head.head_rev_id,
-                                        head.doc_class,
-                                        head.lifecycle,
-                                        head.content_digest,
-                                        head.updated_seq,
-                                        None,
-                                        None,
-                                        &mut live_ancestry,
-                                        true,
-                                    )
-                                    .await?
-                                    .is_some()
-                                    {
-                                        mismatched = true;
-                                        break 'note_shadow;
+                                        if muted.contains(&preferred_id) {
+                                            mismatched = true;
+                                            break 'note_shadow;
+                                        }
+                                        if crate::runtime::is_note_purge_fenced_tx(
+                                            &mut tx,
+                                            &role_note.space_id,
+                                            note_id.as_str(),
+                                        )
+                                        .await?
+                                        {
+                                            continue;
+                                        }
+                                        let head = match load_note_head_row_tx(
+                                            &mut tx,
+                                            &role_note.space_id,
+                                            note_id,
+                                        )
+                                        .await
+                                        {
+                                            Ok(head) => head,
+                                            Err(PortError::Domain(
+                                                DomainError::ResourceNotFound,
+                                            )) => {
+                                                continue;
+                                            }
+                                            Err(err) => return Err(err),
+                                        };
+                                        if summary_from_note_tx(
+                                            &mut tx,
+                                            ctx.auth(),
+                                            role_space_rec,
+                                            note_id,
+                                            &head.parent_folder_id,
+                                            &head.slug,
+                                            &head.head_rev_id,
+                                            head.doc_class,
+                                            head.lifecycle,
+                                            head.content_digest,
+                                            head.updated_seq,
+                                            None,
+                                            None,
+                                            &mut live_ancestry,
+                                            true,
+                                        )
+                                        .await?
+                                        .is_some()
+                                        {
+                                            mismatched = true;
+                                            break 'note_shadow;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if mismatched
-                            && inst_space.as_ref().is_some_and(|inst| {
-                                ctx.auth().spaces().contains_key(inst) && !pin_spaces.contains(inst)
-                            })
-                        {
-                            (target_rec.scope.clone(), Vec::new(), false, true)
-                        } else if mismatched {
-                            (target_rec.scope.clone(), Vec::new(), false, false)
-                        } else {
-                            (target_rec.scope.clone(), abilities, true, false)
+                            if mismatched
+                                && inst_space.as_ref().is_some_and(|inst| {
+                                    ctx.auth().spaces().contains_key(inst)
+                                        && !pin_spaces.contains(inst)
+                                })
+                            {
+                                (
+                                    target_rec.scope.clone(),
+                                    Vec::new(),
+                                    PinOutcome::Mismatched,
+                                    true,
+                                )
+                            } else if mismatched {
+                                (
+                                    target_rec.scope.clone(),
+                                    Vec::new(),
+                                    PinOutcome::Mismatched,
+                                    false,
+                                )
+                            } else {
+                                (
+                                    target_rec.scope.clone(),
+                                    abilities,
+                                    PinOutcome::Ready,
+                                    false,
+                                )
+                            }
                         }
                     }
                 };
                 guard.check()?;
-                Ok::<_, PortError>((history, abilities, matched, needs_inst_pin))
+                Ok::<_, PortError>((history, abilities, outcome, needs_inst_pin))
             };
             tokio::select! {
                 biased;
@@ -1308,7 +1364,7 @@ pub(super) async fn pin_schedule_checked(
                     pin_spaces.insert(inst.clone());
                 }
             }
-            Ok((history, abilities, matched, false)) => break (guard, history, abilities, matched),
+            Ok((history, abilities, outcome, false)) => break (guard, history, abilities, outcome),
             Err(error) => {
                 return Err(guard
                     .finish_snapshot_error(error, &ctx.budget.cancellation)
@@ -1322,10 +1378,12 @@ pub(super) async fn pin_schedule_checked(
         history,
         abilities,
     });
-    if matched {
-        Ok(notarium_core::ports::ScheduleAbilityPin::Ready(lease))
-    } else {
-        Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(lease))
+    match outcome {
+        PinOutcome::Ready => Ok(notarium_core::ports::ScheduleAbilityPin::Ready(lease)),
+        PinOutcome::Mismatched => Ok(notarium_core::ports::ScheduleAbilityPin::Mismatched(lease)),
+        PinOutcome::ProjectUnavailable => {
+            Ok(notarium_core::ports::ScheduleAbilityPin::ProjectUnavailable(lease))
+        }
     }
 }
 

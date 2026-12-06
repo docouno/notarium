@@ -1458,6 +1458,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                     },
                     project_hint: Some(proj_a.clone()),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -1478,6 +1479,7 @@ async fn narrow_auth_for_provider_enforces_single_tx_ceilings(pg: bool) {
                     selector: EpisodeSelector::Id(ep_id),
                     project_hint: None,
                     active_role: Some(resume_role),
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -2334,6 +2336,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
                 },
                 project_hint: None,
                 active_role: Some(s1_role.clone()),
+                expected_project_hint: Default::default(),
             },
         },
     ));
@@ -2395,6 +2398,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
                     },
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -2415,6 +2419,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
                 active_role: s1_role.clone(),
                 project_hint: None,
                 clear_project_hint: false,
+                expected_project_hint: Default::default(),
             }),
         },
     ));
@@ -2464,6 +2469,7 @@ async fn episode_role_revalidation_inside_write_tx(pg: bool) {
                 selector: EpisodeSelector::Id(clean_ep_id.clone()),
                 project_hint: None,
                 active_role: Some(s1_role),
+                expected_project_hint: Default::default(),
             },
         },
     ));

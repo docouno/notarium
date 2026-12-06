@@ -604,6 +604,7 @@ impl Generation {
         Some(slot)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn ensure_slot(&self, space: &SpaceId) -> Arc<SpaceSlot> {
         if let Some(slot) = self.slot(space) {
             return slot;
@@ -617,6 +618,77 @@ impl Generation {
             .clone();
         self.slot_added.notify_waiters();
         slot
+    }
+
+    /// Atomically returns an attached slot bound to `scope`, replacing and
+    /// cancelling any stale/detached/mismatched-incarnation slot (for example
+    /// after a worker panic + Space restore) before publishing the new slot.
+    fn ensure_slot_for_scope(
+        &self,
+        scope: &HistoryScope,
+    ) -> (Arc<SpaceSlot>, Option<Arc<SpaceSlot>>) {
+        let mut spaces = self.spaces.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = spaces.get(&scope.space_id)
+            && !existing.is_detached()
+        {
+            match existing.scope.get() {
+                Some(bound) if bound == scope => {
+                    return (Arc::clone(existing), None);
+                }
+                None if existing.cut.load_full().is_none() => {
+                    // Reuse a pre-armed (unbound, cut-free) slot created before
+                    // the Space materialized, binding `scope` atomically under
+                    // `self.spaces.write()` before any cut can be published.
+                    existing.bind_scope(scope);
+                    let slot = Arc::clone(existing);
+                    drop(spaces);
+                    self.slot_added.notify_waiters();
+                    return (slot, None);
+                }
+                _ => {}
+            }
+        }
+        let previous = spaces.remove(&scope.space_id);
+        if let Some(old) = &previous {
+            old.history_ended.cancel();
+        }
+        let fresh = Arc::new(SpaceSlot::default());
+        fresh.bind_scope(scope);
+        spaces.insert(scope.space_id.clone(), Arc::clone(&fresh));
+        drop(spaces);
+        self.slot_added.notify_waiters();
+        (fresh, previous)
+    }
+
+    /// Detaches any slots in `self.spaces` whose Space is no longer present in
+    /// `active` (including slots orphaned by a prior worker panic or exit),
+    /// while preserving pre-armed unbound cut-free test slots awaiting initial
+    /// Space materialization.
+    fn detach_orphaned_slots(
+        &self,
+        active: &BTreeMap<SpaceId, HistoryScope>,
+    ) -> Vec<(Option<HistoryScope>, Arc<SpaceSlot>)> {
+        let mut spaces = self.spaces.write().unwrap_or_else(|e| e.into_inner());
+        let orphaned_ids: Vec<SpaceId> = spaces
+            .iter()
+            .filter(|(id, slot)| {
+                slot.is_detached()
+                    || match slot.scope.get() {
+                        Some(bound) => active.get(*id) != Some(bound),
+                        None => slot.cut.load_full().is_some(),
+                    }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut detached = Vec::with_capacity(orphaned_ids.len());
+        for id in orphaned_ids {
+            if let Some(slot) = spaces.remove(&id) {
+                slot.history_ended.cancel();
+                let scope = slot.scope.get().cloned();
+                detached.push((scope, slot));
+            }
+        }
+        detached
     }
 }
 
@@ -1827,6 +1899,15 @@ mod event_scrub_tests {
             limit: PageLimit::new(1).unwrap(),
         };
 
+        // Wait deterministically for the projection cut at seq 2 before opening the
+        // pre-purge paginated read (`CausalBasis::Await` intentionally falls back to
+        // an incomplete page after 50ms under heavy parallel test load).
+        let seq_before = receipts.last().unwrap().seq();
+        engine
+            .wait_for_cut(&scope, seq_before, &make_budget(), Duration::from_secs(5))
+            .await
+            .unwrap();
+
         // Open a paginated read at seq 2 so `engine.reads` retains a pre-purge cursor
         // and the Space slot has already published a live cut.
         let page_before = engine
@@ -2422,6 +2503,76 @@ mod event_scrub_tests {
         );
 
         canonical_rt.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn space_slot_binds_scope_before_publish_and_replaces_orphaned_slot_on_restore() {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "notarium-slot-scope-test-{}",
+            u128::from_le_bytes(nonce)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let root = DataRoot::new(&path);
+        let derived = DerivedStore::open_sqlite(&root, ProjectionGeneration::new(1).unwrap())
+            .await
+            .unwrap();
+        let generation = Generation::new(derived);
+        let space_id = SpaceId::from_bytes([0x61; 16]);
+        let scope_v1 = HistoryScope {
+            space_id: space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0x62; 16]),
+        };
+        let scope_v2 = HistoryScope {
+            space_id: space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([0x63; 16]),
+        };
+
+        // Pre-armed unbound cut-free slot survives `detach_orphaned_slots`
+        // while awaiting Space materialization and is bound in-place atomically
+        // by `ensure_slot_for_scope`.
+        let prearmed = generation.ensure_slot(&space_id);
+        assert!(prearmed.scope.get().is_none());
+        assert!(
+            generation
+                .detach_orphaned_slots(&BTreeMap::new())
+                .is_empty()
+        );
+        assert!(!prearmed.is_detached());
+
+        // Pre-cut binding: `ensure_slot_for_scope` binds `SpaceSlot::scope` BEFORE
+        // publishing any cut so subscribers never observe `scope.get() == None`.
+        let (slot1, old1) = generation.ensure_slot_for_scope(&scope_v1);
+        assert!(old1.is_none());
+        assert!(Arc::ptr_eq(&prearmed, &slot1));
+        assert_eq!(slot1.scope.get(), Some(&scope_v1));
+        let (slot1_again, old1_again) = generation.ensure_slot_for_scope(&scope_v1);
+        assert!(old1_again.is_none());
+        assert!(Arc::ptr_eq(&slot1_again, &slot1));
+
+        // Simulating a Space restore after an ungraceful worker exit (leaving
+        // `slot1` in the map with old `scope_v1`): `ensure_slot_for_scope(&scope_v2)`
+        // must detach `slot1` and install a fresh slot bound to `scope_v2`.
+        let (slot2, replaced) = generation.ensure_slot_for_scope(&scope_v2);
+        assert!(replaced.is_some());
+        assert!(!Arc::ptr_eq(&slot1, &slot2));
+        assert!(slot1.is_detached());
+        assert_eq!(slot2.scope.get(), Some(&scope_v2));
+
+        // Simulating a post-panic orphaned slot: `detach_orphaned_slots` removes
+        // slots whose workers are no longer live so a subsequent restore/restart
+        // binds a clean slot.
+        generation.detach_orphaned_slots(&BTreeMap::new());
+        assert!(slot2.is_detached());
+        assert!(generation.slot(&space_id).is_none());
+        let (slot3, old3) = generation.ensure_slot_for_scope(&scope_v2);
+        assert!(old3.is_none());
+        assert!(!Arc::ptr_eq(&slot2, &slot3));
+        assert_eq!(slot3.scope.get(), Some(&scope_v2));
+
+        drop(generation);
         let _ = std::fs::remove_dir_all(&path);
     }
 }

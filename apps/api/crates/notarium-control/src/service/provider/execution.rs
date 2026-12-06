@@ -275,6 +275,7 @@ impl Job {
                     _ => None,
                 })
                 .collect(),
+            approved_abilities: Vec::new(),
         })
     }
     pub fn encode(&self, snapshot: &Snapshot) -> Result<Vec<u8>, PortError> {

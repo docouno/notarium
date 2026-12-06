@@ -204,6 +204,7 @@ struct RegistryState {
 struct Entry {
     selectors: BTreeMap<RevocationSelector, AuthorityVersion>,
     cancellation: Cancellation,
+    revoked: bool,
 }
 
 struct RegistryLease {
@@ -427,6 +428,7 @@ impl CancellationRegistry {
                     Entry {
                         selectors: deduped,
                         cancellation: cancellation.clone(),
+                        revoked: false,
                     },
                 );
                 Some(Box::new(RegistryLease {
@@ -473,14 +475,18 @@ impl CancellationRegistry {
             }
             state.record_high_water(selector, authority_version, now);
             let mut matched = Vec::new();
-            if let Some(ids) = state.by_selector.get(selector) {
+            if let Some(ids) = state.by_selector.get(selector).cloned() {
                 for id in ids {
-                    if let Some(entry) = state.entries.get(id)
+                    if let Some(entry) = state.entries.get_mut(&id)
                         && entry
                             .selectors
                             .get(selector)
                             .is_some_and(|&observed| observed < authority_version)
                     {
+                        // Mark revoked under `self.inner` before dropping the
+                        // mutex so `RegistryLease::check()` cannot observe a
+                        // stale uncancelled lease after high-water advances.
+                        entry.revoked = true;
                         matched.push(entry.cancellation.clone());
                     }
                 }
@@ -496,7 +502,17 @@ impl CancellationRegistry {
 
 impl RevocationLease for RegistryLease {
     fn check(&self) -> Result<(), PortError> {
-        self.inner.lock().ensure_open()?;
+        {
+            let state = self.inner.lock();
+            state.ensure_open()?;
+            if state
+                .entries
+                .get(&self.id)
+                .is_none_or(|entry| entry.revoked)
+            {
+                return Err(revocation_cancelled());
+            }
+        }
         if self.cancellation.is_cancelled() {
             return Err(revocation_cancelled());
         }
@@ -729,7 +745,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0);
         let mut watermark_ms = now_ms.saturating_sub(PG_LISTENER_LOOKBACK_MS);
-        let mut seen_events: HashMap<String, i64> = HashMap::new();
+        let mut seen_events = SeenEvents::default();
         let mut reconnect_backoff = PG_RECONNECT_BACKOFF;
         'outer: while !shutdown.is_cancelled() && !registry.is_closed() && !pool.is_closed() {
             let teardown_permit = tokio::select! {
@@ -909,7 +925,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                             Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
-                                        if seen_events.contains_key(&payload.event_id) {
+                                        if seen_events.contains(&payload.event_id) {
                                             continue;
                                         }
                                         let request = RequestId::parse(&payload.event_id)
@@ -944,7 +960,13 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                                                     .duration_since(std::time::UNIX_EPOCH)
                                                     .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
                                                     .unwrap_or(watermark_ms);
-                                                seen_events.insert(payload.event_id, now_seen.max(watermark_ms));
+                                                let prune_before = watermark_ms
+                                                    .saturating_sub(PG_FALLBACK_OVERLAP_MS.saturating_mul(2));
+                                                seen_events.insert(
+                                                    payload.event_id,
+                                                    now_seen.max(watermark_ms),
+                                                    prune_before,
+                                                );
                                             }
                                             Err(_) => {
                                                 // Leave out of `seen_events`, fail closed, and
@@ -1002,12 +1024,64 @@ async fn pool_closed(pool: &sqlx::PgPool) {
     closed.await;
 }
 
+const MAX_SEEN_EVENTS: usize = 65_536;
+
+/// Bounded timestamp-indexed deduplication set for PostgreSQL revocation events.
+/// Expired entries are popped from the front of `order` in O(expired log N)
+/// without rescanning live entries inside the overlap window.
+#[derive(Default)]
+struct SeenEvents {
+    entries: HashMap<String, (i64, u64)>,
+    order: BTreeMap<(i64, u64), String>,
+    next_seq: u64,
+}
+
+impl SeenEvents {
+    fn contains(&self, event_id: &str) -> bool {
+        self.entries.contains_key(event_id)
+    }
+
+    fn prune_before(&mut self, cutoff_ms: i64) {
+        while let Some((&(ts, seq), _)) = self.order.first_key_value() {
+            if ts >= cutoff_ms {
+                break;
+            }
+            if let Some(id) = self.order.remove(&(ts, seq)) {
+                self.entries.remove(&id);
+            }
+        }
+        let target_cap = self.entries.len().max(1024);
+        if self.entries.capacity() > target_cap.saturating_mul(4) {
+            self.entries.shrink_to(target_cap);
+        }
+    }
+
+    fn insert(&mut self, event_id: String, ts: i64, cutoff_ms: i64) {
+        self.prune_before(cutoff_ms);
+        if let Some((old_ts, old_seq)) = self.entries.remove(&event_id) {
+            self.order.remove(&(old_ts, old_seq));
+        }
+        while self.entries.len() >= MAX_SEEN_EVENTS {
+            let Some((&oldest_key, _)) = self.order.first_key_value() else {
+                break;
+            };
+            if let Some(evicted) = self.order.remove(&oldest_key) {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(event_id.clone(), (ts, seq));
+        self.order.insert((ts, seq), event_id);
+    }
+}
+
 async fn poll_pg_events(
     pool: &sqlx::PgPool,
     registry: &CancellationRegistry,
     shutdown: &Cancellation,
     watermark_ms: &mut i64,
-    seen_events: &mut HashMap<String, i64>,
+    seen_events: &mut SeenEvents,
 ) -> Result<(), ()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1044,7 +1118,7 @@ async fn poll_pg_events(
         }
     }) else {
         let prune_before = watermark_ms.saturating_sub(PG_FALLBACK_OVERLAP_MS.saturating_mul(2));
-        seen_events.retain(|_, ts| *ts >= prune_before);
+        seen_events.prune_before(prune_before);
         return Ok(());
     };
 
@@ -1087,7 +1161,7 @@ async fn poll_pg_events(
             }
             page_ms = committed_at;
             page_event_id = event_id.clone();
-            if seen_events.contains_key(&event_id) {
+            if seen_events.contains(&event_id) {
                 max_delivered_ms = max_delivered_ms.max(committed_at);
                 continue;
             }
@@ -1133,12 +1207,15 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             }
-            seen_events.insert(event_id, committed_at);
+            let prune_before = max_delivered_ms
+                .max(committed_at)
+                .saturating_sub(PG_FALLBACK_OVERLAP_MS.saturating_mul(2));
+            seen_events.insert(event_id, committed_at, prune_before);
             max_delivered_ms = max_delivered_ms.max(committed_at);
         }
         *watermark_ms = max_delivered_ms;
         let prune_before = watermark_ms.saturating_sub(PG_FALLBACK_OVERLAP_MS.saturating_mul(2));
-        seen_events.retain(|_, ts| *ts >= prune_before);
+        seen_events.prune_before(prune_before);
         if (row_count as i64) < PG_POLL_PAGE_LIMIT {
             break;
         }
@@ -1540,6 +1617,67 @@ mod tests {
         assert!(
             registry.inner.subscribers.read().unwrap().is_empty(),
             "strong subscriber returning is_alive() == false must be pruned on revoke"
+        );
+    }
+
+    #[test]
+    fn seen_events_prunes_by_cutoff_and_enforces_hard_cap() {
+        let mut seen = SeenEvents::default();
+        for idx in 0..(MAX_SEEN_EVENTS + 32) {
+            seen.insert(format!("ev-{idx:06}"), idx as i64, 0);
+        }
+        assert_eq!(
+            seen.entries.len(),
+            MAX_SEEN_EVENTS,
+            "SeenEvents must enforce MAX_SEEN_EVENTS cap"
+        );
+        assert_eq!(seen.entries.len(), seen.order.len());
+        assert!(
+            !seen.contains("ev-000000"),
+            "oldest entries must be evicted"
+        );
+        assert!(seen.contains(&format!("ev-{:06}", MAX_SEEN_EVENTS + 31)));
+
+        seen.prune_before((MAX_SEEN_EVENTS + 16) as i64);
+        assert_eq!(seen.entries.len(), 16);
+        assert_eq!(seen.order.len(), 16);
+        assert!(!seen.contains(&format!("ev-{:06}", MAX_SEEN_EVENTS + 15)));
+        assert!(seen.contains(&format!("ev-{:06}", MAX_SEEN_EVENTS + 16)));
+    }
+
+    #[tokio::test]
+    async fn apply_local_revocation_marks_entry_revoked_synchronously() {
+        let registry = CancellationRegistry::new();
+        let space = SpaceId::from_bytes([0x57; 16]);
+        let cancel = Cancellation::default();
+        let lease = registry
+            .register_sync(
+                &ctx(11),
+                vec![VersionedSelector {
+                    selector: RevocationSelector::Space(space.clone()),
+                    observed_version: 0,
+                }],
+                cancel,
+            )
+            .unwrap();
+        assert!(lease.check().is_ok());
+        // Mark the entry revoked under `self.inner.lock()` BEFORE firing
+        // cancellation so `RegistryLease::check()` never slips through the gap.
+        registry
+            .apply_local_revocation(&RevocationSelector::Space(space), 1)
+            .unwrap();
+        assert!(
+            lease.check().is_err(),
+            "RegistryLease::check must observe Entry::revoked after apply_local_revocation"
+        );
+        assert!(
+            registry
+                .inner
+                .lock()
+                .entries
+                .values()
+                .all(|entry| entry.revoked),
+            "apply_local_revocation must set Entry::revoked = true under self.inner"
         );
     }
 }

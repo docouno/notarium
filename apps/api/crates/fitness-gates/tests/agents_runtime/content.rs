@@ -721,6 +721,7 @@ async fn exercise_session_relative_folder_mutations_target_the_listed_folder(pg:
                         folder_id: project,
                     }),
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )

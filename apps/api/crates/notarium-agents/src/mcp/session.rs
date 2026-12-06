@@ -18,9 +18,9 @@ use notarium_core::{
     model::{FolderRef, NoteRef},
     ports::{
         AbilityRef, AccountMutation, AgentEpisode, BearerScope, CatalogDisclosure,
-        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult, GetNote,
-        MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot, NoteSnapshot, PageLimit,
-        ProviderErrorCode, SpaceContext, StartEpisode,
+        ControlPageRequest, EpisodeDiagnostic, EpisodeSelector, EpisodeStartResult,
+        ExpectedEpisodeProject, GetNote, MAX_PROJECT_BOOTSTRAP_VALUES, NoteMetadataSnapshot,
+        NoteSnapshot, PageLimit, ProviderErrorCode, SpaceContext, StartEpisode,
     },
     receipt::CausalBasis,
 };
@@ -68,6 +68,8 @@ struct StartPlan {
     project: Option<FolderRef>,
     #[serde(default)]
     role: Option<AbilityRef>,
+    #[serde(default)]
+    expected_project_hint: ExpectedEpisodeProject,
 }
 
 pub(super) async fn handle(
@@ -664,28 +666,38 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             if let Some(project) = &project {
                 project_for_folder(call, project).await?;
             }
-            let validated_role = if let Some(role_selector) = args.role.as_deref() {
-                let preview_project = if project.is_some() {
-                    project.clone()
-                } else {
-                    selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
-                };
-                Some(
-                    ability_tools::validate_session_role(
-                        call,
-                        role_selector,
-                        preview_project.as_ref(),
+            let (validated_role, expected_project_hint) =
+                if let Some(role_selector) = args.role.as_deref() {
+                    let preview_project = if project.is_some() {
+                        project.clone()
+                    } else {
+                        selected_project_for_episode(call, None, preflight_episode.as_ref()).await?
+                    };
+                    let expected_project_hint = if project.is_none() {
+                        ExpectedEpisodeProject::exact(preview_project.clone())
+                    } else {
+                        ExpectedEpisodeProject::Any
+                    };
+                    (
+                        Some(
+                            ability_tools::validate_session_role(
+                                call,
+                                role_selector,
+                                preview_project.as_ref(),
+                            )
+                            .await?,
+                        ),
+                        expected_project_hint,
                     )
-                    .await?,
-                )
-            } else {
-                None
-            };
+                } else {
+                    (None, ExpectedEpisodeProject::Any)
+                };
             Ok(StartPlan {
                 expected: ControlRevision::ZERO,
                 requested,
                 project,
                 role: validated_role,
+                expected_project_hint,
             })
         })
         .await?;
@@ -712,6 +724,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                     selector: sel,
                     project_hint: plan.project.clone(),
                     active_role: persisted_role,
+                    expected_project_hint: plan.expected_project_hint.clone(),
                 },
             },
         )
@@ -795,15 +808,25 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
                 }));
             }
         }
-        let diagnostics: Vec<&str> = context
+        let mut diagnostics: Vec<&str> = context
             .episode
             .diagnostics
             .iter()
+            .filter(|diag| !matches!(diag, EpisodeDiagnostic::RoleUnavailable))
             .map(|diag| match diag {
                 EpisodeDiagnostic::ProjectUnavailable => "project_unavailable",
                 EpisodeDiagnostic::RoleUnavailable => "role_unavailable",
             })
             .collect();
+        if (role_ref.is_some() && role.is_none())
+            || (role_ref.is_none()
+                && context
+                    .episode
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::RoleUnavailable))
+        {
+            diagnostics.push("role_unavailable");
+        }
         let mut session = json!({
             "id": episode.id,
             "name": episode.name,

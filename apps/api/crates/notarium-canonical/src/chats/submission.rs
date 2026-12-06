@@ -136,25 +136,29 @@ pub(super) async fn submit(
                     Box::pin(async move {
                         let live = load_space_record(tx, &scope.space_id).await?;
                         live.scope.check(&scope)?;
-                        let head =
+                        let (head, leaf_taint) =
                             authorize_input_thread_tx(tx, &live, &reader, &thread, leaf).await?;
                         if head.head_leaf_seq != leaf {
-                            return Ok(Some(SubmitUserChatOutcome::Changed));
+                            return Ok(Some((SubmitUserChatOutcome::Changed, leaf_taint)));
                         }
                         if let Some(run) = &head.active_run_id {
                             if queue::authorize_run_claim(&store_check, &live, &head, run).is_err()
                             {
-                                return Ok(Some(SubmitUserChatOutcome::Changed));
+                                return Ok(Some((SubmitUserChatOutcome::Changed, leaf_taint)));
                             }
                             let count =
                                 queue_admission_count_tx(tx, &scope.space_id, &thread, &input_id)
                                     .await?;
                             if count >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
-                                return Ok(Some(SubmitUserChatOutcome::Full {
-                                    limit: PENDING_CHAT_QUEUE_LIMIT,
-                                }));
+                                return Ok(Some((
+                                    SubmitUserChatOutcome::Full {
+                                        limit: PENDING_CHAT_QUEUE_LIMIT,
+                                    },
+                                    leaf_taint,
+                                )));
                             }
                         }
+                        leaf_taint.discard();
                         Ok(None)
                     })
                 })
@@ -181,14 +185,21 @@ pub(super) async fn submit(
                 })
                 .await?
         {
+            if let Ok(Some((_, precheck_taint))) = precheck {
+                precheck_taint.discard();
+            }
             taint.commit(ctx.auth());
             return Ok(replayed.into_outcome(ctx.auth()));
         }
-        if let Some(outcome) = precheck? {
+        if let Some((outcome, leaf_taint)) = precheck? {
+            leaf_taint.commit(ctx.auth());
             return Ok(outcome);
         }
-        let prepared =
-            PreparedBlobSource::prepare_async(request.body.as_bytes(), store.blob_codec()).await?;
+        let prepared = deadline
+            .prepare(&ctx.budget, || {
+                PreparedBlobSource::prepare_async(request.body.as_bytes(), store.blob_codec())
+            })
+            .await?;
         Some(
             deadline
                 .prepare(&ctx.budget, || {
@@ -203,6 +214,8 @@ pub(super) async fn submit(
     let discard = staged.as_ref().and_then(StagedBlobTicket::discard);
     let owned = store.clone();
     let auth = ctx.auth().clone();
+    let conflict_tainted = Arc::new(AtomicBool::new(false));
+    let observe_conflict_taint = Arc::clone(&conflict_tainted);
     let intent = PreparedWriteIntent {
         scope: space.scope,
         active_epoch: space.active_epoch,
@@ -211,7 +224,18 @@ pub(super) async fn submit(
         staged_bytes: staged.as_ref().map_or(0, |ticket| ticket.compressed_size),
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
-            Box::pin(async move { submit_tx(&owned, tx, item_ctx, auth, request, staged).await })
+            Box::pin(async move {
+                submit_tx(
+                    &owned,
+                    tx,
+                    item_ctx,
+                    auth,
+                    request,
+                    staged,
+                    observe_conflict_taint,
+                )
+                .await
+            })
         }),
     };
     let result = deadline
@@ -221,11 +245,17 @@ pub(super) async fn submit(
     match result {
         Ok(stored) => Ok(stored.into_outcome(ctx.auth())),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
+            if conflict_tainted.load(Ordering::Acquire) {
+                ctx.auth().taint().mark_external_read();
+            }
             Ok(SubmitUserChatOutcome::Changed)
         }
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidLimit =>
         {
+            if conflict_tainted.load(Ordering::Acquire) {
+                ctx.auth().taint().mark_external_read();
+            }
             Ok(SubmitUserChatOutcome::Full {
                 limit: PENDING_CHAT_QUEUE_LIMIT,
             })
@@ -240,7 +270,7 @@ async fn authorize_input_thread_tx(
     auth: &EngineAuthContext,
     thread: &ChatThreadId,
     leaf: ThreadEntrySeq,
-) -> Result<ThreadHeadRow, PortError> {
+) -> Result<(ThreadHeadRow, notarium_core::auth::PendingTaint), PortError> {
     authorize_chat_write_on_space(auth, &space.space)?;
     forbid_project_agent_run(auth, &space.space)?;
     let head = load_thread_head_tx(tx, &space.scope.space_id, thread).await?;
@@ -249,8 +279,8 @@ async fn authorize_input_thread_tx(
         return Err(DomainError::SpaceReadOnly.into());
     }
     let tainted = read_leaf_taint(tx, &space.scope.space_id, thread, leaf).await?;
-    authorize_thread_mutation(auth, &space.space, &head, tainted)?.discard();
-    Ok(head)
+    let leaf_taint = authorize_thread_mutation(auth, &space.space, &head, tainted)?;
+    Ok((head, leaf_taint))
 }
 
 async fn submit_tx(
@@ -260,23 +290,39 @@ async fn submit_tx(
     auth: EngineAuthContext,
     request: SubmitUserChatInput,
     staged: Option<StagedBlobTicket>,
+    conflict_tainted: Arc<AtomicBool>,
 ) -> Result<ItemCommitArtifacts, PortError> {
     let scope = &item_ctx.scope;
     let space = load_space_record(tx, &scope.space_id).await?;
-    let head = authorize_input_thread_tx(tx, &space, &auth, &request.thread, request.expected_leaf)
-        .await?;
+    let (head, leaf_taint) =
+        authorize_input_thread_tx(tx, &space, &auth, &request.thread, request.expected_leaf)
+            .await?;
     let changed = || DomainError::RevisionConflict {
         current: head.head_rev_id.clone(),
         lineage: None,
     };
     if head.head_leaf_seq != request.expected_leaf {
+        if leaf_taint.will_taint() {
+            conflict_tainted.store(true, Ordering::Release);
+        }
+        leaf_taint.discard();
         return Err(changed().into());
     }
     if let Some(run) = &head.active_run_id {
-        queue::authorize_run_claim(store, &space, &head, run).map_err(|_| changed())?;
+        if queue::authorize_run_claim(store, &space, &head, run).is_err() {
+            if leaf_taint.will_taint() {
+                conflict_tainted.store(true, Ordering::Release);
+            }
+            leaf_taint.discard();
+            return Err(changed().into());
+        }
         let count =
             queue_admission_count_tx(tx, &scope.space_id, &request.thread, &request.id).await?;
         if count >= i64::from(PENDING_CHAT_QUEUE_LIMIT) {
+            if leaf_taint.will_taint() {
+                conflict_tainted.store(true, Ordering::Release);
+            }
+            leaf_taint.discard();
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
         let input = PendingChatInput {
@@ -288,7 +334,22 @@ async fn submit_tx(
             in_flight_run: run.clone(),
             mentions_agent: request.mentions_agent,
         };
-        return enqueue_chat_tx(tx, item_ctx, input, auth.taint().is_tainted(), staged).await;
+        let artifacts =
+            enqueue_chat_tx(tx, item_ctx, input, auth.taint().is_tainted(), staged).await?;
+        if leaf_taint.will_taint() {
+            let auth_commit = auth.clone();
+            item_ctx.on_commit(move || leaf_taint.commit(&auth_commit));
+        } else {
+            leaf_taint.discard();
+        }
+        return Ok(artifacts);
+    }
+
+    if leaf_taint.will_taint() {
+        let auth_commit = auth.clone();
+        item_ctx.on_commit(move || leaf_taint.commit(&auth_commit));
+    } else {
+        leaf_taint.discard();
     }
 
     append_chat_tx(

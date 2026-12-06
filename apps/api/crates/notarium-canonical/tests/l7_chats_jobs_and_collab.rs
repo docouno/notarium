@@ -6064,6 +6064,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             project: None,
             extra_spaces: BTreeSet::new(),
             project_folders: BTreeSet::new(),
+            approved_abilities: Vec::new(),
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -6681,6 +6682,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
             project: None,
             extra_spaces: BTreeSet::from([foreign_scope.space_id.clone()]),
             project_folders: BTreeSet::new(),
+            approved_abilities: Vec::new(),
         };
         store.acquire_egress(account, req, Cancellation::default())
     };
@@ -7068,6 +7070,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             Cancellation::default(),
         )
@@ -7302,6 +7305,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             Cancellation::default(),
         )
@@ -7320,6 +7324,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             Cancellation::default(),
         )
@@ -7344,6 +7349,7 @@ async fn run_compaction_cas_human_and_egress_bucket_collapse_suite(store: &Canon
                 project: None,
                 extra_spaces: BTreeSet::new(),
                 project_folders: BTreeSet::new(),
+                approved_abilities: Vec::new(),
             },
             Cancellation::default(),
         )
@@ -7735,7 +7741,7 @@ async fn postgres_title_aliases_recorded_on_collab_observation_and_schema() {
 ///   compactions stale across both multi-hop Align-then-Spine (`<= 256`
 ///   compactions, depth >= 512) and downward CTE (`> 256` compactions) paths,
 ///   preserving off-branch sibling compactions.
-async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
+async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore, is_pg: bool) {
     let scope = HistoryScope {
         space_id: sample_space_id(0x9A),
         incarnation: sample_incarnation(0x9A),
@@ -8345,32 +8351,436 @@ async fn run_chat_replay_after_and_redaction_suite(store: &CanonicalStore) {
         .unwrap()
         .thread
         .revision;
+    let redact_mut = next_mutation(
+        &scope,
+        &owner,
+        RedactChatEntry {
+            thread: thread2.clone(),
+            entry: branch_start,
+            expected_thread_revision: expected_rev,
+        },
+    );
     let redacted_downward = store
-        .redact_chat_entry(
-            ctx.clone(),
-            next_mutation(
-                &scope,
-                &owner,
-                RedactChatEntry {
-                    thread: thread2,
-                    entry: branch_start,
-                    expected_thread_revision: expected_rev,
-                },
-            ),
-        )
+        .redact_chat_entry(ctx.clone(), redact_mut.clone())
         .await
         .unwrap();
+    assert!(
+        !redacted_downward.replayed,
+        "fresh redact_chat_entry must report replayed == false"
+    );
     assert_eq!(
         redacted_downward.value.invalidated_contexts.len(),
         260,
-        "downward CTE path (>256 compactions) must stale all 260 on-branch descendant compactions"
+        "multi-page Align-then-Spine path (260 compactions) must stale all 260 on-branch descendant compactions"
     );
     assert!(
         !redacted_downward
             .value
             .invalidated_contexts
             .contains(&off_branch_cp),
-        "downward CTE path must NOT invalidate off-branch sibling compaction"
+        "Align-then-Spine path must NOT invalidate off-branch sibling compaction"
+    );
+    // Replaying the exact same `RedactChatEntry` mutation must report `replayed == true`.
+    let redacted_replayed = store
+        .redact_chat_entry(ctx.clone(), redact_mut)
+        .await
+        .unwrap();
+    assert!(
+        redacted_replayed.replayed,
+        "replayed redact_chat_entry must report replayed == true"
+    );
+    assert_eq!(
+        redacted_replayed.value.invalidated_contexts,
+        redacted_downward.value.invalidated_contexts
+    );
+
+    // Verify the exact 4096 (Align-then-Spine upper bound) vs 4097 (downward CTE
+    // fallback) redaction boundary using deterministic bulk-seeded compaction chains.
+    for count in [4096u64, 4097u64] {
+        let th_id = ChatThreadId::from_bytes(random_bytes_16());
+        store
+            .create_chat(
+                ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    CreateChat {
+                        thread: th_id.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: owner.clone(),
+                        project_folder: None,
+                        title: format!("Threshold {count}"),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let seed_root = store
+            .append_chat(
+                ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        thread: th_id.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("seed-root".to_owned()),
+                        tainted: false,
+                        referenced_notes: Vec::new(),
+                        compacts_through: None,
+                        tool_calls: Vec::new(),
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq;
+        let target_start = store
+            .append_chat(
+                ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        thread: th_id.clone(),
+                        parent: seed_root,
+                        kind: ChatEntryKind::Human,
+                        body: ChatInputBody::Text("target-start".to_owned()),
+                        tainted: false,
+                        referenced_notes: Vec::new(),
+                        compacts_through: None,
+                        tool_calls: Vec::new(),
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value
+            .seq;
+        // On-branch chain: entries 3..(3 + count - 1) are `compaction` nodes descending
+        // from `target_start` (entry_seq=2), plus 1 off-branch compaction sibling at
+        // entry_seq = count + 3 descending directly from `seed_root` (entry_seq=1).
+        let max_on = count + 2;
+        let off_seq = count + 3;
+        let rev_tag = if count == 4096 { "a4096" } else { "b4097" };
+        let (seed_on_sql, seed_off_sql) = if is_pg {
+            (
+                format!(
+                    "INSERT INTO chat_entries(
+                        space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                        tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                        referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                        anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                        checkpoint_stale, human_origin, body_format, compacts_through
+                    )
+                    SELECT '{sp}', '{th}', g, g - 1,
+                           'rev_{rev_tag}' || lpad(to_hex(g), 27, '0'), 'compaction',
+                           NULL, '{actor}', NULL, 'cp-' || g::text, NULL,
+                           '[]', 0, 1, g - 1,
+                           CASE WHEN g > 16 THEN g - 16 ELSE NULL END,
+                           CASE WHEN g > 256 THEN g - 256 ELSE NULL END,
+                           1, NULL, 0, 0, 0, 2
+                    FROM generate_series(3, {max_on}) AS g",
+                    sp = scope.space_id.as_str(),
+                    th = th_id.as_str(),
+                    actor = owner.as_str(),
+                ),
+                format!(
+                    "INSERT INTO chat_entries(
+                        space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                        tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                        referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                        anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                        checkpoint_stale, human_origin, body_format, compacts_through
+                    )
+                    VALUES (
+                        '{sp}', '{th}', {off_seq}, 1,
+                        'rev_{rev_tag}' || lpad(to_hex({off_seq}), 27, '0'), 'compaction',
+                        NULL, '{actor}', NULL, 'off-cp', NULL,
+                        '[]', 0, 1, 1, NULL, NULL, 1, NULL, 0, 0, 0, 1
+                    )",
+                    sp = scope.space_id.as_str(),
+                    th = th_id.as_str(),
+                    actor = owner.as_str(),
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "WITH RECURSIVE seq(g) AS (
+                        SELECT 3
+                        UNION ALL
+                        SELECT g + 1 FROM seq WHERE g < {max_on}
+                    )
+                    INSERT INTO chat_entries(
+                        space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                        tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                        referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                        anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                        checkpoint_stale, human_origin, body_format, compacts_through
+                    )
+                    SELECT '{sp}', '{th}', g, g - 1,
+                           'rev_{rev_tag}' || printf('%027x', g), 'compaction',
+                           NULL, '{actor}', NULL, 'cp-' || g, NULL,
+                           '[]', 0, 1, g - 1,
+                           CASE WHEN g > 16 THEN g - 16 ELSE NULL END,
+                           CASE WHEN g > 256 THEN g - 256 ELSE NULL END,
+                           1, NULL, 0, 0, 0, 2
+                    FROM seq",
+                    sp = scope.space_id.as_str(),
+                    th = th_id.as_str(),
+                    actor = owner.as_str(),
+                ),
+                format!(
+                    "INSERT INTO chat_entries(
+                        space_id, thread_id, entry_seq, parent_seq, revision_id, kind,
+                        tool_call_id, author_id, agent_run_id, inline_text, payload_blake3,
+                        referenced_notes_json, ext_space_tainted, is_chain_node, branch_depth,
+                        anc_16_seq, anc_256_seq, created_space_seq, redacted_at_seq,
+                        checkpoint_stale, human_origin, body_format, compacts_through
+                    )
+                    VALUES (
+                        '{sp}', '{th}', {off_seq}, 1,
+                        'rev_{rev_tag}' || printf('%027x', {off_seq}), 'compaction',
+                        NULL, '{actor}', NULL, 'off-cp', NULL,
+                        '[]', 0, 1, 1, NULL, NULL, 1, NULL, 0, 0, 0, 1
+                    )",
+                    sp = scope.space_id.as_str(),
+                    th = th_id.as_str(),
+                    actor = owner.as_str(),
+                ),
+            )
+        };
+        store
+            .execute_diagnostic_write_sql_for_test(&seed_on_sql)
+            .await
+            .unwrap();
+        store
+            .execute_diagnostic_write_sql_for_test(&seed_off_sql)
+            .await
+            .unwrap();
+        store
+            .execute_diagnostic_write_sql_for_test(&format!(
+                "UPDATE chat_threads SET head_leaf_seq={max_on} WHERE space_id='{}' AND thread_id='{}'",
+                scope.space_id.as_str(),
+                th_id.as_str(),
+            ))
+            .await
+            .unwrap();
+        let rev_before = store
+            .read_chat(
+                ctx.clone(),
+                ChatRead {
+                    thread: th_id.clone(),
+                    leaf: ThreadEntrySeq::new(max_on).unwrap(),
+                    before: None,
+                    after: Some(ThreadEntrySeq::new(max_on).unwrap()),
+                    max_entries: PageLimit::new(1).unwrap(),
+                },
+            )
+            .await
+            .unwrap()
+            .thread
+            .revision;
+        let res = store
+            .redact_chat_entry(
+                ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    RedactChatEntry {
+                        thread: th_id.clone(),
+                        entry: target_start,
+                        expected_thread_revision: rev_before,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.value.invalidated_contexts.len() as u64,
+            count,
+            "count={count} redaction must invalidate all {count} on-branch compactions"
+        );
+        assert!(
+            !res.value
+                .invalidated_contexts
+                .contains(&ThreadEntrySeq::new(off_seq).unwrap()),
+            "count={count} redaction must NOT invalidate off-branch sibling compaction"
+        );
+    }
+
+    // Verify `submit_user_chat_input` and `consume_chat_input` preserve leaf taint
+    // across non-append outcomes (`Queued`, `Changed`, `AlreadyConsumed`, `BranchChanged`).
+    let taint_thread = ChatThreadId::from_bytes(random_bytes_16());
+    store
+        .create_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                CreateChat {
+                    thread: taint_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner.clone(),
+                    project_folder: None,
+                    title: "Taint Preservation".to_owned(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let tainted_leaf = store
+        .append_chat(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: taint_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("tainted-seed".to_owned()),
+                    tainted: true,
+                    referenced_notes: Vec::new(),
+                    compacts_through: None,
+                    tool_calls: Vec::new(),
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value
+        .seq;
+    let run_taint = AgentRunId::from_bytes(random_bytes_16());
+    let agent_taint = claim_run(
+        store,
+        ctx.clone(),
+        ChatAudience::Personal,
+        &taint_thread,
+        &run_taint,
+        tainted_leaf,
+    )
+    .await;
+    // Submit while a run is active -> `Queued` must taint the caller's BranchTaint!
+    let queued_auth = ctx.auth().with_staged_taint();
+    let queued_ctx =
+        SpaceContext::new(queued_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    let queued_input_id = PendingInputId::from_bytes(random_bytes_16());
+    let queued_out = store
+        .submit_user_chat_input(
+            queued_ctx,
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes(random_bytes_16()),
+                    hash: ContentDigest::from_bytes([0x9C; 32]),
+                },
+                id: queued_input_id.clone(),
+                thread: taint_thread.clone(),
+                expected_leaf: tainted_leaf,
+                body: "queued-on-tainted".to_owned(),
+                mentions_agent: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(queued_out, SubmitUserChatOutcome::Queued(_)));
+    assert!(
+        queued_auth.taint().is_tainted(),
+        "submit_user_chat_input Queued on tainted leaf must taint BranchTaint"
+    );
+    // Submit with stale expected_leaf -> `Changed` must ALSO taint BranchTaint!
+    let changed_auth = ctx.auth().with_staged_taint();
+    let changed_ctx =
+        SpaceContext::new(changed_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    let changed_out = store
+        .submit_user_chat_input(
+            changed_ctx,
+            SubmitUserChatInput {
+                identity: CommandIdentity {
+                    scope: scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes(random_bytes_16()),
+                    hash: ContentDigest::from_bytes([0x9D; 32]),
+                },
+                id: PendingInputId::from_bytes(random_bytes_16()),
+                thread: taint_thread.clone(),
+                expected_leaf: ThreadEntrySeq::ZERO,
+                body: "stale-leaf".to_owned(),
+                mentions_agent: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(changed_out, SubmitUserChatOutcome::Changed));
+    assert!(
+        changed_auth.taint().is_tainted(),
+        "submit_user_chat_input Changed on tainted leaf must taint BranchTaint"
+    );
+    // Consume the queued input once, then re-consume with a fresh untainted auth ->
+    // `AlreadyConsumed` must STILL taint BranchTaint!
+    let _ = agent_taint;
+    let first_consume = store
+        .consume_chat_input(
+            ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                ConsumePending {
+                    thread: taint_thread.clone(),
+                    input: queued_input_id.clone(),
+                    expected_active_run: run_taint.clone(),
+                    expected_run: run_taint.clone(),
+                    current_leaf: tainted_leaf,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first_consume.value,
+        ConsumedPending::Appended { .. }
+    ));
+    let recon_auth = ctx.auth().with_staged_taint();
+    let recon_ctx =
+        SpaceContext::new(recon_auth.clone(), scope.clone(), ctx.budget.clone()).unwrap();
+    let already = store
+        .consume_chat_input(
+            recon_ctx,
+            next_mutation(
+                &scope,
+                &owner,
+                ConsumePending {
+                    thread: taint_thread.clone(),
+                    input: queued_input_id,
+                    expected_active_run: run_taint.clone(),
+                    expected_run: run_taint,
+                    current_leaf: tainted_leaf,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(already.value, ConsumedPending::AlreadyConsumed));
+    assert!(
+        recon_auth.taint().is_tainted(),
+        "consume_chat_input AlreadyConsumed on tainted thread must taint BranchTaint"
     );
 }
 
@@ -8383,7 +8793,7 @@ async fn sqlite_chat_replay_after_pushdown_and_adaptive_redaction() {
     ))
     .await
     .unwrap();
-    run_chat_replay_after_and_redaction_suite(&store).await;
+    run_chat_replay_after_and_redaction_suite(&store, false).await;
     runtime.shutdown().await.unwrap();
 
     // Verify unanalyzed SQLite EXPLAIN QUERY PLAN for the actual production downward
@@ -8443,7 +8853,7 @@ async fn postgres_chat_replay_after_pushdown_and_adaptive_redaction() {
         .open_pg_s3_config(sample_installation_id(0x9B), &schema)
         .await;
     let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
-    run_chat_replay_after_and_redaction_suite(&store).await;
+    run_chat_replay_after_and_redaction_suite(&store, true).await;
     runtime.shutdown().await.unwrap();
 
     // Verify PostgreSQL EXPLAIN on the production downward CTE can use

@@ -137,6 +137,7 @@ async fn episode(
                     },
                     project_hint: project,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )

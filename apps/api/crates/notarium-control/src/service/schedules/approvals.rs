@@ -409,6 +409,20 @@ impl ControlService {
                                         .await
                                     {
                                         Ok(summary) => {
+                                            // For a project-scoped schedule, a skill inside an
+                                            // unrelated sibling project is outside the Keeper's
+                                            // `project_root` confinement and must not shadow
+                                            // Instance fallback (parity with `can_view_skill_for_shadowing`).
+                                            if space_id.is_none()
+                                                && scope.project.is_some()
+                                                && matches!(
+                                                    summary.reference.scope,
+                                                    AbilityScope::Project(ref other)
+                                                        if scope.project != Some(other)
+                                                )
+                                            {
+                                                continue;
+                                            }
                                             found = Some(summary);
                                             break;
                                         }
@@ -529,11 +543,13 @@ impl ControlService {
                         .await?
                     {
                         PinnedScheduleApproval::Ready(lease) => lease,
-                        PinnedScheduleApproval::RoleChanged(Some(mut lease)) => {
+                        PinnedScheduleApproval::RoleChanged(Some(mut lease))
+                        | PinnedScheduleApproval::ProjectUnavailable(Some(mut lease)) => {
                             let _ = lease.close().await;
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        PinnedScheduleApproval::RoleChanged(None) => {
+                        PinnedScheduleApproval::RoleChanged(None)
+                        | PinnedScheduleApproval::ProjectUnavailable(None) => {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     };
@@ -638,8 +654,11 @@ impl ControlService {
             Ok(ScheduleAbilityPin::Mismatched(lease)) => {
                 return Ok(PinnedScheduleApproval::RoleChanged(Some(lease)));
             }
+            Ok(ScheduleAbilityPin::ProjectUnavailable(lease)) => {
+                return Ok(PinnedScheduleApproval::ProjectUnavailable(Some(lease)));
+            }
             Err(error) if hidden(&error) => {
-                return Ok(PinnedScheduleApproval::RoleChanged(None));
+                return Ok(PinnedScheduleApproval::ProjectUnavailable(None));
             }
             Err(error) => return Err(error),
         };
@@ -780,11 +799,13 @@ impl ControlService {
                 PinnedScheduleApproval::Ready(mut lease) => {
                     let _ = lease.close().await;
                 }
-                PinnedScheduleApproval::RoleChanged(Some(mut lease)) => {
+                PinnedScheduleApproval::RoleChanged(Some(mut lease))
+                | PinnedScheduleApproval::ProjectUnavailable(Some(mut lease)) => {
                     let _ = lease.close().await;
                     return Err(denied());
                 }
-                PinnedScheduleApproval::RoleChanged(None) => return Err(denied()),
+                PinnedScheduleApproval::RoleChanged(None)
+                | PinnedScheduleApproval::ProjectUnavailable(None) => return Err(denied()),
             }
         }
         Ok((summaries, has_shadowable_links))
@@ -834,8 +855,15 @@ impl ControlService {
                             let _ = lease.close().await;
                             Err(invalid(ValidationReason::InvalidState))
                         }
+                        PinnedScheduleApproval::ProjectUnavailable(Some(mut lease)) => {
+                            let _ = lease.close().await;
+                            Err(DomainError::ResourceNotFound.into())
+                        }
                         PinnedScheduleApproval::RoleChanged(None) => {
                             Err(invalid(ValidationReason::InvalidState))
+                        }
+                        PinnedScheduleApproval::ProjectUnavailable(None) => {
+                            Err(DomainError::ResourceNotFound.into())
                         }
                     }
                 },
@@ -849,6 +877,7 @@ impl ControlService {
 pub(super) enum PinnedScheduleApproval {
     Ready(Box<dyn ScheduleAbilityLease>),
     RoleChanged(Option<Box<dyn ScheduleAbilityLease>>),
+    ProjectUnavailable(Option<Box<dyn ScheduleAbilityLease>>),
 }
 
 pub(super) enum ApprovalDbCheck {

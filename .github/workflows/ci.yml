@@ -149,6 +149,8 @@ jobs:
             export CARGO_TERM_COLOR=never
             cargo fmt --all -- --check --config-path "$PWD/rustfmt.toml"
             cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+            cargo clippy --locked --offline -p fitness-gates --features storage-bench --examples -- -D warnings
+            cargo clippy --locked --offline -p notarium-collab --features collab-bench --lib --tests -- -D warnings
             cargo test --locked --offline -p fitness-gates --features storage-bench --examples --no-run
           '
       - run: make build app=api

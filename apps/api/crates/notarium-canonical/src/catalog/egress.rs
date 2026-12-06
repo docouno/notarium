@@ -433,7 +433,7 @@ impl CanonicalStore {
                             .map_err(|e| pg_read_error("egress_check_spaces", e))?;
                             usize::try_from(count).unwrap_or(0)
                         };
-                        if found != space_ids.len() {
+                        if !hold_for_share && found != space_ids.len() {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                     }
@@ -531,6 +531,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             if request.origins.len() > MAX_PROVIDER_ORIGINS
                 || request.extra_spaces.len() > MAX_PROVIDER_SOURCE_SPACES
                 || request.project_folders.len() > MAX_PROVIDER_ORIGINS
+                || request.approved_abilities.len() > MAX_PROVIDER_ORIGINS
             {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
@@ -546,6 +547,16 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 .chain(std::iter::once(Ok(request.primary.space_id.clone())))
                 .collect::<Result<BTreeSet<_>, _>>()?;
             spaces.extend(request.extra_spaces.iter().cloned());
+            for approved in &request.approved_abilities {
+                match &approved.identity {
+                    notarium_core::ports::AbilityIdentity::Note { note } => {
+                        spaces.insert(note.space_id.clone());
+                    }
+                    notarium_core::ports::AbilityIdentity::System { .. } => {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
+            }
             if spaces.len() > MAX_PROVIDER_SOURCE_SPACES {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
             }
@@ -701,6 +712,15 @@ async fn snapshot(
             _ => {}
         }
     }
+    for approved in &request.approved_abilities {
+        if let notarium_core::ports::AbilityIdentity::Note { note } = &approved.identity {
+            notes_by_space
+                .entry(note.space_id.clone())
+                .or_default()
+                .0
+                .push(note.note_id.clone());
+        }
+    }
 
     let mut taint = notarium_core::auth::TaintScope::new(ctx.auth());
     let mut preloaded_chats: BTreeMap<
@@ -785,6 +805,42 @@ async fn snapshot(
             live_ancestry.insert_preloaded_row(space_id.clone(), row.clone());
             preloaded_folder_heads.insert((space_id.clone(), fid), row);
         }
+    }
+
+    for approved in &request.approved_abilities {
+        let notarium_core::ports::AbilityIdentity::Note { note } = &approved.identity else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        let record = records
+            .get(&note.space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if preloaded_note_fences
+            .get(&note.space_id)
+            .is_some_and(|set| set.contains(&note.note_id))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let live_row = preloaded_note_heads
+            .get(&note.space_id)
+            .and_then(|map| map.get(&note.note_id))
+            .ok_or(DomainError::ResourceNotFound)?;
+        if live_row.lifecycle != Lifecycle::Active
+            || live_row.doc_class != DocClass::Skill
+            || live_row.head_rev_id != approved.revision
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let (live_facts, _) = live_ancestry
+            .build_resource_facts_tx(
+                tx,
+                &record.space,
+                &live_row.parent_folder_id,
+                live_row.doc_class,
+                Some(note.note_id.clone()),
+                true,
+            )
+            .await?;
+        ctx.auth().can_view_resource(&live_facts)?;
     }
 
     let mut result = Vec::with_capacity(request.origins.len());

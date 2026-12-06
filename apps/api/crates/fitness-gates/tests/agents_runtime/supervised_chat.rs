@@ -507,6 +507,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
                     selector: EpisodeSelector::Id(chat_episode.clone()),
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -537,6 +538,7 @@ async fn supervised_turn_survives_disconnect_and_stops_cleanly(
                     selector: EpisodeSelector::Id(chat_episode),
                     project_hint: None,
                     active_role: None,
+                    expected_project_hint: Default::default(),
                 },
             },
         )
@@ -2196,5 +2198,262 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
     drop(wire_c2);
     let _idle_c = idle_leaf(&fixture, &personal, &thread_c).await;
     supervisor_c.shutdown();
+
+    // Part D: Clustered `start()` must reclaim a live same-supervisor abandoned
+    // claim BEFORE `authority.register_owner(...)` so `register_owner` observes
+    // `RunOwnershipTransition::Vacant` (instead of rejecting on `Recover` while
+    // the prior owner lease is still live); and `shutdown()` must drain any
+    // accumulated abandoned claims cleanly.
+    use notarium_agents::chats::{
+        ClusterRunAuthority, LiveRunOwner, RunOwnershipRequest, RunOwnershipTransition,
+    };
+    use notarium_core::model::HistoryScope;
+    struct RecordingClusterAuthority {
+        transitions: std::sync::Mutex<Vec<RunOwnershipTransition>>,
+    }
+    struct AlwaysCurrentOwner;
+    impl LiveRunOwner for AlwaysCurrentOwner {
+        fn is_current(&self) -> bool {
+            true
+        }
+        fn prior_owner_fenced(&self, _: &AgentRunId) -> bool {
+            false
+        }
+    }
+    struct AlwaysLiveRoute;
+    impl RevocationLease for AlwaysLiveRoute {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+    impl ClusterRunAuthority for RecordingClusterAuthority {
+        fn admit_chat_write(
+            &self,
+            _: MaintenanceContext,
+            _: HistoryScope,
+            _: ChatThreadId,
+            _: Cancellation,
+        ) -> PortFuture<'_, Box<dyn RevocationLease>> {
+            Box::pin(async { Ok(Box::new(AlwaysLiveRoute) as Box<dyn RevocationLease>) })
+        }
+        fn register_owner(
+            &self,
+            _: MaintenanceContext,
+            request: RunOwnershipRequest,
+            _: Cancellation,
+        ) -> PortFuture<'_, Box<dyn LiveRunOwner>> {
+            let transition = request.transition;
+            self.transitions.lock().unwrap().push(transition.clone());
+            Box::pin(async move {
+                if matches!(transition, RunOwnershipTransition::Recover { .. }) {
+                    return Err(PortError::Unavailable(
+                        OperationalFailure::new(
+                            ContentDigest::from_bytes([0xE6; 32]),
+                            CommitEffect::NotCommitted,
+                            RetryAdvice::Never,
+                            false,
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(Box::new(AlwaysCurrentOwner) as Box<dyn LiveRunOwner>)
+            })
+        }
+        fn fence_orphan(
+            &self,
+            _: MaintenanceContext,
+            _: HistoryScope,
+            _: ChatThreadId,
+            _: AgentRunId,
+        ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+    let cluster_auth = Arc::new(RecordingClusterAuthority {
+        transitions: std::sync::Mutex::new(Vec::new()),
+    });
+    let supervisor_d = AgentRunSupervisor::new_clustered(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        cluster_auth.clone(),
+    );
+    let thread_d = ChatThreadId::from_bytes([0xE7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread_d.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Clustered Abandoned Start".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let started_d = supervisor_d
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_d, 31, ThreadEntrySeq::ZERO, "clustered abandon"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    let leaf_d1 = match started_d.outcome {
+        SubmitUserChatOutcome::Appended(entry) => entry.value.seq,
+        other => panic!("expected Appended, got {other:?}"),
+    };
+    let (mut wire_d1, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    let queued_d1 = supervisor_d
+        .enqueue_input(
+            owner.clone(),
+            make_input(&thread_d, 32, leaf_d1, "pending before clustered abandon 1"),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        queued_d1.outcome,
+        SubmitUserChatOutcome::Queued(_)
+    ));
+    {
+        let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
+        for _ in 0..14 {
+            faults.push_back(Some(internal_err()));
+        }
+    }
+    send_ollama(
+        &mut wire_d1,
+        json!({"role":"assistant","content":"Done D1."}),
+        "stop",
+    )
+    .await;
+    drop(wire_d1);
+    timeout(Duration::from_secs(15), async {
+        while supervisor_d.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture
+        .projections
+        .list_pending_faults
+        .lock()
+        .unwrap()
+        .clear();
+    let stranded_d = branch(&fixture, &personal, &thread_d, ThreadEntrySeq::ZERO).await;
+    assert!(
+        stranded_d.thread.active_run.is_some(),
+        "setup: clustered run must leave active_run_id stranded before start()"
+    );
+    cluster_auth.transitions.lock().unwrap().clear();
+
+    // Calling `start()` directly on the clustered supervisor must reclaim the
+    // abandoned claim BEFORE `register_owner`, passing `RunOwnershipTransition::Vacant`.
+    let started_d2 = supervisor_d
+        .start(
+            owner.clone(),
+            StartChatRun {
+                scope: personal.scope().clone(),
+                thread: thread_d.clone(),
+                expected_leaf: stranded_d.thread.head,
+                options: options.clone(),
+            },
+        )
+        .await
+        .expect("clustered start() must reclaim abandoned claim before register_owner");
+    assert!(started_d2.as_str().starts_with("run_"));
+    assert_eq!(
+        cluster_auth.transitions.lock().unwrap().as_slice(),
+        &[RunOwnershipTransition::Vacant],
+        "clustered start() must transition via Vacant after reclaiming abandoned claim"
+    );
+    let (mut wire_d2, _) = timeout(Duration::from_secs(10), read_request(&listener))
+        .await
+        .unwrap();
+    let queued_d2 = supervisor_d
+        .enqueue_input(
+            owner.clone(),
+            make_input(
+                &thread_d,
+                33,
+                stranded_d.thread.head,
+                "pending before shutdown abandon",
+            ),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        queued_d2.outcome,
+        SubmitUserChatOutcome::Queued(_)
+    ));
+    // Force a second abandoned claim, then verify `shutdown()` drains it cleanly.
+    {
+        let mut faults = fixture.projections.list_pending_faults.lock().unwrap();
+        for _ in 0..14 {
+            faults.push_back(Some(internal_err()));
+        }
+    }
+    send_ollama(
+        &mut wire_d2,
+        json!({"role":"assistant","content":"Done D2."}),
+        "stop",
+    )
+    .await;
+    drop(wire_d2);
+    timeout(Duration::from_secs(15), async {
+        while supervisor_d.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture
+        .projections
+        .list_pending_faults
+        .lock()
+        .unwrap()
+        .clear();
+    assert!(
+        branch(&fixture, &personal, &thread_d, ThreadEntrySeq::ZERO)
+            .await
+            .thread
+            .active_run
+            .is_some(),
+        "setup: second clustered run must be stranded before shutdown drain"
+    );
+    supervisor_d.shutdown();
+    timeout(Duration::from_secs(10), async {
+        while supervisor_d.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        branch(&fixture, &personal, &thread_d, ThreadEntrySeq::ZERO)
+            .await
+            .thread
+            .active_run
+            .is_none(),
+        "shutdown() must drain accumulated abandoned claims and clear active_run_id in storage"
+    );
+
     fixture.close().await;
 }

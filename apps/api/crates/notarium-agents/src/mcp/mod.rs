@@ -686,7 +686,6 @@ impl ToolRegistry {
                     box_tool(|| proposals::prepare(&mut call, binding, &ctx.request_key, args))
                         .await?;
                 let proposed = McpToolResult::proposed(tool, draft, call.clone_egress())?;
-                let _ = call.take_egress();
                 return Ok(proposed);
             }
             if tool.writes() {
@@ -759,7 +758,6 @@ impl ToolRegistry {
                 }
             };
             let output = McpToolResult::new(tool, payload, display, call.clone_egress())?;
-            let _ = call.take_egress();
             Ok(output)
         }
         .await;
@@ -768,14 +766,9 @@ impl ToolRegistry {
         {
             call.abort_tentative_plans().await;
         }
-        // Pre-telemetry release gate for ExternalMcp: re-check live credential
-        // and grant validity BEFORE recording write-once `agent_calls` telemetry
-        // so a mid-call revocation records `Failed` + `0` `output_bytes` instead
-        // of `Succeeded` with withheld payload bytes or canonical `Conflict`.
-        let mut pre_telemetry_rejected = false;
         if matches!(call.target, EgressTarget::ExternalMcp)
-            && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
-            && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
+            && result.is_ok()
+            && let Err(error) = call.check_open_budget()
         {
             let mapped = if !tool.read_only_hint() && call.has_committed() {
                 note_tools::batch_operational_error(tool.name(), error, true)
@@ -786,73 +779,146 @@ impl ToolRegistry {
                 call.abort_tentative_plans().await;
             }
             result = Err(mapped);
-            pre_telemetry_rejected = true;
         }
 
-        // Commit deferred retrieval audit strictly after `McpToolResult::new`
-        // and the ExternalMcp pre-telemetry release gate succeed, so a mid-call
-        // Space/class revocation never leaves split-brain `agent_retrievals`
-        // rows paired with a `Failed` / 0-byte `agent_calls` record.
-        if result.is_ok()
-            && let Some(retrieval) = call.take_pending_retrieval()
-            && let Err(error) = self
-                .telemetry
-                .record_agent_retrieval(call.account(), retrieval)
-                .await
+        // Single atomic transaction boundary for ExternalMcp: re-check live
+        // credential/grant validity, commit any deferred `agent_retrievals`
+        // row, and write-once finalize `agent_calls` together so a mid-call
+        // revocation never splits audit rows from withheld responses.
+        if matches!(call.target, EgressTarget::ExternalMcp)
+            && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
         {
-            result = Err(error);
-        }
-
-        let (outcome, failure) = match &result {
-            Ok(_) => (AgentOutcome::Succeeded, None),
-            Err(error) => classify_failure(error),
-        };
-        let output_bytes = result
-            .as_ref()
-            .map_or(0, |result| result.content[0].text.len() as u64);
-        let telemetry = self
-            .telemetry
-            .finish_agent_call(
-                MaintenanceContext {
+            let ext = box_tool(|| {
+                let (outcome, failure) = match &result {
+                    Ok(_) => (AgentOutcome::Succeeded, None),
+                    Err(error) => classify_failure(error),
+                };
+                let output_bytes = result
+                    .as_ref()
+                    .map_or(0, |result| result.content[0].text.len() as u64);
+                let retrieval = if result.is_ok() {
+                    call.take_pending_retrieval()
+                } else {
+                    None
+                };
+                let check_writes = call.check_writes.load(std::sync::atomic::Ordering::Acquire);
+                let check_ability_writes = call
+                    .check_ability_writes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let account = call.account();
+                let maintenance = MaintenanceContext {
                     authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
                     budget: CallBudget {
                         request: call.request.clone(),
                         cancellation: Cancellation::default(),
                         remaining: Duration::from_secs(2),
                     },
-                },
-                FinishAgentCall {
-                    call: call.call_id.clone(),
-                    outcome,
-                    failure,
-                    output_bytes,
-                    detail: None,
-                },
-            )
+                };
+                let req = FinishExternalAgentCall {
+                    finish: FinishAgentCall {
+                        call: call.call_id.clone(),
+                        outcome,
+                        failure,
+                        output_bytes,
+                        detail: None,
+                    },
+                    retrieval,
+                    check_writes,
+                    check_ability_writes,
+                    require_write_bearer: tool.writes(),
+                    rejected_outcome: (AgentOutcome::Failed, Some(AgentFailure::Denied)),
+                };
+                self.telemetry
+                    .finish_external_agent_call(account, maintenance, req)
+            })
             .await;
-        drop_guard.armed = false;
-        if let Err(error) = telemetry {
-            tracing::warn!(code = error.code(), "agent telemetry completion failed");
-        }
-        // Post-telemetry release gate for ExternalMcp: catch any late revocation
-        // that landed while `finish_agent_call` was writing telemetry.
-        if !pre_telemetry_rejected
-            && matches!(call.target, EgressTarget::ExternalMcp)
-            && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
-            && let Err(error) = box_tool(|| call.revalidate_external_reads()).await
-        {
-            let mapped = if !tool.read_only_hint() && call.has_committed() {
-                note_tools::batch_operational_error(tool.name(), error, true)
-            } else {
-                error
-            };
-            if should_abort_tentative_plans(&mapped) {
-                call.abort_tentative_plans().await;
+            match ext {
+                Ok(Ok(())) => {
+                    drop_guard.armed = false;
+                }
+                Ok(Err(error)) => {
+                    drop_guard.armed = false;
+                    let mapped = if !tool.read_only_hint() && call.has_committed() {
+                        note_tools::batch_operational_error(tool.name(), error, true)
+                    } else {
+                        error
+                    };
+                    if should_abort_tentative_plans(&mapped) {
+                        box_tool(|| call.abort_tentative_plans()).await;
+                    }
+                    result = Err(mapped);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        "external agent telemetry completion failed"
+                    );
+                    let mapped = if !tool.read_only_hint() && call.has_committed() {
+                        note_tools::batch_operational_error(tool.name(), error, true)
+                    } else {
+                        error
+                    };
+                    if should_abort_tentative_plans(&mapped) {
+                        box_tool(|| call.abort_tentative_plans()).await;
+                    }
+                    result = Err(mapped);
+                }
             }
-            result = Err(mapped);
+        } else {
+            if result.is_ok()
+                && let Some(retrieval) = call.take_pending_retrieval()
+                && let Err(error) = box_tool(|| {
+                    self.telemetry
+                        .record_agent_retrieval(call.account(), retrieval)
+                })
+                .await
+            {
+                // The tool already completed its read before retrieval logging
+                // failed: preserve staged cross-Space taint and keep `call.egress`
+                // intact for the returned `ToolCallFailure`.
+                if call.auth.taint().is_tainted() {
+                    caller_taint.mark_external_read();
+                }
+                result = Err(error);
+            }
+
+            let (outcome, failure) = match &result {
+                Ok(_) => (AgentOutcome::Succeeded, None),
+                Err(error) => classify_failure(error),
+            };
+            let output_bytes = result
+                .as_ref()
+                .map_or(0, |result| result.content[0].text.len() as u64);
+            let telemetry = box_tool(|| {
+                self.telemetry.finish_agent_call(
+                    MaintenanceContext {
+                        authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
+                        budget: CallBudget {
+                            request: call.request.clone(),
+                            cancellation: Cancellation::default(),
+                            remaining: Duration::from_secs(2),
+                        },
+                    },
+                    FinishAgentCall {
+                        call: call.call_id.clone(),
+                        outcome,
+                        failure,
+                        output_bytes,
+                        detail: None,
+                    },
+                )
+            })
+            .await;
+            drop_guard.armed = false;
+            if let Err(error) = telemetry {
+                tracing::warn!(code = error.code(), "agent telemetry completion failed");
+            }
         }
-        if result.is_ok() && call.auth.taint().is_tainted() {
-            caller_taint.mark_external_read();
+        if result.is_ok() {
+            if call.auth.taint().is_tainted() {
+                caller_taint.mark_external_read();
+            }
+            let _ = call.take_egress();
         }
         result.map_err(|error| {
             Box::new(ToolCallFailure {
@@ -1051,21 +1117,6 @@ impl<'a> ToolCallContext<'a> {
         Ok(())
     }
 
-    /// Re-check live credential and Space/class/project visibility in Control
-    /// after reading canonical state so an external MCP caller whose credential
-    /// or Space access was revoked mid-call cannot receive newly written content.
-    pub(super) async fn revalidate_external_reads(&self) -> Result<(), PortError> {
-        if !matches!(self.target, EgressTarget::ExternalMcp) {
-            return Ok(());
-        }
-        let fresh = self
-            .registry
-            .control
-            .revalidate_auth(self.account())
-            .await?;
-        self.revalidate_external_reads_with(&fresh)
-    }
-
     /// Mark external-read taint on both the staged tool auth and the caller's
     /// live `BranchTaint` before crossing an irreversible probe boundary.
     pub(super) fn commit_external_read(&self) {
@@ -1166,7 +1217,7 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
-    fn refresh_space(&self, scope: &SpaceContext) -> Result<SpaceContext, PortError> {
+    fn check_open_budget(&self) -> Result<(), PortError> {
         let budget = self.budget();
         if budget.cancellation.is_cancelled() {
             return Err(PortError::Cancelled(
@@ -1190,8 +1241,13 @@ impl<'a> ToolCallContext<'a> {
                 .expect("valid deadline failure"),
             ));
         }
+        Ok(())
+    }
+
+    fn refresh_space(&self, scope: &SpaceContext) -> Result<SpaceContext, PortError> {
+        self.check_open_budget()?;
         let mut next = scope.clone();
-        next.budget = budget;
+        next.budget = self.budget();
         Ok(next)
     }
 
